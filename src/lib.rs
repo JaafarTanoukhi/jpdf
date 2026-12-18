@@ -7,11 +7,14 @@
 pub mod app;
 pub mod covers;
 pub mod engine;
+pub mod http;
 pub mod icon;
 pub mod icons;
 pub mod model;
+pub mod sha256;
 pub mod shell;
 pub mod storage;
 pub mod theme;
+pub mod update;
 pub mod viewer;
 pub mod widgets;

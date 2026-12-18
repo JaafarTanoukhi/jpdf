@@ -11,6 +11,7 @@ use crate::icons::{Icon, paint_icon};
 use crate::model::{Annotation, LayoutMode, MarkColor, Rotation, ZoomMode};
 use crate::storage::{BookRecord, DefaultZoom, Settings, Storage, ThemePref};
 use crate::theme::{self, Palette, fonts, metrics, popover_shadow, with_alpha};
+use crate::update::{self, DownloadProgress, LatestRelease, UpdateState};
 use crate::viewer::{EngineRequest, SaveStatus, Tool, Viewer, ViewerConfig};
 use crate::widgets::{
     ButtonKind, button, button_width, icon_button, menu_divider, menu_item, paint_clamped,
@@ -27,6 +28,7 @@ use eframe::egui::{
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 /// Pages reachable from the home sidebar (shown when no document is open).
@@ -60,6 +62,67 @@ enum AppCmd {
     ToggleFullscreen,
 }
 
+/// Background update work reported to the UI thread (see `src/update.rs`).
+enum UpdateEvent {
+    Checked {
+        release: Option<LatestRelease>,
+        manual: bool,
+    },
+    CheckFailed {
+        message: String,
+        manual: bool,
+    },
+    DownloadProgress {
+        done: u64,
+        total: u64,
+        speed: f64,
+    },
+    DownloadFinished {
+        staging: PathBuf,
+    },
+    DownloadFailed {
+        message: String,
+    },
+}
+
+/// What the update modal is showing. Mirrors EtherDrop's update/release-notes
+/// pages; `WhatsNew` and `UpToDate` acknowledge the installed version on close.
+#[derive(Clone)]
+enum UpdateDialog {
+    UpdateAvailable {
+        release: LatestRelease,
+    },
+    Downloading {
+        version: String,
+        done: u64,
+        total: u64,
+        speed: f64,
+    },
+    UpToDate {
+        notes: String,
+    },
+    WhatsNew {
+        title: &'static str,
+        notes: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+impl UpdateDialog {
+    fn closable(&self) -> bool {
+        !matches!(self, UpdateDialog::Downloading { .. })
+    }
+}
+
+/// Delay before the automatic release check (EtherDrop uses 500 ms).
+const UPDATE_CHECK_DELAY: Duration = Duration::from_millis(500);
+/// Delay before showing the bundled release notes on first launch of a version.
+const STARTUP_NOTES_DELAY: Duration = Duration::from_millis(300);
+/// Retry cadence while another update dialog is open (EtherDrop's 1 s timers).
+const UPDATE_RETRY_DELAY: Duration = Duration::from_secs(1);
+
 pub struct JpdfApp {
     storage: Storage,
     settings: Settings,
@@ -80,6 +143,16 @@ pub struct JpdfApp {
     initial_file: Option<PathBuf>,
     open_menu: Option<MenuId>,
     page_input: Option<PageInput>,
+    // Update checker and self-updater (Settings → Updates, launch check, dialogs).
+    update_state: UpdateState,
+    update_tx: Sender<UpdateEvent>,
+    update_rx: Receiver<UpdateEvent>,
+    update_busy: bool,
+    update_dialog: Option<UpdateDialog>,
+    pending_update_offer: Option<(Option<LatestRelease>, bool)>,
+    startup_notes_at: Option<Instant>,
+    startup_check_at: Option<Instant>,
+    update_closing: bool,
 }
 
 impl JpdfApp {
@@ -109,6 +182,23 @@ impl JpdfApp {
             let ctx = cc.egui_ctx.clone();
             move || ctx.request_repaint()
         });
+        let update_state = update::load_update_state();
+        let (update_tx, update_rx) = mpsc::channel();
+        let now = Instant::now();
+        // Like EtherDrop: release notes once per installed version (300 ms after
+        // launch), then a quiet automatic release check (500 ms after launch).
+        let startup_notes_at = if update_state.seen_version.as_deref() == Some(update::APP_VERSION) {
+            None
+        } else {
+            Some(now + STARTUP_NOTES_DELAY)
+        };
+        let startup_check_at = Some(now + UPDATE_CHECK_DELAY);
+        let first_timer = if startup_notes_at.is_some() {
+            STARTUP_NOTES_DELAY
+        } else {
+            UPDATE_CHECK_DELAY
+        };
+        cc.egui_ctx.request_repaint_after(first_timer);
         let mut app = JpdfApp {
             storage,
             applied_theme: Some(settings.theme),
@@ -128,6 +218,15 @@ impl JpdfApp {
             initial_file,
             open_menu: None,
             page_input: None,
+            update_state,
+            update_tx,
+            update_rx,
+            update_busy: false,
+            update_dialog: None,
+            pending_update_offer: None,
+            startup_notes_at,
+            startup_check_at,
+            update_closing: false,
         };
         app.refresh_books();
         app
@@ -323,6 +422,54 @@ impl JpdfApp {
             theme::apply(ctx, self.settings.theme);
             self.applied_theme = Some(self.settings.theme);
         }
+        if self.update_closing {
+            return;
+        }
+
+        // Deliver updater work from the background threads.
+        while let Ok(event) = self.update_rx.try_recv() {
+            self.handle_update_event(ctx, event);
+        }
+        if self.update_closing {
+            return;
+        }
+        // Launch timers: bundled release notes once per version, then the quiet
+        // automatic release check. Both wait while another update dialog is open.
+        let now = Instant::now();
+        if let Some(at) = self.startup_notes_at {
+            if now >= at {
+                if self.update_dialog.is_none() {
+                    self.startup_notes_at = None;
+                    self.show_startup_notes();
+                } else {
+                    self.startup_notes_at = Some(now + UPDATE_RETRY_DELAY);
+                    ctx.request_repaint_after(UPDATE_RETRY_DELAY);
+                }
+            } else {
+                ctx.request_repaint_after(at - now);
+            }
+        }
+        if let Some(at) = self.startup_check_at {
+            if now >= at {
+                if self.update_busy || self.update_dialog.is_some() {
+                    self.startup_check_at = Some(now + UPDATE_RETRY_DELAY);
+                    ctx.request_repaint_after(UPDATE_RETRY_DELAY);
+                } else {
+                    self.startup_check_at = None;
+                    self.start_update_check(ctx, false);
+                }
+            } else {
+                ctx.request_repaint_after(at - now);
+            }
+        }
+        if self.pending_update_offer.is_some() {
+            if self.update_dialog.is_none() {
+                self.show_pending_update_offer();
+            } else {
+                ctx.request_repaint_after(UPDATE_RETRY_DELAY);
+            }
+        }
+
         if let Some((_, at)) = &self.toast {
             if at.elapsed() > Duration::from_millis(5200) {
                 self.toast = None;
@@ -370,7 +517,379 @@ impl JpdfApp {
         }
     }
 
+    // ---------------------------------------------------------------------
+    // Update checks, release notes and the in-place self-updater
+    // ---------------------------------------------------------------------
+
+    fn show_startup_notes(&mut self) {
+        if self.update_state.seen_version.as_deref() == Some(update::APP_VERSION) {
+            return;
+        }
+        let title = if self.update_state.seen_version.is_some() {
+            "jpdf updated"
+        } else {
+            "Welcome to jpdf"
+        };
+        self.update_dialog = Some(UpdateDialog::WhatsNew {
+            title,
+            notes: update::bundled_release_notes(),
+        });
+    }
+
+    /// Run a release check on a background thread. Automatic checks stay quiet
+    /// on failure; manual checks report errors and up-to-date release notes.
+    fn start_update_check(&mut self, ctx: &egui::Context, manual: bool) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        let tx = self.update_tx.clone();
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            let event = match update::latest_release() {
+                Ok(release) => UpdateEvent::Checked { release, manual },
+                Err(message) => UpdateEvent::CheckFailed { message, manual },
+            };
+            let _ = tx.send(event);
+            wake.request_repaint();
+        });
+    }
+
+    fn handle_update_event(&mut self, ctx: &egui::Context, event: UpdateEvent) {
+        match event {
+            UpdateEvent::Checked { release, manual } => {
+                self.pending_update_offer = Some((release, manual));
+                if self.update_dialog.is_none() {
+                    self.show_pending_update_offer();
+                } else {
+                    ctx.request_repaint_after(UPDATE_RETRY_DELAY);
+                }
+            }
+            UpdateEvent::CheckFailed { message, manual } => {
+                self.update_busy = false;
+                if manual {
+                    self.update_dialog = Some(UpdateDialog::Error { message });
+                }
+                ctx.request_repaint();
+            }
+            UpdateEvent::DownloadProgress { done, total, speed } => {
+                if let Some(UpdateDialog::Downloading {
+                    done: current_done,
+                    total: current_total,
+                    speed: current_speed,
+                    ..
+                }) = self.update_dialog.as_mut()
+                {
+                    *current_done = done;
+                    *current_total = total;
+                    *current_speed = speed;
+                }
+            }
+            UpdateEvent::DownloadFinished { staging } => self.finish_update_download(ctx, staging),
+            UpdateEvent::DownloadFailed { message } => {
+                self.update_busy = false;
+                self.update_dialog = Some(UpdateDialog::Error { message });
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Mirror EtherDrop's `_offer_update`: show an available update, the
+    /// up-to-date release notes on a manual check, or stay quiet.
+    fn show_pending_update_offer(&mut self) {
+        let Some((release, manual)) = self.pending_update_offer.take() else {
+            return;
+        };
+        if self.update_dialog.is_some() {
+            self.pending_update_offer = Some((release, manual));
+            return;
+        }
+        self.update_busy = false;
+        let current = update::version_tuple(update::APP_VERSION).expect("app version is valid");
+        let newer = release
+            .as_ref()
+            .and_then(|release| update::version_tuple(&release.version).ok())
+            .is_some_and(|version| version > current);
+        if newer {
+            if let Some(release) = release {
+                self.update_dialog = Some(UpdateDialog::UpdateAvailable { release });
+            }
+            return;
+        }
+        if manual {
+            let notes = match &release {
+                Some(release) if update::version_tuple(&release.version).ok() == Some(current) => {
+                    release.notes.clone()
+                }
+                _ => update::bundled_release_notes(),
+            };
+            self.update_dialog = Some(UpdateDialog::UpToDate { notes });
+        }
+    }
+
+    fn start_update_download(&mut self, ctx: &egui::Context, release: &LatestRelease) {
+        let Some(asset) = release.asset.clone() else {
+            self.update_busy = false;
+            self.update_dialog = Some(UpdateDialog::Error {
+                message: format!(
+                    "The latest release does not contain {} yet.",
+                    update::RELEASE_ASSET
+                ),
+            });
+            return;
+        };
+        let version = release.version.clone();
+        self.update_dialog = Some(UpdateDialog::Downloading {
+            version,
+            done: 0,
+            total: asset.size,
+            speed: 0.0,
+        });
+        self.update_busy = true;
+        let tx = self.update_tx.clone();
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let progress_wake = wake.clone();
+            let event = match std::env::current_exe() {
+                Err(error) => UpdateEvent::DownloadFailed {
+                    message: format!("Couldn't locate the running jpdf.exe: {error}"),
+                },
+                Ok(exe) => {
+                    match update::download_update(&asset, &exe, move |progress: DownloadProgress| {
+                        let _ = progress_tx.send(UpdateEvent::DownloadProgress {
+                            done: progress.done,
+                            total: progress.total,
+                            speed: progress.speed,
+                        });
+                        progress_wake.request_repaint();
+                    }) {
+                        Ok(staging) => UpdateEvent::DownloadFinished { staging },
+                        Err(message) => UpdateEvent::DownloadFailed { message },
+                    }
+                }
+            };
+            let _ = tx.send(event);
+            wake.request_repaint();
+        });
+    }
+
+    fn finish_update_download(&mut self, ctx: &egui::Context, staging: PathBuf) {
+        let version = match &self.update_dialog {
+            Some(UpdateDialog::Downloading { version, .. }) => version.clone(),
+            _ => update::APP_VERSION.to_string(),
+        };
+        let launched = match std::env::current_exe() {
+            Ok(exe) => update::launch_updater(&staging, &exe, &version),
+            Err(error) => Err(format!("Couldn't locate the running jpdf.exe: {error}")),
+        };
+        match launched {
+            Ok(()) => {
+                // The hidden PowerShell script waits for this process to exit,
+                // swaps jpdf.exe, cleans the staging folder and restarts jpdf.
+                self.update_closing = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                ctx.request_repaint();
+            }
+            Err(message) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                self.update_busy = false;
+                self.update_dialog = Some(UpdateDialog::Error { message });
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Close a closable update dialog; dismissing release notes acknowledges
+    /// the installed version (`seen_version` in `updates.json`), as in EtherDrop.
+    fn close_update_dialog(&mut self) {
+        let acknowledge = matches!(
+            self.update_dialog,
+            Some(UpdateDialog::UpToDate { .. }) | Some(UpdateDialog::WhatsNew { .. })
+        );
+        self.update_dialog = None;
+        if acknowledge {
+            self.update_state.seen_version = Some(update::APP_VERSION.to_string());
+            let _ = update::save_update_state(&self.update_state);
+        }
+    }
+
+    fn update_dialog_ui(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let Some(dialog) = self.update_dialog.clone() else {
+            return;
+        };
+        let mut close_requested = false;
+        let mut download_release: Option<LatestRelease> = None;
+        let modal = egui::Modal::new(Id::unique("jpdf-update-modal"))
+            .backdrop_color(pal.scrim)
+            .frame(
+                Frame::NONE
+                    .fill(pal.surface)
+                    .stroke(Stroke::new(1.0, pal.hairline))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(24))
+                    .shadow(popover_shadow(pal)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(560.0);
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                match &dialog {
+                    UpdateDialog::UpdateAvailable { release } => {
+                        update_dialog_header(ui, pal, "Update available", &mut close_requested);
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "jpdf {} · Installed v{}",
+                                release.version,
+                                update::APP_VERSION
+                            ))
+                            .font(fonts::ui(12.5))
+                            .color(pal.muted),
+                        );
+                        ui.add_space(16.0);
+                        update_notes_well(ui, pal, &release.notes);
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(
+                                "jpdf will close briefly, install the update, and reopen.",
+                            )
+                            .font(fonts::ui(12.5))
+                            .color(pal.muted),
+                        );
+                        ui.add_space(18.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if button(
+                                ui,
+                                pal,
+                                "Download & restart",
+                                None,
+                                ButtonKind::Primary,
+                                true,
+                                0.0,
+                            )
+                            .clicked()
+                            {
+                                download_release = Some(release.clone());
+                            }
+                            ui.add_space(8.0);
+                            if button(ui, pal, "Not now", None, ButtonKind::Ghost, true, 0.0)
+                                .clicked()
+                            {
+                                close_requested = true;
+                            }
+                        });
+                    }
+                    UpdateDialog::Downloading {
+                        done, total, speed, ..
+                    } => {
+                        ui.label(
+                            RichText::new("Updating jpdf")
+                                .font(fonts::serif(22.0))
+                                .color(pal.ink),
+                        );
+                        ui.add_space(20.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{:.1} / {:.1} MB · {:.1} MB/s",
+                                *done as f64 / 1_000_000.0,
+                                *total as f64 / 1_000_000.0,
+                                *speed / 1_000_000.0
+                            ))
+                            .font(fonts::ui_medium(13.0))
+                            .color(pal.ink),
+                        );
+                        ui.add_space(10.0);
+                        let fraction = if *total > 0 {
+                            (*done as f32 / *total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        update_progress_bar(ui, pal, fraction);
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new("jpdf will restart when the download finishes.")
+                                .font(fonts::ui(12.5))
+                                .color(pal.muted),
+                        );
+                    }
+                    UpdateDialog::UpToDate { notes } => {
+                        update_dialog_header(ui, pal, "You're up to date", &mut close_requested);
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!("What's new in jpdf {}", update::APP_VERSION))
+                                .font(fonts::ui(12.5))
+                                .color(pal.muted),
+                        );
+                        ui.add_space(16.0);
+                        update_notes_well(ui, pal, notes);
+                        ui.add_space(18.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if button(ui, pal, "Continue", None, ButtonKind::Primary, true, 0.0)
+                                .clicked()
+                            {
+                                close_requested = true;
+                            }
+                        });
+                    }
+                    UpdateDialog::WhatsNew { title, notes } => {
+                        update_dialog_header(ui, pal, title, &mut close_requested);
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!("What's new in jpdf {}", update::APP_VERSION))
+                                .font(fonts::ui(12.5))
+                                .color(pal.muted),
+                        );
+                        ui.add_space(16.0);
+                        update_notes_well(ui, pal, notes);
+                        ui.add_space(18.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if button(ui, pal, "Continue", None, ButtonKind::Primary, true, 0.0)
+                                .clicked()
+                            {
+                                close_requested = true;
+                            }
+                        });
+                    }
+                    UpdateDialog::Error { message } => {
+                        update_dialog_header(ui, pal, "Couldn't update jpdf", &mut close_requested);
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(message.as_str())
+                                .font(fonts::ui(13.0))
+                                .color(pal.text),
+                        );
+                        ui.add_space(18.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if button(ui, pal, "Done", None, ButtonKind::Primary, true, 0.0)
+                                .clicked()
+                            {
+                                close_requested = true;
+                            }
+                        });
+                    }
+                }
+            });
+        let modal_should_close = modal.should_close();
+        if let Some(release) = download_release {
+            self.start_update_download(ctx, &release);
+            return;
+        }
+        if dialog.closable() && (close_requested || modal_should_close) {
+            self.close_update_dialog();
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // Update dialogs own the keyboard while open; only Esc on closable
+        // dialogs does anything (and closing release notes acknowledges it).
+        if self.update_dialog.is_some() {
+            if self.update_dialog.as_ref().is_some_and(UpdateDialog::closable)
+                && ctx.input(|i| i.key_pressed(Key::Escape))
+            {
+                self.close_update_dialog();
+            }
+            return;
+        }
         let wants_keyboard = ctx.egui_wants_keyboard_input();
         if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::O))) {
             self.open_dialog(ctx);
@@ -1669,6 +2188,8 @@ impl JpdfApp {
         let before = self.settings.clone();
         let db_display = self.storage.path().display().to_string();
         let mut reset = false;
+        let mut check_updates = false;
+        let update_busy = self.update_busy;
         let settings = &mut self.settings;
 
         ScrollArea::vertical()
@@ -1848,6 +2369,41 @@ impl JpdfApp {
                             });
                         }
 
+                        // ---- Updates ----
+                        group_label(ui, pal, "Updates");
+                        settings_panel(ui, pal, |ui| {
+                            let caption = format!(
+                                "Version {} · checks GitHub at launch and from here.",
+                                update::APP_VERSION
+                            );
+                            let response = setting_row(
+                                ui,
+                                pal,
+                                "Check for updates",
+                                &caption,
+                                true,
+                                150.0,
+                                |ui| {
+                                    button(
+                                        ui,
+                                        pal,
+                                        if update_busy {
+                                            "Checking…"
+                                        } else {
+                                            "Check for updates"
+                                        },
+                                        None,
+                                        ButtonKind::Secondary,
+                                        !update_busy,
+                                        0.0,
+                                    )
+                                },
+                            );
+                            if response.clicked() && !update_busy {
+                                check_updates = true;
+                            }
+                        });
+
                         // ---- Footer ----
                         let (footer, _) = ui.allocate_exact_size(vec2(content_w, 34.0), Sense::hover());
                         let bw = button_width(ui, "Reset to defaults", Some(Icon::RotateCcw), 0.0);
@@ -1904,6 +2460,9 @@ impl JpdfApp {
                 self.applied_theme = Some(self.settings.theme);
             }
             ctx.request_repaint();
+        }
+        if check_updates {
+            self.start_update_check(ctx, true);
         }
     }
 
@@ -2024,7 +2583,10 @@ impl eframe::App for JpdfApp {
 
             // Overlays that sit above the stage must not let pointer events
             // fall through to the document.
-            let blocked: Vec<Rect> = drawer_rect.into_iter().collect();
+            let mut blocked: Vec<Rect> = drawer_rect.into_iter().collect();
+            if self.update_dialog.is_some() {
+                blocked.push(ctx.content_rect());
+            }
             egui::CentralPanel::default()
                 .frame(Frame::NONE.fill(pal.desk).inner_margin(Margin::same(0)))
                 .show(ui, |ui| {
@@ -2065,6 +2627,7 @@ impl eframe::App for JpdfApp {
             self.handle_cmd(&ctx, cmd);
         }
         self.toast_ui(&ctx, &pal);
+        self.update_dialog_ui(&ctx, &pal);
     }
 
     fn on_exit(&mut self) {
@@ -2079,6 +2642,61 @@ impl eframe::App for JpdfApp {
 // -------------------------------------------------------------------------
 // Chrome widgets & helpers
 // -------------------------------------------------------------------------
+
+/// Modal title row: Georgia serif title on the left, 30 px close button on the right.
+fn update_dialog_header(ui: &mut Ui, pal: &Palette, title: &str, close_requested: &mut bool) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(title)
+                .font(fonts::serif(22.0))
+                .color(pal.ink),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if icon_button(ui, pal, Icon::X, "Close", false, true).clicked() {
+                *close_requested = true;
+            }
+        });
+    });
+}
+
+/// Scrollable release-notes well inside the update modal (fixed 280 px tall).
+fn update_notes_well(ui: &mut Ui, pal: &Palette, notes: &str) {
+    Frame::NONE
+        .fill(pal.input_bg)
+        .stroke(Stroke::new(1.0, pal.hairline_soft))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ScrollArea::vertical()
+                .id_salt("jpdf-update-notes")
+                .max_height(280.0)
+                .min_scrolled_height(280.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(notes)
+                            .font(fonts::ui(12.5))
+                            .color(pal.text),
+                    );
+                });
+        });
+}
+
+/// Thin accent progress bar (download progress; no animation).
+fn update_progress_bar(ui: &mut Ui, pal: &Palette, fraction: f32) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 6.0), Sense::hover());
+    let painter = ui.painter().with_clip_rect(ui.clip_rect());
+    let radius = CornerRadius::same(3);
+    painter.rect_filled(rect, radius, pal.hairline);
+    let filled_width = rect.width() * fraction.clamp(0.0, 1.0);
+    if filled_width > 0.5 {
+        let filled = Rect::from_min_size(rect.min, vec2(filled_width, rect.height()));
+        painter.rect_filled(filled, radius, pal.accent);
+    }
+}
 
 #[derive(Clone, Copy)]
 enum ZoomHit {

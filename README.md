@@ -20,9 +20,9 @@ reading desk in warm paper, ink and a single oxblood accent. The design rules li
   while a cover renders
 - **Settings is a page**, not a modal: Reading (reopen where I left off, remember
   view per book, default zoom, default layout), Appearance (System / Light / Dark
-  theme — "Paper & Ink" and "Lamplight"), Memory (page cache slider), and on
-  Windows a **Windows** group with *Default PDF app → Set as default…* (opens
-  Windows Default apps for jpdf)
+  theme — "Paper & Ink" and "Lamplight"), Memory (page cache slider), **Updates**
+  (check for updates), and on Windows a **Windows** group with *Default PDF app →
+  Set as default…* (opens Windows Default apps for jpdf)
 - Drop a PDF anywhere or use `Ctrl`+`O`
 
 **Reading**
@@ -115,6 +115,80 @@ can't lock the resource-update step inside the repo). Use `-SkipIcon` or
 `-SkipCargo` to reuse the existing icon / release exe. The setup file itself is
 ~7.5 MB.
 
+Self-updates replace `jpdf.exe` in `%LOCALAPPDATA%\Programs\jpdf` in place (that
+folder is writable without admin), keep the shortcut and uninstaller, and update
+the version shown in **Installed apps**.
+
+## Updates
+
+jpdf checks the public GitHub repository
+[`JaafarTanoukhi/jpdf`](https://github.com/JaafarTanoukhi/jpdf) for releases. The
+behaviour mirrors EtherDrop's updater:
+
+- **Automatic check:** 500 ms after opening, jpdf asks GitHub for the latest
+  release. Automatic checks stay quiet when offline, when jpdf is current, or
+  when the repository has no releases yet. You can also click **Check for updates**
+  in **Settings → Updates** (the button shows "Checking…" while busy).
+- **Update available:** when the latest `vMAJOR.MINOR.PATCH` tag is newer than the
+  running version, a dialog shows the release notes and **Download & restart**.
+  Nothing is downloaded until you approve it. A newer release must include the
+  `jpdf.exe` asset; older releases are never installed (no downgrades).
+- **Download & verify:** the download dialog shows downloaded / total MB, current
+  MB/s and a progress bar. The `jpdf.exe` asset is streamed into a hidden staging
+  folder next to the running executable and checked against the release's byte
+  size, SHA-256 digest (when GitHub publishes one) and `MZ` header. Failure
+  removes the staging folder and explains what went wrong.
+- **Install & restart:** a hidden PowerShell script waits for jpdf to exit, backs
+  up the current exe, moves the verified download into place, and starts the new
+  jpdf. If replacement fails it restores the previous exe, shows the error and
+  restarts the old version. Temporary files are removed either way.
+- **Release notes:** a manual check that finds no newer version opens **You're up
+  to date** with the current release notes. The first launch of each installed
+  version opens **Welcome to jpdf** or **jpdf updated** once; the notes are bundled
+  into the executable, so this works offline. Acknowledging them remembers the
+  version in `%APPDATA%\jpdf\updates.json`.
+
+The update client uses the system WinHTTP stack directly (TLS, proxies and
+redirects included) and a small built-in SHA-256, so updates add no runtime
+dependencies. Updates are Windows-only.
+
+### Publishing a new version
+
+The repository uses the same release flow as EtherDrop, adapted to `master`:
+
+- Work on `master` first. `master` must contain every commit on `release` (equal
+  or ahead, never behind). A push to `master` does not publish anything.
+- To publish, fast-forward `release` from `master` and push `release`. A push to
+  `release` (or **Actions → Release jpdf → Run workflow**) runs
+  `.github/workflows/release.yml`, which:
+  1. runs `cargo test` and the Python release tests;
+  2. runs `scripts/prepare_release.py` — the patch version increments
+     automatically relative to the newest `vMAJOR.MINOR.PATCH` tag unless
+     `[package] version` in `Cargo.toml` was raised explicitly for a minor/major
+     release; `Cargo.lock` and the version are then built together;
+  3. builds `jpdf.exe` and the installer with `installer/build.ps1` (Inno Setup 6
+     is installed on the runner if needed);
+  4. commits the version, `Cargo.lock` and `RELEASE_NOTES.md` as
+     `chore: release vX.Y.Z` when changed, tags `vX.Y.Z`, merges `release` into
+     `master` and pushes `release`, `master` and the tag atomically;
+  5. publishes the GitHub release (marked latest) with **`jpdf.exe`** (the asset
+     the updater downloads) and `jpdf-setup-X.Y.Z.exe` attached.
+- Edit **`RELEASE_NOTES.md`** before pushing to write the release notes (it is
+  also bundled into the executable and shown in the update dialog). Keep its
+  heading matching the release version, or leave the file unchanged since the
+  previous tag to let the workflow generate notes from the commit titles. Write
+  meaningful commit titles.
+- The first release is **v0.1.0**; subsequent releases default to patch bumps
+  (`0.1.1`, `0.1.2`, …) unless you raise the version in `Cargo.toml`.
+- Pull the workflow's release commit after a release completes before making the
+  next change. If a merge conflicts or either branch moves during the build, the
+  workflow stops without publishing; reconcile and push `release` again. Stable
+  `vX.Y.Z` tags only — never move or delete a published release tag, and never
+  force-push.
+
+For local UI testing of the updater, `JPDF_UPDATE_API_URL` can point at a mock
+HTTP endpoint serving a `/releases/latest` payload and `jpdf.exe` asset.
+
 ## Build & run
 
 Requires a recent stable Rust toolchain (MSVC on Windows).
@@ -141,11 +215,19 @@ cargo run --release --bin jpdf-cli -- bench <pdf> [pages] [width_px]
 
 ```sh
 cargo test
+python -m unittest discover -s tests -p "test_*.py" -v   # release script tests
 ```
 
 `cargo test` runs everything, including the **performance regression guards**. The
 `test` profile is compiled with `opt-level = 3` (see `Cargo.toml`) so timing
 assertions are meaningful without a separate benchmark command:
+
+- Updater unit tests (in `src/update.rs`, `src/http.rs`, `src/sha256.rs`) cover version
+  parsing, release JSON/error handling, SHA-256 vectors, the WinHTTP client and
+  streaming download, digest/size/MZ verification with staging cleanup, update-state
+  persistence and the generated updater script, using local loopback HTTP servers
+  only (no internet needed). `tests/test_release.py` covers release version/notes
+  preparation.
 
 - `tests/performance.rs` — builds synthetic PDF fixtures for the three demanding
   page types (dense two-column text, math/graph-heavy vector pages, photo/figure
@@ -225,10 +307,10 @@ other. For ad-hoc profiling on any PDF use `jpdf-cli bench <pdf> [pages] [width_
 With the worker pool (one worker per core up to 8), the pages visible on screen at open are
 typically ready in a few tens of milliseconds.
 
-Release binary: **16.3 MB single exe** (including the embedded oxblood-book icon
-and version resource), no runtime dependencies; window handle up in ~0.45 s
-including wgpu/DX12 init. The installer adds ~7.5 MB on top for a ~16.3 MB install.
-Memory (measured after the UI redesign): library
+Release binary: **16.4 MB single exe** (including the embedded oxblood-book icon,
+version resource and self-updater), no runtime dependencies; window handle up in
+~0.45 s including wgpu/DX12 init. The installer adds ~7.5 MB on top for a ~16.4 MB
+install. Memory (measured after the UI redesign): library
 with 9 books and rendered covers **227 MB** working set / 428 MB private; Analysis
 Book at open 232 MB / 432 MB; Mechanics Book 260 MB / 460 MB at open, rising to
 ~291 MB / 489 MB after browsing, and dropping back to the idle level when the book is
@@ -240,7 +322,8 @@ configurable cache budget in Settings.
 ## Where data lives
 
 - Library, reading positions, marks, settings: `%APPDATA%\jpdf\jpdf.db` (SQLite).
-  Set `JPDF_DATA_DIR` to use a different folder (handy for tests/portable use).
+- Acknowledged release notes version for the updater: `%APPDATA%\jpdf\updates.json`.
+  Set `JPDF_DATA_DIR` to use a different folder for both (handy for tests/portable use).
 - The PDF files themselves are never modified.
 
 ## Project layout
@@ -257,6 +340,9 @@ src/
   covers.rs          background first-page cover renderer for the library
   icon.rs            procedural app icon (one source for window, exe and .ico)
   shell.rs           opens Windows Default apps for jpdf (ms-settings URI)
+  update.rs          release checks, notes state, verified download, updater script
+  http.rs            WinHTTP client (TLS, proxy, redirects, streaming) without crates
+  sha256.rs          small SHA-256 for verifying update downloads
   engine/mod.rs      document probing, render worker pool, job queue
   engine/text.rs     text-layer extraction through hayro's Device interface
   model.rs           annotations, colors, rotation math, normalized coordinates
@@ -268,9 +354,13 @@ build.rs             Windows build resources: embeds icon + version info into th
 examples/gen_icon.rs regenerates assets/jpdf.ico from src/icon.rs
 installer/jpdf.iss   Inno Setup 6 script (per-user install, PDF handler, uninstaller)
 installer/build.ps1  one-command installer build -> dist/jpdf-setup-<version>.exe
+RELEASE_NOTES.md     notes for the upcoming release (bundled + GitHub release body)
+scripts/prepare_release.py  auto version/notes prep used by the release workflow
+.github/workflows/release.yml  test, build, tag, sync master and publish release
 tests/engine.rs      end-to-end engine tests on a generated PDF
 tests/performance.rs performance regression guards on synthetic heavy fixtures
 tests/real_books.rs  performance budgets on the Analysis/Mechanics books (if present)
+tests/test_release.py  Python tests for the release preparation script
 docs/UI_DESIGN.md    research on AI-slop design + the design system / token rationale
 AGENTS.md            binding rules for future changes (design, behaviour, perf)
 ```

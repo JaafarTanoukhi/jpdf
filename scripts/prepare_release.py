@@ -1,0 +1,89 @@
+"""Prepare jpdf's Cargo.toml version and RELEASE_NOTES.md for a release.
+
+Mirrors EtherDrop's release preparation: normal releases increment the patch
+version relative to the newest vMAJOR.MINOR.PATCH tag; raising the version in
+Cargo.toml explicitly selects a minor or major release. When RELEASE_NOTES.md
+has not been edited since the previous release, notes are generated from the
+commit titles since that tag.
+"""
+
+import os
+import re
+import subprocess
+from pathlib import Path
+
+
+def parse_version(value: str) -> tuple[int, int, int]:
+    if not re.fullmatch(r"v?\d+\.\d+\.\d+", value):
+        raise ValueError(f"Invalid release version: {value}")
+    return tuple(int(part) for part in value.removeprefix("v").split("."))
+
+
+def next_version(current: str, previous: str | None) -> str:
+    current_parts = parse_version(current)
+    if previous is None or current_parts > parse_version(previous):
+        return current
+    major, minor, patch = parse_version(previous)
+    return f"{major}.{minor}.{patch + 1}"
+
+
+def git(*args: str) -> str:
+    return subprocess.check_output(["git", *args], text=True, encoding="utf-8").strip()
+
+
+def package_body(cargo: str) -> re.Match[str]:
+    package = re.search(r"(?ms)^\[package\]\n(?P<body>.*?)(?=^\[|\Z)", cargo)
+    if not package:
+        raise ValueError("Cargo.toml has no [package] section")
+    return package
+
+
+def current_version(cargo: str) -> str:
+    body = package_body(cargo).group("body")
+    match = re.search(r'(?m)^version = "([^"]+)"', body)
+    if not match:
+        raise ValueError("Cargo.toml [package] has no version line")
+    return match.group(1)
+
+
+def replace_package_version(cargo: str, version: str) -> str:
+    package = package_body(cargo)
+    body, count = re.subn(
+        r'(?m)^version = "[^"]+"',
+        f'version = "{version}"',
+        package.group("body"),
+        count=1,
+    )
+    if count != 1:
+        raise ValueError("Cargo.toml [package] has no version line")
+    return cargo[: package.start("body")] + body + cargo[package.end("body") :]
+
+
+def prepare_release(root: Path) -> str:
+    cargo_path = root / "Cargo.toml"
+    cargo = cargo_path.read_text(encoding="utf-8")
+    current = current_version(cargo)
+    tags = [tag for tag in git("tag", "--list").splitlines() if re.fullmatch(r"v\d+\.\d+\.\d+", tag)]
+    previous_tag = max(tags, key=parse_version) if tags else None
+    version = next_version(current, previous_tag)
+    cargo_path.write_text(replace_package_version(cargo, version), encoding="utf-8")
+
+    notes_path = root / "RELEASE_NOTES.md"
+    notes = notes_path.read_text(encoding="utf-8")
+    if previous_tag and notes.strip() == git("show", f"{previous_tag}:RELEASE_NOTES.md"):
+        subjects = git("log", f"{previous_tag}..HEAD", "--format=%s", "--no-merges").splitlines()
+        subjects = [subject for subject in subjects if not subject.startswith("chore: release v")]
+        lines = [f"What's new in jpdf v{version}", ""]
+        lines.extend(f"- {subject}" for subject in subjects)
+        notes_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    return version
+
+
+if __name__ == "__main__":
+    prepared = prepare_release(Path.cwd())
+    print(f"Preparing jpdf v{prepared}")
+    github_output = os.environ.get("GITHUB_OUTPUT")
+    if github_output:
+        with Path(github_output).open("a", encoding="utf-8") as output:
+            output.write(f"version={prepared}\n")

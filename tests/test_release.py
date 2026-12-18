@@ -1,0 +1,75 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from scripts.prepare_release import next_version, prepare_release, replace_package_version
+
+CARGO = """[package]
+name = "jpdf"
+version = "0.1.9"
+edition = "2024"
+
+[dependencies]
+serde = "1"
+"""
+
+
+class ReleaseTests(unittest.TestCase):
+    def test_first_release_keeps_manifest_version(self):
+        self.assertEqual(next_version("0.1.0", None), "0.1.0")
+
+    def test_patch_increments_and_explicit_minor_major(self):
+        self.assertEqual(next_version("0.1.5", "v0.1.5"), "0.1.6")
+        self.assertEqual(next_version("0.1.0", "v0.1.9"), "0.1.10")
+        self.assertEqual(next_version("0.2.0", "v0.1.5"), "0.2.0")
+        self.assertEqual(next_version("1.0.0", "v0.2.5"), "1.0.0")
+        with self.assertRaises(ValueError):
+            next_version("1.0", None)
+
+    def test_only_package_version_changes(self):
+        cargo = CARGO + '\n[package.metadata]\nversion = "9.9.9"\n'
+        updated = replace_package_version(cargo, "0.1.10")
+        self.assertIn('name = "jpdf"\nversion = "0.1.10"\n', updated)
+        self.assertIn('version = "9.9.9"', updated)
+
+    def test_version_and_generated_notes_match_release(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "Cargo.toml").write_text(CARGO, encoding="utf-8")
+            (root / "RELEASE_NOTES.md").write_text("Previous notes\n", encoding="utf-8")
+            with patch(
+                "scripts.prepare_release.git",
+                side_effect=[
+                    "v0.1.2\nv0.1.9",
+                    "Previous notes",
+                    "Fix reading ribbon\nchore: release v0.1.9\nAdd update checks",
+                ],
+            ):
+                self.assertEqual(prepare_release(root), "0.1.10")
+            cargo = (root / "Cargo.toml").read_text(encoding="utf-8")
+            self.assertIn('version = "0.1.10"', cargo)
+            self.assertNotIn('"0.1.9"', cargo)
+            notes = (root / "RELEASE_NOTES.md").read_text(encoding="utf-8")
+            self.assertTrue(notes.startswith("What's new in jpdf v0.1.10\n"))
+            self.assertIn("- Fix reading ribbon", notes)
+            self.assertIn("- Add update checks", notes)
+            self.assertNotIn("chore: release", notes)
+
+    def test_custom_release_notes_are_preserved(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            cargo = CARGO.replace('version = "0.1.9"', 'version = "0.2.0"')
+            (root / "Cargo.toml").write_text(cargo, encoding="utf-8")
+            (root / "RELEASE_NOTES.md").write_text("New features for friends\n", encoding="utf-8")
+            with patch("scripts.prepare_release.git", side_effect=["v0.1.0", "Previous notes"]):
+                self.assertEqual(prepare_release(root), "0.2.0")
+            self.assertEqual(
+                (root / "RELEASE_NOTES.md").read_text(encoding="utf-8"),
+                "New features for friends\n",
+            )
+            self.assertIn('version = "0.2.0"', (root / "Cargo.toml").read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

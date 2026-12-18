@@ -80,7 +80,8 @@ checkout.
 
 ```sh
 cargo check --all-targets          # must finish with 0 warnings
-cargo test                         # 45 tests: 31 lib + 5 engine + 6 perf + 3 real books
+cargo test                         # 62 tests: 48 lib + 5 engine + 6 perf + 3 real books
+python -m unittest discover -s tests -p "test_*.py" -v   # 5 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
 
@@ -198,15 +199,20 @@ toward the "AI design slop" median.
 | `src/theme.rs` | `Palette` tokens, `metrics::*`, `fonts::*`, `install_fonts`, egui `Visuals` + style, WCAG helpers and design-system tests. |
 | `src/widgets.rs` | Standard components: `button`, `icon_button`, `rail_button`, `toolbar_button`, `segmented`, `switch`, `swatch_dot`, `menu_item`, `popover_frame`, `paint_ribbon`, `paint_truncated`, `paint_clamped`, width helpers. |
 | `src/icons.rs` | 24-unit vector icons painted with egui shapes. Add new icons here (update `Icon::COUNT`). |
-| `src/app.rs` | Shell: home sidebar + library + settings pages; viewer top bar/menus, rail, marks drawer, status bar + reading ribbon; shortcuts; persistence glue; toast. |
+| `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates); viewer top bar/menus, rail, marks drawer, status bar + reading ribbon; update modal and check/download state machine; shortcuts; persistence glue; toast. |
 | `src/viewer.rs` | Stage painting, layout/anchor math, scroll engine, texture/text caches, selection, markup tools, note popover, selection bar, scrollbars. |
 | `src/covers.rs` | One background worker that renders first-page cover bitmaps for the library. |
 | `src/icon.rs` | Procedural app icon (oxblood tile + paper-white open book) rendered at any size; feeds the window icon, `assets/jpdf.ico`, the exe resource and the installer. |
 | `src/shell.rs` | Windows shell hand-off: opens `ms-settings:defaultapps?registeredAppUser=jpdf` via `ShellExecuteW` (no window, no console flash). `REGISTERED_APP_NAME` must match the installer's `RegisteredApplications` value name. |
+| `src/update.rs` | Update rules: GitHub release parsing, strict `vMAJOR.MINOR.PATCH` comparison, bundled release notes, `updates.json` state, verified download + staging, PowerShell updater script + hidden launch. |
+| `src/http.rs` + `src/sha256.rs` | WinHTTP FFI client (TLS, system proxy, redirects, 64 KiB streaming) and a dependency-free SHA-256 for asset digest checks. Other OSes get a clear error. |
 | `src/engine/` | Worker pool, generation-aware job queue, hayro wrapper, compact text layer. |
 | `src/model.rs`, `src/storage.rs` | Marks, rotations, zoom/layout types, SQLite schema/API. |
 | `build.rs` + `assets/jpdf.ico` + `examples/gen_icon.rs` | Build-time Windows resources (icon + version info via build-only `winresource`); `cargo run --release --example gen_icon` regenerates the multi-size `.ico` from `src/icon.rs`. |
 | `installer/jpdf.iss` + `installer/build.ps1` | Inno Setup 6 per-user installer (PDF handler registration, uninstaller, default-app prompt) and one-command build to `dist/jpdf-setup-<version>.exe`. |
+| `RELEASE_NOTES.md` | Notes for the upcoming release; bundled into `jpdf.exe` (offline release notes) and published as the GitHub release body. |
+| `scripts/prepare_release.py` + `tests/test_release.py` | Release prep (patch auto-bump, Cargo.toml version, generated notes if unchanged) and its Python unit tests. |
+| `.github/workflows/release.yml` | Push to `release` (or manual dispatch): tests, prepares version/notes, builds `jpdf.exe` + installer, tags, syncs `master`, publishes GitHub release assets. |
 
 ### Layout metrics (`theme::metrics`)
 
@@ -245,9 +251,25 @@ aspect-fit rendered covers; settings column max 680 px, row height 60 px.
   with title + caption and a right-aligned control (`switch`, `segmented`,
   `cache_slider`). Group labels are sentence-case muted ui_medium, not all-caps.
   Groups: Reading (two switches, Default zoom, Default layout), Appearance (Theme),
-  Memory (Page cache), and on Windows a **Windows** group with one row — "Default PDF
-  app" / "Open Windows Default apps to choose jpdf for PDF files." / secondary
-  button "Set as default…" (`Icon::ArrowUpRight`) calling `shell::open_default_apps`.
+  Memory (Page cache), Windows (Default PDF app → "Set as default…"), and Updates
+  ("Check for updates" / "Version X · checks GitHub at launch and from here." /
+  secondary button "Check for updates", switching to a disabled "Checking…" while
+  a check is in flight). Update UI lives in Settings only — do not add another
+  check button to the library or sidebar.
+- **Update modal:** `egui::Modal` (backdrop `pal.scrim`), surface frame with 1 px
+  hairline, 8 px radius, 24 px margin, popover shadow, 560 px wide. Georgia 22 px
+  title + 30 px close X (all states except Downloading, which is not closable);
+  muted 12.5 px subtitle; 280 px notes well (`input_bg`, hairline_soft, radius 6,
+  12 px padding, vertical ScrollArea); muted info line; footer buttons right-aligned
+  (Primary "Download & restart" / "Continue" / "Done"; Ghost "Not now" beside
+  Download & restart). Downloading shows the Georgia title, ui_medium 13 px
+  progress text (`0.0 / 7.5 MB · 0.0 MB/s`, 1_000_000-byte MB), a 6 px hairline
+  track with accent fill (radius 3, no animation), and "jpdf will restart when the
+  download finishes.". Titles: "Update available", "Updating jpdf", "You're up to
+  date", "Welcome to jpdf" / "jpdf updated" (first launch of a version),
+  "Couldn't update jpdf" (errors). Subtitles: `jpdf {tag} · Installed v{version}`
+  (update) or `What's new in jpdf {version}` (notes). Do not add spinners, glows,
+  gradients or entrance animations to the modal.
 
 ### Layout behaviour rules (viewer)
 
@@ -283,11 +305,13 @@ Previous memory work is load-bearing; keep it intact:
   thread with a fresh `RenderCache` per book (dropped after the page renders); failed
   or missing books are never retried in a loop. Covers stay in `cover_textures` until
   the book is removed from the library.
-- Release binary budget: keep `jpdf.exe` around 16.3 MB (icon + version resource
-  added ~0.1 MB), `jpdf-cli` around 6 MB. Do not add runtime dependencies, eframe/egui
-  features, fonts or colours without a measured reason. `winresource` is a
-  Windows-only **build** dependency (never linked into the app); `build.rs` must
-  keep degrading to a warning if the Windows SDK resource compiler is unavailable.
+- Release binary budget: keep `jpdf.exe` around 16.4 MB (icon + version resource +
+  update client added ~0.2 MB), `jpdf-cli` around 6 MB. Do not add runtime
+  dependencies, eframe/egui features, fonts or colours without a measured reason.
+  The updater uses only system WinHTTP + an in-tree SHA-256 (no HTTP/TLS crates).
+  `winresource` is a Windows-only **build** dependency (never linked into the app);
+  `build.rs` must keep degrading to a warning if the Windows SDK resource compiler
+  is unavailable.
   Current measured footprint: library (9 books with covers) ~227 MB WS / 428 MB
   private; Analysis at open ~232/432; Mechanics ~260/460 at open, ~291/489 after
   browsing. The bare eframe+wgpu window floor is ~215–244 MB WS, so this is near the
@@ -345,6 +369,95 @@ The installer is part of the product; keep it in sync with the app.
   `jpdf.exe --default-apps` / the in-app button opens Settings → Default apps → jpdf;
   uninstall and confirm app/shortcut/registry gone and `%APPDATA%\jpdf` kept.
   Automated tests must never launch the app against the real `%APPDATA%\jpdf`.
+
+## Updates & releases
+
+Update checks and the in-place self-updater mirror EtherDrop (`../EtherDrop`).
+Keep the behaviour contract intact:
+
+- **Repository & versioning:** releases come from public GitHub repo
+  `JaafarTanoukhi/jpdf` (`update::GITHUB_REPOSITORY`), asset name `jpdf.exe`
+  (`update::RELEASE_ASSET`), version rules `vMAJOR.MINOR.PATCH` only (numeric
+  compare, no pre-release strings; invalid tags are an error). Never downgrade:
+  an update installs only when the latest tag is greater than `APP_VERSION`
+  (`CARGO_PKG_VERSION`). A newer release without the `jpdf.exe` asset is an
+  error ("The latest release does not contain jpdf.exe yet."). HTTP 404 from the
+  releases API means "no releases yet" (no update, not an error). First release
+  is v0.1.0; normal releases auto-increment the patch.
+- **Check flow (EtherDrop parity):** automatic check 500 ms after launch (quiet
+  when offline, up to date, or 404). Manual check only from Settings → Updates
+  ("Check for updates", disabled "Checking…" while busy); there is no button on
+  the library or sidebar. While a check is busy or the dialog is open, timers /
+  offers retry after 1 s. Manual check with no newer release opens "You're up to
+  date" with the latest release's notes if its tag equals the current version,
+  otherwise with the bundled notes. Automatic check failures are silent; manual
+  check errors and all download errors open "Couldn't update jpdf" with the
+  message and a Done button. All checks after the user approves only:
+  downloading starts exclusively from the "Download & restart" button.
+- **Release notes state:** first launch of each installed version (no
+  `seen_version` or a different one) shows the bundled `RELEASE_NOTES.md` 300 ms
+  after launch as "Welcome to jpdf" (first time) or "jpdf updated". Closing
+  `WhatsNew` or `UpToDate` saves `seen_version = APP_VERSION` to
+  `updates.json` in `storage::data_dir()` (`%APPDATA%\jpdf\updates.json`;
+  honors `JPDF_DATA_DIR`). Notes are bundled via `include_str!`, so they work
+  offline. Update modals defer while another update dialog is open.
+- **Download & verification:** stream the asset in 64 KiB blocks to a hidden
+  `.jpdf-update-<pid>-<nanos>` staging folder next to the running `jpdf.exe`
+  (the per-user install folder is writable), reporting progress at most every
+  0.25 s (`{done:.1} / {total:.1} MB · {speed:.1} MB/s`, MB = 1,000,000 bytes;
+  first event 0 / total / 0). Require 2xx status (checked before the body is
+  read), exact nonzero byte count equal to the asset size, a matching
+  `sha256:<hex>` when GitHub supplies `digest`, and an `MZ` header. Remove the
+  staging folder on any failure; the running exe must never be touched until
+  verification succeeds and the user approves.
+- **Self-update:** after a verified download write `update.ps1` (UTF-8 with BOM
+  for PowerShell 5.1) into staging and launch `powershell.exe -NoProfile
+  -ExecutionPolicy Bypass -WindowStyle Hidden -File <script>` with
+  `CREATE_NO_WINDOW`, then close jpdf (`ViewportCommand::Close`) so the script can
+  proceed. Script contract (mirrors EtherDrop): wait for the app PID, retry
+  `Move-Item target → staging\previous.exe` up to 60 × 500 ms, move the download
+  into `jpdf.exe`, update `DisplayVersion` on the installer's HKCU uninstall key
+  if present, start the new exe; on any error restore the backup, keep it and
+  mention its path when restoration fails, show a MessageBox titled "jpdf update
+  failed", restart the restored exe; cleanup staging in `finally` when safe. Paths
+  are PowerShell single-quote escaped (`'` doubled). The updater must remain a
+  transient script, not a separately installed executable.
+- **Networking without new crates:** `src/http.rs` calls system WinHTTP
+  (`winhttp.dll`) via FFI for HTTPS, TLS, system proxy and automatic redirects
+  (GitHub asset downloads redirect to another host); `User-Agent: jpdf/<ver>`,
+  `Accept: application/vnd.github+json` on the API request; 15 s API timeout,
+  30 s download timeout. `src/sha256.rs` is a small in-tree SHA-256 (standard
+  test vectors). Do not add reqwest/ureq/rustls/sha2 crates; non-Windows builds
+  return "Updates are only supported on Windows.".
+- **Testing hook:** `JPDF_UPDATE_API_URL` overrides only the latest-release API
+  URL (used by local mock servers for visual/E2E checks). Never remove the
+  default derived from `GITHUB_REPOSITORY`, and never leave a real install/test
+  flow pointing at a fake repository. Never publish tags/releases or push to
+  the GitHub remote unless the user explicitly asks.
+- **UI:** Settings → Updates row and the update modal are specified in the
+  component recipes and `docs/UI_DESIGN.md`. The modal uses `egui::Modal` with
+  `pal.scrim`; keep the app stage blocked (full-window `blocked` rect) while a
+  modal is open so raw pointer handling in the viewer cannot select or draw
+  through it, and skip viewer shortcuts while it is open (Esc closes closable
+  dialogs only). The Downloading state is not closable.
+- **Release pipeline:** `.github/workflows/release.yml` triggers on pushes to the
+  `release` branch and manual dispatch. It runs `cargo test` and the Python
+  release tests, runs `scripts/prepare_release.py` (auto patch bump relative to
+  the newest `vX.Y.Z` tag unless `Cargo.toml` was raised for a minor/major;
+  writes the version into `[package]`; regenerates `RELEASE_NOTES.md` from commit
+  titles only when the file is unchanged since the previous tag), verifies
+  `Cargo.toml` via `cargo metadata`, ensures Inno Setup 6, runs
+  `installer/build.ps1`, copies `target\release\jpdf.exe` to `dist\jpdf.exe`,
+  commits `Cargo.toml`/`Cargo.lock`/`RELEASE_NOTES.md` as `chore: release vX` when
+  needed, tags `vX`, merges `release` into `master`, pushes release + master + tag
+  atomically, and publishes the GitHub release (latest) with `jpdf.exe` and
+  `jpdf-setup-X.exe`. Keep `master` ahead of or equal to `release`; work on
+  `master`, push it first, then fast-forward `release`; never force-push or
+  rewrite a published tag. Edit `RELEASE_NOTES.md` for deliberate notes (keep its
+  "What's new in jpdf vX.Y.Z" heading consistent with the release version) or
+  leave it unchanged to let the workflow generate notes from commit titles.
+  `tests/test_release.py` must stay green. Local test updates use
+  `cargo test`, Python tests, `installer/build.ps1`, and mock update servers.
 
 ## How to add or change a feature (checklist)
 

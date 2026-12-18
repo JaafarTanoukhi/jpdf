@@ -1,0 +1,97 @@
+name: Release jpdf
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - release
+
+permissions:
+  contents: write
+
+concurrency:
+  group: jpdf-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: release
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test app and release versioning
+        shell: pwsh
+        run: |
+          cargo test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s tests -p "test_*.py" -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Prepare version and release notes
+        id: prepare
+        run: python scripts/prepare_release.py
+      - name: Verify prepared version
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.prepare.outputs.version }}
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($version -ne $env:RELEASE_VERSION) {
+            throw "Cargo.toml version $version does not match prepared release $env:RELEASE_VERSION"
+          }
+      - name: Ensure Inno Setup 6 is available
+        shell: pwsh
+        run: |
+          $paths = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          )
+          if (-not ($paths | Where-Object { Test-Path -LiteralPath $_ }) -and -not (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) { exit $LASTEXITCODE }
+          }
+      - name: Build jpdf.exe and installer
+        shell: pwsh
+        run: |
+          .\installer\build.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath "target\release\jpdf.exe" -Destination "dist\jpdf.exe" -Force
+      - name: Commit, tag, and sync master
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.prepare.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock RELEASE_NOTES.md
+          git diff --cached --quiet
+          if ($LASTEXITCODE -eq 1) {
+            git commit -m "chore: release v$env:RELEASE_VERSION"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          git tag "v$env:RELEASE_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git fetch origin master
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git switch -C master origin/master
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git merge --no-edit release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git switch release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git push --atomic origin release master "v$env:RELEASE_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.prepare.outputs.version }}
+        run: |
+          gh release create "v$env:RELEASE_VERSION" "dist\jpdf.exe" "dist\jpdf-setup-$env:RELEASE_VERSION.exe" --verify-tag --title "jpdf v$env:RELEASE_VERSION" --notes-file RELEASE_NOTES.md --latest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

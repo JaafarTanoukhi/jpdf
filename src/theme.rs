@@ -70,6 +70,8 @@ pub struct Palette {
     pub pin_ink: Color32,
     /// Eraser-hover strokes and outlines drawn on top of white page sheets.
     pub danger_page: Color32,
+    /// Backdrop behind modal dialogs (dims the app without hiding it).
+    pub scrim: Color32,
 }
 
 /// Layout measurements of the app shell (logical pixels). See
@@ -127,6 +129,7 @@ pub fn palette(dark: bool) -> Palette {
             paper: Color32::WHITE,
             pin_ink: rgb(0x222A36),
             danger_page: rgb(0xE85C45),
+            scrim: Color32::from_rgba_unmultiplied(8, 6, 4, 150),
         }
     } else {
         // "Paper & Ink" — the daylight desk.
@@ -162,6 +165,7 @@ pub fn palette(dark: bool) -> Palette {
             paper: Color32::WHITE,
             pin_ink: rgb(0x222A36),
             danger_page: rgb(0xC22B1F),
+            scrim: Color32::from_rgba_unmultiplied(34, 30, 25, 84),
         }
     }
 }

@@ -199,6 +199,7 @@ Light ("Paper & Ink"):
 | `paper` | `#FFFFFF` | Constant paper white: page sheets, cover cards, note-pin border (pages stay white in both themes) |
 | `pin_ink` | `#222A36` | Sticky-note glyph ink (sits on the user's note colour, not on a theme surface) |
 | `danger_page` | `#C22B1F` | Eraser-hover outline drawn on white page sheets (light) |
+| `scrim` | `rgba(34,30,25,0.33)` | Backdrop behind update modals (dims the app without hiding it) |
 
 Dark ("Lamplight"):
 
@@ -222,6 +223,7 @@ Dark ("Lamplight"):
 | `page_border` | `#3A3229` |
 | `paper` / `pin_ink` | same as light |
 | `danger_page` | `#E85C45` (brighter so eraser-hover stays readable on white pages in the dark theme) |
+| `scrim` | `rgba(8,6,4,0.59)` | Backdrop behind update modals in the dark theme |
 
 Rules enforced by `theme::tests`:
 - Every text/background pair used by the UI meets **WCAG AA** (≥ 4.5:1 for
@@ -377,10 +379,37 @@ page counters and zoom readouts use `ui_medium`).
     `ArrowUpRight` icon. Clicking calls `shell::open_default_apps()` — Windows does
     not let apps set a default handler silently, so this opens Settings → Apps →
     Default apps → jpdf for the user to confirm.
+  - Updates: "Check for updates" / "Version 0.1.0 · checks GitHub at launch and
+    from here." / secondary button "Check for updates" (disabled "Checking…" while
+    a check runs). This is the only manual update control; there is no button on
+    the library or sidebar. The automatic check runs 500 ms after launch, quietly.
   - Footer: secondary "Reset to defaults" button + "Library file · <path>" in muted
     11.5 px (truncated; full path on hover).
   - The Settings page is reachable from the home sidebar and from the viewer's
     View menu (which closes the open book first, syncing progress and marks).
+- **Update modal** (`egui::Modal`): backdrop `pal.scrim`; paper panel at the
+  window centre, 560 px wide, surface fill, 1 px hairline, 8 px radius, 24 px
+  inner margin, single popover shadow. Header: serif 22 px title left, 30 px close
+  X right (all states except Downloading, which cannot be dismissed). Muted 12.5 px
+  subtitle; flat notes well (`input_bg`, 1 px `hairline_soft`, 6 px radius, 12 px
+  padding, 280 px fixed-height vertical ScrollArea, 12.5 px body text); muted
+  info line; right-aligned footer buttons (Primary next to a Ghost "Not now" on
+  the update prompt). States and copy:
+  - "Update available" — `jpdf v{tag} · Installed v{APP_VERSION}` — release notes
+    body (from GitHub; fallback "No update notes were provided.") — "jpdf will
+    close briefly, install the update, and reopen." — **Download & restart**,
+    Not now.
+  - "Updating jpdf" — progress line in ui_medium 13 px (`0.0 / 7.5 MB · 0.0 MB/s`,
+    1,000,000-byte MB, one decimal) — 6 px progress bar (hairline track, accent
+    fill, radius 3, no animation) — "jpdf will restart when the download
+    finishes.".
+  - "You're up to date" / "Welcome to jpdf" / "jpdf updated" — subtitle "What's
+    new in jpdf {APP_VERSION}" — notes well (GitHub notes when equal, otherwise
+    bundled `RELEASE_NOTES.md`) — **Continue**.
+  - "Couldn't update jpdf" — error message in body text — **Done**.
+  Closing or acknowledging notes dialogs stores `seen_version` in `updates.json`;
+  the modal owns the keyboard (viewer shortcuts are skipped, the viewer stage is
+  blocked, Esc/backdrop close closable dialogs only).
 - **App icon**: an oxblood rounded tile (#9C3D26) with a paper-white open book,
   drawn procedurally in `src/icon.rs`. The single geometry feeds the runtime window
   icon, the multi-size `assets/jpdf.ico` embedded into `jpdf.exe` and used by the
