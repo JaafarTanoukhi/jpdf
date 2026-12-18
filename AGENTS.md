@@ -80,7 +80,7 @@ checkout.
 
 ```sh
 cargo check --all-targets          # must finish with 0 warnings
-cargo test                         # 44 tests: 30 lib + 5 engine + 6 perf + 3 real books
+cargo test                         # 45 tests: 31 lib + 5 engine + 6 perf + 3 real books
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
 
@@ -201,8 +201,12 @@ toward the "AI design slop" median.
 | `src/app.rs` | Shell: home sidebar + library + settings pages; viewer top bar/menus, rail, marks drawer, status bar + reading ribbon; shortcuts; persistence glue; toast. |
 | `src/viewer.rs` | Stage painting, layout/anchor math, scroll engine, texture/text caches, selection, markup tools, note popover, selection bar, scrollbars. |
 | `src/covers.rs` | One background worker that renders first-page cover bitmaps for the library. |
+| `src/icon.rs` | Procedural app icon (oxblood tile + paper-white open book) rendered at any size; feeds the window icon, `assets/jpdf.ico`, the exe resource and the installer. |
+| `src/shell.rs` | Windows shell hand-off: opens `ms-settings:defaultapps?registeredAppUser=jpdf` via `ShellExecuteW` (no window, no console flash). `REGISTERED_APP_NAME` must match the installer's `RegisteredApplications` value name. |
 | `src/engine/` | Worker pool, generation-aware job queue, hayro wrapper, compact text layer. |
 | `src/model.rs`, `src/storage.rs` | Marks, rotations, zoom/layout types, SQLite schema/API. |
+| `build.rs` + `assets/jpdf.ico` + `examples/gen_icon.rs` | Build-time Windows resources (icon + version info via build-only `winresource`); `cargo run --release --example gen_icon` regenerates the multi-size `.ico` from `src/icon.rs`. |
+| `installer/jpdf.iss` + `installer/build.ps1` | Inno Setup 6 per-user installer (PDF handler registration, uninstaller, default-app prompt) and one-command build to `dist/jpdf-setup-<version>.exe`. |
 
 ### Layout metrics (`theme::metrics`)
 
@@ -240,6 +244,10 @@ aspect-fit rendered covers; settings column max 680 px, row height 60 px.
 - **Settings page:** flat paper panels (hairline, radius 6, no shadow), 60 px rows
   with title + caption and a right-aligned control (`switch`, `segmented`,
   `cache_slider`). Group labels are sentence-case muted ui_medium, not all-caps.
+  Groups: Reading (two switches, Default zoom, Default layout), Appearance (Theme),
+  Memory (Page cache), and on Windows a **Windows** group with one row — "Default PDF
+  app" / "Open Windows Default apps to choose jpdf for PDF files." / secondary
+  button "Set as default…" (`Icon::ArrowUpRight`) calling `shell::open_default_apps`.
 
 ### Layout behaviour rules (viewer)
 
@@ -275,11 +283,68 @@ Previous memory work is load-bearing; keep it intact:
   thread with a fresh `RenderCache` per book (dropped after the page renders); failed
   or missing books are never retried in a loop. Covers stay in `cover_textures` until
   the book is removed from the library.
-- Release binary budget: keep `jpdf.exe` around 16 MB, `jpdf-cli` around 6 MB. Do not
-  add dependencies or default features without a measured reason. Current measured
-  footprint: library (9 books with covers) ~227 MB WS / 428 MB private; Analysis at
-  open ~232/432; Mechanics ~260/460 at open, ~291/489 after browsing. The bare
-  eframe+wgpu window floor is ~215–244 MB WS, so this is near the stack minimum.
+- Release binary budget: keep `jpdf.exe` around 16.3 MB (icon + version resource
+  added ~0.1 MB), `jpdf-cli` around 6 MB. Do not add runtime dependencies, eframe/egui
+  features, fonts or colours without a measured reason. `winresource` is a
+  Windows-only **build** dependency (never linked into the app); `build.rs` must
+  keep degrading to a warning if the Windows SDK resource compiler is unavailable.
+  Current measured footprint: library (9 books with covers) ~227 MB WS / 428 MB
+  private; Analysis at open ~232/432; Mechanics ~260/460 at open, ~291/489 after
+  browsing. The bare eframe+wgpu window floor is ~215–244 MB WS, so this is near the
+  stack minimum.
+
+## Windows installer & shell integration
+
+The installer is part of the product; keep it in sync with the app.
+
+- **Shape:** `installer/jpdf.iss` (Inno Setup 6.3+) + `installer/build.ps1`.
+  `.\installer\build.ps1` regenerates `assets/jpdf.ico`, builds `jpdf.exe`, reads
+  the version from `Cargo.toml` and compiles `dist\jpdf-setup-<version>.exe`
+  (`dist/` is git-ignored). ISCC compiles into a scratch folder outside the repo
+  and the result is copied into `dist\`: antivirus/workspace filters can lock a
+  freshly written setup exe inside the repo and make Inno's resource-update step
+  fail with `EndUpdateResource failed (110)`. The script retries briefly too.
+- **Per-user only by design:** `PrivilegesRequired=lowest`, `DefaultDirName={autopf}\jpdf`
+  resolves to `%LOCALAPPDATA%\Programs\jpdf`; no HKLM, no admin/UAC; HKCU registry
+  writes only. AppId `{B6F1D0E2-7A4C-4E39-9C58-3D2A6F8B1E47}` is permanent — changing
+  it breaks upgrades/uninstall of existing installs. Start Menu shortcut in
+  `{userprograms}\jpdf.lnk`; Desktop shortcut task is unchecked by default.
+- **PDF registration (HKCU, all `uninsdelete*`):** ProgID `jpdf.pdf`
+  (`DefaultIcon` = `{app}\jpdf.exe,0`, `shell\open\command` = `"{app}\jpdf.exe" "%1"`),
+  `.pdf\OpenWithProgids\jpdf.pdf`, `Software\Classes\Applications\jpdf.exe`
+  (FriendlyAppName, DefaultIcon, shell open, SupportedTypes `.pdf`), and
+  `Software\jpdf\Capabilities` (ApplicationName/Description/Icon, FileAssociations
+  `.pdf = jpdf.pdf`, MIMEAssociations) referenced from
+  `Software\RegisteredApplications\jpdf`. **Never write `UserChoice`** (hash-protected
+  and hostile to hand-editing) and never overwrite the user's current default.
+- **Default-app flow:** Windows can't be told silently to switch defaults. The
+  Finish page lists two `[Run]` postinstall entries: checked "Set jpdf as the default
+  PDF app (opens Windows Default apps)" → `jpdf.exe --default-apps`, and unchecked
+  "Launch jpdf". `--default-apps` (handled before any window in `src/main.rs`) calls
+  `shell::open_default_apps()`, which ShellExecuteWs
+  `ms-settings:defaultapps?registeredAppUser=jpdf` (the value name under
+  `RegisteredApplications` must stay `jpdf` == `shell::REGISTERED_APP_NAME`). On
+  Win11 this lands on Apps → Default apps → jpdf with the `.pdf` row (icon included).
+  The in-app Settings → Windows → "Set as default…" button opens the same page.
+- **Uninstall:** Inno removes files, unins000.*, shortcut, registry keys and the
+  Apps & Features entry (`UninstallDisplayIcon={app}\jpdf.exe`). `[Code]
+  CurUninstallStepChanged` shows a Yes/No prompt (default **No**) offering to also
+  delete `%APPDATA%\jpdf`; silent uninstalls (`UninstallSilent`) skip the prompt and
+  always keep reading data. Never make data deletion the default.
+- **Icon pipeline:** edit `src/icon.rs`, run `cargo run --release --example gen_icon`
+  (writes `assets/jpdf.ico`: DIB entries 16–128 px + PNG 256 px), commit the `.ico`,
+  rebuild release (build.rs embeds icon + version fields) and rebuild the installer
+  (`SetupIconFile` + exe `DefaultIcon`). All consumers share the one oxblood-book
+  geometry.
+- **Verification when touched:** `.\installer\build.ps1`; silent install
+  (`jpdf-setup-*.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`); check
+  `%LOCALAPPDATA%\Programs\jpdf\jpdf.exe` version info + embedded icon, Start Menu
+  shortcut, every HKCU registry value above, the Uninstall entry (DisplayName jpdf,
+  DisplayVersion, Publisher, DisplayIcon, UninstallString, QuietUninstallString);
+  launch the installed app with a throw-away `JPDF_DATA_DIR`; verify
+  `jpdf.exe --default-apps` / the in-app button opens Settings → Default apps → jpdf;
+  uninstall and confirm app/shortcut/registry gone and `%APPDATA%\jpdf` kept.
+  Automated tests must never launch the app against the real `%APPDATA%\jpdf`.
 
 ## How to add or change a feature (checklist)
 

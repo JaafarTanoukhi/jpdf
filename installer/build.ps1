@@ -76,10 +76,35 @@ try {
         throw 'Inno Setup 6 (ISCC.exe) was not found. Install it from https://jrsoftware.org/isdl.php'
     }
 
-    Invoke-Tool $iscc @("/DAppVersion=$version", "/DAppVersion4=$version4", (Join-Path $PSScriptRoot 'jpdf.iss'))
+    # Antivirus and workspace filters can lock a freshly created setup exe inside
+    # the repo, which makes Inno's "Updating icons (Setup.exe)" step fail with
+    # "EndUpdateResource failed". Compile into a scratch folder outside the repo
+    # first (retrying briefly in case a scanner grabs that file too), then copy
+    # the finished setup exe into dist\.
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) ("jpdf-setup-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $scratch | Out-Null
+    try {
+        $isccArgs = @("/DAppVersion=$version", "/DAppVersion4=$version4", "/O$scratch", (Join-Path $PSScriptRoot 'jpdf.iss'))
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                Invoke-Tool $iscc $isccArgs
+                break
+            } catch {
+                if ($attempt -ge 3) { throw }
+                Write-Warning "Inno Setup compile attempt $attempt failed; retrying in 2 s..."
+                Start-Sleep -Seconds 2
+            }
+        }
+        $built = Join-Path $scratch "jpdf-setup-$version.exe"
+        if (-not (Test-Path -LiteralPath $built)) { throw "expected installer not found: $built" }
+        $dist = Join-Path $root 'dist'
+        New-Item -ItemType Directory -Force -Path $dist | Out-Null
+        $output = Join-Path $dist "jpdf-setup-$version.exe"
+        Copy-Item -LiteralPath $built -Destination $output -Force
+    } finally {
+        Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
+    }
 
-    $output = Join-Path $root "dist\jpdf-setup-$version.exe"
-    if (-not (Test-Path -LiteralPath $output)) { throw "expected installer not found: $output" }
     $size = [math]::Round((Get-Item -LiteralPath $output).Length / 1MB, 2)
     Write-Host "Built $output ($size MB)"
 } finally {

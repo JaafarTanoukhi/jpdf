@@ -372,10 +372,20 @@ page counters and zoom readouts use `ui_medium`).
   - Appearance: Theme segmented (System / Light / Dark) — changes apply and persist
     immediately.
   - Memory: Page cache log slider (64–2048 MB, step 16, readout box "N MB").
+  - Windows (Windows builds only): "Default PDF app" / "Open Windows Default apps
+    to choose jpdf for PDF files." / secondary button "Set as default…" with the
+    `ArrowUpRight` icon. Clicking calls `shell::open_default_apps()` — Windows does
+    not let apps set a default handler silently, so this opens Settings → Apps →
+    Default apps → jpdf for the user to confirm.
   - Footer: secondary "Reset to defaults" button + "Library file · <path>" in muted
     11.5 px (truncated; full path on hover).
   - The Settings page is reachable from the home sidebar and from the viewer's
     View menu (which closes the open book first, syncing progress and marks).
+- **App icon**: an oxblood rounded tile (#9C3D26) with a paper-white open book,
+  drawn procedurally in `src/icon.rs`. The single geometry feeds the runtime window
+  icon, the multi-size `assets/jpdf.ico` embedded into `jpdf.exe` and used by the
+  Inno Setup installer, the `.pdf` file-type `DefaultIcon`, and the icon shown in
+  Windows Settings → Default apps. No gradient, no letter tile, no sparkle.
 
 ### 2.5 Interaction rules
 

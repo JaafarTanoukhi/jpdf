@@ -20,7 +20,9 @@ reading desk in warm paper, ink and a single oxblood accent. The design rules li
   while a cover renders
 - **Settings is a page**, not a modal: Reading (reopen where I left off, remember
   view per book, default zoom, default layout), Appearance (System / Light / Dark
-  theme — "Paper & Ink" and "Lamplight"), Memory (page cache slider)
+  theme — "Paper & Ink" and "Lamplight"), Memory (page cache slider), and on
+  Windows a **Windows** group with *Default PDF app → Set as default…* (opens
+  Windows Default apps for jpdf)
 - Drop a PDF anywhere or use `Ctrl`+`O`
 
 **Reading**
@@ -71,6 +73,48 @@ Mouse: `Ctrl`+wheel zooms, middle-button drag pans, wheel scrolls, scrollbar thu
 the reading ribbon and the page-cache slider can be dragged; clicking the page
 number in the top bar lets you type a page.
 
+## Install on Windows
+
+Run **`dist\jpdf-setup-0.1.0.exe`** (built with the steps below) and follow the
+wizard. It is a **per-user install** — no administrator rights or UAC prompt:
+
+- Copies `jpdf.exe` to `%LOCALAPPDATA%\Programs\jpdf`.
+- Adds a **jpdf** shortcut to the Start Menu (an optional Desktop shortcut on the
+  *Additional Tasks* page is unchecked by default).
+- Registers jpdf as a **PDF handler** under your account only (HKCU):
+  ProgID `jpdf.pdf`, a "jpdf" entry in the `.pdf` *Open with* list, and a
+  `Software\jpdf\Capabilities` + `RegisteredApplications` entry so jpdf appears in
+  **Settings → Apps → Default apps** with its own icon.
+- Adds **jpdf** to **Settings → Apps → Installed apps** with an uninstaller.
+- Never silently changes your current default PDF viewer. Windows 10/11 block
+  installers from doing that on purpose. On the Finish page, the checkbox
+  **"Set jpdf as the default PDF app (opens Windows Default apps)"** is ticked by
+  default; it runs `jpdf.exe --default-apps`, which opens **Settings → Apps →
+  Default apps → jpdf**. Click the `.pdf` entry, pick **jpdf** and confirm. You can
+  reopen the same page any time from **Settings → Windows → Set as default…** in
+  jpdf, or right-click a PDF → *Open with* → jpdf → *Always*.
+- **Uninstall**: Settings → Apps → Installed apps → jpdf → Uninstall (or right-click
+  the Start Menu shortcut). The uninstaller removes the app, shortcut, registry
+  entries and file-type registration. It asks whether to also delete your reading
+  data (`%APPDATA%\jpdf`: library, progress, highlights, notes, settings); **No** is
+  the default, keeping the data for a later reinstall. Silent uninstalls
+  (`unins000.exe /VERYSILENT`) never prompt and keep the data.
+
+Rebuild the installer after changing the app (requires Rust and
+[Inno Setup 6](https://jrsoftware.org/isdl.php)):
+
+```powershell
+.\installer\build.ps1
+```
+
+It regenerates `assets\jpdf.ico` from `src\icon.rs`, runs `cargo build --release
+--bin jpdf`, reads the version from `Cargo.toml`, and compiles
+`installer\jpdf.iss` into `dist\jpdf-setup-<version>.exe` (Inno compiles in a
+scratch folder and the setup exe is copied into `dist\`, so antivirus scanners
+can't lock the resource-update step inside the repo). Use `-SkipIcon` or
+`-SkipCargo` to reuse the existing icon / release exe. The setup file itself is
+~7.5 MB.
+
 ## Build & run
 
 Requires a recent stable Rust toolchain (MSVC on Windows).
@@ -80,7 +124,10 @@ cargo build --release --bin jpdf
 target/release/jpdf.exe "C:\path\to\book.pdf"
 ```
 
-Without an argument it opens the library (recent books + Open button).
+Without an argument it opens the library (recent books + Open button). The exe
+embeds its icon and version info (`build.rs`, using the build-only `winresource`
+crate; if the Windows SDK resource compiler is missing the build still succeeds
+without the embedded resources).
 
 A console helper with the same engine is available for diagnostics and benchmarks:
 
@@ -178,8 +225,10 @@ other. For ad-hoc profiling on any PDF use `jpdf-cli bench <pdf> [pages] [width_
 With the worker pool (one worker per core up to 8), the pages visible on screen at open are
 typically ready in a few tens of milliseconds.
 
-Release binary: **16.2 MB single exe**, no runtime dependencies; window handle up in
-~0.45 s including wgpu/DX12 init. Memory (measured after the UI redesign): library
+Release binary: **16.3 MB single exe** (including the embedded oxblood-book icon
+and version resource), no runtime dependencies; window handle up in ~0.45 s
+including wgpu/DX12 init. The installer adds ~7.5 MB on top for a ~16.3 MB install.
+Memory (measured after the UI redesign): library
 with 9 books and rendered covers **227 MB** working set / 428 MB private; Analysis
 Book at open 232 MB / 432 MB; Mechanics Book 260 MB / 460 MB at open, rising to
 ~291 MB / 489 MB after browsing, and dropping back to the idle level when the book is
@@ -197,14 +246,17 @@ configurable cache budget in Settings.
 ## Project layout
 
 ```
+assets/jpdf.ico      generated multi-size app icon (window, exe resource, installer)
 src/
-  main.rs            desktop entry point (jpdf.exe), oxblood book icon
+  main.rs            desktop entry point (jpdf.exe); `--default-apps` helper flag
   bin/jpdf-cli.rs    console info/render/bench helper
   app.rs             app shell: sidebar, library, settings page, top bar + menus,
                      tool rail, marks drawer, status bar + reading ribbon, shortcuts
   viewer.rs          page layout, textures, zoom/scroll, text selection, selection bar,
                      markup tools, note popover, scrollbars
   covers.rs          background first-page cover renderer for the library
+  icon.rs            procedural app icon (one source for window, exe and .ico)
+  shell.rs           opens Windows Default apps for jpdf (ms-settings URI)
   engine/mod.rs      document probing, render worker pool, job queue
   engine/text.rs     text-layer extraction through hayro's Device interface
   model.rs           annotations, colors, rotation math, normalized coordinates
@@ -212,6 +264,10 @@ src/
   theme.rs           palette tokens, metrics, fonts, WCAG contrast tests, egui styling
   icons.rs           vector icons drawn with egui shapes (no icon font)
   widgets.rs         buttons, segmented control, switch, swatches, menus, text helpers
+build.rs             Windows build resources: embeds icon + version info into the exe
+examples/gen_icon.rs regenerates assets/jpdf.ico from src/icon.rs
+installer/jpdf.iss   Inno Setup 6 script (per-user install, PDF handler, uninstaller)
+installer/build.ps1  one-command installer build -> dist/jpdf-setup-<version>.exe
 tests/engine.rs      end-to-end engine tests on a generated PDF
 tests/performance.rs performance regression guards on synthetic heavy fixtures
 tests/real_books.rs  performance budgets on the Analysis/Mechanics books (if present)
