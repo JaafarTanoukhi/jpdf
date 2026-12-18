@@ -1,0 +1,17 @@
+//! jpdf — a fast, lightweight desktop PDF reader.
+//!
+//! The crate is split into a UI-independent core (`model`, `storage`, `engine`)
+//! and the egui-based desktop application (`app`, `viewer`, `theme`, `icons`,
+//! `widgets`).
+
+pub mod app;
+pub mod covers;
+pub mod engine;
+pub mod icon;
+pub mod icons;
+pub mod model;
+pub mod shell;
+pub mod storage;
+pub mod theme;
+pub mod viewer;
+pub mod widgets;

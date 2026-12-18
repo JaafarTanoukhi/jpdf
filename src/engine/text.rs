@@ -1,0 +1,577 @@
+//! Text extraction for the selectable text layer.
+//!
+//! We run hayro's interpreter with a custom [`Device`] that records every glyph
+//! together with its bounding box in natural page points (top-left origin, after
+//! the page's own `/Rotate`). The viewer uses this for text selection, copying
+//! and converting a selection into a highlight annotation.
+//!
+//! Glyph strings are packed into one buffer per page and glyphs are fixed-size
+//! records pointing into it, so a dense page costs ~32 bytes per glyph plus the
+//! text itself (instead of a heap allocation per glyph).
+
+use hayro::hayro_interpret::font::{Glyph, GlyphRun};
+use hayro::hayro_interpret::hayro_cmap::BfString;
+use hayro::hayro_interpret::util::TransformExt;
+use hayro::hayro_interpret::{
+    interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image,
+    ImageDrawProps, InterpreterCache, InterpreterSettings, SoftMask,
+};
+use hayro::hayro_syntax::Pdf;
+use hayro::kurbo::{Affine, BezPath, Point, Shape};
+use std::ops::Range;
+
+/// An axis-aligned rectangle in natural page points (top-left origin).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageRect {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+impl PageRect {
+    pub fn new(x0: f32, y0: f32, x1: f32, y1: f32) -> Self {
+        PageRect {
+            x0: x0.min(x1),
+            y0: y0.min(y1),
+            x1: x0.max(x1),
+            y1: y0.max(y1),
+        }
+    }
+
+    pub fn width(self) -> f32 {
+        self.x1 - self.x0
+    }
+
+    pub fn height(self) -> f32 {
+        self.y1 - self.y0
+    }
+
+    pub fn union(self, other: PageRect) -> PageRect {
+        PageRect {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
+        }
+    }
+
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        x >= self.x0 && x <= self.x1 && y >= self.y0 && y <= self.y1
+    }
+
+    /// Euclidean distance from a point to the rectangle (0 inside).
+    pub fn distance_to(self, x: f32, y: f32) -> f32 {
+        let dx = (self.x0 - x).max(0.0).max(x - self.x1);
+        let dy = (self.y0 - y).max(0.0).max(y - self.y1);
+        (dx * dx + dy * dy).sqrt()
+    }
+
+    /// Intersect with the page area `[0, width] x [0, height]`.
+    fn clamped(self, width: f32, height: f32) -> Option<PageRect> {
+        let x0 = self.x0.max(0.0);
+        let y0 = self.y0.max(0.0);
+        let x1 = self.x1.min(width);
+        let y1 = self.y1.min(height);
+        if x1 <= x0 || y1 <= y0 {
+            None
+        } else {
+            Some(PageRect { x0, y0, x1, y1 })
+        }
+    }
+}
+
+/// One glyph of the text layer. The glyph's characters live in the owning
+/// [`TextPage`]'s packed buffer; read them with [`TextPage::glyph_text`].
+#[derive(Clone, Copy, Debug)]
+pub struct TextGlyph {
+    /// Bounding box in natural page points; a degenerate box marks a blank
+    /// (whitespace) glyph. Read it through [`TextGlyph::rect`].
+    bbox: PageRect,
+    /// Y coordinate of the text baseline in natural page points.
+    pub baseline_y: f32,
+    /// Font size in page points (approximate em height).
+    pub em: f32,
+    text_start: u32,
+    text_len: u32,
+}
+
+impl TextGlyph {
+    /// Bounding box in natural page points, or `None` for whitespace/blank glyphs.
+    pub fn rect(&self) -> Option<PageRect> {
+        let bbox = self.bbox;
+        (bbox.x1 > bbox.x0 && bbox.y1 > bbox.y0).then_some(bbox)
+    }
+
+    fn text_range(&self) -> Range<usize> {
+        self.text_start as usize..(self.text_start + self.text_len) as usize
+    }
+}
+
+/// Selectable text of one page.
+#[derive(Clone, Debug, Default)]
+pub struct TextPage {
+    pub glyphs: Vec<TextGlyph>,
+    /// All glyph strings of the page concatenated into one buffer.
+    text: String,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Result of selecting a range of glyphs.
+#[derive(Clone, Debug, Default)]
+pub struct TextSelection {
+    pub text: String,
+    /// One merged rectangle per selected line segment, in natural page points.
+    pub rects: Vec<PageRect>,
+}
+
+impl TextPage {
+    /// Number of glyphs on the page.
+    pub fn len(&self) -> usize {
+        self.glyphs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.glyphs.is_empty()
+    }
+
+    /// The characters of glyph `index` (usually a single char; ligatures may
+    /// hold several). Empty for an out-of-range index.
+    pub fn glyph_text(&self, index: usize) -> &str {
+        self.glyphs
+            .get(index)
+            .and_then(|glyph| self.text.get(glyph.text_range()))
+            .unwrap_or("")
+    }
+
+    /// Every glyph's text concatenated in paint order (diagnostics and tests).
+    pub fn all_text(&self) -> String {
+        let mut out = String::with_capacity(self.text.len());
+        for index in 0..self.glyphs.len() {
+            out.push_str(self.glyph_text(index));
+        }
+        out
+    }
+
+    /// Heap bytes held by this page (packed text + glyph records); used by the
+    /// memory regression tests.
+    pub fn memory_bytes(&self) -> usize {
+        self.text.capacity() + self.glyphs.capacity() * std::mem::size_of::<TextGlyph>()
+    }
+
+    /// Index of the glyph closest to `(x, y)` in natural page points, within `max_dist`.
+    pub fn nearest_glyph(&self, x: f32, y: f32, max_dist: f32) -> Option<usize> {
+        let mut best: Option<(usize, f32)> = None;
+        for (idx, glyph) in self.glyphs.iter().enumerate() {
+            let Some(rect) = glyph.rect() else {
+                continue;
+            };
+            let dist = rect.distance_to(x, y);
+            if dist <= max_dist && best.is_none_or(|(_, d)| dist < d) {
+                best = Some((idx, dist));
+            }
+        }
+        best.map(|(idx, _)| idx)
+    }
+
+    /// Build the selection between two glyph indexes (inclusive, either order).
+    pub fn selection(&self, a: usize, b: usize) -> Option<TextSelection> {
+        if self.glyphs.is_empty() {
+            return None;
+        }
+        let lo = a.min(b).min(self.glyphs.len() - 1);
+        let hi = a.max(b).min(self.glyphs.len() - 1);
+        let mut text = String::new();
+        let mut rects: Vec<PageRect> = Vec::new();
+        let mut prev: Option<&TextGlyph> = None;
+        let mut prev_visible: Option<&TextGlyph> = None;
+        let mut has_visible = false;
+
+        for (offset, glyph) in self.glyphs[lo..=hi].iter().enumerate() {
+            let glyph_text = self.glyph_text(lo + offset);
+            let rect = glyph.rect();
+            let line_tol = prev_visible
+                .map(|p| 0.45 * p.em.max(glyph.em).max(1.0))
+                .unwrap_or(0.0);
+            let line_break = prev_visible.is_some_and(|p| {
+                (glyph.baseline_y - p.baseline_y).abs() > line_tol
+                    // A large horizontal jump also means a new line (e.g. columns).
+                    || rect.is_some_and(|r| {
+                        p.rect().is_some_and(|pr| {
+                            let gap = (r.x0 - pr.x1).max(pr.x0 - r.x1);
+                            gap > 6.0 * p.em.max(glyph.em).max(1.0)
+                        })
+                    })
+            });
+
+            if let Some(p) = prev {
+                if line_break && prev_visible.is_some() {
+                    // Only break before a glyph that actually carries text.
+                    if !text.is_empty() && !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                } else if let (Some(pr), Some(gr)) = (p.rect(), rect) {
+                    let gap = (gr.x0 - pr.x1).max(pr.x0 - gr.x1);
+                    let em = p.em.min(glyph.em).max(1.0);
+                    if gap > 0.25 * em
+                        && !text.ends_with(' ')
+                        && !text.ends_with('\n')
+                        && !glyph_text.starts_with(' ')
+                    {
+                        text.push(' ');
+                    }
+                }
+            }
+            text.push_str(glyph_text);
+
+            if let Some(rect) = rect {
+                let merge = match (prev_visible.and_then(|p| p.rect()), rects.last()) {
+                    (Some(pr), Some(last)) if !line_break && has_visible => {
+                        let gap = (rect.x0 - pr.x1).max(pr.x0 - rect.x1);
+                        let em = glyph.em.max(1.0);
+                        // Merge across word spaces so a highlighted line is one rectangle.
+                        gap <= 0.65 * em || (rect.x0 <= last.x1 && rect.x1 >= last.x0)
+                    }
+                    _ => false,
+                };
+                if merge {
+                    if let Some(last) = rects.last_mut() {
+                        *last = last.union(rect);
+                    }
+                } else {
+                    rects.push(rect);
+                }
+                prev_visible = Some(glyph);
+                has_visible = true;
+            }
+            prev = Some(glyph);
+        }
+
+        // Trim trailing spaces/newlines that carry no visual meaning.
+        while text.ends_with(' ') || text.ends_with('\n') {
+            text.pop();
+        }
+        if rects.is_empty() && text.is_empty() {
+            return None;
+        }
+        Some(TextSelection { text, rects })
+    }
+}
+
+/// Extract the text layer of page `page_index` (0-based).
+pub fn extract_text(pdf: &Pdf, page_index: usize) -> Option<TextPage> {
+    let page = pdf.pages().get(page_index)?;
+    let (width, height) = page.render_dimensions();
+    let settings = InterpreterSettings::default();
+    let cache = InterpreterCache::new();
+    let transform = page.initial_transform(true).to_kurbo();
+    let bbox = hayro::kurbo::Rect::new(0.0, 0.0, width as f64, height as f64);
+    let mut context = Context::new(transform, bbox, &cache, pdf.xref(), settings);
+    let mut collector = Collector {
+        width,
+        height,
+        glyphs: Vec::new(),
+        text: String::new(),
+        recent: Vec::new(),
+    };
+    interpret_page(page, &mut context, &mut collector);
+    let Collector {
+        mut glyphs,
+        mut text,
+        ..
+    } = collector;
+    // Drop growth slack so cached text layers hold only what they need.
+    glyphs.shrink_to_fit();
+    text.shrink_to_fit();
+    Some(TextPage {
+        glyphs,
+        text,
+        width,
+        height,
+    })
+}
+
+struct Collector {
+    width: f32,
+    height: f32,
+    glyphs: Vec<TextGlyph>,
+    /// Packed glyph strings, referenced by `TextGlyph::text_start/text_len`.
+    text: String,
+    /// Recently recorded visible glyphs, used to drop duplicates caused by
+    /// fake-bold text (fill + stroke of the same run).
+    recent: Vec<(String, i32, i32)>,
+}
+
+impl Collector {
+    fn glyph_visible(&self, text: &str, x: f32, y: f32) -> bool {
+        let kx = (x * 2.0).round() as i32;
+        let ky = (y * 2.0).round() as i32;
+        !self
+            .recent
+            .iter()
+            .any(|(t, rx, ry)| t == text && (*rx - kx).abs() <= 1 && (*ry - ky).abs() <= 1)
+    }
+
+    fn remember(&mut self, text: &str, x: f32, y: f32) {
+        if self.recent.len() >= 48 {
+            self.recent.remove(0);
+        }
+        self.recent
+            .push((text.to_string(), (x * 2.0).round() as i32, (y * 2.0).round() as i32));
+    }
+}
+
+impl<'a> Device<'a> for Collector {
+    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+
+    fn push_clip_path(&mut self, _: &ClipPath) {}
+
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<SoftMask<'a>>,
+        _: BlendMode,
+        _: bool,
+        _: bool,
+    ) {
+    }
+
+    fn draw_glyph_run(
+        &mut self,
+        glyph_run: &GlyphRun<'_, 'a>,
+        props: DrawProps<'a>,
+        _: &DrawMode,
+    ) {
+        for glyph in glyph_run.glyphs() {
+            let text = match glyph.as_unicode() {
+                Some(BfString::Char(c)) => c.to_string(),
+                Some(BfString::String(s)) => s,
+                None => "\u{FFFD}".to_string(),
+            };
+            if text.is_empty() {
+                continue;
+            }
+            let tf = props.transform * glyph.transform();
+            let origin = tf * Point::ZERO;
+            let (ox, oy) = (origin.x as f32, origin.y as f32);
+            // Em size in page points: the transform maps glyph space (1000 units
+            // per em) to page points.
+            let [_, _, c, d, _, _] = tf.as_coeffs();
+            let em = ((c * c + d * d).sqrt() * 1000.0) as f32;
+            let em = if em.is_finite() && em > 0.0 { em } else { 1.0 };
+
+            let blank = text.chars().all(char::is_whitespace);
+            let bbox = if blank {
+                PageRect::new(0.0, 0.0, 0.0, 0.0)
+            } else {
+                let raw: hayro::kurbo::Rect = match &**glyph {
+                    Glyph::Outline(outline) => {
+                        let path = outline.outline();
+                        let bbox = path.bounding_box();
+                        if bbox.width() > 0.0 || bbox.height() > 0.0 {
+                            tf.transform_rect_bbox(bbox)
+                        } else {
+                            // No outline (e.g. space-like glyph with visible text): use metrics box.
+                            logical_box(tf, 500.0)
+                        }
+                    }
+                    Glyph::Type3(type3) => {
+                        let advance = type3.advance_width().unwrap_or(500.0) as f64;
+                        logical_box(tf, advance)
+                    }
+                };
+                PageRect::new(
+                    raw.x0 as f32,
+                    raw.y0 as f32,
+                    raw.x1 as f32,
+                    raw.y1 as f32,
+                )
+                .clamped(self.width, self.height)
+                .unwrap_or(PageRect::new(0.0, 0.0, 0.0, 0.0))
+            };
+
+            if !blank && !self.glyph_visible(&text, ox, oy) {
+                continue;
+            }
+            if !blank {
+                self.remember(&text, ox, oy);
+            }
+            let text_start = self.text.len() as u32;
+            self.text.push_str(&text);
+            let text_len = self.text.len() as u32 - text_start;
+            self.glyphs.push(TextGlyph {
+                bbox,
+                baseline_y: oy,
+                em,
+                text_start,
+                text_len,
+            });
+        }
+    }
+
+    fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+
+    fn pop_clip(&mut self) {}
+
+    fn pop_transparency_group(&mut self) {}
+}
+
+/// A typical text bounding box in glyph space (1000 units per em, y up).
+fn logical_box(tf: Affine, advance: f64) -> hayro::kurbo::Rect {
+    let box_rect = hayro::kurbo::Rect::new(0.0, -220.0, advance.max(1.0), 800.0);
+    tf.transform_rect_bbox(box_rect)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type GlyphSpec<'a> = (&'a str, Option<PageRect>, f32, f32);
+
+    fn glyph(text: &str, x0: f32, y0: f32, x1: f32, y1: f32, baseline: f32, em: f32) -> GlyphSpec<'_> {
+        (text, Some(PageRect::new(x0, y0, x1, y1)), baseline, em)
+    }
+
+    fn blank(text: &str, baseline: f32, em: f32) -> GlyphSpec<'_> {
+        (text, None, baseline, em)
+    }
+
+    fn page_with(glyphs: Vec<GlyphSpec<'_>>, width: f32, height: f32) -> TextPage {
+        let mut text = String::new();
+        let mut records = Vec::with_capacity(glyphs.len());
+        for (glyph_text, rect, baseline_y, em) in glyphs {
+            let text_start = text.len() as u32;
+            text.push_str(glyph_text);
+            let text_len = text.len() as u32 - text_start;
+            records.push(TextGlyph {
+                bbox: rect.unwrap_or(PageRect::new(0.0, 0.0, 0.0, 0.0)),
+                baseline_y,
+                em,
+                text_start,
+                text_len,
+            });
+        }
+        TextPage {
+            glyphs: records,
+            text,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn glyph_records_stay_compact() {
+        // The text layer cache keeps dozens of pages in memory; glyph records
+        // must stay a fixed small size with the strings packed in one buffer.
+        assert!(
+            std::mem::size_of::<TextGlyph>() <= 32,
+            "TextGlyph grew to {} bytes (budget 32)",
+            std::mem::size_of::<TextGlyph>()
+        );
+        let specs: Vec<GlyphSpec<'_>> = (0..1000)
+            .map(|i| blank("a", 10.0 + i as f32, 10.0))
+            .collect();
+        let page = page_with(specs, 600.0, 800.0);
+        assert_eq!(page.glyphs.len(), 1000);
+        assert_eq!(page.glyph_text(999), "a");
+        assert!(
+            page.memory_bytes() <= 40_000,
+            "1000 single-char glyphs should use ~33 KB, used {} bytes",
+            page.memory_bytes()
+        );
+    }
+
+    #[test]
+    fn glyph_text_handles_multibyte_unicode() {
+        let page = page_with(
+            vec![
+                glyph("ℝ", 10.0, 10.0, 22.0, 22.0, 20.0, 12.0),
+                glyph("≤", 23.0, 10.0, 33.0, 22.0, 20.0, 12.0),
+                glyph("fi", 34.0, 10.0, 44.0, 22.0, 20.0, 12.0),
+            ],
+            100.0,
+            100.0,
+        );
+        assert_eq!(page.glyph_text(0), "ℝ");
+        assert_eq!(page.glyph_text(1), "≤");
+        assert_eq!(page.glyph_text(2), "fi");
+        assert_eq!(page.glyph_text(3), "");
+        assert_eq!(page.all_text(), "ℝ≤fi");
+        let selection = page.selection(0, 2).unwrap();
+        assert_eq!(selection.text, "ℝ≤fi");
+        assert_eq!(selection.rects.len(), 1);
+    }
+
+    #[test]
+    fn rect_distance_and_union() {
+        let r = PageRect::new(10.0, 10.0, 20.0, 20.0);
+        assert_eq!(r.distance_to(15.0, 15.0), 0.0);
+        assert!((r.distance_to(23.0, 14.0) - 3.0).abs() < 1e-5);
+        let u = r.union(PageRect::new(0.0, 12.0, 5.0, 14.0));
+        assert_eq!(u, PageRect::new(0.0, 10.0, 20.0, 20.0));
+    }
+
+    #[test]
+    fn selection_of_a_line_merges_rects() {
+        let page = page_with(
+            vec![
+                glyph("H", 10.0, 10.0, 18.0, 22.0, 20.0, 12.0),
+                glyph("i", 19.0, 10.0, 22.0, 22.0, 20.0, 12.0),
+                blank(" ", 20.0, 12.0),
+                glyph("!", 28.0, 10.0, 31.0, 22.0, 20.0, 12.0),
+            ],
+            100.0,
+            100.0,
+        );
+        let sel = page.selection(0, 3).unwrap();
+        assert_eq!(sel.text, "Hi !");
+        assert_eq!(sel.rects.len(), 1);
+        assert_eq!(sel.rects[0], PageRect::new(10.0, 10.0, 31.0, 22.0));
+    }
+
+    #[test]
+    fn selection_across_lines_adds_newline_and_rects() {
+        let page = page_with(
+            vec![
+                glyph("A", 10.0, 10.0, 20.0, 22.0, 20.0, 12.0),
+                glyph("B", 21.0, 10.0, 31.0, 22.0, 20.0, 12.0),
+                glyph("C", 10.0, 40.0, 20.0, 52.0, 50.0, 12.0),
+            ],
+            100.0,
+            100.0,
+        );
+        let sel = page.selection(0, 2).unwrap();
+        assert_eq!(sel.text, "AB\nC");
+        assert_eq!(sel.rects.len(), 2);
+    }
+
+    #[test]
+    fn selection_reversed_and_clamped() {
+        let page = page_with(
+            vec![
+                glyph("A", 10.0, 10.0, 20.0, 22.0, 20.0, 12.0),
+                glyph("B", 21.0, 10.0, 31.0, 22.0, 20.0, 12.0),
+            ],
+            100.0,
+            100.0,
+        );
+        let sel = page.selection(5, 0).unwrap();
+        assert_eq!(sel.text, "AB");
+        assert!(page.selection(0, 0).unwrap().text == "A");
+    }
+
+    #[test]
+    fn nearest_glyph_skips_blank_glyphs() {
+        let page = page_with(
+            vec![
+                blank(" ", 20.0, 12.0),
+                glyph("A", 10.0, 10.0, 20.0, 22.0, 20.0, 12.0),
+            ],
+            100.0,
+            100.0,
+        );
+        assert_eq!(page.nearest_glyph(2.0, 15.0, 5.0), None);
+        assert_eq!(page.nearest_glyph(12.0, 15.0, 5.0), Some(1));
+    }
+}

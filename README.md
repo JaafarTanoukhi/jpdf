@@ -1,0 +1,220 @@
+# jpdf
+
+A fast, lightweight desktop PDF reader in Rust for university books and generated
+documents (math, physics, figures, tables). Built with [egui](https://github.com/emilk/egui)
+on top of the pure-Rust [hayro](https://github.com/LaurenzV/hayro) PDF engine.
+
+Its feature set mirrors the PDF viewer of **Rawan's Concour** (`Rawan Quizzes/src/PdfViewer.tsx`),
+adapted as a native desktop app with its own visual identity — "Lamplight", a quiet
+reading desk in warm paper, ink and a single oxblood accent. The design rules live in
+[`AGENTS.md`](AGENTS.md) and the research + token system in
+[`docs/UI_DESIGN.md`](docs/UI_DESIGN.md).
+
+## Features
+
+**Library & settings**
+
+- Editorial home sidebar (wordmark, Open PDF, Library / Settings) with a **cover
+  grid**: first-page covers rendered in the background, reading-progress ribbons,
+  "Page 4 of 586" meta, hover remove, missing-file state, typographic placeholder
+  while a cover renders
+- **Settings is a page**, not a modal: Reading (reopen where I left off, remember
+  view per book, default zoom, default layout), Appearance (System / Light / Dark
+  theme — "Paper & Ink" and "Lamplight"), Memory (page cache slider)
+- Drop a PDF anywhere or use `Ctrl`+`O`
+
+**Reading**
+
+- Continuous **Scroll** or one-page **Pages** layout (status-bar switch)
+- **Top bar**: book title, centred `‹ 4 / 329 ›` page navigator whose number you can
+  click and type into, zoom cluster, **Marks** drawer toggle, **View** menu
+- Zoom: `− 100% +` cluster and menu, `Ctrl`+wheel (anchored under the cursor),
+  `Ctrl`+`+`/`-`, pinch, Fit width, Fit height, reset to 100% (`Ctrl`+`0`, 10%–1000%)
+- A **reading ribbon** in the status bar shows position in the book; click or drag
+  it to jump anywhere
+- Rotate left/right, rotation lock per book (View menu)
+- Full screen (`F11`)
+- Text selection with a floating bar: **Copy** or turn the selection into a
+  highlight in one click; `Ctrl`+`C` also copies
+- **Reopens every book exactly where you left off** (page, zoom, layout, locked rotation)
+
+**Marks** (same tools and palettes as the site, on a slim left rail)
+
+- **Select** (`V`) — select text; selection bar offers 5 highlight colours + Copy
+- **Highlight** (`H`) — drag over text to highlight (5 colours)
+- **Note** (`N`) — click a page to drop a sticky note; write/edit/delete in a
+  popover (4 colours); click a pin to edit
+- **Draw** (`P`) — freehand pen strokes (4 colours)
+- **Erase** (`E`) — red halo preview on hover, click to remove a mark
+- **Marks drawer**: grouped by page, colour dot + type + snippet, click to jump
+  with an amber focus pulse, hover/focus delete, live count badge
+- Everything is saved locally the moment you make it, in normalized page
+  coordinates so marks stay put at every zoom level and rotation
+
+## Keyboard shortcuts
+
+| Keys | Action |
+| --- | --- |
+| `Ctrl`+`O` | Open a PDF |
+| `V` / `H` / `N` / `P` / `E` | Select / Highlight / Note / Draw / Erase tool |
+| `Ctrl`+wheel / pinch | Zoom at the pointer |
+| `Ctrl`+`+` / `Ctrl`+`-` | Zoom in / out |
+| `Ctrl`+`0` | Reset zoom to 100% |
+| `Ctrl`+`C` | Copy selected text |
+| `PageUp` / `PageDown` | Scroll a screen (Scroll layout) or flip pages (Pages layout) |
+| `←` / `→` | Previous / next page (Pages layout) |
+| `Home` / `End` | First / last page |
+| `F11` | Toggle full screen |
+| `Esc` | Cancel page field, close popover, clear selection, exit full screen |
+
+Mouse: `Ctrl`+wheel zooms, middle-button drag pans, wheel scrolls, scrollbar thumbs,
+the reading ribbon and the page-cache slider can be dragged; clicking the page
+number in the top bar lets you type a page.
+
+## Build & run
+
+Requires a recent stable Rust toolchain (MSVC on Windows).
+
+```sh
+cargo build --release --bin jpdf
+target/release/jpdf.exe "C:\path\to\book.pdf"
+```
+
+Without an argument it opens the library (recent books + Open button).
+
+A console helper with the same engine is available for diagnostics and benchmarks:
+
+```sh
+cargo run --release --bin jpdf-cli -- info  <pdf>
+cargo run --release --bin jpdf-cli -- render <pdf> <page> <width_px> <out.png>
+cargo run --release --bin jpdf-cli -- bench <pdf> [pages] [width_px]
+```
+
+## Tests
+
+```sh
+cargo test
+```
+
+`cargo test` runs everything, including the **performance regression guards**. The
+`test` profile is compiled with `opt-level = 3` (see `Cargo.toml`) so timing
+assertions are meaningful without a separate benchmark command:
+
+- `tests/performance.rs` — builds synthetic PDF fixtures for the three demanding
+  page types (dense two-column text, math/graph-heavy vector pages, photo/figure
+  pages) and asserts:
+  - per-page render time budgets (cold first render + median/max of warm renders),
+    with ink-fraction checks so pages can't get "fast" by rendering blank;
+  - worker-pool wall time for 12 mixed pages **and** that the pool is at least
+    1.3× faster than sequential rendering on the same machine;
+  - priority ordering: the page the reader is looking at is picked up right after
+    the already in-flight pages;
+  - text-layer extraction budget on a ~5,700-glyph page;
+  - dedupe/caching invariants (`RenderManager` requests, texture cache budget).
+- `tests/real_books.rs` — budgets on the actual **Analysis** and **Mechanics**
+  books (render ms/page and text extraction). Skipped automatically if those
+  files aren't next to the repo.
+- Unit tests in `src/viewer.rs` also guard layout cost for a 2000-page book and
+  the LRU texture-cache budget/preview selection.
+
+Budgets live as named constants at the top of each test file (about 3× the
+measured times on the dev laptop, so they don't flake on slower machines while
+still catching 2× slowdowns, broken parallelism or lost caching). Run with
+`--nocapture` to see the current numbers:
+
+```sh
+cargo test --test performance --test real_books -- --nocapture
+```
+
+Perf tests in each binary take turns (a mutex) so they don't steal CPU from each
+other. For ad-hoc profiling on any PDF use `jpdf-cli bench <pdf> [pages] [width_px]`.
+
+## How it stays fast and light
+
+- **Pure Rust, no C/C++ runtime**: hayro (PDF parsing, fonts, JBIG2/JPEG 2000/CCITT codecs,
+  scanline rasterizer) + egui/eframe on wgpu. No PDFium/MuPDF.
+- **Background render pool**: worker threads render pages off the UI thread (`available cores - 1`,
+  max 8). Each worker keeps its own hayro caches for the open book, so fonts, images and
+  glyph outlines parsed for one page are reused for the rest. Closing or switching a book
+  makes workers drop their parsed document and caches immediately, and stale queued jobs are
+  discarded instead of rendered.
+- **Trimmed dependencies, real typography**: only the platform's graphics backend is
+  compiled (DX12 on Windows), and the unused system-font provider (fontique) is left
+  out. Instead of the generic bundled UI font, jpdf loads Segoe UI (regular +
+  semibold) and Georgia (regular + bold) straight from `%WINDIR%\Fonts` as egui font
+  families, with the bundled fonts as fallback. Saves ~1.7 MB of binary and
+  ~30–50 MB of committed memory versus the default stack; the five TTFs cost ~5–10 MB
+  of working memory in return for a UI that does not look auto-generated.
+- **Background cover worker**: library covers render on one dedicated thread with a
+  fresh hayro cache per book (dropped right after the first page), so the library
+  stays interactive and cover rendering never competes with the reader's worker pool.
+- **Compact text layers**: glyph strings are packed into one buffer per page and glyph records
+  are fixed 32-byte entries (a 5,700-glyph page is ~184 KB instead of ~0.5 MB with thousands
+  of tiny allocations). The text-layer cache is bounded to 64 pages, so long reading sessions
+  stay bounded in memory.
+- **Virtualized stage**: only pages intersecting the viewport (plus overscan) are considered;
+  page bitmaps are requested by exact pixel size, prioritized by distance from the viewport
+  center, and deduplicated.
+- **Instant zooming**: zoom is applied to cached bitmaps right away; re-rendering at the new
+  scale starts after 140 ms of quiet, so wheel/pinch zooming never blocks. Rotating reuses the
+  same bitmaps (the texture is drawn with rotated UVs instead of re-rendering).
+- **16 MP / 8192 px cap per page** (same pixel budget as the site) and an LRU texture cache with
+  a configurable memory budget.
+
+## Verified on real university books
+
+- **Analysis Book** (329 pages, LaTeX math — blackboard bold, sums, inequalities, Greek letters):
+  renders correctly (e.g. p. 12 notation page verified pixel-by-pixel against the source).
+  ~9 ms/page average at 900 px width on one worker (10-page benchmark, 90 ms total).
+  Note: this particular PDF embeds its text as Type 3 glyphs with an essentially empty
+  `ToUnicode` map, so copied/selected text from it is garbled in any PDF reader; rendering,
+  zooming, highlighting by area, notes, drawing and erase all work normally.
+- **Mechanics Book** (Serway, 586 pages — figures, photos, integrals, tables, two-column
+  problems): renders correctly (p. 55 figures/integrals page verified). ~7.6 ms/page
+  average at 900 px width on one worker (10-page benchmark, 76 ms total); text layer is
+  clean and selectable/copyable.
+- **Cytology Book** (168 pages, scan-like cover + text pages): renders correctly.
+
+With the worker pool (one worker per core up to 8), the pages visible on screen at open are
+typically ready in a few tens of milliseconds.
+
+Release binary: **16.2 MB single exe**, no runtime dependencies; window handle up in
+~0.45 s including wgpu/DX12 init. Memory (measured after the UI redesign): library
+with 9 books and rendered covers **227 MB** working set / 428 MB private; Analysis
+Book at open 232 MB / 432 MB; Mechanics Book 260 MB / 460 MB at open, rising to
+~291 MB / 489 MB after browsing, and dropping back to the idle level when the book is
+closed. For reference, a bare empty eframe + wgpu window on the same machine already
+measures ~215–244 MB working set / ~411–434 MB private, so most of the footprint is
+the GPU/UI stack itself rather than jpdf; cached page bitmaps are capped by the
+configurable cache budget in Settings.
+
+## Where data lives
+
+- Library, reading positions, marks, settings: `%APPDATA%\jpdf\jpdf.db` (SQLite).
+  Set `JPDF_DATA_DIR` to use a different folder (handy for tests/portable use).
+- The PDF files themselves are never modified.
+
+## Project layout
+
+```
+src/
+  main.rs            desktop entry point (jpdf.exe), oxblood book icon
+  bin/jpdf-cli.rs    console info/render/bench helper
+  app.rs             app shell: sidebar, library, settings page, top bar + menus,
+                     tool rail, marks drawer, status bar + reading ribbon, shortcuts
+  viewer.rs          page layout, textures, zoom/scroll, text selection, selection bar,
+                     markup tools, note popover, scrollbars
+  covers.rs          background first-page cover renderer for the library
+  engine/mod.rs      document probing, render worker pool, job queue
+  engine/text.rs     text-layer extraction through hayro's Device interface
+  model.rs           annotations, colors, rotation math, normalized coordinates
+  storage.rs         SQLite storage (books, marks, settings)
+  theme.rs           palette tokens, metrics, fonts, WCAG contrast tests, egui styling
+  icons.rs           vector icons drawn with egui shapes (no icon font)
+  widgets.rs         buttons, segmented control, switch, swatches, menus, text helpers
+tests/engine.rs      end-to-end engine tests on a generated PDF
+tests/performance.rs performance regression guards on synthetic heavy fixtures
+tests/real_books.rs  performance budgets on the Analysis/Mechanics books (if present)
+docs/UI_DESIGN.md    research on AI-slop design + the design system / token rationale
+AGENTS.md            binding rules for future changes (design, behaviour, perf)
+```

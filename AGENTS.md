@@ -1,0 +1,239 @@
+# AGENTS.md — working on jpdf
+
+jpdf is a native desktop PDF reader for university books (Rust, egui/eframe 0.38 on
+wgpu, hayro 0.10, SQLite via rusqlite). This file is binding for anyone — human or
+agent — changing the UI, features or performance-sensitive code.
+
+Read `docs/UI_DESIGN.md` for the research behind the visual system and the full
+token rationale. Source of truth for tokens is **`src/theme.rs`**; source of truth
+for components is **`src/widgets.rs`**.
+
+## Commands
+
+```sh
+cargo check --all-targets          # must finish with 0 warnings
+cargo test                         # 44 tests: 30 lib + 5 engine + 6 perf + 3 real books
+cargo build --release --bin jpdf --bin jpdf-cli
+```
+
+- The `test` profile is `opt-level = 3`; perf budgets in `tests/performance.rs`,
+  `tests/real_books.rs`, `src/viewer.rs` tests and `src/theme.rs` tests are
+  **regression gates**, not suggestions. Do not loosen a budget to make a test pass.
+- The real-books test reads the Analysis and Mechanics PDFs from `../Rawan Quizzes/`
+  when present and skips itself otherwise.
+- Visual changes must be checked in **both light and dark themes**, in the library,
+  settings page, viewer, marks drawer, note popover and selection bar. GUI
+  automation scripts live outside the repo; at minimum run the app
+  (`JPDF_DATA_DIR` points it at a throw-away database) and look at it.
+
+## Non-negotiable product behaviour
+
+Keep all existing features working: library with rendered cover cards, resume page,
+per-book view memory, Scroll/Pages layouts, zoom range 10%–1000% (buttons, `Ctrl`+wheel
+anchored at pointer, pinch, fit width/height, 100%), rotation + per-book lock,
+full screen, text selection & copy, highlights (5 colours), sticky notes (4 colours,
+edit/delete), pen (4 colours), eraser with hover feedback, marks drawer (grouped by
+page, jump + focus pulse + delete), settings (resume, remember view, default zoom,
+default layout, Light/Dark/System, page-cache budget), drag & drop, keyboard
+shortcuts.
+
+Marks are stored in normalized natural-page coordinates; rendering rotation is applied
+at paint time only. The Analysis Book's text layer is garbled because of the PDF's own
+Type 3 fonts — treat that as expected, not a bug in jpdf.
+
+## Design identity (do not drift)
+
+jpdf is **"Lamplight — a quiet reading desk"**: warm paper chrome on a stone-coloured
+desk, ink text, one oxblood accent, Georgia for editorial titles, Segoe UI for
+controls. It is a study instrument, not a SaaS landing page. It must never drift
+toward the "AI design slop" median.
+
+### Hard rules (mechanical)
+
+1. **Tokens only.** Every colour, font, radius, margin and shell measurement comes
+   from `theme.rs` (`Palette`, `fonts::*`, `metrics::*`) or existing `widgets.rs`
+   components. Never write a raw hex / `Color32::from_rgb` / `Color32::from_white_alpha`
+   for chrome in `app.rs` or `viewer.rs`. Content colours (`MarkColor::rgb()`, paper
+   white for pages) and OS viewport title are the only exceptions. If a new colour is
+   genuinely needed: add it to both palettes in `theme.rs`, give it a documented role,
+   add a contrast assertion in `theme::tests`, and update `docs/UI_DESIGN.md`.
+2. **One accent.** Oxblood (`accent` #9C3D26 light / #C9603F dark). Its jobs: primary
+   button, active tool/nav/tab, progress/ribbon fill, focus. No purple/indigo/violet,
+   no emerald fallback, no second chrome accent. Highlighter/pen colours are *user
+   content*, never UI decoration. `theme::tests::accent_is_oxblood_not_purple_or_green`
+   guards the hue.
+3. **Contrast floor.** Every text/background pair used by the UI meets WCAG AA
+   (4.5:1 normal text, 3:1 large text and essential icons), verified in
+   `theme::tests::text_tokens_meet_wcag_aa`. `faint` is for disabled states only.
+   `surface` vs `desk` must remain visibly separate
+   (`chrome_planes_separate_from_the_desk`).
+4. **Radii** only `2` (page marks), `4` (buttons, inputs, menu hover), `6` (toolbar
+   buttons, segmented, cards, panels, toasts, rail), `8` (popovers/note editor). No
+   pills/capsules for containers or buttons. Switches are the only round track.
+5. **Spacing** from the scale 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36,
+   40. No ad-hoc "just push it 7 px" values.
+6. **Elevation is earned.** Shadows only on floating surfaces (menus, popovers,
+   selection bar, toast, note editor) and material objects (page sheets, book covers).
+   Bars, rail, drawer, sidebar, settings panels and library grid cells are flat,
+   separated by tone and 1 px hairlines.
+7. **One loud moment per view.** Library/Settings: one serif heading (30 px), then
+   quiet chrome. Viewer: the document is the loud element; the chrome stays thin
+   (48 px top bar, 48 px rail, 32 px status bar).
+8. **Real typefaces with jobs.** `fonts::ui/ ui_medium` = Segoe UI regular/semibold
+   for controls, body, labels; `fonts::serif/ serif_bold` = Georgia for wordmark,
+   screen titles and book titles; `fonts::mono` = keyboard shortcut hints only. No
+   Inter, Geist, Space Grotesk, Instrument Serif, no all-caps tracked labels, no
+   italic-serif accent word, no mono body copy. The runtime loads the faces from
+   `%WINDIR%\Fonts` with bundled egui-font fallback — keep `system_font_fallback:
+   false` and never enable eframe's `system_fonts` feature.
+9. **Sentence case copy.** Terse, concrete, no exclamation marks, no emoji, no
+   marketing ("effortless", "seamless", "unlock", "supercharge"), no em-dash cadence,
+   no invented stats. Numbers and units are concrete ("Page 4 of 586", "256 MB").
+   Buttons are verb phrases. Ellipsis (…) on actions that open something.
+10. **State comes from the ramp.** Rest, hover (`hover` wash), pressed (`pressed`),
+    active (`accent_soft` + `accent_soft_border` + `accent_text`, plus a second
+    non-colour cue such as the rail's 2 px edge bar or the nav bar), disabled
+    (`faint`). Never invent per-component hover/active colours. Focus ring/accent is
+    reserved for keyboard-focused text fields and the app's accent jobs.
+11. **Accessibility & input hygiene.** Every icon-only control has a tooltip naming
+    it (and its shortcut where one exists). No emoji as icons. No meaning carried by
+    colour alone. No hover-revealed control may be *conditionally registered*: if a
+    hover-revealed button overlaps the hover area (drawer row delete, library card
+    delete), register its `ui.interact`/response every frame and only gate the
+    *painting* on hover/focus, otherwise egui's hit-test makes the parent lose hover
+    and the button flickers/vanishes. Never let a popover/overlay click fall through
+    to the document (see `popover_block`/`blocked` in `viewer.rs`/`app.rs`).
+12. **Motion is functional.** 100 ms ease only; no entrance animations, bounce,
+    elastic, parallax, pulsing status dots. The only intentional animation is the
+    amber focus pulse when jumping to a mark from the drawer.
+
+### Banned list (ship nothing from here)
+
+- Purple/indigo/violet gradients, gradient text, neon-on-dark glow, coloured
+  box-shadow, glassmorphism/blur, decorative orbs/mesh backgrounds, sparkles glyph.
+- Emoji anywhere. Icon tiles stacked above headings. Three identical feature cards.
+  Stat rows. 01/02/03 step kickers. Eyebrow pills above titles. Oversized italic
+  serif headline words.
+- Cream/beige as a reflex "tasteful palette" (our desk is a warm *stone* surface
+  with a measured role, not a cream marketing wash), emerald accent.
+- `rounded-2xl` everything, nested cards, coloured left/top border stripes as
+  decoration, 1 px border + wide soft shadow on ordinary content.
+- Placeholder fonts, OS-fallback-only typography, lazy loading masks, generic
+  "effortless PDF reading" copy.
+- New dependencies, eframe/egui features, fonts or colours added without updating
+  `theme.rs`, the tests and `docs/UI_DESIGN.md`.
+
+## Where things live
+
+| File | Responsibility |
+| --- | --- |
+| `src/theme.rs` | `Palette` tokens, `metrics::*`, `fonts::*`, `install_fonts`, egui `Visuals` + style, WCAG helpers and design-system tests. |
+| `src/widgets.rs` | Standard components: `button`, `icon_button`, `rail_button`, `toolbar_button`, `segmented`, `switch`, `swatch_dot`, `menu_item`, `popover_frame`, `paint_ribbon`, `paint_truncated`, `paint_clamped`, width helpers. |
+| `src/icons.rs` | 24-unit vector icons painted with egui shapes. Add new icons here (update `Icon::COUNT`). |
+| `src/app.rs` | Shell: home sidebar + library + settings pages; viewer top bar/menus, rail, marks drawer, status bar + reading ribbon; shortcuts; persistence glue; toast. |
+| `src/viewer.rs` | Stage painting, layout/anchor math, scroll engine, texture/text caches, selection, markup tools, note popover, selection bar, scrollbars. |
+| `src/covers.rs` | One background worker that renders first-page cover bitmaps for the library. |
+| `src/engine/` | Worker pool, generation-aware job queue, hayro wrapper, compact text layer. |
+| `src/model.rs`, `src/storage.rs` | Marks, rotations, zoom/layout types, SQLite schema/API. |
+
+### Layout metrics (`theme::metrics`)
+
+`TOPBAR_HEIGHT 48`, `STATUSBAR_HEIGHT 32`, `RAIL_WIDTH 48`, `DRAWER_WIDTH 296`,
+`SIDEBAR_WIDTH 204`. Stage: `PAGE_PAD 20`, `PAGE_GAP 12`, `SCROLLBAR_GUTTER 14`
+(viewer). Library grid: side margin `clamp((avail-980)/2, 28, 160)`, min card 168,
+max 5 columns, cards grow to 214 px when there are fewer books, 3:4 paper cards with
+aspect-fit rendered covers; settings column max 680 px, row height 60 px.
+
+### Component recipes
+
+- **Buttons:** `widgets::button` kinds `Primary` (one accent action per view; e.g.
+  Save, empty-library Open PDF), `Secondary` (paper + hairline; e.g. Reset to
+  defaults), `Ghost` (Copy, tertiary), `Danger` (Delete note). The sidebar's
+  "Open PDF…" button is the custom `open_pdf_button` with its `Ctrl O` hint.
+- **Top bar:** custom-painted absolute layout so the wordmark/title, centred page
+  navigator and right cluster (`− 100% + | Marks · View`) stay aligned at 840 px
+  width. Page number is an inline `TextEdit` that selects the current number on
+  open; Enter or blur commits, Esc cancels. Zoom menu and View menu are
+  `egui::Popup` with `popover_frame`, `menu_item`, `menu_divider`.
+- **Tool rail:** 36 px `rail_button`s (Select V, Highlight H, Note N, Pen P, Erase E),
+  hairline, then 26 px `swatch_dot`s for the active annotation tool only.
+- **Marks drawer:** grouped by page (`Page N` + hairline), rows with colour dot, type
+  label (ui_medium) and 2-line clamped snippet; delete revealed on hover/focus.
+- **Selection bar:** floating `popover_frame` above a finished Select-tool selection
+  with 5 highlight dots + Copy; hidden while dragging, whitespace-only, or editing a
+  note. Clicking a dot commits a highlight directly.
+- **Note popover:** 8 px surface frame, 12 px padding, header + close, 4 note colour
+  dots, focused multiline text area, Delete (left) + Save primary (right).
+- **Library cards:** 3:4 paper (`pal.paper`), 4 px radius, hairline, layered soft
+  shadow that deepens on hover, reading ribbon at bottom (accent progress), serif
+  title (2 lines max, word wrap), concrete meta line ("Page 4 of 586" / "N pages" /
+  "File missing"). Missing covers show "File not found" in `danger` and are not
+  clickable. Remove button appears top-right on hover.
+- **Settings page:** flat paper panels (hairline, radius 6, no shadow), 60 px rows
+  with title + caption and a right-aligned control (`switch`, `segmented`,
+  `cache_slider`). Group labels are sentence-case muted ui_medium, not all-caps.
+
+### Layout behaviour rules (viewer)
+
+- Current page while scrolling in Scroll layout = the page whose centre is nearest
+  the viewport's vertical centre. Do not go back to "first partially visible page".
+- On stage resize (window resize, drawer/rail toggle), re-anchor the page point at the
+  old stage's top-left **only if that point was actually inside the page**; if it was
+  in the desk padding (normal in Paged mode), leave scroll untouched.
+- The page sheet is white paper in both themes with a 1 px `page_border` hairline and
+  a layered soft shadow (6 steps). Do not reintroduce blur/glow.
+- Textures are requested by exact pixel size and deduplicated; zoom re-renders after
+  140 ms. Keep this behaviour.
+
+## Performance & memory invariants
+
+Previous memory work is load-bearing; keep it intact:
+
+- Windows builds wgpu with only `dx12, parking_lot`; eframe's default features stay
+  off; `system_font_fallback: false`. Fonts are loaded manually (Segoe UI +
+  Georgia TTFs) with fallback to bundled egui fonts. Release profile: LTO, strip,
+  panic=abort.
+- `engine::RenderManager`: generation-aware `JobQueue` (`set_generation` clears stale
+  jobs); `open_document`/`close_document` bump the generation; workers drop the parsed
+  `Pdf` and hayro caches on close/switch. Never hold parsed documents beyond the
+  active book.
+- `TextPage` stores packed text + fixed 32-byte `TextGlyph`s; `MAX_CACHED_TEXT_PAGES
+  = 64` in the viewer; a 5,700-glyph page ≈ 184 KB. Keep `memory_bytes()` tiny.
+- Viewer texture cache is LRU and must respect the configured page-cache budget
+  (minimum 16 MB, default 256 MB, 64 MB–2 GB in Settings); `best_preview` picks the
+  nearest cached bitmap while zooming; layout cost for a 2,000-page book must stay
+  within its test budget.
+- `covers.rs` renders 320 px-wide first-page bitmaps on one dedicated background
+  thread with a fresh `RenderCache` per book (dropped after the page renders); failed
+  or missing books are never retried in a loop. Covers stay in `cover_textures` until
+  the book is removed from the library.
+- Release binary budget: keep `jpdf.exe` around 16 MB, `jpdf-cli` around 6 MB. Do not
+  add dependencies or default features without a measured reason. Current measured
+  footprint: library (9 books with covers) ~227 MB WS / 428 MB private; Analysis at
+  open ~232/432; Mechanics ~260/460 at open, ~291/489 after browsing. The bare
+  eframe+wgpu window floor is ~215–244 MB WS, so this is near the stack minimum.
+
+## How to add or change a feature (checklist)
+
+1. **Name the job.** Who uses it, how often? Frequent → top bar, rail, status bar.
+   Occasional → popover from the View/zoom/Marks area. Rare → Settings page or an
+   inline row. Prefer progressive disclosure over adding a 17th visible button.
+2. **Reuse tokens and components;** if you need a new token, add it to both palettes,
+   document it here and in `docs/UI_DESIGN.md`, and extend `theme::tests`.
+3. **Copy check:** sentence case, verb phrase, concrete. No banned phrases.
+4. **Interaction check:** tooltips on icon-only controls; disabled = `faint`;
+   hover-revealed overlapping controls stay registered (rule 11); popovers never leak
+   clicks to the page; keyboard path exists for anything frequent.
+5. **Behaviour check:** persistence (page, view, marks, settings) still round-trips
+   through `Storage`; feature parity list above still holds.
+6. **Guard it:** add/extend a mechanical test when the rule can be checked (contrast,
+   layout cost, cache bounds, behaviour). Add/adjust perf guards if the hot path
+   changed.
+7. **Verify:** `cargo check --all-targets` (0 warnings), `cargo test`, release build,
+   then run the app and inspect both themes at 1560×1000 and at minimum 840×560
+   logical: library (empty/many/missing), settings, viewer (scroll & pages), drawer,
+   note popover, selection bar, menus.
+
+If a shortcut is documented in README, it must be implemented in
+`JpdfApp::handle_shortcuts` (tool keys V/H/N/P/E, `Ctrl`+`O`, `Ctrl`+`C`,
+`Ctrl`+`0`, `Ctrl`+`+`/`-`, arrows, PageUp/PageDown, Home/End, F11, Esc).

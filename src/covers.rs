@@ -1,0 +1,95 @@
+//! Background rendering of first-page cover thumbnails for the library grid.
+//!
+//! One persistent worker thread renders covers on request (keeping its own
+//! hayro caches), so the library stays instant even for large books.
+
+use hayro::hayro_interpret::{InterpreterSettings, hayro_syntax::Pdf};
+use hayro::vello_cpu::color::palette::css::WHITE;
+use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+
+/// Target width of a rendered cover in pixels (height follows the page aspect).
+const COVER_WIDTH: f32 = 320.0;
+
+/// A finished cover bitmap (premultiplied RGBA8, opaque white background).
+pub struct CoverResult {
+    pub book_id: i64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Handle to the cover worker. Requests are deduplicated by the caller.
+pub struct CoverLoader {
+    jobs: Sender<(i64, String)>,
+    results: Receiver<CoverResult>,
+    _worker: thread::JoinHandle<()>,
+}
+
+impl CoverLoader {
+    /// Spawn the worker thread. `wake` is called whenever a cover is ready
+    /// (typically `egui::Context::request_repaint`).
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let (jobs_tx, jobs_rx) = mpsc::channel::<(i64, String)>();
+        let (results_tx, results_rx) = mpsc::channel::<CoverResult>();
+        let worker = thread::Builder::new()
+            .name("jpdf-covers".to_string())
+            .spawn(move || {
+                let interpreter = InterpreterSettings::default();
+                let settings = RenderSettings::default();
+                while let Ok((book_id, path)) = jobs_rx.recv() {
+                    let Ok(bytes) = std::fs::read(&path) else {
+                        continue;
+                    };
+                    let Ok(pdf) = Pdf::new(bytes) else {
+                        continue;
+                    };
+                    let Some(page) = pdf.pages().get(0) else {
+                        continue;
+                    };
+                    let (width, height) = page.render_dimensions();
+                    if !(width.is_finite() && height.is_finite() && width > 1.0 && height > 1.0) {
+                        continue;
+                    }
+                    let scale = (COVER_WIDTH / width).clamp(0.02, 8.0);
+                    // Fresh cache per book (one page is rendered per document).
+                    let cache = RenderCache::new();
+                    let pixmap = render(
+                        page,
+                        &cache,
+                        &interpreter,
+                        &settings,
+                        &PixmapSettings {
+                            x_scale: scale,
+                            y_scale: scale,
+                            bg_color: WHITE,
+                        },
+                    );
+                    let _ = results_tx.send(CoverResult {
+                        book_id,
+                        width: pixmap.width() as u32,
+                        height: pixmap.height() as u32,
+                        rgba: pixmap.data_as_u8_slice().to_vec(),
+                    });
+                    wake();
+                }
+            })
+            .expect("failed to spawn cover worker");
+        CoverLoader {
+            jobs: jobs_tx,
+            results: results_rx,
+            _worker: worker,
+        }
+    }
+
+    /// Queue a cover render for a book (first page).
+    pub fn request(&self, book_id: i64, path: &str) {
+        let _ = self.jobs.send((book_id, path.to_string()));
+    }
+
+    /// Non-blocking poll for a finished cover.
+    pub fn try_recv(&self) -> Option<CoverResult> {
+        self.results.try_recv().ok()
+    }
+}
