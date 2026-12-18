@@ -8,6 +8,74 @@ Read `docs/UI_DESIGN.md` for the research behind the visual system and the full
 token rationale. Source of truth for tokens is **`src/theme.rs`**; source of truth
 for components is **`src/widgets.rs`**.
 
+## Parallel sessions — automatic worktrees and landing
+
+Multiple chat sessions may work on jpdf at the same time. Every session follows
+this protocol on its own; the user should never have to ask for isolation,
+landing or cleanup.
+
+### 1. Isolate before editing
+
+- Run `git status --short --branch` and `git worktree list --porcelain` first.
+  The **main checkout** is the first `worktree` entry (the folder the user opens).
+  It stays on `master` and is never edited directly by a task session.
+- If the session starts in the main checkout, create an isolated worktree and
+  branch before changing anything (`<slug>` = short kebab-case task name):
+  `git worktree add ../jpdf-worktrees/<slug> -b feat/<slug> master`
+  (create `../jpdf-worktrees` first if needed; the path is relative to the main
+  checkout).
+- Move the session into that worktree when the harness supports it (OpenCode:
+  worktree create + session move). Otherwise do every read, edit and shell command
+  against the worktree path. If the session is already in a linked worktree, stay
+  there and use its current branch.
+- Never switch branches, reset, stash, commit or run repo-wide `cargo fmt` in the
+  main checkout. Format only files you changed, keep diffs focused, and never
+  revert another branch's work, so parallel changes merge cleanly.
+
+### 2. Prepare the landing (inside your worktree)
+
+When the task is done:
+
+1. Merge the current `master` into your branch (`git merge master`), resolve any
+   conflicts here, and commit the merge. Resolve by preserving both features'
+   intent; if two features conflict semantically, prefer the composition that
+   satisfies every rule in this file.
+2. Run `cargo check --all-targets` (0 warnings) and `cargo test`. Only a green
+   branch may land; never loosen a budget, delete or skip a test, or bypass the
+   design-system tests.
+
+### 3. Land on `master` automatically, one session at a time
+
+Landing is serialized with an atomic lock directory at
+`<git-common-dir>/jpdf-merge.lock`, where `<git-common-dir>` is the absolute path
+from `git rev-parse --path-format=absolute --git-common-dir`.
+
+1. Acquire the lock by creating the directory atomically: `New-Item -ItemType
+   Directory -Path <lock>` (PowerShell) or `mkdir <lock>` (bash). If it already
+   exists, wait a few seconds and retry for up to 10 minutes. A lock older than
+   15 minutes is stale (crashed session): rename it aside, delete it, and retry.
+   Never delete a fresh lock.
+2. Read the main worktree path from the first `worktree` line of
+   `git worktree list --porcelain`. While holding the lock, verify the main
+   checkout is on `master` and clean (`git status --porcelain` empty). If it is
+   not (the user is mid-edit there), do not touch it: release the lock and report
+   what blocked the landing, leaving your branch intact.
+3. In the main checkout run `git merge --ff-only <your-branch>`. If it succeeds,
+   release the lock and continue. If it fails because `master` moved, release the
+   lock, return to step 2 in your worktree (merge `master`, resolve, retest), and
+   retry landing.
+4. Always remove the lock directory when done, including on failure.
+5. Clean up: move the session back to the main checkout if it was moved, then
+   `git worktree remove --force <worktree>` (only ignored `target/` artifacts are
+   discarded) and `git branch -d <your-branch>`.
+6. Report to the user what landed: branch, one-line summary, checks and tests run.
+
+If a merge cannot be completed automatically while keeping all tests green, abort
+cleanly (never leave a half-merged `master`), leave the worktree and branch in
+place, and report the exact conflict or failing test so the user can decide.
+Never force-push, never land a red branch, never resolve conflicts in the main
+checkout.
+
 ## Commands
 
 ```sh
