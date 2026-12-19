@@ -347,6 +347,10 @@ Previous memory work is load-bearing; keep it intact:
   every frame; `retain_desired` drops queued (not in-flight) render/text jobs outside
   those sets so rapid page skipping can't build a stale render backlog (cancelled
   text pages are removed from `text_requested` so they re-request when revisited).
+  Render results for pages no longer desired are dropped before GPU upload. Text
+  extraction is requested only for on-screen pages while the Select tool is active
+  and always queues behind page renders. Idle workers that already parsed the
+  document are preferred over cold workers (which would have to re-parse the PDF).
 - `TextPage` stores packed text + fixed 32-byte `TextGlyph`s; `MAX_CACHED_TEXT_PAGES
   = 64` in the viewer; a 5,700-glyph page ≈ 184 KB. Keep `memory_bytes()` tiny.
 - Viewer texture cache is LRU and must respect the configured page-cache budget
@@ -356,7 +360,9 @@ Previous memory work is load-bearing; keep it intact:
 - `covers.rs` renders 320 px-wide first-page bitmaps on one dedicated background
   thread with a fresh `RenderCache` per book (dropped after the page renders); failed
   or missing books are never retried in a loop. Covers stay in `cover_textures` until
-  the book is removed from the library.
+  the book is removed from the library. The cover worker pauses while a document is
+  open (and new covers are only queued when no viewer is active) so background cover
+  reads never compete with page rendering.
 - Release binary budget: keep `jpdf.exe` around 17.1 MB (16.4 MB + ~0.7 MB for the
   three bundled Source Sans 3 faces), `jpdf-cli` around 6.2 MB. Do not add runtime
   dependencies, eframe/egui features, fonts or colours without a measured reason.

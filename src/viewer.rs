@@ -395,6 +395,10 @@ impl Viewer {
         &self.desired_pages
     }
 
+    pub fn wants_render(&self, key: &RenderKey) -> bool {
+        self.desired_pages.contains(key)
+    }
+
     pub fn desired_text_pages(&self) -> &HashSet<usize> {
         &self.desired_text_pages
     }
@@ -1631,8 +1635,11 @@ impl Viewer {
                 px_w,
                 px_h,
             };
+            let on_screen = geom.rect.intersects(stage);
             self.desired_pages.insert(key);
-            self.desired_text_pages.insert(geom.page);
+            if on_screen && self.tool == Tool::Select {
+                self.desired_text_pages.insert(geom.page);
+            }
             page_keys.push((geom.page, key));
             if !self.textures.contains_key(&key)
                 && !self.failed_pages.contains_key(&key)
@@ -1646,13 +1653,17 @@ impl Viewer {
                 requested_pages.push((key, eff_scale, priority));
             }
             let page = geom.page;
-            if !self.text_pages.contains_key(&page)
+            if on_screen
+                && self.tool == Tool::Select
+                && !self.text_pages.contains_key(&page)
                 && !self.text_requested.contains(&page)
                 && !self.text_failed.contains(&page)
                 && !text_requests.iter().any(|(p, _)| *p == page)
             {
                 let dist = (geom.rect.center() - focus_point).length();
-                text_requests.push((page, (dist + 600.0) as i64));
+                // Text layers are only needed for selection; always let page
+                // renders (including overscan prefetch) finish first.
+                text_requests.push((page, (dist + 3000.0) as i64));
             }
         }
         for (key, scale, priority) in requested_pages {

@@ -267,14 +267,17 @@ impl JpdfApp {
         self.cover_textures.retain(|id, _| ids.contains(id));
         self.covers_requested.retain(|id| ids.contains(id));
         self.covers_failed.retain(|id| ids.contains(id));
-        // Queue the first render of any new cover. One worker renders them in
-        // the background while the library is already interactive.
-        for book in &self.books {
-            if !self.missing_books.contains(&book.id)
-                && !self.covers_requested.contains(&book.id)
-                && self.covers_requested.insert(book.id)
-            {
-                self.covers.request(book.id, &book.path);
+        // Queue the first render of any new cover only while the library is
+        // showing; background covers must not compete with an open book's
+        // disk reads and page renders.
+        if self.viewer.is_none() {
+            for book in &self.books {
+                if !self.missing_books.contains(&book.id)
+                    && !self.covers_requested.contains(&book.id)
+                    && self.covers_requested.insert(book.id)
+                {
+                    self.covers.request(book.id, &book.path);
+                }
             }
         }
     }
@@ -304,6 +307,7 @@ impl JpdfApp {
                 let viewer = Viewer::new(generation, config);
                 ctx.send_viewport_cmd(ViewportCommand::Title(format!("{} — jpdf", viewer.title)));
                 self.viewer = Some(viewer);
+                self.covers.set_paused(true);
                 self.drawer_open = false;
                 self.open_menu = None;
                 self.page_input = None;
@@ -368,6 +372,7 @@ impl JpdfApp {
         self.drawer_open = false;
         self.open_menu = None;
         self.page_input = None;
+        self.covers.set_paused(false);
         self.refresh_books();
         ctx.send_viewport_cmd(ViewportCommand::Title("jpdf".to_string()));
     }
@@ -2747,7 +2752,11 @@ impl eframe::App for JpdfApp {
                         key,
                         result,
                     } if generation == viewer.generation => {
-                        viewer.on_page_rendered(&ctx, key, result, budget);
+                        // Drop bitmaps for pages the reader already skipped past
+                        // instead of converting/uploading them to the GPU.
+                        if viewer.wants_render(&key) {
+                            viewer.on_page_rendered(&ctx, key, result, budget);
+                        }
                     }
                     RenderResult::Text {
                         generation,

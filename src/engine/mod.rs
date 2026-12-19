@@ -209,11 +209,19 @@ struct QueueInner {
     /// parsed document and hayro caches only while this matches the generation
     /// they are serving; when it moves on they release everything.
     generation: u64,
+    /// Workers with parsed per-document caches for `warm_generation`.
+    warm_generation: u64,
+    warm_active: usize,
+    /// Warm workers blocked waiting for the next job.
+    warm_waiting: usize,
 }
 
 struct JobQueue {
     inner: Mutex<QueueInner>,
+    /// Wakes unparsed workers (they must parse the PDF before serving).
     ready: Condvar,
+    /// Wakes warm workers that already hold the parsed document and caches.
+    warm_ready: Condvar,
     next_seq: AtomicU64,
 }
 
@@ -224,8 +232,12 @@ impl JobQueue {
                 heap: BinaryHeap::new(),
                 closed: false,
                 generation: 0,
+                warm_generation: 0,
+                warm_active: 0,
+                warm_waiting: 0,
             }),
             ready: Condvar::new(),
+            warm_ready: Condvar::new(),
             next_seq: AtomicU64::new(0),
         }
     }
@@ -242,8 +254,19 @@ impl JobQueue {
             return;
         }
         inner.heap.push(entry);
+        // Prefer an idle worker that already parsed this document. Only wake a
+        // cold worker (which must parse the whole PDF first) on the initial
+        // burst or when the queued work clearly exceeds the warm workers.
+        let wake_warm = inner.warm_waiting > 0;
+        let wake_cold = !wake_warm
+            && (inner.warm_active == 0 || inner.heap.len() > inner.warm_active);
         drop(inner);
-        self.ready.notify_one();
+        if wake_warm {
+            self.warm_ready.notify_one();
+        }
+        if wake_cold {
+            self.ready.notify_one();
+        }
     }
 
     /// Switch to a new document generation: queued work for the previous
@@ -252,13 +275,38 @@ impl JobQueue {
     fn set_generation(&self, generation: u64) {
         let mut inner = self.inner.lock().unwrap();
         inner.generation = generation;
+        inner.warm_generation = generation;
+        inner.warm_active = 0;
+        inner.warm_waiting = 0;
         inner.heap.clear();
         drop(inner);
         self.ready.notify_all();
+        self.warm_ready.notify_all();
     }
 
     fn current_generation(&self) -> u64 {
         self.inner.lock().unwrap().generation
+    }
+
+    /// Register a worker that now holds parsed caches for `generation`.
+    fn warm_enter(&self, generation: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.generation != generation {
+            return;
+        }
+        if inner.warm_generation != generation {
+            inner.warm_generation = generation;
+            inner.warm_active = 0;
+            inner.warm_waiting = 0;
+        }
+        inner.warm_active += 1;
+    }
+
+    fn warm_exit(&self, generation: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.warm_generation == generation {
+            inner.warm_active = inner.warm_active.saturating_sub(1);
+        }
     }
 
     /// Pop the most urgent job, blocking until one is available.
@@ -291,7 +339,9 @@ impl JobQueue {
             if inner.closed {
                 return None;
             }
-            inner = self.ready.wait(inner).unwrap();
+            inner.warm_waiting += 1;
+            inner = self.warm_ready.wait(inner).unwrap();
+            inner.warm_waiting = inner.warm_waiting.saturating_sub(1);
         }
     }
 
@@ -300,6 +350,7 @@ impl JobQueue {
         inner.closed = true;
         drop(inner);
         self.ready.notify_all();
+        self.warm_ready.notify_all();
     }
 
     /// Remove queued (not yet started) jobs of `generation` that `keep`
@@ -368,6 +419,7 @@ fn run_document(
     let interpreter_settings = InterpreterSettings::default();
     let render_settings = RenderSettings::default();
 
+    queue.warm_enter(generation);
     let mut job = Some(first);
     while let Some(current) = job.take() {
         process_job(
@@ -381,6 +433,7 @@ fn run_document(
         );
         job = queue.pop_for_generation(generation);
     }
+    queue.warm_exit(generation);
 }
 
 fn send_failure(

@@ -7,6 +7,7 @@ use hayro::hayro_interpret::{InterpreterSettings, hayro_syntax::Pdf};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 /// Target width of a rendered cover in pixels (height follows the page aspect).
@@ -24,6 +25,7 @@ pub struct CoverResult {
 pub struct CoverLoader {
     jobs: Sender<(i64, String)>,
     results: Receiver<CoverResult>,
+    paused: Arc<(Mutex<bool>, Condvar)>,
     _worker: thread::JoinHandle<()>,
 }
 
@@ -33,12 +35,22 @@ impl CoverLoader {
     pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
         let (jobs_tx, jobs_rx) = mpsc::channel::<(i64, String)>();
         let (results_tx, results_rx) = mpsc::channel::<CoverResult>();
+        let paused = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_paused = paused.clone();
         let worker = thread::Builder::new()
             .name("jpdf-covers".to_string())
             .spawn(move || {
                 let interpreter = InterpreterSettings::default();
                 let settings = RenderSettings::default();
                 while let Ok((book_id, path)) = jobs_rx.recv() {
+                    // Don't steal disk/CPU from the reader's page renders.
+                    {
+                        let (lock, ready) = &*worker_paused;
+                        let mut guard = lock.lock().unwrap();
+                        while *guard {
+                            guard = ready.wait(guard).unwrap();
+                        }
+                    }
                     let Ok(bytes) = std::fs::read(&path) else {
                         continue;
                     };
@@ -79,7 +91,17 @@ impl CoverLoader {
         CoverLoader {
             jobs: jobs_tx,
             results: results_rx,
+            paused,
             _worker: worker,
+        }
+    }
+
+    /// Pause or resume background cover rendering (paused while a book is open).
+    pub fn set_paused(&self, paused: bool) {
+        let (lock, ready) = &*self.paused;
+        *lock.lock().unwrap() = paused;
+        if !paused {
+            ready.notify_all();
         }
     }
 
