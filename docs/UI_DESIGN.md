@@ -324,8 +324,8 @@ all-caps); concrete numerals for page counts.
   bookmarked; click toggles it, dragging it onto a page bookmarks that page), a
   hairline, and the 26 px palette dots of the active colour tool only (4 note, 4
   marker). Keyboard: V, N, P.
-- **Status bar** (32 px): layout switch left (segmented Scroll / Pages), then
-  Rotate left / Rotate right 30 px icon buttons; reading ribbon
+- **Status bar** (32 px): Rotate left 30 px icon button, layout switch
+  (segmented Scroll / Pages), then Rotate right 30 px icon button; reading ribbon
   centre (track in hairline, accent fill, 24 px paper knob with 2 px accent ring
   showing the reading percentage inside, 15 px accent halo on hover/drag, small
   bookmark-logo markers on the track that jump to their page when clicked,
@@ -347,8 +347,10 @@ all-caps); concrete numerals for page counts.
   Collapsed width 190 px showing up to 3 clamped lines; hover or pin expands to
   280 px with a header (colour dot + Minimize / Edit / Delete 22 px icon buttons
   with tooltips) and the full text (capped height, scrolls inside when long).
-  Clicking pins the card open until minimized; dragging the card moves it freely,
-  including across pages. Hovering only slightly deepens the colour tint/border.
+  Clicking pins the card open until minimized; a newly saved note starts minimized
+  (hover expansion suppressed until the pointer leaves it); dragging the card moves
+  it freely, including across pages. Hovering only slightly deepens the colour
+  tint/border.
 - **Note popover**: opened from a card's Edit button (or saving a new note); 6 px
   surface frame with 12 px padding and single popover shadow; title "New note"/
   "Edit note" + 30 px close button; 4 note colour dots; focused multiline text
@@ -391,11 +393,16 @@ all-caps); concrete numerals for page counts.
   `TAB_CLOSE_SIZE` hit target is registered every frame (painted on the active
   tab and hover/focus; tooltip "Close tab"). A trailing 26 px `+` icon button
   ("Open PDF in a new tab (Ctrl+O)") sits after the tabs.
-  - Active pane's active tab: `accent_soft` fill, 1 px `accent_soft_border`,
-    `accent_text` `ui_medium` 12.5 title, 2 px `accent` bottom bar.
-  - Inactive pane's selected tab: `surface_alt` fill, 1 px `hairline_soft`,
-    `ink` `ui_medium` title — keeps the active pane distinguishable without a
-    second accent.
+  - Focused tab (the clicked tab): `accent_soft` fill, 1 px
+    `accent_soft_border`, `accent_text` `ui_medium` 12.5 title, 2 px `accent`
+    bottom bar.
+  - Selected tab without zoom focus (or inactive pane): `surface_alt` fill, 1 px
+    `hairline_soft`, `ink` `ui_medium` title. Clicking a tab focuses it for zoom
+    (wheel/pinch/shortcuts/zoom cluster/menu/Fit modes apply only to it). Clicking
+    the stage/page/empty tab-strip space clears focus from all tabs; with no
+    focused tab every zoom action applies to every open tab with the same relative
+    step (Fit/mode actions set that mode on all). Clicking controls/settings keeps
+    focus.
   - Inactive tab: transparent, `muted` `ui` 12.5 title; hover wash `hover` +
     `ink`; dragged tab gets `pressed` wash. A floating `surface` ghost chip with
     a hairline and the title follows the pointer while dragging.
@@ -535,8 +542,8 @@ all-caps); concrete numerals for page counts.
   click.
 - Default zoom / layout captions updated as above; the Page cache caption is
   "Memory kept for rendered pages (more speeds up revisits)."
-- **Status bar**: layout switch left; Rotate left / Rotate right buttons next;
-  reading ribbon filling the middle (thin page-position track;
+- **Status bar**: Rotate left button, layout switch (Scroll / Pages), Rotate right
+  button; reading ribbon filling the middle (thin page-position track;
   knob at `(page-1)/(count-1)` showing the percentage inside; bookmark-logo
   markers click to jump; click or drag anywhere else on it to scrub straight to
   that page — in the live app the knob quantises to pages as you drag); status

@@ -264,6 +264,13 @@ impl Viewer {
         let page_count = info.page_count();
         let page = initial_page.clamp(1, page_count.max(1));
         let scroll_layout = layout == LayoutMode::Scroll;
+        // `last_scale` doubles as the base for relative zoom actions before
+        // the first layout (hidden/restored tabs): seed it from a saved
+        // custom zoom instead of assuming 1.0.
+        let last_scale = match zoom {
+            ZoomMode::Custom(scale) => scale,
+            _ => 1.0,
+        };
         Viewer {
             doc,
             info,
@@ -279,7 +286,7 @@ impl Viewer {
             zoom_settling_until: None,
             last_stage: Rect::NOTHING,
             last_layout: None,
-            last_scale: 1.0,
+            last_scale,
             tool: Tool::Select,
             note_color: MarkColor::Yellow,
             pen_color: MarkColor::Red,
@@ -618,6 +625,9 @@ impl Viewer {
         }
         self.pending_anchor = self.cached_anchor_at(self.last_stage.center());
         self.zoom = ZoomMode::Custom(next);
+        // Keep the relative base current even while this view is hidden, so
+        // repeated all-tab zoom actions accumulate at the same relative step.
+        self.last_scale = next;
         self.zoom_settling_until = None;
         self.view_dirty = true;
     }
@@ -629,6 +639,7 @@ impl Viewer {
         }
         self.pending_anchor = self.cached_anchor_at(self.last_stage.center());
         self.zoom = ZoomMode::Custom(next);
+        self.last_scale = next;
         self.zoom_settling_until = None;
         self.view_dirty = true;
     }
@@ -1133,7 +1144,13 @@ impl Viewer {
     // Stage UI
     // ---------------------------------------------------------------------
 
-    pub fn stage_ui(&mut self, ui: &mut Ui, pal: &Palette, blocked: &[Rect]) {
+    pub fn stage_ui(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        blocked: &[Rect],
+        allow_zoom: bool,
+    ) -> bool {
         let ctx = ui.ctx().clone();
         let doc_rc = self.doc.clone();
         let now = Instant::now();
@@ -1204,7 +1221,7 @@ impl Viewer {
         if stage.width() < 40.0 || stage.height() < 40.0 {
             self.desired_pages.clear();
             self.desired_text_pages.clear();
-            return;
+            return false;
         }
         let ppp = ctx.pixels_per_point();
 
@@ -1339,13 +1356,15 @@ impl Viewer {
                 layout = self.compute_layout(stage, self.scroll);
             }
         }
-        if (zoom_delta - 1.0).abs() > 0.0005 {
+        let mut zoom_handled = false;
+        if allow_zoom && (zoom_delta - 1.0).abs() > 0.0005 {
             let pointer_in_ink = self.ink.is_some();
             let allow = !pointer_in_ink
                 && !popover_block
                 && (pointer_in_stage.is_some()
                     || (!ctx.egui_wants_keyboard_input() && pointer.is_none_or(|p| !in_scroll_zone(p))));
             if allow {
+                zoom_handled = true;
                 let anchor_pos = pointer_in_stage.unwrap_or_else(|| stage.center());
                 let new_scale = clamp_scale(layout.scale * zoom_delta);
                 if (new_scale - layout.scale).abs() > 0.0002 {
@@ -1986,6 +2005,7 @@ impl Viewer {
         // ---- Remember layout for toolbar actions next frame ----
         self.last_scale = layout.scale;
         self.last_layout = Some(layout);
+        zoom_handled
     }
 
     fn paint_scrollbars(
@@ -2278,8 +2298,10 @@ impl Viewer {
                             },
                         });
                         if added {
-                            self.note_pinned = Some(new_id);
-                            self.note_hover_suppressed = None;
+                            // A freshly created note starts minimized; suppress
+                            // hover expansion until the pointer leaves it.
+                            self.note_pinned = None;
+                            self.note_hover_suppressed = Some(new_id);
                             self.note_draft = None;
                             self.popover_rect = None;
                         } else {

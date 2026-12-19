@@ -80,7 +80,7 @@ checkout.
 
 ```sh
 cargo check --all-targets          # must finish with 0 warnings
-cargo test                         # 82 tests: 66 lib + 7 engine + 6 perf + 3 real books
+cargo test                         # 84 tests: 68 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 5 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -284,7 +284,14 @@ aspect-fit rendered covers; settings column max 680 px, row height 60 px.
   cluster/menu, full screen — no wordmark or Marks toggle), tool rail, status bar
   and stage; they share the in-memory `Document` caches/marks with the main window.
   The active pane of the main workspace drives its top bar, rail, drawer, status
-  bar and shortcuts; clicking a pane (stage or tab) focuses it. Splits/tabs empty
+  bar and shortcuts; clicking a pane (stage or tab) focuses it. Clicking a tab
+  focuses that tab's zoom target (accent-soft active tab style); zoom in/out
+  (Ctrl+wheel/pinch, Ctrl+`+`/`-`/`0`, zoom cluster, zoom menu, Fit width/height,
+  Actual size) applies only to the focused tab. Clicking the document stage, a
+  page or empty tab-strip space clears zoom focus from all tabs (all selected
+  tabs render neutral) while control clicks keep it; with no focused tab, every
+  zoom action applies to every open tab using the same relative step (Fit/mode
+  actions set that mode on all). Splits/tabs empty
   collapse automatically; closing the last main tab returns to the library (tabs
   in pop-outs keep those windows alive). Workspace state is saved to
   `workspace.json` in the data folder (debounced by dirty flags, always on exit)
@@ -327,8 +334,10 @@ aspect-fit rendered covers; settings column max 680 px, row height 60 px.
   collapsed width 190 px, 3 clamped lines; hover or pinned expands to 280 px with
   a header of Minimize / Edit / Delete icon buttons and full text, capped height
   and inner wheel scroll when long). Hovering only slightly deepens tint/border;
-  click pins open until minimized; drag moves the card anywhere including across
-  pages. Right-click erase and undo/redo treat a card as a mark.
+  a newly saved note starts minimized (hover expansion suppressed until the
+  pointer leaves it); click pins open until minimized; drag moves the card
+  anywhere including across pages. Right-click erase and undo/redo treat a card
+  as a mark.
 - **Mark actions bar:** clicking a highlight or marker stroke shows a floating
   `popover_frame` with Edit and Delete; Edit swaps to that mark's colour dots.
   Hover highlight is a minimal brighten/bolden of the mark colour itself (no

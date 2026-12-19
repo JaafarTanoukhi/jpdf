@@ -34,7 +34,10 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 - Tabs and recursive split panes: each pane has its own tab strip above its
   viewer; switch tabs, close with X, reorder by dragging, move to another pane
   (drop in its centre), or split side-by-side/top-bottom by dropping on a pane
-  edge. Drag the gap divider to resize splits.
+  edge. Drag the gap divider to resize splits. Clicking a tab focuses it for
+  zoom (accent highlight), so zooming only affects that tab; clicking the page or
+  empty space clears tab focus, and zoom then applies the same relative step to
+  every open tab. Zoom buttons/menu/shortcuts follow the same focused-vs-all rule.
 - Opening the same PDF again (library card, `Ctrl`+`O`, drop, `+`) adds another
   tab/view over the **same in-memory document** — no second parse or cache;
   each tab keeps its own page, scroll, zoom, layout, rotation and tool, while
@@ -71,9 +74,9 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 
 - **Select** (`V`) — select text; selection bar offers 5 highlight colours + Copy
 - **Note** (`N`) — click a page to drop a sticky note card; the card shows its text
-  (hover expands it, click pins it open until minimized), drag the card to move it
-  anywhere or across pages, with Minimize, Edit (text + 4 colours in a popover) and
-  Delete buttons on the card
+  (new notes start minimized; hover expands it, click pins it open until minimized),
+  drag the card to move it anywhere or across pages, with Minimize, Edit (text + 4
+  colours in a popover) and Delete buttons on the card
 - **Marker** (`P`) — freehand marker strokes (4 colours)
 - **Bookmark** — click the rail button to toggle a bookmark on the current page, or
   drag it onto a page to bookmark that page; bookmarks show as ticks on the reading

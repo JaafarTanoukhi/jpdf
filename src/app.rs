@@ -128,6 +128,21 @@ enum PopoutAction {
 
 const WORKSPACE_VERSION: u32 = 1;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZoomAction {
+    ZoomIn,
+    ZoomOut,
+    ActualSize,
+    FitWidth,
+    FitHeight,
+}
+
+#[derive(Default)]
+struct TopbarResult {
+    cmd: Option<AppCmd>,
+    zoom: Option<ZoomAction>,
+}
+
 struct TopbarParams<'a> {
     viewer: &'a mut Viewer,
     page_input: &'a mut Option<PageInput>,
@@ -249,6 +264,10 @@ pub struct JpdfApp {
     covers_paused: bool,
     window_title: String,
     tab_drag: Option<TabDrag>,
+    /// The tab currently focused for zoom: zoom actions apply only to it.
+    /// Clicking empty space / the document clears this; with no focused tab,
+    /// zoom actions apply to every open tab.
+    zoom_focus: Option<TabId>,
     popout_ui: HashMap<PopoutId, PopoutUi>,
     books: Vec<BookRecord>,
     missing_books: HashSet<i64>,
@@ -353,6 +372,7 @@ impl JpdfApp {
             covers_paused: false,
             window_title: "jpdf".to_string(),
             tab_drag: None,
+            zoom_focus: None,
             popout_ui: HashMap::new(),
             books: Vec::new(),
             missing_books: HashSet::new(),
@@ -554,6 +574,7 @@ impl JpdfApp {
             self.next_pane_id += 1;
             self.workspace.set_root_pane(pane, id);
         }
+        self.zoom_focus = Some(id);
         self.workspace_dirty = true;
         id
     }
@@ -565,6 +586,9 @@ impl JpdfApp {
         let Some(tab) = self.tabs.remove(&tab_id) else {
             return;
         };
+        if self.zoom_focus == Some(tab_id) {
+            self.zoom_focus = None;
+        }
         self.workspace.remove_tab(tab_id);
         let doc = tab.doc.clone();
         drop(tab);
@@ -658,6 +682,7 @@ impl JpdfApp {
             .popout_tab(tab, popout_id, x, y, width, height)
         {
             self.next_popout_id += 1;
+            self.zoom_focus = Some(tab);
             self.workspace_dirty = true;
             self.open_menu = None;
             self.page_input = None;
@@ -903,6 +928,7 @@ impl JpdfApp {
             .max(1);
         self.tabs = restored;
         self.workspace = workspace;
+        self.zoom_focus = None;
         self.show_library = saved.show_library || self.workspace.is_empty();
         self.workspace_dirty = false;
         if failed > 0 && self.toast.is_none() {
@@ -1500,12 +1526,23 @@ impl JpdfApp {
         if self.show_library || self.workspace.is_empty() {
             return;
         }
+        if let Some(action) = consume_zoom_shortcuts(ctx) {
+            self.apply_zoom_action(action);
+        }
         let Some(tab_id) = self.workspace.active_tab() else {
             return;
         };
         if let Some(tab) = self.tabs.get_mut(&tab_id) {
             viewer_shortcuts(ctx, &mut tab.viewer);
         }
+    }
+
+    fn apply_zoom_action(&mut self, action: ZoomAction) {
+        apply_zoom_action_to_tabs(&mut self.tabs, self.zoom_focus, action);
+    }
+
+    fn apply_zoom_factor(&mut self, factor: f32) {
+        apply_zoom_factor_to_tabs(&mut self.tabs, self.zoom_focus, factor);
     }
 
     fn handle_cmd(&mut self, ctx: &egui::Context, cmd: AppCmd) {
@@ -1516,6 +1553,7 @@ impl JpdfApp {
                 // Keep tabs and pop-outs alive; just show the library shell.
                 self.show_library = true;
                 self.home_page = HomePage::Library;
+                self.zoom_focus = None;
                 self.drawer_open = false;
                 self.open_menu = None;
                 self.page_input = None;
@@ -1560,7 +1598,7 @@ impl JpdfApp {
     // Viewer chrome: top bar, tool rail, marks drawer, status bar
     // ---------------------------------------------------------------------
 
-    fn topbar_ui(ui: &mut Ui, pal: &Palette, params: TopbarParams<'_>) -> Option<AppCmd> {
+    fn topbar_ui(ui: &mut Ui, pal: &Palette, params: TopbarParams<'_>) -> TopbarResult {
         let TopbarParams {
             viewer,
             page_input,
@@ -1572,7 +1610,7 @@ impl JpdfApp {
             popout,
             id_salt,
         } = params;
-        let mut cmd: Option<AppCmd> = None;
+        let mut result = TopbarResult::default();
         let logo_texture = if pal.dark { logo_dark } else { logo_light };
 
         let bar = ui.max_rect();
@@ -1611,7 +1649,7 @@ impl JpdfApp {
             }
             let wm = wm.on_hover_text("Back to library");
             if wm.clicked() {
-                cmd = Some(AppCmd::Home);
+                result.cmd = Some(AppCmd::Home);
             }
             let div_x = wm_rect.max.x + 6.0;
             divider_x = Some(div_x);
@@ -1875,8 +1913,8 @@ impl JpdfApp {
         );
         let (zoom_hit, pct_resp) = zoom_cluster(ui, pal, zoom_rect, base.with("zoom"), viewer);
         match zoom_hit {
-            Some(ZoomHit::Out) => viewer.zoom_by(1.0 / 1.2),
-            Some(ZoomHit::In) => viewer.zoom_by(1.2),
+            Some(ZoomHit::Out) => result.zoom = Some(ZoomAction::ZoomOut),
+            Some(ZoomHit::In) => result.zoom = Some(ZoomAction::ZoomIn),
             Some(ZoomHit::Menu) => {
                 *open_menu = if *open_menu == Some(MenuId::Zoom) {
                     None
@@ -1955,7 +1993,7 @@ impl JpdfApp {
                     )
                     .clicked()
                     {
-                        viewer.set_zoom_mode(ZoomMode::Width);
+                        result.zoom = Some(ZoomAction::FitWidth);
                         picked = true;
                     }
                     if menu_item(
@@ -1968,22 +2006,22 @@ impl JpdfApp {
                     )
                     .clicked()
                     {
-                        viewer.set_zoom_mode(ZoomMode::Height);
+                        result.zoom = Some(ZoomAction::FitHeight);
                         picked = true;
                     }
                     if menu_item(ui, pal, Some(Icon::Square), "Actual size (100%)", None, Some(at_100))
                         .clicked()
                     {
-                        viewer.reset_zoom_100();
+                        result.zoom = Some(ZoomAction::ActualSize);
                         picked = true;
                     }
                     menu_divider(ui, pal);
                     if menu_item(ui, pal, Some(Icon::Plus), "Zoom in", None, None).clicked() {
-                        viewer.zoom_by(1.2);
+                        result.zoom = Some(ZoomAction::ZoomIn);
                         picked = true;
                     }
                     if menu_item(ui, pal, Some(Icon::Minus), "Zoom out", None, None).clicked() {
-                        viewer.zoom_by(1.0 / 1.2);
+                        result.zoom = Some(ZoomAction::ZoomOut);
                         picked = true;
                     }
                     menu_divider(ui, pal);
@@ -1993,7 +2031,7 @@ impl JpdfApp {
                         (Icon::Fullscreen, "Full screen")
                     };
                     if menu_item(ui, pal, Some(fs_icon), fs_label, Some("F11"), None).clicked() {
-                        cmd = Some(AppCmd::ToggleFullscreen);
+                        result.cmd = Some(AppCmd::ToggleFullscreen);
                         picked = true;
                     }
                 });
@@ -2003,7 +2041,7 @@ impl JpdfApp {
             *open_menu = if open { Some(MenuId::Zoom) } else { None };
         }
 
-        cmd
+        result
     }
 
     fn rail_ui(
@@ -2417,10 +2455,26 @@ impl JpdfApp {
         let cy = bar.center().y;
         let base = Id::unique("jpdf-statusbar");
 
-        // Layout switch at the left.
+        // Left rotation, layout switch (Scroll / Pages), right rotation.
+        let rotate_left_rect =
+            Rect::from_min_size(pos2(bar.min.x + 10.0, cy - 15.0), vec2(30.0, 30.0));
+        {
+            let mut child = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(rotate_left_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            if icon_button(&mut child, pal, Icon::RotateCcw, "Rotate left", false, true).clicked() {
+                viewer.rotate_by(-90);
+            }
+        }
+
         let options = [(LayoutMode::Scroll, "Scroll"), (LayoutMode::Paged, "Pages")];
         let seg_w = segmented_width(ui, &options);
-        let seg_rect = Rect::from_min_size(pos2(bar.min.x + 10.0, cy - 13.0), vec2(seg_w, 26.0));
+        let seg_rect = Rect::from_min_size(
+            pos2(rotate_left_rect.max.x + 6.0, cy - 13.0),
+            vec2(seg_w, 26.0),
+        );
         {
             let mut child = ui.new_child(
                 UiBuilder::new()
@@ -2432,19 +2486,16 @@ impl JpdfApp {
             }
         }
 
-        // Rotation controls (left, next to the layout switch).
-        let rot_x = seg_rect.max.x + 6.0;
-        let rot_rect = Rect::from_min_size(pos2(rot_x, cy - 15.0), vec2(30.0 * 2.0 + 2.0, 30.0));
+        let rotate_right_rect = Rect::from_min_size(
+            pos2(seg_rect.max.x + 6.0, cy - 15.0),
+            vec2(30.0, 30.0),
+        );
         {
             let mut child = ui.new_child(
                 UiBuilder::new()
-                    .max_rect(rot_rect)
+                    .max_rect(rotate_right_rect)
                     .layout(Layout::left_to_right(Align::Center)),
             );
-            if icon_button(&mut child, pal, Icon::RotateCcw, "Rotate left", false, true).clicked() {
-                viewer.rotate_by(-90);
-            }
-            child.add_space(2.0);
             if icon_button(&mut child, pal, Icon::RotateCw, "Rotate right", false, true).clicked() {
                 viewer.rotate_by(90);
             }
@@ -2460,8 +2511,8 @@ impl JpdfApp {
         };
         let status_w = full_status_w.min(320.0);
 
-        // Reading ribbon between the rotation controls and the status.
-        let ribbon_left = rot_rect.max.x + 14.0;
+        // Reading ribbon between the right rotation control and the status.
+        let ribbon_left = rotate_right_rect.max.x + 14.0;
         let ribbon_right = if status.is_empty() {
             bar.max.x - 12.0
         } else {
@@ -3218,25 +3269,32 @@ impl JpdfApp {
             fullscreen,
             logo_dark,
             logo_light,
+            zoom_focus,
             ..
         } = self;
         let tab_id = workspace.active_tab()?;
-        let tab = tabs.get_mut(&tab_id)?;
-        JpdfApp::topbar_ui(
-            ui,
-            pal,
-            TopbarParams {
-                viewer: &mut tab.viewer,
-                page_input,
-                open_menu,
-                drawer_open,
-                fullscreen,
-                logo_dark,
-                logo_light,
-                popout: false,
-                id_salt: 0,
-            },
-        )
+        let result = {
+            let tab = tabs.get_mut(&tab_id)?;
+            JpdfApp::topbar_ui(
+                ui,
+                pal,
+                TopbarParams {
+                    viewer: &mut tab.viewer,
+                    page_input,
+                    open_menu,
+                    drawer_open,
+                    fullscreen,
+                    logo_dark,
+                    logo_light,
+                    popout: false,
+                    id_salt: 0,
+                },
+            )
+        };
+        if let Some(action) = result.zoom {
+            apply_zoom_action_to_tabs(tabs, *zoom_focus, action);
+        }
+        result.cmd
     }
 
     fn main_rail_ui(&mut self, ui: &mut Ui, pal: &Palette) {
@@ -3384,21 +3442,29 @@ impl JpdfApp {
         let layout = self.workspace.layout(rect, metrics::SPLIT_GAP);
 
         // Clicking inside a pane focuses it for the shell chrome/shortcuts.
+        // Clicking the stage (page or empty desk) clears tab zoom focus so
+        // zoom returns to applying to every open tab.
         if self.tab_drag.is_none() && ui.input(|i| i.pointer.any_pressed()) {
             if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
-                if layout.divider_at(pos).is_none() {
-                    if let Some(pane) = layout.pane_at(pos) {
+                if !blocked.iter().any(|r| r.contains(pos)) && layout.divider_at(pos).is_none() {
+                    if let Some(pane_layout) = layout.panes.iter().find(|pl| pl.rect.contains(pos)) {
+                        let pane = pane_layout.pane;
                         if self.workspace.active_pane() != Some(pane) {
                             self.workspace.set_active_pane(pane);
                             self.workspace_dirty = true;
+                        }
+                        let strip_bottom = pane_layout.rect.min.y
+                            + metrics::TABSTRIP_HEIGHT.min(pane_layout.rect.height());
+                        if pos.y >= strip_bottom {
+                            self.zoom_focus = None;
                         }
                     }
                 }
             }
         }
-        let active_pane = self.workspace.active_pane();
         let mut cmd: Option<AppCmd> = None;
         let mut pane_tab_rects: Vec<(PaneId, Vec<(TabId, Rect)>)> = Vec::new();
+        let mut focused_stage_drawn = false;
 
         for pane_layout in &layout.panes {
             let pane_id = pane_layout.pane;
@@ -3415,7 +3481,9 @@ impl JpdfApp {
                 pos2(pane_rect.min.x, strip_rect.max.y),
                 pane_rect.max,
             );
-            let is_active_pane = active_pane == Some(pane_id);
+            let accent_active = self
+                .zoom_focus
+                .is_some_and(|focus| pane.active == Some(focus));
             let entries = self.tab_entries(&pane.tabs);
             let out = tabstrip_paint(
                 ui,
@@ -3423,7 +3491,7 @@ impl JpdfApp {
                 strip_rect,
                 &entries,
                 pane.active,
-                is_active_pane,
+                accent_active,
                 true,
                 self.tab_drag.as_ref(),
                 false,
@@ -3431,6 +3499,9 @@ impl JpdfApp {
             );
             pane_tab_rects.push((pane_id, out.tab_rects.clone()));
 
+            if out.empty_clicked {
+                self.zoom_focus = None;
+            }
             if out.open_dialog {
                 cmd = Some(AppCmd::OpenDialog);
             }
@@ -3440,6 +3511,7 @@ impl JpdfApp {
                 let pointer = ui
                     .input(|i| i.pointer.latest_pos())
                     .unwrap_or_else(|| strip_rect.center());
+                self.zoom_focus = Some(tab);
                 self.tab_drag = Some(TabDrag {
                     tab,
                     origin: DragOrigin::Pane(pane_id),
@@ -3450,6 +3522,7 @@ impl JpdfApp {
             }
             if let Some(tab) = out.activate {
                 self.workspace.set_active_tab(pane_id, tab);
+                self.zoom_focus = Some(tab);
                 self.after_tab_focus_change();
                 self.workspace_dirty = true;
             }
@@ -3469,7 +3542,9 @@ impl JpdfApp {
             else {
                 continue;
             };
+            let allow_local_zoom = self.zoom_focus == Some(active_tab_id);
             if stage_rect.width() >= 1.0 && stage_rect.height() >= 1.0 {
+                let mut zoom_handled = false;
                 if let Some(tab) = self.tabs.get_mut(&active_tab_id) {
                     let mut child = ui.new_child(
                         UiBuilder::new()
@@ -3478,9 +3553,22 @@ impl JpdfApp {
                             .layout(Layout::top_down(Align::Min)),
                     );
                     child.set_clip_rect(stage_rect);
-                    tab.viewer.stage_ui(&mut child, pal, blocked);
+                    zoom_handled =
+                        tab.viewer
+                            .stage_ui(&mut child, pal, blocked, allow_local_zoom);
+                }
+                if allow_local_zoom && zoom_handled {
+                    focused_stage_drawn = true;
                 }
             }
+        }
+
+        // Ctrl+wheel / pinch with no focused tab (or a focused tab whose
+        // stage didn't handle the gesture) zooms every targeted tab by the
+        // same relative factor.
+        let zoom_delta = ui.input(|i| i.zoom_delta());
+        if (zoom_delta - 1.0).abs() > 0.0005 && !focused_stage_drawn {
+            self.apply_zoom_factor(zoom_delta);
         }
 
         // Draggable dividers in the gaps between split panes.
@@ -3676,6 +3764,7 @@ impl JpdfApp {
             logo_dark,
             logo_light,
             tab_drag,
+            zoom_focus,
             ..
         } = self;
         let multiple_bookmarks = settings.multiple_bookmarks;
@@ -3705,25 +3794,30 @@ impl JpdfApp {
             .show(ui, |ui| {
                 let rect = ui.max_rect();
                 let entries = tab_entries_for(tabs, &popout.tabs);
+                let accent_active = zoom_focus.is_some_and(|focus| popout.active == Some(focus));
                 let out = tabstrip_paint(
                     ui,
                     pal,
                     rect,
                     &entries,
                     popout.active,
-                    true,
+                    accent_active,
                     false,
                     tab_drag.as_ref(),
                     true,
                     Id::unique(("jpdf-popout-strip", popout.id)),
                 );
                 let strip_tabs = out.tab_rects.clone();
+                if out.empty_clicked {
+                    *zoom_focus = None;
+                }
                 if let Some((tab, grab_x)) = out.drag_started
                     && tab_drag.is_none()
                 {
                     let pointer = ui
                         .input(|i| i.pointer.latest_pos())
                         .unwrap_or_else(|| rect.center());
+                    *zoom_focus = Some(tab);
                     *tab_drag = Some(TabDrag {
                         tab,
                         origin: DragOrigin::Popout(popout.id),
@@ -3733,6 +3827,7 @@ impl JpdfApp {
                     });
                 }
                 if let Some(tab) = out.activate {
+                    *zoom_focus = Some(tab);
                     if popout.active != Some(tab) {
                         popout.active = Some(tab);
                         pui.page_input = None;
@@ -3810,6 +3905,7 @@ impl JpdfApp {
                                 let insert = target_idx.min(popout.tabs.len());
                                 popout.tabs.insert(insert, drag.tab);
                                 popout.active = Some(drag.tab);
+                                *zoom_focus = Some(drag.tab);
                                 pui.page_input = None;
                                 pui.open_menu = None;
                                 outcome.changed = true;
@@ -3857,12 +3953,16 @@ impl JpdfApp {
             && pui.open_menu.is_none()
             && !ctx.egui_wants_keyboard_input()
         {
+            if let Some(action) = consume_zoom_shortcuts(&ctx) {
+                apply_zoom_action_to_tabs(tabs, *zoom_focus, action);
+            }
             if let Some(tab) = popout.active.and_then(|id| tabs.get_mut(&id)) {
                 viewer_shortcuts(&ctx, &mut tab.viewer);
             }
         }
 
         let mut toggle_fullscreen = false;
+        let mut topbar_zoom: Option<ZoomAction> = None;
         let topbar = egui::Panel::top(Id::unique(("jpdf-popout-topbar", popout.id)))
             .exact_size(metrics::TOPBAR_HEIGHT)
             .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
@@ -3874,7 +3974,7 @@ impl JpdfApp {
                     return;
                 };
                 let mut no_drawer = false;
-                let cmd = JpdfApp::topbar_ui(
+                let result = JpdfApp::topbar_ui(
                     ui,
                     pal,
                     TopbarParams {
@@ -3889,13 +3989,19 @@ impl JpdfApp {
                         id_salt: popout.id,
                     },
                 );
-                if matches!(cmd, Some(AppCmd::ToggleFullscreen)) {
+                if matches!(result.cmd, Some(AppCmd::ToggleFullscreen)) {
                     toggle_fullscreen = true;
+                }
+                if let Some(action) = result.zoom {
+                    topbar_zoom = Some(action);
                 }
             });
         if toggle_fullscreen {
             pui.fullscreen = !pui.fullscreen;
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(pui.fullscreen));
+        }
+        if let Some(action) = topbar_zoom {
+            apply_zoom_action_to_tabs(tabs, *zoom_focus, action);
         }
 
         let bottom = egui::Panel::bottom(Id::unique(("jpdf-popout-status", popout.id)))
@@ -3945,15 +4051,32 @@ impl JpdfApp {
             );
         }
 
+        let mut focused_stage_drawn = false;
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(pal.desk).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
+                let stage_rect = ui.max_rect();
+                if ui.input(|i| i.pointer.any_pressed())
+                    && ui
+                        .input(|i| i.pointer.latest_pos())
+                        .is_some_and(|pos| stage_rect.contains(pos))
+                {
+                    *zoom_focus = None;
+                }
                 if let Some(tab_id) = popout.active
                     && let Some(tab) = tabs.get_mut(&tab_id)
                 {
-                    tab.viewer.stage_ui(ui, pal, &[]);
+                    let allow = *zoom_focus == Some(tab_id);
+                    let handled = tab.viewer.stage_ui(ui, pal, &[], allow);
+                    if allow && handled {
+                        focused_stage_drawn = true;
+                    }
                 }
             });
+        let zoom_delta = ctx.input(|i| i.zoom_delta());
+        if (zoom_delta - 1.0).abs() > 0.0005 && !focused_stage_drawn {
+            apply_zoom_factor_to_tabs(tabs, *zoom_focus, zoom_delta);
+        }
 
         if pui.bookmark_drag {
             if let Some(pos) = ctx.pointer_latest_pos() {
@@ -4193,6 +4316,65 @@ impl eframe::App for JpdfApp {
 // Workspace tabs/panes/pop-outs & viewer shortcuts
 // -------------------------------------------------------------------------
 
+/// Apply one zoom command to a single view.
+fn apply_zoom_action_to_viewer(viewer: &mut Viewer, action: ZoomAction) {
+    match action {
+        ZoomAction::ZoomIn => viewer.zoom_by(1.2),
+        ZoomAction::ZoomOut => viewer.zoom_by(1.0 / 1.2),
+        ZoomAction::ActualSize => viewer.reset_zoom_100(),
+        ZoomAction::FitWidth => viewer.set_zoom_mode(ZoomMode::Width),
+        ZoomAction::FitHeight => viewer.set_zoom_mode(ZoomMode::Height),
+    }
+}
+
+/// Zoom dispatch: with a focused tab only that tab zooms; with no focused
+/// tab every open tab zooms by the same command (same relative step).
+fn apply_zoom_action_to_tabs(
+    tabs: &mut HashMap<TabId, Tab>,
+    focused: Option<TabId>,
+    action: ZoomAction,
+) {
+    if let Some(tab) = focused.and_then(|id| tabs.get_mut(&id)) {
+        apply_zoom_action_to_viewer(&mut tab.viewer, action);
+        return;
+    }
+    for tab in tabs.values_mut() {
+        apply_zoom_action_to_viewer(&mut tab.viewer, action);
+    }
+}
+
+fn apply_zoom_factor_to_tabs(
+    tabs: &mut HashMap<TabId, Tab>,
+    focused: Option<TabId>,
+    factor: f32,
+) {
+    if let Some(tab) = focused.and_then(|id| tabs.get_mut(&id)) {
+        tab.viewer.zoom_by(factor);
+        return;
+    }
+    for tab in tabs.values_mut() {
+        tab.viewer.zoom_by(factor);
+    }
+}
+
+/// Keyboard zoom shortcuts (`Ctrl+0`, `Ctrl+=`/`+`, `Ctrl+-`), consumed once
+/// per frame and dispatched with the focused/all-tab rule.
+fn consume_zoom_shortcuts(ctx: &egui::Context) -> Option<ZoomAction> {
+    if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Num0))) {
+        return Some(ZoomAction::ActualSize);
+    }
+    if ctx.input_mut(|i| {
+        i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Equals))
+            || i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Plus))
+    }) {
+        return Some(ZoomAction::ZoomIn);
+    }
+    if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Minus))) {
+        return Some(ZoomAction::ZoomOut);
+    }
+    None
+}
+
 /// Shared viewer shortcuts (also used inside pop-out windows).
 fn viewer_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) {
     // egui-winit turns Ctrl+C into `Event::Copy` rather than a key event, so
@@ -4217,9 +4399,6 @@ fn viewer_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) {
             viewer.set_notice("Text copied to clipboard.");
         }
     }
-    if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Num0))) {
-        viewer.reset_zoom_100();
-    }
     // Undo / redo marks (shared per document).
     if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Z))) {
         viewer.undo();
@@ -4234,16 +4413,6 @@ fn viewer_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) {
         )) || i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Y))
     }) {
         viewer.redo();
-    }
-    // Ctrl+= / Ctrl+- (and Ctrl++) zoom in steps, matching the on-screen cluster.
-    if ctx.input_mut(|i| {
-        i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Equals))
-            || i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Plus))
-    }) {
-        viewer.zoom_by(1.2);
-    }
-    if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Minus))) {
-        viewer.zoom_by(1.0 / 1.2);
     }
     // Tools: V select, N note, P marker.
     for tool in [Tool::Select, Tool::Note, Tool::Marker] {
@@ -4300,6 +4469,7 @@ struct StripOutput {
     popout: Option<TabId>,
     dock: Option<TabId>,
     dock_all: bool,
+    empty_clicked: bool,
     tab_rects: Vec<(TabId, Rect)>,
 }
 
@@ -4355,11 +4525,13 @@ fn tabstrip_paint(
         popout: None,
         dock: None,
         dock_all: false,
+        empty_clicked: false,
         tab_rects: Vec::new(),
     };
     if strip_rect.width() <= 1.0 || strip_rect.height() <= 1.0 {
         return out;
     }
+    let empty_resp = ui.interact(strip_rect, id.with("empty"), Sense::click());
     let painter = ui.painter().with_clip_rect(strip_rect);
     painter.rect_filled(strip_rect, 0.0, pal.surface);
     painter.hline(
@@ -4585,6 +4757,14 @@ fn tabstrip_paint(
             out.open_dialog = true;
         }
     }
+    let other_action = out.activate.is_some()
+        || out.close.is_some()
+        || out.open_dialog
+        || out.drag_started.is_some()
+        || out.popout.is_some()
+        || out.dock.is_some()
+        || out.dock_all;
+    out.empty_clicked = empty_resp.clicked() && !other_action;
     out
 }
 
@@ -5260,5 +5440,96 @@ fn reading_ribbon(ui: &mut Ui, pal: &Palette, viewer: &mut Viewer, width: f32) {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         let _ = response.on_hover_text(format!("Page {} of {} · drag to jump", viewer.page, count));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{DocumentInfo, PageInfo};
+
+    fn make_tab(zoom: ZoomMode, last_scale: f32) -> Tab {
+        let book = BookRecord {
+            id: 1,
+            path: String::new(),
+            title: "Test".to_string(),
+            page_count: 1,
+            last_page: 1,
+            zoom: ZoomMode::Width,
+            layout: LayoutMode::Scroll,
+            rotation: Rotation::ZERO,
+            added_at: 0,
+            last_opened_at: 0,
+        };
+        let info = DocumentInfo {
+            pages: vec![PageInfo {
+                width: 612.0,
+                height: 792.0,
+            }],
+        };
+        let doc = Rc::new(RefCell::new(Document::new(1, &book, info, Vec::new())));
+        let mut viewer = Viewer::new(
+            doc.clone(),
+            ViewerConfig {
+                zoom,
+                layout: LayoutMode::Scroll,
+                rotation: Rotation::ZERO,
+                initial_page: 1,
+            },
+        );
+        viewer.last_scale = last_scale;
+        Tab { doc, viewer }
+    }
+
+    fn custom_scale(tab: &Tab) -> Option<f32> {
+        match tab.viewer.zoom {
+            ZoomMode::Custom(scale) => Some(scale),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn zoom_action_targets_focused_tab_only_or_every_tab_when_unfocused() {
+        let mut tabs = HashMap::new();
+        tabs.insert(1, make_tab(ZoomMode::Width, 1.0));
+        tabs.insert(2, make_tab(ZoomMode::Width, 1.0));
+
+        apply_zoom_action_to_tabs(&mut tabs, Some(1), ZoomAction::FitHeight);
+        assert_eq!(tabs[&1].viewer.zoom, ZoomMode::Height);
+        assert_eq!(tabs[&2].viewer.zoom, ZoomMode::Width);
+
+        apply_zoom_action_to_tabs(&mut tabs, Some(1), ZoomAction::ActualSize);
+        assert_eq!(custom_scale(&tabs[&1]), Some(1.0));
+        assert_eq!(tabs[&2].viewer.zoom, ZoomMode::Width);
+
+        apply_zoom_action_to_tabs(&mut tabs, None, ZoomAction::FitWidth);
+        assert_eq!(tabs[&1].viewer.zoom, ZoomMode::Width);
+        assert_eq!(tabs[&2].viewer.zoom, ZoomMode::Width);
+    }
+
+    #[test]
+    fn zoom_factor_applies_same_relative_step_to_all_when_unfocused() {
+        let mut tabs = HashMap::new();
+        tabs.insert(1, make_tab(ZoomMode::Custom(2.0), 2.0));
+        tabs.insert(2, make_tab(ZoomMode::Custom(1.0), 1.0));
+
+        apply_zoom_factor_to_tabs(&mut tabs, Some(1), 1.2);
+        assert!((custom_scale(&tabs[&1]).unwrap() - 2.4).abs() < 1e-4);
+        assert!((custom_scale(&tabs[&2]).unwrap() - 1.0).abs() < 1e-4);
+
+        // Stage layout refreshes `last_scale` after zooming a visible view.
+        tabs.get_mut(&1).unwrap().viewer.last_scale = 2.4;
+        apply_zoom_factor_to_tabs(&mut tabs, None, 1.2);
+        assert!((custom_scale(&tabs[&1]).unwrap() - 2.88).abs() < 1e-4);
+        assert!((custom_scale(&tabs[&2]).unwrap() - 1.2).abs() < 1e-4);
+
+        // Clear focus -> zoom out applies to all, each from its own scale.
+        apply_zoom_action_to_tabs(&mut tabs, None, ZoomAction::ActualSize);
+        for tab in tabs.values_mut() {
+            tab.viewer.last_scale = 1.0;
+        }
+        apply_zoom_factor_to_tabs(&mut tabs, None, 0.5);
+        assert!((custom_scale(&tabs[&1]).unwrap() - 0.5).abs() < 1e-4);
+        assert!((custom_scale(&tabs[&2]).unwrap() - 0.5).abs() < 1e-4);
     }
 }
