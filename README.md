@@ -5,22 +5,24 @@ documents (math, physics, figures, tables). Built with [egui](https://github.com
 on top of the pure-Rust [hayro](https://github.com/LaurenzV/hayro) PDF engine.
 
 Its feature set mirrors the PDF viewer of **Rawan's Concour** (`Rawan Quizzes/src/PdfViewer.tsx`),
-adapted as a native desktop app with its own visual identity — "Lamplight", a quiet
-reading desk in warm paper, ink and a single oxblood accent. The design rules live in
-[`AGENTS.md`](AGENTS.md) and the research + token system in
+adapted as a native desktop app with its own visual identity — "Charcoal & Red", a
+plain 2018–2020 desktop look: neutral gray chrome, near-black ink, white paper, one
+signal red, bundled Source Sans 3 and a black-tile / red-J app icon (inverted to a
+white tile in light mode, including the window icon). The design rules
+live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 [`docs/UI_DESIGN.md`](docs/UI_DESIGN.md).
 
 ## Features
 
 **Library & settings**
 
-- Editorial home sidebar (wordmark, Open PDF, Library / Settings) with a **cover
-  grid**: first-page covers rendered in the background, reading-progress ribbons,
-  "Page 4 of 586" meta, hover remove, missing-file state, typographic placeholder
-  while a cover renders
+- Home sidebar (app icon + `jpdf` wordmark, Open PDF, Library / Settings) with a
+  **cover grid**: first-page covers rendered in the background, reading-progress
+  bars, "Page 4 of 586" meta, hover remove, missing-file state, typographic
+  placeholder while a cover renders
 - **Settings is a page**, not a modal: Reading (reopen where I left off, remember
   view per book, default zoom, default layout), Appearance (System / Light / Dark
-  theme — "Paper & Ink" and "Lamplight"), Memory (page cache slider), **Updates**
+  theme — light and dark "Charcoal"), Memory (page cache slider), **Updates**
   (check for updates), and on Windows a **Windows** group with *Default PDF app →
   Set as default…* (opens Windows Default apps for jpdf)
 - Drop a PDF anywhere or use `Ctrl`+`O`
@@ -269,11 +271,11 @@ other. For ad-hoc profiling on any PDF use `jpdf-cli bench <pdf> [pages] [width_
   discarded instead of rendered.
 - **Trimmed dependencies, real typography**: only the platform's graphics backend is
   compiled (DX12 on Windows), and the unused system-font provider (fontique) is left
-  out. Instead of the generic bundled UI font, jpdf loads Segoe UI (regular +
-  semibold) and Georgia (regular + bold) straight from `%WINDIR%\Fonts` as egui font
-  families, with the bundled fonts as fallback. Saves ~1.7 MB of binary and
-  ~30–50 MB of committed memory versus the default stack; the five TTFs cost ~5–10 MB
-  of working memory in return for a UI that does not look auto-generated.
+  out. jpdf bundles Source Sans 3 (regular, semibold and bold, OFL — Adobe's
+  open-source UI face) inside the executable and loads Consolas from `%WINDIR%\Fonts`
+  for shortcut hints, with the bundled egui fonts as fallback. Saves ~30–50 MB of
+  committed memory versus the default font stack for ~0.7 MB of binary; the UI looks
+  like a plain desktop tool, not the generic bundled egui font.
 - **Background cover worker**: library covers render on one dedicated thread with a
   fresh hayro cache per book (dropped right after the first page), so the library
   stays interactive and cover rendering never competes with the reader's worker pool.
@@ -307,10 +309,11 @@ other. For ad-hoc profiling on any PDF use `jpdf-cli bench <pdf> [pages] [width_
 With the worker pool (one worker per core up to 8), the pages visible on screen at open are
 typically ready in a few tens of milliseconds.
 
-Release binary: **16.4 MB single exe** (including the embedded oxblood-book icon,
-version resource and self-updater), no runtime dependencies; window handle up in
-~0.45 s including wgpu/DX12 init. The installer adds ~7.5 MB on top for a ~16.4 MB
-install. Memory (measured after the UI redesign): library
+Release binary: **17.1 MB single exe** (including the black-tile / red-J icon,
+three bundled Source Sans 3 faces, version resource and self-updater), no runtime
+dependencies; window handle up in ~0.45 s including wgpu/DX12 init. The installer
+(`jpdf-setup-0.1.0.exe`) is a 7.7 MB download. Memory (measured after the UI
+redesign): library
 with 9 books and rendered covers **227 MB** working set / 428 MB private; Analysis
 Book at open 232 MB / 432 MB; Mechanics Book 260 MB / 460 MB at open, rising to
 ~291 MB / 489 MB after browsing, and dropping back to the idle level when the book is
@@ -330,6 +333,7 @@ configurable cache budget in Settings.
 
 ```
 assets/jpdf.ico      generated multi-size app icon (window, exe resource, installer)
+assets/fonts/        bundled Source Sans 3 (Regular / SemiBold / Bold) + OFL.txt
 src/
   main.rs            desktop entry point (jpdf.exe); `--default-apps` helper flag
   bin/jpdf-cli.rs    console info/render/bench helper

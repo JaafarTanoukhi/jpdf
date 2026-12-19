@@ -1,7 +1,7 @@
 //! Windows build resources: embed the app icon and version metadata into
 //! `jpdf.exe` so Explorer, file associations (DefaultIcon) and the installer
-//! show the real oxblood-book icon and product name. The icon bytes come from
-//! `assets/jpdf.ico` (regenerate with `cargo run --release --example gen_icon`).
+//! show the real black-tile / red-J icon and product name. The icon bytes come
+//! from `assets/jpdf.ico` (regenerate with `cargo run --release --example gen_icon`).
 //! Other platforms need nothing here.
 
 fn main() {

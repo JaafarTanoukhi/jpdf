@@ -146,20 +146,25 @@ From HCI classics and user reports about the tools people actually praise:
 
 ---
 
-## 2. Design direction: "Lamplight — a quiet reading desk"
+## 2. Design direction: "Charcoal & Red — a plain desktop tool"
 
-jpdf is a **study and reading instrument**, not a SaaS dashboard. Its identity
-comes from the material of study: paper, ink, bookbinder's cloth, a red ribbon
-marker, lamplight on a desk at night. Deliberate, specific decisions:
+The first pass at a non-generic identity ("Lamplight") used warm cream paper, Georgia
+serif titles and a terracotta accent — which is itself the 2025–26 "tasteful AI" palette.
+The shipped identity is deliberately the opposite: it looks like a focused desktop
+application from **2018–2020** (VS Code, Discord, Acrobat Reader DC). Neutral gray chrome
+on a slightly darker neutral desk, near-black ink, white paper pages, one signal red, a
+normal UI sans with no editorial serif, compact 4 px controls, flat hairline panels and
+tight shadows. It is a study instrument, not a marketing page.
 
 | Decision | Value | Why it is not the AI default |
 | --- | --- | --- |
-| Typeface | **Segoe UI** (native Windows UI sans) + **Georgia** (editorial serif for titles) | Ships real faces with jobs: UI controls vs. editorial titles. No Inter/Geist/Instrument Serif. |
-| Signature accent | **Oxblood red** (#9C3D26) | One accent with explicit jobs: primary action, active state, progress, focus. Not indigo/purple, not amber/cream, not emerald. |
-| Surface model | **Desk vs. paper chrome**: warm stone desk behind pages, paper-white chrome planes | Separation is measurable (ΔL* ≥ 6); flat planes + hairlines, no glass, no glows, no ghost cards. |
-| Shape | Small radii: 2 / 4 / 6 / 8 px | No `rounded-2xl` blobs; buttons and menus read as tools, not pills. |
-| Density | One oversized editorial serif title per screen; everything else quiet and compact | Rhythmic density instead of uniform card padding. The document is the hero in the viewer. |
-| Chrome layout | Top bar (identity, page navigation, zoom, drawer/menu) + tool rail + status bar with page ribbon; view controls behind popovers | Functional grouping, progressive disclosure; no 16-button cockpit toolbar. |
+| Typeface | Bundled **Source Sans 3** (Regular / SemiBold / Bold) + **Consolas** (system) for shortcut hints only | Adobe's own open-source humanist sans — the closest legal match to Acrobat's Adobe Clean (2018–2020). Not Inter/Geist/Space Grotesk/Instrument Serif; no serif or italic accent words. Bundled via `include_bytes!` so metrics and rendering are identical on every machine. |
+| Signature accent | **Signal red** (#C62F28 light / #C93A3F dark) | One red with explicit jobs: primary action, active state, progress, focus. Not indigo/purple, not emerald, not warm terracotta. |
+| Surface model | **Neutral gray planes on a darker neutral desk**; white paper pages | `chrome_stays_neutral_gray` enforces R≈G≈B on every chrome token; `chrome_planes_separate_from_the_desk` enforces tone separation. No cream, no tinted glass, no glows. |
+| Shape | Small radii: `2` bars/marks, `4` controls/cards/panels, `6` popovers/modals | Tools, not pills or `rounded-2xl` blobs. |
+| Density | 24 px semibold screen titles (Library / Settings), compact controls, flat hairline panels | Desktop-application rhythm; the document stays the loud element in the viewer. |
+| Chrome layout | Window-level top bar + left sidebar or tool rail + right dock (Marks today, Assistant tab later) | Pane-based layout so opening the same PDF in another window and adding a right-hand AI assistant pane later fit naturally. |
+| Logo | Near-black rounded tile, red geometric **J**, white baseline; lowercase `jpdf` wordmark in Source Sans 3 Bold | An app identity, not a generic book pictogram. |
 | Copy | Terse, concrete, sentence case, no exclamation marks | "Open PDF…", "Marks saved", "2 books". No "effortlessly", no title-case-everything. |
 
 It is explicitly **not** a reskin of Rawan's Concour. Feature parity is kept
@@ -168,102 +173,113 @@ marks list, settings, resume, copy); the presentation is new.
 
 ### 2.1 Colour tokens
 
-Light ("Paper & Ink"):
+Light ("Charcoal"):
 
 | Token | Hex | Role |
 | --- | --- | --- |
-| `desk` | `#E1DACC` | Stage behind pages; library & settings background |
-| `surface` | `#FAF8F4` | Chrome planes: bars, rail, drawer, popovers, covers' chrome |
-| `surface_alt` | `#F1EDE5` | Inset wells: segmented tracks, hovers |
-| `input_bg` | `#FFFDF9` | Text inputs |
-| `hairline` | `#D5CCBC` | Structural 1 px rules, borders |
-| `hairline_soft` | `#E6DFD2` | Row separators, subtle rules |
-| `ink` | `#221E19` | Primary text, editorial titles |
-| `text` | `#3B352E` | Body text |
-| `muted` | `#6B6256` | Secondary text, icons at rest |
-| `faint` | `#9A9083` | Disabled only |
-| `hover` | `#EFEAE1` | Hover wash on surfaces |
-| `pressed` | `#E5DED1` | Pressed wash |
-| `accent` | `#9C3D26` | Oxblood: primary buttons, active tool bar, progress fill, focus |
-| `accent_hover` | `#84311E` | Primary button hover |
-| `accent_text` | `#8E3520` | Accent text/icons on light surfaces (contrast-checked) |
-| `accent_soft` | `#F3E2DA` | Active item background |
-| `accent_soft_border` | `#E3C4B8` | Active item border where needed |
-| `on_accent` | `#FFF8F3` | Text/icons on accent fill |
-| `danger` / `danger_bg` / `danger_border` | `#A82A1F` / `#FBEDEA` / `#ECC6C0` | Errors, destructive actions |
-| `amber` | `#C98A07` | Focus pulse on annotations (attention signal) |
-| `selection` | `rgba(156,61,38,0.20)` | Text selection overlay |
-| `scrollbar` / `scrollbar_hover` | `rgba(48,38,24,0.26)` / `0.46` | Scrollbar thumbs |
-| `page_shadow` | `rgba(52,38,18,0.25)` | Page sheet / cover shadow |
-| `page_border` | `#D8D0C2` | Hairline around the page sheet and cover card |
-| `paper` | `#FFFFFF` | Constant paper white: page sheets, cover cards, note-pin border (pages stay white in both themes) |
+| `desk` | `#E4E4E4` | Stage behind pages; library & settings background |
+| `surface` | `#F3F3F3` | Chrome planes: bars, rail, drawer, sidebar, panels, popovers |
+| `surface_alt` | `#E8E8E8` | Inset wells: segmented tracks, progress tracks |
+| `input_bg` | `#FFFFFF` | Text inputs |
+| `hairline` | `#D0D0D0` | Structural 1 px rules, borders |
+| `hairline_soft` | `#E0E0E0` | Row separators, subtle rules |
+| `ink` | `#1E1E1E` | Primary text, titles, wordmark |
+| `text` | `#333333` | Body text |
+| `muted` | `#616161` | Secondary text, icons at rest |
+| `faint` | `#9B9B9B` | Disabled only |
+| `hover` | `#E6E6E6` | Hover wash on surfaces |
+| `pressed` | `#DADADA` | Pressed wash |
+| `accent` | `#C62F28` | Signal red: primary buttons, active bar, progress fill, focus |
+| `accent_hover` | `#AF2620` | Primary button hover / pressed |
+| `accent_text` | `#B02A24` | Accent text/icons on light surfaces (contrast-checked) |
+| `accent_soft` | `#F7E2E0` | Active item background |
+| `accent_soft_border` | `#EAC2BE` | Active item border where needed |
+| `on_accent` | `#FFFFFF` | Text/icons on accent fill |
+| `danger` / `danger_bg` / `danger_border` | `#A3231D` / `#FBE9E7` / `#EFC5C1` | Errors, destructive actions |
+| `amber` | `#C98A07` | Focus pulse on annotations (attention signal, not decoration) |
+| `selection` | `rgba(198,47,40,0.20)` | Text selection overlay |
+| `scrollbar` / `scrollbar_hover` | `rgba(30,30,30,0.25)` / `0.47` | Scrollbar thumbs |
+| `page_shadow` | `rgba(0,0,0,0.22)` | Page sheet / cover shadow |
+| `page_border` | `#C9C9C9` | Hairline around the page sheet and cover card |
+| `paper` | `#FFFFFF` | Constant paper white: page sheets, cover cards, note-pin ring (pages stay white in both themes) |
 | `pin_ink` | `#222A36` | Sticky-note glyph ink (sits on the user's note colour, not on a theme surface) |
 | `danger_page` | `#C22B1F` | Eraser-hover outline drawn on white page sheets (light) |
-| `scrim` | `rgba(34,30,25,0.33)` | Backdrop behind update modals (dims the app without hiding it) |
+| `scrim` | `rgba(0,0,0,0.35)` | Backdrop behind update modals (dims the app without hiding it) |
 
-Dark ("Lamplight"):
+Dark ("Charcoal"):
 
 | Token | Hex |
 | --- | --- |
-| `desk` | `#17130F` |
-| `surface` | `#211C17` |
-| `surface_alt` | `#2A241E` |
-| `input_bg` | `#1A1612` |
-| `hairline` / `hairline_soft` | `#3A3229` / `#2E2821` |
-| `ink` / `text` / `muted` / `faint` | `#F1EADF` / `#D6CCBE` / `#A79C8D` / `#6E6459` |
-| `hover` / `pressed` | `#2C251F` / `#342C25` |
-| `accent` / `accent_hover` | `#C9603F` / `#DA7150` |
-| `accent_text` | `#E99175` |
-| `accent_soft` / `accent_soft_border` | `#3A241C` / `#5A382C` |
-| `on_accent` | `#1D110B` |
+| `desk` | `#1A1A1A` |
+| `surface` | `#222222` |
+| `surface_alt` | `#2B2B2B` |
+| `input_bg` | `#181818` |
+| `hairline` / `hairline_soft` | `#3B3B3B` / `#2E2E2E` |
+| `ink` / `text` / `muted` / `faint` | `#EDEDED` / `#D0D0D0` / `#9C9C9C` / `#5E5E5E` |
+| `hover` / `pressed` | `#2E2E2E` / `#393939` |
+| `accent` / `accent_hover` | `#C93A3F` / `#B83237` |
+| `accent_text` | `#FF7A70` |
+| `accent_soft` / `accent_soft_border` | `#3A2123` / `#5A3033` |
+| `on_accent` | `#FFFFFF` |
 | `danger` / `danger_bg` / `danger_border` | `#F08A7B` / `#3A1E1A` / `#623630` |
 | `amber` | `#E9A23B` |
-| `selection` | `rgba(233,145,117,0.30)` |
-| `page_shadow` | `rgba(0,0,0,0.47)` |
-| `page_border` | `#3A3229` |
+| `selection` | `rgba(255,122,112,0.30)` |
+| `scrollbar` / `scrollbar_hover` | `rgba(237,237,237,0.20)` / `0.43` |
+| `page_shadow` | `rgba(0,0,0,0.51)` |
+| `page_border` | `#3B3B3B` |
 | `paper` / `pin_ink` | same as light |
-| `danger_page` | `#E85C45` (brighter so eraser-hover stays readable on white pages in the dark theme) |
-| `scrim` | `rgba(8,6,4,0.59)` | Backdrop behind update modals in the dark theme |
+| `danger_page` | `#E5484D` (brighter so eraser-hover stays readable on white pages in the dark theme) |
+| `scrim` | `rgba(0,0,0,0.66)` | Backdrop behind update modals in the dark theme |
+
+Brand icon colours are fixed constants in `src/icon.rs`, not theme tokens. The dark
+variant (exe/installer icon, dark mode) is a charcoal tile `#181818`, red J `#E5484D`,
+white baseline `#FFFFFF`. The light variant (light mode) inverts the tile and baseline
+of the same geometry: white tile with a `#C9C9C9` hairline ring, the same red J, and a
+charcoal `#181818` baseline.
 
 Rules enforced by `theme::tests`:
 - Every text/background pair used by the UI meets **WCAG AA** (≥ 4.5:1 for
   normal text; ≥ 3:1 for large text and essential icons).
-- `surface` vs `desk` differs visibly (ΔL* ≥ 5) so chrome planes separate from
-  the desk without borders everywhere.
-- Exactly one accent hue (oxblood) for chrome; the highlighter/pen colours are
-  **content** colours (user data), never used for UI decoration.
+- Chrome tokens stay **neutral gray** (R/G/B spread ≤ 2) in both themes.
+- `surface` vs `desk` differs visibly so chrome planes separate from the desk
+  without borders everywhere.
+- Exactly one red accent hue; the highlighter/pen colours are **content**
+  colours (user data), never used for UI decoration.
 
 ### 2.2 Typography
 
-- **UI sans**: Segoe UI (regular `segoeui.ttf`, semibold `seguisb.ttf`) loaded
-  from the Windows font directory at startup; falls back to the bundled egui
-  fonts when unavailable. Never Inter/Geist/Space Grotesk.
-- **Editorial serif**: Georgia: regular (`georgia.ttf`) and bold (`georgiab.ttf`),
-  used for: wordmark "jpdf", screen titles ("Library", "Settings"), book titles
-  (library cards, top bar, drawer heading), and the empty-library heading. Never
-  for controls, labels, menus or body copy. No italic face is shipped — the
-  "italic serif accent word" is a banned reflex, so there is nothing to reach for.
-- **Mono**: egui's bundled monospace (Hack) only for keyboard shortcut hints
+- **UI sans**: Source Sans 3, bundled in the executable from `assets/fonts/`
+  (`include_bytes!`, OFL licence alongside): Regular (`SourceSans3-Regular.ttf`,
+  Proportional family), SemiBold (`SourceSans3-SemiBold.ttf`, family
+  `jpdf-ui-medium`) and Bold (`SourceSans3-Bold.ttf`, family `jpdf-ui-bold`).
+  Never Inter/Geist/Space Grotesk/Instrument Serif, and no serif or italic face is
+  shipped at all.
+- **Roles**: `fonts::ui` = body, controls, captions; `fonts::ui_medium` = buttons,
+  labels, screen titles, book/card titles, drawer & modal headings; `fonts::ui_bold`
+  = the lowercase `jpdf` wordmark and heavy emphasis.
+- **Mono**: Consolas (`consola.ttf`) loaded from `%WINDIR%\Fonts` when present,
+  falling back to egui's bundled monospace — only for keyboard shortcut hints
   (`Ctrl O`, `F11`), never for body copy.
-- **Source**: Segoe UI + Georgia are loaded from `%WINDIR%\Fonts` by
-  `theme::install_fonts`; if a file is missing that family falls back to the bundled
-  egui fonts. `system_font_fallback` stays `false` (no fontique scan).
+- **Source**: `theme::install_fonts` registers the bundled faces with egui's
+  bundled fonts as glyph fallback; `system_font_fallback` stays `false` (no
+  fontique scan).
 
-Scale (px): 11 (meta/kbd), 11.5, 12 (captions, secondary), 13 (body/controls),
-13.5 (emphasised UI), 14.5–15 (card & top-bar titles), 21 (wordmark), 28–30
-(screen titles). Rules: at most three visual sizes per screen area; sentence
-case for labels and headings (no tracked all-caps); tabular numerals for page
-counts (`FontTweak`/`TextStyle` not needed — Segoe UI digits are near-tabular;
-page counters and zoom readouts use `ui_medium`).
+Scale (px): 10–10.5 (kbd hints), 11.5–12 (meta/captions), 13 (body/controls),
+14–15 (card & top-bar titles, semibold), 19 (drawer / modal headings, semibold),
+20–22 (wordmark, bold), 21–24 (screen titles, semibold). Rules: at most three
+visual sizes per screen area; sentence case for labels and headings (no tracked
+all-caps); concrete numerals for page counts.
 
 ### 2.3 Shape, spacing, elevation
 
-- Radii: `2` page/marks, `4` buttons/menu items/inputs, `6` rail buttons,
-  segmented controls, cards & groups, `8` popovers. Nothing above 10.
+- Radii: `2` marks and thin progress bars, `4` buttons, inputs, menu items, rail /
+  toolbar buttons, segmented controls, cards, panels and toasts, `6` popovers, note
+  editor and update modal. Nothing larger.
 - Spacing scale: 2, 4, 6, 8, 12, 16, 20, 24, 32, 40. No arbitrary values.
-- Elevation: only popovers/menus (shadow `popover`), the page sheet on the
-  desk, book covers in the library, and the floating selection bar. Bars, rail,
-  drawer, settings groups are **flat** and separated by hairlines and tone.
+- Elevation: only popovers/menus/modals (shadow offset 4, blur 12), the page sheet
+  on the desk (6-step soft shadow), book covers (3-step tight shadow) and the
+  floating selection bar. Bars, rail, drawer, sidebar, settings panels are **flat**
+  and separated by hairlines and tone.
 - Hover wash + active accent-soft are the only state backgrounds. State colours
   come from tokens, never per-component alpha guesses.
 
@@ -273,7 +289,7 @@ page counters and zoom readouts use `ui_medium`).
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────┐
-│ Top bar 48  [❙jpdf]  Book title serif      ‹  4 / 586  ›        − 100% + │  Marks  ⚙View │
+│ Top bar 48  [icon jpdf]  Book title        ‹  4 / 586  ›        − 100% + │  Marks  ⚙View │
 ├──────┬───────────────────────────────────────────────────────┬─────────────┤
 │ Rail │                                                       │  Marks      │
 │ 48   │                desk (pages centred)                    │  drawer 296 │
@@ -288,12 +304,13 @@ page counters and zoom readouts use `ui_medium`).
 ```
 
 - **Top bar**: custom-painted absolute layout: wordmark button (→ Library) with
-  ribbon + `jpdf` in Georgia bold, hairline, book title in Georgia 14.5 truncated
-  before the centre cluster (full title + path on hover). Centred page navigator
+  the app icon tile + `jpdf` in Source Sans 3 Bold 20 px, hairline, book title in
+  `ui_medium` 14 px truncated before the centre cluster (full title + path on hover).
+  Centred page navigator
   `‹` / `4 / 329` / `›`; clicking the page label turns it into an inline field
   (input bg, 1 px accent border, 4 px radius) that selects the current number so
   typing replaces it; Enter or blur commits and clamps, Esc cancels. Right cluster:
-  zoom group `− 100% +` in one 30 px inset control (surface_alt, radius 6), hairline
+  zoom group `− 100% +` in one 30 px inset control (surface_alt, radius 4), hairline
   divider, Marks toggle (label + count badge; active = accent_soft tile +
   hairline), View menu button. Zoom and View open `egui::Popup` menus (width 200 /
   236, `popover_frame`, 6 px gap, BOTTOM_END aligned):
@@ -309,7 +326,7 @@ page counters and zoom readouts use `ui_medium`).
   ribbon centre (track in hairline, accent fill, 14 px paper knob with 2 px accent
   ring, 11 px accent halo on hover/drag, tooltip "Page N of M · drag to jump");
   status text right. See the interaction rules below for the exact status order.
-- **Marks drawer**: header "Marks" (Georgia 19 px) + "N marks in this book" +
+- **Marks drawer**: header "Marks" (`ui_medium` 19 px) + "N marks in this book" +
   close; marks grouped under `Page N` with a trailing hairline; each row shows a
   colour dot, type label (Highlight / Note / Drawing), 2-line snippet; hover wash
   reveals delete (kept visible on the focused row); click jumps & pulses the mark
@@ -318,17 +335,17 @@ page counters and zoom readouts use `ui_medium`).
   the delete button cannot cancel the row's hover state (same rule on library
   cards).
 - **Selection bar** (Select tool): once a drag selection is released, a compact
-  `popover_frame` floats centred above the selection (below it when there is no
+  `popover_frame` (6 px radius) floats centred above the selection (below it when there is no
   room): 5 highlighter colour dots + hairline divider + Copy. Choosing a dot commits
   that colour as a highlight and clears the selection; Copy copies the text and
   shows "Text copied to clipboard." in the status bar. It is hidden while dragging,
   while a note editor is open, and for whitespace-only selections.
-- **Note popover**: 8 px surface frame with 12 px padding and single 6 px popover
+- **Note popover**: 6 px surface frame with 12 px padding and single popover
   shadow; title "New note"/"Edit note" + 30 px close button; 4 note colour dots;
   focused multiline text area; footer with Delete (danger ghost, existing notes
   only) and Save (primary; enabled only with text). Esc or outside focus change does
   not lose text — Save commits, X discards.
-- **Stage**: warm desk; pages are white sheets with a 6-step layered soft shadow and
+- **Stage**: neutral gray desk; pages are white sheets with a 6-step layered soft shadow and
   1 px hairline; 12 px gap between sheets, 20 px padding; slim 6 px overlay
   scrollbars; no floating widgets over the page. The only floating items above
   pages are the note popover and the selection bar.
@@ -338,31 +355,32 @@ page counters and zoom readouts use `ui_medium`).
 
 **Library**
 
-- Left sidebar 204 px (surface): ribbon + `jpdf` wordmark, primary
-  **Open PDF…** button (accent) with its `Ctrl O` hint, nav items **Library**
-  and **Settings** (active = accent-soft + accent icon/text), footer "Books
-  stay on this computer."
-- Top padding 26 px. Books are shown as covers in a left-aligned grid (min card
+- Left sidebar 204 px (surface): app icon tile (24 px) + `jpdf` wordmark in
+  `ui_bold` 22 px, primary **Open PDF…** button (accent, radius 4) with its
+  `Ctrl O` hint, nav items **Library** and **Settings** (active = accent-soft +
+  2 px accent bar + accent icon/text), footer "Books stay on this computer."
+- Top padding 22 px. Books are shown as covers in a left-aligned grid (min card
   168 px, max 5 columns, cards never wider than 214 px; fewer books → larger cards):
-  3:4 paper cards, layered soft shadow that deepens on hover, hairline in
-  `page_border`, bottom reading ribbon (accent progress = last page / page count,
-  shown once a book has been read past page 1), serif title clamped to 2 lines with
-  *word* wrapping, and a concrete meta line ("Page 4 of 586" / "596 pages" /
-  "File missing" in danger).
+  3:4 paper cards, tight 3-step shadow that deepens on hover, hairline in
+  `page_border`, semibold sans title clamped to 2 lines, a concrete meta line
+  ("Page 4 of 586" / "596 pages" / "File missing" in danger) and, once a book has
+  been read past page 1, a thin accent progress bar under the meta line (= last
+  page / page count).
 - Covers are rendered at 320 px width by one dedicated background worker
   (`src/covers.rs`, fresh hayro cache per book, dropped after rendering) and drawn
   aspect-fit (never stretched or cropped) on the white card; until a cover arrives
-  the card shows a typographic placeholder (short accent rule + title in Georgia up
+  the card shows a typographic placeholder (short accent rule + title in `ui_medium` up
   to 5 lines). Missing files get a `surface_alt` card with "File not found" in
   danger and are not clickable.
-- Hovering a card shows a 26 px paper circle with a trash icon at the cover's
+- Hovering a card shows a 26 px surface circle with a trash icon at the cover's
   top-right ("Remove from library (keeps the file)"); clicking the rest of the card
   opens the book.
-- Empty state: quiet centred block — ribbon mark, Georgia "Your library is empty",
-  one muted line, primary "Open PDF…" button. Header count reads "No books yet".
+- Empty state: quiet centred block — 44 px app icon, "Your library is empty" in
+  `ui_medium` 21 px, one muted line, primary "Open PDF…" button. Header count reads
+  "No books yet".
 - **Settings is a page, not a modal window**: same sidebar (Settings active),
-  serif "Settings" heading + muted tagline "Reading, appearance and memory",
-  centred column (max 680 px), groups as flat paper panels (radius 6, hairline, no
+  "Settings" heading in `ui_medium` 24 px + muted tagline "Reading, appearance and
+  memory", centred column (max 680 px), groups as flat panels (radius 4, hairline, no
   shadow) with 60 px hairline-separated rows: title (ui_medium 13.5) + caption
   (ui 12 muted, single line, truncated with tooltip-free ellipsis at the minimum
   window) on the left, right-aligned control on the right.
@@ -387,11 +405,11 @@ page counters and zoom readouts use `ui_medium`).
     11.5 px (truncated; full path on hover).
   - The Settings page is reachable from the home sidebar and from the viewer's
     View menu (which closes the open book first, syncing progress and marks).
-- **Update modal** (`egui::Modal`): backdrop `pal.scrim`; paper panel at the
-  window centre, 560 px wide, surface fill, 1 px hairline, 8 px radius, 24 px
-  inner margin, single popover shadow. Header: serif 22 px title left, 30 px close
+- **Update modal** (`egui::Modal`): backdrop `pal.scrim`; surface panel at the
+  window centre, 560 px wide, surface fill, 1 px hairline, 6 px radius, 24 px
+  inner margin, single popover shadow. Header: `ui_medium` 22 px title left, 30 px close
   X right (all states except Downloading, which cannot be dismissed). Muted 12.5 px
-  subtitle; flat notes well (`input_bg`, 1 px `hairline_soft`, 6 px radius, 12 px
+  subtitle; flat notes well (`input_bg`, 1 px `hairline_soft`, 4 px radius, 12 px
   padding, 280 px fixed-height vertical ScrollArea, 12.5 px body text); muted
   info line; right-aligned footer buttons (Primary next to a Ghost "Not now" on
   the update prompt). States and copy:
@@ -410,11 +428,16 @@ page counters and zoom readouts use `ui_medium`).
   Closing or acknowledging notes dialogs stores `seen_version` in `updates.json`;
   the modal owns the keyboard (viewer shortcuts are skipped, the viewer stage is
   blocked, Esc/backdrop close closable dialogs only).
-- **App icon**: an oxblood rounded tile (#9C3D26) with a paper-white open book,
-  drawn procedurally in `src/icon.rs`. The single geometry feeds the runtime window
-  icon, the multi-size `assets/jpdf.ico` embedded into `jpdf.exe` and used by the
-  Inno Setup installer, the `.pdf` file-type `DefaultIcon`, and the icon shown in
-  Windows Settings → Default apps. No gradient, no letter tile, no sparkle.
+- **App icon**: a rounded tile with a red geometric J (#E5484D) and a baseline bar,
+  drawn procedurally in `src/icon.rs` in two colour variants of the same geometry:
+  dark (charcoal #181818 tile, white baseline) and light (inverted: white tile with a
+  #C9C9C9 hairline ring, charcoal baseline; J stays red). The in-app wordmark
+  (sidebar, top bar, empty state) uses the variant matching the active theme, the
+  runtime window/taskbar icon is updated via `ViewportCommand::Icon` when the theme
+  changes, and the multi-size `assets/jpdf.ico` (dark variant) is embedded into
+  `jpdf.exe` and used by the Inno Setup installer, the `.pdf` file-type `DefaultIcon`,
+  and Windows Settings → Default apps. No gradient, no sparkle, no generic book
+  pictogram.
 
 ### 2.5 Interaction rules
 
@@ -462,16 +485,17 @@ Never ship any of the following:
 
 1. Purple/indigo/violet gradients, gradient text, glows, coloured shadows,
    glassmorphism/blur, decorative mesh/orb backgrounds, sparkles glyph.
-2. Inter, Geist, Space Grotesk, Instrument Serif, or any new font not in the
-   typography tokens; all-caps tracked labels; italic-serif accent words.
+2. Inter, Geist, Space Grotesk, Instrument Serif, Georgia or any new font not in the
+   typography tokens; all-caps tracked labels; serif / italic accent words; warm
+   cream, beige or terracotta chrome.
 3. Emoji as icons or in copy. Icon tiles stacked above headings. Three-card
    feature rows. Stat rows. 01/02/03 step markers. Eyebrow badges above titles.
-4. Radii outside {2, 4, 6, 8}; pill-shaped containers; cards nested in cards;
+4. Radii outside {2, 4, 6}; pill-shaped containers; cards nested in cards;
    1 px border combined with a wide soft shadow on ordinary content.
 5. Coloured left/top border stripes as decoration.
 6. Colours, font sizes or spacing values not coming from `theme.rs` tokens.
 7. Invented per-component hover/active colours (use token ramps).
-8. Uniform density: every screen must have one clear primary element (serif
+8. Uniform density: every screen must have one clear primary element (screen
    title or the document itself) and quiet supporting chrome.
 9. Low-contrast text or icon-only-only meaning (WCAG AA enforced in tests).
 10. Marketing copy, exclamation marks, Title Case Everything.

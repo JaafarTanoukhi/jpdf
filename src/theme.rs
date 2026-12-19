@@ -1,11 +1,11 @@
 //! Design tokens, typography and egui styling for jpdf.
 //!
-//! Identity: "Lamplight — a quiet reading desk". Warm paper chrome on a stone
-//! desk, ink-coloured text, a single oxblood accent, Segoe UI for controls and
-//! Georgia for editorial titles. See `docs/UI_DESIGN.md` for the full rationale
-//! and the banned-pattern list. Every colour and font used by UI code comes
-//! from this module; the tests at the bottom enforce WCAG contrast for the
-//! token pairs the interface relies on.
+//! Identity: "Charcoal & Red" — a plain 2018–2020 desktop tool. Neutral gray
+//! chrome on a slightly darker desk, near-black ink, one signal red, bundled
+//! Source Sans 3 for every label and title, and Consolas for shortcut hints.
+//! See `docs/UI_DESIGN.md` for the full rationale and the banned-pattern list.
+//! Every colour and font used by UI code comes from this module; the tests at
+//! the bottom enforce WCAG contrast for the token pairs the interface relies on.
 
 use crate::storage::ThemePref;
 use eframe::egui::{
@@ -17,9 +17,9 @@ pub struct Palette {
     pub dark: bool,
     /// Stage behind the pages; also the background of library/settings pages.
     pub desk: Color32,
-    /// Chrome planes: bars, rail, drawer, popovers, settings groups.
+    /// Chrome planes: bars, rail, drawer, popovers, settings groups, sidebar.
     pub surface: Color32,
-    /// Inset wells: segmented tracks, subtle fills.
+    /// Inset wells: segmented tracks, subtle fills, progress tracks.
     pub surface_alt: Color32,
     /// Text inputs.
     pub input_bg: Color32,
@@ -27,7 +27,7 @@ pub struct Palette {
     pub hairline: Color32,
     /// Row separators and subtle rules.
     pub hairline_soft: Color32,
-    /// Primary text and editorial titles.
+    /// Primary text, titles and active labels.
     pub ink: Color32,
     /// Body text.
     pub text: Color32,
@@ -39,12 +39,12 @@ pub struct Palette {
     pub hover: Color32,
     /// Pressed wash.
     pub pressed: Color32,
-    /// Oxblood accent: primary buttons, active indicators, progress, focus.
+    /// Signal red: primary buttons, active indicators, progress, focus.
     pub accent: Color32,
     pub accent_hover: Color32,
     /// Accent used as text/icon colour on surfaces.
     pub accent_text: Color32,
-    /// Background of active items (tool, nav row).
+    /// Background of active items (tool, nav row, tab).
     pub accent_soft: Color32,
     pub accent_soft_border: Color32,
     /// Text/icons placed on an accent fill.
@@ -96,156 +96,150 @@ pub fn with_alpha(color: Color32, alpha: f32) -> Color32 {
 
 pub fn palette(dark: bool) -> Palette {
     if dark {
-        // "Lamplight" — the night desk.
+        // "Charcoal" — the night theme.
         Palette {
             dark: true,
-            desk: rgb(0x17130F),
-            surface: rgb(0x211C17),
-            surface_alt: rgb(0x2A241E),
-            input_bg: rgb(0x1A1612),
-            hairline: rgb(0x3A3229),
-            hairline_soft: rgb(0x2E2821),
-            ink: rgb(0xF1EADF),
-            text: rgb(0xD6CCBE),
-            muted: rgb(0xA79C8D),
-            faint: rgb(0x6E6459),
-            hover: rgb(0x2C251F),
-            pressed: rgb(0x342C25),
-            accent: rgb(0xC9603F),
-            accent_hover: rgb(0xDA7150),
-            accent_text: rgb(0xE99175),
-            accent_soft: rgb(0x3A241C),
-            accent_soft_border: rgb(0x5A382C),
-            on_accent: rgb(0x180E09),
+            desk: rgb(0x1A1A1A),
+            surface: rgb(0x222222),
+            surface_alt: rgb(0x2B2B2B),
+            input_bg: rgb(0x181818),
+            hairline: rgb(0x3B3B3B),
+            hairline_soft: rgb(0x2E2E2E),
+            ink: rgb(0xEDEDED),
+            text: rgb(0xD0D0D0),
+            muted: rgb(0x9C9C9C),
+            faint: rgb(0x5E5E5E),
+            hover: rgb(0x2E2E2E),
+            pressed: rgb(0x393939),
+            accent: rgb(0xC93A3F),
+            accent_hover: rgb(0xB83237),
+            accent_text: rgb(0xFF7A70),
+            accent_soft: rgb(0x3A2123),
+            accent_soft_border: rgb(0x5A3033),
+            on_accent: rgb(0xFFFFFF),
             danger: rgb(0xF08A7B),
             danger_bg: rgb(0x3A1E1A),
             danger_border: rgb(0x623630),
             amber: rgb(0xE9A23B),
-            selection: Color32::from_rgba_unmultiplied(233, 145, 117, 76),
-            scrollbar: Color32::from_rgba_unmultiplied(240, 225, 205, 52),
-            scrollbar_hover: Color32::from_rgba_unmultiplied(240, 225, 205, 110),
-            page_shadow: Color32::from_rgba_unmultiplied(0, 0, 0, 120),
-            page_border: rgb(0x3A3229),
+            selection: Color32::from_rgba_unmultiplied(255, 122, 112, 76),
+            scrollbar: Color32::from_rgba_unmultiplied(237, 237, 237, 52),
+            scrollbar_hover: Color32::from_rgba_unmultiplied(237, 237, 237, 110),
+            page_shadow: Color32::from_rgba_unmultiplied(0, 0, 0, 130),
+            page_border: rgb(0x3B3B3B),
             paper: Color32::WHITE,
             pin_ink: rgb(0x222A36),
-            danger_page: rgb(0xE85C45),
-            scrim: Color32::from_rgba_unmultiplied(8, 6, 4, 150),
+            danger_page: rgb(0xE5484D),
+            scrim: Color32::from_rgba_unmultiplied(0, 0, 0, 168),
         }
     } else {
-        // "Paper & Ink" — the daylight desk.
+        // "Charcoal" — the daylight theme.
         Palette {
             dark: false,
-            desk: rgb(0xE1DACC),
-            surface: rgb(0xFAF8F4),
-            surface_alt: rgb(0xF1EDE5),
-            input_bg: rgb(0xFFFDF9),
-            hairline: rgb(0xD5CCBC),
-            hairline_soft: rgb(0xE6DFD2),
-            ink: rgb(0x221E19),
-            text: rgb(0x3B352E),
-            muted: rgb(0x635A4E),
-            faint: rgb(0x9A9083),
-            hover: rgb(0xEFEAE1),
-            pressed: rgb(0xE5DED1),
-            accent: rgb(0x9C3D26),
-            accent_hover: rgb(0x84311E),
-            accent_text: rgb(0x8E3520),
-            accent_soft: rgb(0xF3E2DA),
-            accent_soft_border: rgb(0xE3C4B8),
-            on_accent: rgb(0xFFF8F3),
-            danger: rgb(0xA82A1F),
-            danger_bg: rgb(0xFBEDEA),
-            danger_border: rgb(0xECC6C0),
+            desk: rgb(0xE4E4E4),
+            surface: rgb(0xF3F3F3),
+            surface_alt: rgb(0xE8E8E8),
+            input_bg: rgb(0xFFFFFF),
+            hairline: rgb(0xD0D0D0),
+            hairline_soft: rgb(0xE0E0E0),
+            ink: rgb(0x1E1E1E),
+            text: rgb(0x333333),
+            muted: rgb(0x616161),
+            faint: rgb(0x9B9B9B),
+            hover: rgb(0xE6E6E6),
+            pressed: rgb(0xDADADA),
+            accent: rgb(0xC62F28),
+            accent_hover: rgb(0xAF2620),
+            accent_text: rgb(0xB02A24),
+            accent_soft: rgb(0xF7E2E0),
+            accent_soft_border: rgb(0xEAC2BE),
+            on_accent: rgb(0xFFFFFF),
+            danger: rgb(0xA3231D),
+            danger_bg: rgb(0xFBE9E7),
+            danger_border: rgb(0xEFC5C1),
             amber: rgb(0xC98A07),
-            selection: Color32::from_rgba_unmultiplied(156, 61, 38, 52),
-            scrollbar: Color32::from_rgba_unmultiplied(48, 38, 24, 64),
-            scrollbar_hover: Color32::from_rgba_unmultiplied(48, 38, 24, 120),
-            page_shadow: Color32::from_rgba_unmultiplied(52, 38, 18, 64),
-            page_border: rgb(0xD8D0C2),
+            selection: Color32::from_rgba_unmultiplied(198, 47, 40, 52),
+            scrollbar: Color32::from_rgba_unmultiplied(30, 30, 30, 64),
+            scrollbar_hover: Color32::from_rgba_unmultiplied(30, 30, 30, 120),
+            page_shadow: Color32::from_rgba_unmultiplied(0, 0, 0, 56),
+            page_border: rgb(0xC9C9C9),
             paper: Color32::WHITE,
             pin_ink: rgb(0x222A36),
             danger_page: rgb(0xC22B1F),
-            scrim: Color32::from_rgba_unmultiplied(34, 30, 25, 84),
+            scrim: Color32::from_rgba_unmultiplied(0, 0, 0, 88),
         }
     }
 }
 
-/// Shadow for floating surfaces only (menus, popovers, selection bar).
+/// Shadow for floating surfaces only (menus, popovers, selection bar, modals).
 pub fn popover_shadow(pal: &Palette) -> egui::epaint::Shadow {
     egui::epaint::Shadow {
-        offset: [0, 6],
-        blur: 20,
+        offset: [0, 4],
+        blur: 12,
         spread: 0,
-        color: Color32::from_black_alpha(if pal.dark { 120 } else { 38 }),
+        color: Color32::from_black_alpha(if pal.dark { 104 } else { 34 }),
     }
 }
 
 /// Typography tokens. See `docs/UI_DESIGN.md` §2.2.
 ///
-/// UI text uses the Proportional family (Segoe UI when installed, bundled
-/// fallback otherwise). Semibold and the Georgia editorial face are separate
-/// named families registered by [`install_fonts`].
+/// Every text face is bundled Source Sans 3 (Regular, SemiBold, Bold); shortcut
+/// hints use Consolas when Windows provides it. Named families are registered
+/// by [`install_fonts`].
 pub mod fonts {
     use eframe::egui::{FontFamily, FontId};
     use std::sync::{Arc, OnceLock};
 
     const UI_MEDIUM: &str = "jpdf-ui-medium";
-    const SERIF: &str = "jpdf-serif";
-    const SERIF_BOLD: &str = "jpdf-serif-bold";
+    const UI_BOLD: &str = "jpdf-ui-bold";
+    const MONO: &str = "jpdf-mono";
 
     struct Families {
         ui_medium: FontFamily,
-        serif: FontFamily,
-        serif_bold: FontFamily,
+        ui_bold: FontFamily,
+        mono: FontFamily,
     }
 
     fn families() -> &'static Families {
         static FAMILIES: OnceLock<Families> = OnceLock::new();
         FAMILIES.get_or_init(|| Families {
             ui_medium: FontFamily::Name(Arc::from(UI_MEDIUM)),
-            serif: FontFamily::Name(Arc::from(SERIF)),
-            serif_bold: FontFamily::Name(Arc::from(SERIF_BOLD)),
+            ui_bold: FontFamily::Name(Arc::from(UI_BOLD)),
+            mono: FontFamily::Name(Arc::from(MONO)),
         })
     }
 
-    /// UI sans, regular weight.
+    /// UI sans, regular weight (body, controls, captions).
     pub fn ui(size: f32) -> FontId {
         FontId::proportional(size)
     }
 
-    /// UI sans, semibold weight (titles, active states, emphasis).
+    /// UI sans, semibold weight (buttons, labels, titles, active states).
     pub fn ui_medium(size: f32) -> FontId {
         FontId::new(size, families().ui_medium.clone())
     }
 
-    /// Editorial serif (Georgia), regular.
-    pub fn serif(size: f32) -> FontId {
-        FontId::new(size, families().serif.clone())
+    /// UI sans, bold weight — the "jpdf" wordmark and heavy emphasis.
+    pub fn ui_bold(size: f32) -> FontId {
+        FontId::new(size, families().ui_bold.clone())
     }
 
-    /// Editorial serif, bold — wordmark and screen titles.
-    pub fn serif_bold(size: f32) -> FontId {
-        FontId::new(size, families().serif_bold.clone())
-    }
-
-    /// Monospace — keyboard shortcut hints only.
+    /// Monospace — keyboard shortcut hints only (Consolas, bundled fallback).
     pub fn mono(size: f32) -> FontId {
-        FontId::monospace(size)
+        FontId::new(size, families().mono.clone())
     }
 }
 
-/// Load the Windows system UI/editorial fonts into egui's font definitions.
-/// Falls back silently to the bundled fonts when a file is missing.
+/// Load the bundled Source Sans 3 faces (and system Consolas for hints) into
+/// egui's font definitions. Missing system faces fall back silently to the
+/// bundled egui fonts.
 pub fn install_fonts(ctx: &egui::Context) {
     use eframe::egui::{FontData, FontDefinitions};
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::Arc;
 
-    fn load(dir: &Path, file: &str) -> Option<Arc<FontData>> {
-        std::fs::read(dir.join(file))
-            .ok()
-            .map(|data| Arc::new(FontData::from_owned(data)))
-    }
+    const SS3_REGULAR: &[u8] = include_bytes!("../assets/fonts/SourceSans3-Regular.ttf");
+    const SS3_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/SourceSans3-SemiBold.ttf");
+    const SS3_BOLD: &[u8] = include_bytes!("../assets/fonts/SourceSans3-Bold.ttf");
 
     let mut defs = FontDefinitions::default();
     let fallback = defs
@@ -253,66 +247,79 @@ pub fn install_fonts(ctx: &egui::Context) {
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
-    let font_dir = std::env::var_os("WINDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-        .join("Fonts");
+    let mono_fallback = defs
+        .families
+        .get(&FontFamily::Monospace)
+        .cloned()
+        .unwrap_or_default();
 
-    let segoe = load(&font_dir, "segoeui.ttf");
-    let segoe_semibold = load(&font_dir, "seguisb.ttf");
-    let georgia = load(&font_dir, "georgia.ttf");
-    let georgia_bold = load(&font_dir, "georgiab.ttf");
+    defs.font_data.insert(
+        "jpdf-ss3-regular".into(),
+        Arc::new(FontData::from_static(SS3_REGULAR)),
+    );
+    defs.font_data.insert(
+        "jpdf-ss3-semibold".into(),
+        Arc::new(FontData::from_static(SS3_SEMIBOLD)),
+    );
+    defs.font_data.insert(
+        "jpdf-ss3-bold".into(),
+        Arc::new(FontData::from_static(SS3_BOLD)),
+    );
 
-    // UI sans (regular). Segoe UI covers Latin/Greek/Cyrillic; the bundled
-    // fonts remain the fallback for anything missing.
-    if let Some(data) = segoe {
-        defs.font_data.insert("jpdf-segoe-ui".into(), data);
-        let mut list = vec!["jpdf-segoe-ui".to_string()];
-        list.extend(fallback.iter().cloned());
-        defs.families.insert(FontFamily::Proportional, list);
-    }
+    // Body / controls (regular). Bundled egui fonts cover anything missing.
+    let mut regular = vec!["jpdf-ss3-regular".to_string()];
+    regular.extend(fallback.iter().cloned());
+    defs.families.insert(FontFamily::Proportional, regular);
 
-    // UI sans (semibold): titles, buttons, active states. Falls back to the
-    // regular face first so missing semibold glyphs don't jump to another style.
-    let mut medium = Vec::new();
-    if let Some(data) = segoe_semibold {
-        defs.font_data.insert("jpdf-segoe-ui-semibold".into(), data);
-        medium.push("jpdf-segoe-ui-semibold".to_string());
-    }
-    if defs.font_data.contains_key("jpdf-segoe-ui") {
-        medium.push("jpdf-segoe-ui".to_string());
-    }
+    // Semibold: titles, labels, active states. Falls back to Regular first so
+    // missing glyphs keep the same weight class.
+    let mut medium = vec![
+        "jpdf-ss3-semibold".to_string(),
+        "jpdf-ss3-regular".to_string(),
+    ];
     medium.extend(fallback.iter().cloned());
     defs.families
         .insert(FontFamily::Name(Arc::from("jpdf-ui-medium")), medium);
 
-    // Editorial serif (Georgia) for wordmark, screen titles and book titles.
-    let mut register_serif = |family: &str, key: &str, data: Option<Arc<FontData>>, fallback: &Vec<String>| {
-        let mut list = Vec::new();
-        if let Some(data) = data {
-            defs.font_data.insert(key.to_string(), data);
-            list.push(key.to_string());
-        }
-        list.extend(fallback.iter().cloned());
-        defs.families
-            .insert(FontFamily::Name(Arc::from(family)), list);
-    };
-    register_serif("jpdf-serif", "jpdf-georgia", georgia, &fallback);
-    register_serif("jpdf-serif-bold", "jpdf-georgia-bold", georgia_bold, &fallback);
+    // Bold: wordmark and heavy emphasis.
+    let mut bold = vec!["jpdf-ss3-bold".to_string(), "jpdf-ss3-semibold".to_string()];
+    bold.extend(fallback.iter().cloned());
+    defs.families
+        .insert(FontFamily::Name(Arc::from("jpdf-ui-bold")), bold);
+
+    // Shortcut hints: Consolas from %WINDIR%\Fonts when available, otherwise
+    // the bundled egui monospace.
+    let font_dir = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("Fonts");
+    let mut mono = Vec::new();
+    if let Ok(data) = std::fs::read(font_dir.join("consola.ttf")) {
+        defs.font_data
+            .insert("jpdf-consolas".into(), Arc::new(FontData::from_owned(data)));
+        mono.push("jpdf-consolas".to_string());
+    }
+    mono.extend(mono_fallback.iter().cloned());
+    defs.families
+        .insert(FontFamily::Name(Arc::from("jpdf-mono")), mono);
 
     ctx.set_fonts(defs);
 }
 
 fn visuals_for(dark: bool) -> Visuals {
     let p = palette(dark);
-    let mut v = if dark { Visuals::dark() } else { Visuals::light() };
+    let mut v = if dark {
+        Visuals::dark()
+    } else {
+        Visuals::light()
+    };
     v.dark_mode = dark;
     v.override_text_color = Some(p.text);
     v.panel_fill = p.surface;
     v.window_fill = p.surface;
     v.window_stroke = Stroke::new(1.0, p.hairline);
-    v.window_corner_radius = CornerRadius::same(8);
-    v.menu_corner_radius = CornerRadius::same(6);
+    v.window_corner_radius = CornerRadius::same(6);
+    v.menu_corner_radius = CornerRadius::same(4);
     v.window_shadow = popover_shadow(&p);
     v.popup_shadow = popover_shadow(&p);
     v.extreme_bg_color = p.input_bg;
@@ -324,18 +331,39 @@ fn visuals_for(dark: bool) -> Visuals {
     v.selection.bg_fill = p.selection;
     v.selection.stroke = Stroke::new(1.0, p.accent_text);
 
-    let set = |w: &mut egui::style::WidgetVisuals, fill: Color32, weak: Color32, stroke: Color32, fg: Color32| {
+    let set = |w: &mut egui::style::WidgetVisuals,
+               fill: Color32,
+               weak: Color32,
+               stroke: Color32,
+               fg: Color32| {
         w.bg_fill = fill;
         w.weak_bg_fill = weak;
         w.bg_stroke = Stroke::new(1.0, stroke);
         w.fg_stroke = Stroke::new(1.0, fg);
         w.corner_radius = CornerRadius::same(4);
     };
-    set(&mut v.widgets.noninteractive, p.surface, p.surface, p.hairline_soft, p.text);
-    v.widgets.noninteractive.corner_radius = CornerRadius::same(6);
-    set(&mut v.widgets.inactive, p.input_bg, p.surface_alt, p.hairline, p.text);
+    set(
+        &mut v.widgets.noninteractive,
+        p.surface,
+        p.surface,
+        p.hairline_soft,
+        p.text,
+    );
+    set(
+        &mut v.widgets.inactive,
+        p.input_bg,
+        p.surface_alt,
+        p.hairline,
+        p.text,
+    );
     set(&mut v.widgets.hovered, p.hover, p.hover, p.hairline, p.ink);
-    set(&mut v.widgets.active, p.pressed, p.accent_soft, p.accent, p.ink);
+    set(
+        &mut v.widgets.active,
+        p.pressed,
+        p.accent_soft,
+        p.accent,
+        p.ink,
+    );
     set(&mut v.widgets.open, p.hover, p.hover, p.hairline, p.ink);
     v
 }
@@ -352,16 +380,22 @@ pub fn apply(ctx: &egui::Context, pref: ThemePref) {
     ctx.set_visuals_of(Theme::Dark, visuals_for(true));
     ctx.all_styles_mut(|style| {
         style.text_styles.insert(TextStyle::Body, fonts::ui(13.0));
-        style.text_styles.insert(TextStyle::Button, fonts::ui_medium(13.0));
+        style
+            .text_styles
+            .insert(TextStyle::Button, fonts::ui_medium(13.0));
         style.text_styles.insert(TextStyle::Small, fonts::ui(11.5));
-        style.text_styles.insert(TextStyle::Heading, fonts::serif_bold(22.0));
-        style.text_styles.insert(TextStyle::Monospace, fonts::mono(11.0));
+        style
+            .text_styles
+            .insert(TextStyle::Heading, fonts::ui_medium(22.0));
+        style
+            .text_styles
+            .insert(TextStyle::Monospace, fonts::mono(11.0));
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.spacing.button_padding = egui::vec2(10.0, 4.0);
         style.spacing.interact_size.y = 28.0;
         style.spacing.menu_margin = egui::Margin::same(4);
         style.animation_time = 0.10;
-        // Chrome text is lab, not content: dragging over labels must not start
+        // Chrome text is UI, not content: dragging over labels must not start
         // a text selection.
         style.interaction.selectable_labels = false;
     });
@@ -423,24 +457,65 @@ mod tests {
             assert_contrast(&pal, pal.text, pal.desk, 4.5, "text on desk");
             assert_contrast(&pal, pal.muted, pal.surface, 4.5, "muted on surface");
             assert_contrast(&pal, pal.muted, pal.desk, 4.5, "muted on desk");
-            assert_contrast(&pal, pal.muted, pal.surface_alt, 4.5, "muted on surface_alt");
-            assert_contrast(&pal, pal.accent_text, pal.surface, 4.5, "accent text on surface");
-            assert_contrast(&pal, pal.accent_text, pal.accent_soft, 4.5, "accent text on active item");
+            assert_contrast(
+                &pal,
+                pal.muted,
+                pal.surface_alt,
+                4.5,
+                "muted on surface_alt",
+            );
+            assert_contrast(
+                &pal,
+                pal.accent_text,
+                pal.surface,
+                4.5,
+                "accent text on surface",
+            );
+            assert_contrast(
+                &pal,
+                pal.accent_text,
+                pal.accent_soft,
+                4.5,
+                "accent text on active item",
+            );
             assert_contrast(&pal, pal.accent_text, pal.desk, 4.5, "accent text on desk");
-            assert_contrast(&pal, pal.on_accent, pal.accent, 4.5, "label on primary button");
-            assert_contrast(&pal, pal.on_accent, pal.accent_hover, 4.5, "label on primary button hover");
+            assert_contrast(
+                &pal,
+                pal.on_accent,
+                pal.accent,
+                4.5,
+                "label on primary button",
+            );
+            assert_contrast(
+                &pal,
+                pal.on_accent,
+                pal.accent_hover,
+                4.5,
+                "label on primary button hover",
+            );
             assert_contrast(&pal, pal.danger, pal.surface, 4.5, "danger text on surface");
-            assert_contrast(&pal, pal.danger, pal.danger_bg, 4.5, "danger text on danger background");
+            assert_contrast(
+                &pal,
+                pal.danger,
+                pal.danger_bg,
+                4.5,
+                "danger text on danger background",
+            );
             // Icon-only / non-text indicators need 3:1.
             assert_contrast(&pal, pal.accent, pal.surface, 3.0, "accent icon on surface");
-            assert_contrast(&pal, pal.accent, pal.desk, 3.0, "progress ribbon on desk");
-            assert_contrast(&pal, pal.accent_text, pal.accent_soft, 3.0, "active icon on active item");
+            assert_contrast(&pal, pal.accent, pal.desk, 3.0, "accent marker on desk");
+            assert_contrast(
+                &pal,
+                pal.accent_text,
+                pal.accent_soft,
+                3.0,
+                "active icon on active item",
+            );
         }
     }
 
     #[test]
     fn chrome_planes_separate_from_the_desk() {
-        // TailThemes' failure #2: an idea that never reaches the token value.
         // The surface and the desk must be visibly different in both themes.
         for pal in [palette(false), palette(true)] {
             let ratio = contrast_ratio(pal.surface, pal.desk);
@@ -453,9 +528,35 @@ mod tests {
     }
 
     #[test]
-    fn accent_is_oxblood_not_purple_or_green() {
-        // The accent is a deliberate oxblood decision. Guard against drifting
-        // back to indigo/violet (hue ~250-290) or emerald (~150) defaults.
+    fn chrome_stays_neutral_gray() {
+        // The 2018–2020 desktop identity is neutral gray / black / white chrome.
+        // Guard against drifting back to warm cream or tinted surfaces.
+        for pal in [palette(false), palette(true)] {
+            for (name, color) in [
+                ("desk", pal.desk),
+                ("surface", pal.surface),
+                ("surface_alt", pal.surface_alt),
+                ("input_bg", pal.input_bg),
+                ("hairline", pal.hairline),
+                ("hairline_soft", pal.hairline_soft),
+                ("hover", pal.hover),
+                ("pressed", pal.pressed),
+            ] {
+                let [r, g, b, _] = color.to_srgba_unmultiplied();
+                let spread = r.max(g).max(b) - r.min(g).min(b);
+                assert!(
+                    spread <= 2,
+                    "{} {name} drifted to rgb({r},{g},{b}) — keep chrome neutral gray",
+                    if pal.dark { "dark" } else { "light" }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn accent_is_red_not_purple_or_green() {
+        // The accent is one signal red. Guard against drifting back to
+        // indigo/violet (hue ~250-290) or emerald (~150) defaults.
         fn hue(color: Color32) -> f32 {
             let [r, g, b, _] = color.to_srgba_unmultiplied();
             let (r, g, b) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
@@ -478,25 +579,26 @@ mod tests {
             for color in [pal.accent, pal.accent_hover, pal.accent_text] {
                 let h = hue(color);
                 assert!(
-                    (5.0..=30.0).contains(&h),
-                    "accent hue drifted to {h:.1}° — keep the oxblood accent"
+                    !(25.0..=345.0).contains(&h),
+                    "accent hue drifted to {h:.1}° — keep the signal red"
                 );
             }
         }
     }
 
     #[test]
-    fn sans_and_serif_have_distinct_roles() {
-        // Mechanical guard for the typography decision: font helpers must not
-        // collapse to one family handle.
+    fn font_weights_have_distinct_roles() {
+        // Mechanical guard for the typography decision: regular, semibold,
+        // bold and mono must resolve to distinct families.
         assert_ne!(
             format!("{:?}", fonts::ui(13.0)),
             format!("{:?}", fonts::ui_medium(13.0))
         );
         assert_ne!(
-            format!("{:?}", fonts::serif(20.0)),
-            format!("{:?}", fonts::ui(20.0))
+            format!("{:?}", fonts::ui_medium(20.0)),
+            format!("{:?}", fonts::ui_bold(20.0))
         );
-        assert!(!format!("{:?}", fonts::serif_bold(20.0)).contains("Proportional"));
+        assert!(!format!("{:?}", fonts::ui_bold(20.0)).contains("Proportional"));
+        assert!(!format!("{:?}", fonts::mono(11.0)).contains("Proportional"));
     }
 }

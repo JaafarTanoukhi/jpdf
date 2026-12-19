@@ -1757,7 +1757,7 @@ impl Viewer {
                 let frame_response = egui::Frame::NONE
                     .fill(pal.surface)
                     .stroke(Stroke::new(1.0, pal.hairline))
-                    .corner_radius(CornerRadius::same(8))
+                    .corner_radius(CornerRadius::same(6))
                     .inner_margin(Margin::same(12))
                     .shadow(popover_shadow(pal))
                     .show(ui, |ui| {
@@ -2119,7 +2119,7 @@ fn paint_page_sheet(painter: &egui::Painter, pal: &Palette, geom: &PageGeom) {
         let alpha = (base_alpha * mul).clamp(0.0, 0.6);
         painter.rect_filled(
             rect.expand(expand).translate(vec2(0.0, dy)),
-            CornerRadius::same(7),
+            CornerRadius::same(4),
             with_alpha(pal.page_shadow, alpha),
         );
     }

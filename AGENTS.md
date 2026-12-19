@@ -112,10 +112,14 @@ Type 3 fonts — treat that as expected, not a bug in jpdf.
 
 ## Design identity (do not drift)
 
-jpdf is **"Lamplight — a quiet reading desk"**: warm paper chrome on a stone-coloured
-desk, ink text, one oxblood accent, Georgia for editorial titles, Segoe UI for
-controls. It is a study instrument, not a SaaS landing page. It must never drift
-toward the "AI design slop" median.
+jpdf is **"Charcoal & Red — a plain desktop tool"** (the 2018–2020 VS Code / Discord /
+Acrobat Reader DC family): neutral gray chrome on a darker neutral desk, near-black
+ink, white paper pages, one signal red, bundled Source Sans 3 everywhere (no serif),
+Consolas for shortcut hints, compact 4 px controls and flat hairline panels. The earlier
+warm cream + Georgia "Lamplight" identity was the "tasteful AI" palette and is gone; do
+not drift back toward cream/beige/terracotta, serif titles, oversized rounded cards or
+floating pill chrome. The top bar and right dock are intentionally pane-shaped so opening
+the same PDF in multiple windows and adding an AI assistant tab beside Marks stays natural.
 
 ### Hard rules (mechanical)
 
@@ -126,35 +130,39 @@ toward the "AI design slop" median.
    white for pages) and OS viewport title are the only exceptions. If a new colour is
    genuinely needed: add it to both palettes in `theme.rs`, give it a documented role,
    add a contrast assertion in `theme::tests`, and update `docs/UI_DESIGN.md`.
-2. **One accent.** Oxblood (`accent` #9C3D26 light / #C9603F dark). Its jobs: primary
-   button, active tool/nav/tab, progress/ribbon fill, focus. No purple/indigo/violet,
-   no emerald fallback, no second chrome accent. Highlighter/pen colours are *user
-   content*, never UI decoration. `theme::tests::accent_is_oxblood_not_purple_or_green`
-   guards the hue.
+2. **One accent.** Signal red (`accent` #C62F28 light / #C93A3F dark; `on_accent` is
+   white in both themes). Its jobs: primary button, active tool/nav/tab, progress
+   fill, focus. No purple/indigo/violet, no emerald fallback, no orange/terracotta, no
+   second chrome accent. Highlighter/pen colours are *user content*, never UI
+   decoration. `theme::tests::accent_is_red_not_purple_or_green` guards the hue.
 3. **Contrast floor.** Every text/background pair used by the UI meets WCAG AA
    (4.5:1 normal text, 3:1 large text and essential icons), verified in
    `theme::tests::text_tokens_meet_wcag_aa`. `faint` is for disabled states only.
-   `surface` vs `desk` must remain visibly separate
+   Chrome tokens stay neutral gray (R/G/B spread ≤ 2) in both themes
+   (`chrome_stays_neutral_gray`), and `surface` vs `desk` must remain visibly separate
    (`chrome_planes_separate_from_the_desk`).
-4. **Radii** only `2` (page marks), `4` (buttons, inputs, menu hover), `6` (toolbar
-   buttons, segmented, cards, panels, toasts, rail), `8` (popovers/note editor). No
-   pills/capsules for containers or buttons. Switches are the only round track.
+4. **Radii** only `2` (page marks and thin progress bars), `4` (buttons, inputs, menu
+   hover, rail/toolbar buttons, segmented, cards, panels, toasts), `6` (popovers, note
+   editor, update modal). No pills/capsules for containers or buttons. Switches are
+   the only round track.
 5. **Spacing** from the scale 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36,
    40. No ad-hoc "just push it 7 px" values.
 6. **Elevation is earned.** Shadows only on floating surfaces (menus, popovers,
    selection bar, toast, note editor) and material objects (page sheets, book covers).
    Bars, rail, drawer, sidebar, settings panels and library grid cells are flat,
    separated by tone and 1 px hairlines.
-7. **One loud moment per view.** Library/Settings: one serif heading (30 px), then
-   quiet chrome. Viewer: the document is the loud element; the chrome stays thin
-   (48 px top bar, 48 px rail, 32 px status bar).
-8. **Real typefaces with jobs.** `fonts::ui/ ui_medium` = Segoe UI regular/semibold
-   for controls, body, labels; `fonts::serif/ serif_bold` = Georgia for wordmark,
-   screen titles and book titles; `fonts::mono` = keyboard shortcut hints only. No
-   Inter, Geist, Space Grotesk, Instrument Serif, no all-caps tracked labels, no
-   italic-serif accent word, no mono body copy. The runtime loads the faces from
-   `%WINDIR%\Fonts` with bundled egui-font fallback — keep `system_font_fallback:
-   false` and never enable eframe's `system_fonts` feature.
+7. **One loud moment per view.** Library/Settings: one 24 px semibold sans screen
+   title, then quiet chrome. Viewer: the document is the loud element; the chrome
+   stays thin (48 px top bar, 48 px rail, 32 px status bar).
+8. **Real typefaces with jobs.** Bundled Source Sans 3 (`assets/fonts/`, OFL, loaded
+   with `include_bytes!`): `fonts::ui` = Regular for controls/body/captions;
+   `fonts::ui_medium` = SemiBold for buttons, labels, screen titles, book/card titles,
+   drawer and modal headings; `fonts::ui_bold` = Bold for the lowercase `jpdf`
+   wordmark; `fonts::mono` = Consolas (from `%WINDIR%\Fonts` when present, bundled
+   monospace fallback) for keyboard shortcut hints only. No serif or italic face is
+   shipped; no Inter, Geist, Space Grotesk, Instrument Serif, no all-caps tracked
+   labels, no mono body copy. Keep `system_font_fallback: false` and never enable
+   eframe's `system_fonts` feature.
 9. **Sentence case copy.** Terse, concrete, no exclamation marks, no emoji, no
    marketing ("effortless", "seamless", "unlock", "supercharge"), no em-dash cadence,
    no invented stats. Numbers and units are concrete ("Page 4 of 586", "256 MB").
@@ -183,12 +191,12 @@ toward the "AI design slop" median.
 - Emoji anywhere. Icon tiles stacked above headings. Three identical feature cards.
   Stat rows. 01/02/03 step kickers. Eyebrow pills above titles. Oversized italic
   serif headline words.
-- Cream/beige as a reflex "tasteful palette" (our desk is a warm *stone* surface
-  with a measured role, not a cream marketing wash), emerald accent.
+- Warm cream / beige / stone desks, terracotta accents, Georgia or any editorial
+  serif, the "warm paper" reflex palette, emerald accent.
 - `rounded-2xl` everything, nested cards, coloured left/top border stripes as
   decoration, 1 px border + wide soft shadow on ordinary content.
 - Placeholder fonts, OS-fallback-only typography, lazy loading masks, generic
-  "effortless PDF reading" copy.
+  "effortless PDF reading" copy, generic book pictograms for the app icon.
 - New dependencies, eframe/egui features, fonts or colours added without updating
   `theme.rs`, the tests and `docs/UI_DESIGN.md`.
 
@@ -196,19 +204,20 @@ toward the "AI design slop" median.
 
 | File | Responsibility |
 | --- | --- |
-| `src/theme.rs` | `Palette` tokens, `metrics::*`, `fonts::*`, `install_fonts`, egui `Visuals` + style, WCAG helpers and design-system tests. |
-| `src/widgets.rs` | Standard components: `button`, `icon_button`, `rail_button`, `toolbar_button`, `segmented`, `switch`, `swatch_dot`, `menu_item`, `popover_frame`, `paint_ribbon`, `paint_truncated`, `paint_clamped`, width helpers. |
+| `src/theme.rs` | `Palette` tokens, `metrics::*`, `fonts::*` (bundled Source Sans 3 + Consolas hints), `install_fonts`, egui `Visuals` + style, WCAG helpers and design-system tests. |
+| `src/widgets.rs` | Standard components: `button`, `icon_button`, `rail_button`, `toolbar_button`, `segmented`, `switch`, `swatch_dot`, `menu_item`, `popover_frame`, `paint_truncated`, `paint_clamped`, width helpers. |
 | `src/icons.rs` | 24-unit vector icons painted with egui shapes. Add new icons here (update `Icon::COUNT`). |
 | `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates); viewer top bar/menus, rail, marks drawer, status bar + reading ribbon; update modal and check/download state machine; shortcuts; persistence glue; toast. |
 | `src/viewer.rs` | Stage painting, layout/anchor math, scroll engine, texture/text caches, selection, markup tools, note popover, selection bar, scrollbars. |
 | `src/covers.rs` | One background worker that renders first-page cover bitmaps for the library. |
-| `src/icon.rs` | Procedural app icon (oxblood tile + paper-white open book) rendered at any size; feeds the window icon, `assets/jpdf.ico`, the exe resource and the installer. |
+| `src/icon.rs` | Procedural app icon (rounded tile + red geometric J + baseline) in two colour variants: dark (charcoal tile, white baseline) and light (inverted: white tile, hairline ring, charcoal baseline; same red J). Feeds the theme-matched in-app wordmark textures, the runtime window/taskbar icon (follows the theme), `assets/jpdf.ico` (dark variant), the exe resource and the installer. |
 | `src/shell.rs` | Windows shell hand-off: opens `ms-settings:defaultapps?registeredAppUser=jpdf` via `ShellExecuteW` (no window, no console flash). `REGISTERED_APP_NAME` must match the installer's `RegisteredApplications` value name. |
 | `src/update.rs` | Update rules: GitHub release parsing, strict `vMAJOR.MINOR.PATCH` comparison, bundled release notes, `updates.json` state, verified download + staging, PowerShell updater script + hidden launch. |
 | `src/http.rs` + `src/sha256.rs` | WinHTTP FFI client (TLS, system proxy, redirects, 64 KiB streaming) and a dependency-free SHA-256 for asset digest checks. Other OSes get a clear error. |
 | `src/engine/` | Worker pool, generation-aware job queue, hayro wrapper, compact text layer. |
 | `src/model.rs`, `src/storage.rs` | Marks, rotations, zoom/layout types, SQLite schema/API. |
 | `build.rs` + `assets/jpdf.ico` + `examples/gen_icon.rs` | Build-time Windows resources (icon + version info via build-only `winresource`); `cargo run --release --example gen_icon` regenerates the multi-size `.ico` from `src/icon.rs`. |
+| `assets/fonts/` | Bundled Source Sans 3 Regular / SemiBold / Bold (OFL, licence in `OFL.txt`) embedded into `jpdf.exe` by `theme::install_fonts`. |
 | `installer/jpdf.iss` + `installer/build.ps1` | Inno Setup 6 per-user installer (PDF handler registration, uninstaller, default-app prompt) and one-command build to `dist/jpdf-setup-<version>.exe`. |
 | `RELEASE_NOTES.md` | Notes for the upcoming release; bundled into `jpdf.exe` (offline release notes) and published as the GitHub release body. |
 | `scripts/prepare_release.py` + `tests/test_release.py` | Release prep (patch auto-bump, Cargo.toml version, generated notes if unchanged) and its Python unit tests. |
@@ -224,15 +233,22 @@ aspect-fit rendered covers; settings column max 680 px, row height 60 px.
 
 ### Component recipes
 
-- **Buttons:** `widgets::button` kinds `Primary` (one accent action per view; e.g.
-  Save, empty-library Open PDF), `Secondary` (paper + hairline; e.g. Reset to
-  defaults), `Ghost` (Copy, tertiary), `Danger` (Delete note). The sidebar's
-  "Open PDF…" button is the custom `open_pdf_button` with its `Ctrl O` hint.
+- **Buttons:** `widgets::button` kinds `Primary` (signal red + white label, one
+  accent action per view; e.g. Save, empty-library Open PDF), `Secondary` (surface +
+  hairline; e.g. Reset to defaults), `Ghost` (Copy, tertiary), `Danger` (Delete
+  note). The sidebar's "Open PDF…" button is the custom `open_pdf_button` (4 px
+  radius) with its `Ctrl O` hint in Consolas.
+- **Wordmark:** the app icon tile (24 px sidebar / 20 px top bar / 44 px empty
+  state) + lowercase `jpdf` in `fonts::ui_bold` (22 / 20 px), painted by
+  `paint_wordmark` in `app.rs`. The tile is the dark variant in dark mode and the
+  inverted light variant (white tile, charcoal baseline, red J) in light mode; the
+  runtime window/taskbar icon follows the theme too.
 - **Top bar:** custom-painted absolute layout so the wordmark/title, centred page
   navigator and right cluster (`− 100% + | Marks · View`) stay aligned at 840 px
-  width. Page number is an inline `TextEdit` that selects the current number on
-  open; Enter or blur commits, Esc cancels. Zoom menu and View menu are
-  `egui::Popup` with `popover_frame`, `menu_item`, `menu_divider`.
+  width. Book title is `ui_medium` 14 px, truncated. Page number is an inline
+  `TextEdit` that selects the current number on open; Enter or blur commits, Esc
+  cancels. Zoom menu and View menu are `egui::Popup` with `popover_frame`,
+  `menu_item`, `menu_divider`.
 - **Tool rail:** 36 px `rail_button`s (Select V, Highlight H, Note N, Pen P, Erase E),
   hairline, then 26 px `swatch_dot`s for the active annotation tool only.
 - **Marks drawer:** grouped by page (`Page N` + hairline), rows with colour dot, type
@@ -240,14 +256,15 @@ aspect-fit rendered covers; settings column max 680 px, row height 60 px.
 - **Selection bar:** floating `popover_frame` above a finished Select-tool selection
   with 5 highlight dots + Copy; hidden while dragging, whitespace-only, or editing a
   note. Clicking a dot commits a highlight directly.
-- **Note popover:** 8 px surface frame, 12 px padding, header + close, 4 note colour
+- **Note popover:** 6 px surface frame, 12 px padding, header + close, 4 note colour
   dots, focused multiline text area, Delete (left) + Save primary (right).
-- **Library cards:** 3:4 paper (`pal.paper`), 4 px radius, hairline, layered soft
-  shadow that deepens on hover, reading ribbon at bottom (accent progress), serif
-  title (2 lines max, word wrap), concrete meta line ("Page 4 of 586" / "N pages" /
-  "File missing"). Missing covers show "File not found" in `danger` and are not
-  clickable. Remove button appears top-right on hover.
-- **Settings page:** flat paper panels (hairline, radius 6, no shadow), 60 px rows
+- **Library cards:** 3:4 paper (`pal.paper`), 4 px radius, hairline, tight 3-step
+  shadow that deepens on hover, semibold sans title (`ui_medium` 14 px, 2 lines max,
+  word wrap), concrete meta line (`ui` 11.5 px; "Page 4 of 586" / "N pages" /
+  "File missing"), and a thin accent progress bar under the meta line once a book
+  has been read past page 1. Missing covers show "File not found" in `danger` and
+  are not clickable. Remove button appears top-right on hover.
+- **Settings page:** flat panels (radius 4, hairline, no shadow), 60 px rows
   with title + caption and a right-aligned control (`switch`, `segmented`,
   `cache_slider`). Group labels are sentence-case muted ui_medium, not all-caps.
   Groups: Reading (two switches, Default zoom, Default layout), Appearance (Theme),
@@ -257,12 +274,12 @@ aspect-fit rendered covers; settings column max 680 px, row height 60 px.
   a check is in flight). Update UI lives in Settings only — do not add another
   check button to the library or sidebar.
 - **Update modal:** `egui::Modal` (backdrop `pal.scrim`), surface frame with 1 px
-  hairline, 8 px radius, 24 px margin, popover shadow, 560 px wide. Georgia 22 px
-  title + 30 px close X (all states except Downloading, which is not closable);
-  muted 12.5 px subtitle; 280 px notes well (`input_bg`, hairline_soft, radius 6,
-  12 px padding, vertical ScrollArea); muted info line; footer buttons right-aligned
-  (Primary "Download & restart" / "Continue" / "Done"; Ghost "Not now" beside
-  Download & restart). Downloading shows the Georgia title, ui_medium 13 px
+  hairline, 6 px radius, 24 px margin, popover shadow, 560 px wide. `ui_medium`
+  22 px title + 30 px close X (all states except Downloading, which is not
+  closable); muted 12.5 px subtitle; 280 px notes well (`input_bg`, hairline_soft,
+  radius 4, 12 px padding, vertical ScrollArea); muted info line; footer buttons
+  right-aligned (Primary "Download & restart" / "Continue" / "Done"; Ghost "Not now"
+  beside Download & restart). Downloading shows the semibold title, ui_medium 13 px
   progress text (`0.0 / 7.5 MB · 0.0 MB/s`, 1_000_000-byte MB), a 6 px hairline
   track with accent fill (radius 3, no animation), and "jpdf will restart when the
   download finishes.". Titles: "Update available", "Updating jpdf", "You're up to
@@ -288,9 +305,10 @@ aspect-fit rendered covers; settings column max 680 px, row height 60 px.
 Previous memory work is load-bearing; keep it intact:
 
 - Windows builds wgpu with only `dx12, parking_lot`; eframe's default features stay
-  off; `system_font_fallback: false`. Fonts are loaded manually (Segoe UI +
-  Georgia TTFs) with fallback to bundled egui fonts. Release profile: LTO, strip,
-  panic=abort.
+  off; `system_font_fallback: false`. Source Sans 3 (Regular / SemiBold / Bold) is
+  bundled via `include_bytes!` from `assets/fonts/`; Consolas for shortcut hints is
+  loaded from `%WINDIR%\Fonts` when present. Bundled egui fonts remain the fallback.
+  Release profile: LTO, strip, panic=abort.
 - `engine::RenderManager`: generation-aware `JobQueue` (`set_generation` clears stale
   jobs); `open_document`/`close_document` bump the generation; workers drop the parsed
   `Pdf` and hayro caches on close/switch. Never hold parsed documents beyond the
@@ -305,8 +323,8 @@ Previous memory work is load-bearing; keep it intact:
   thread with a fresh `RenderCache` per book (dropped after the page renders); failed
   or missing books are never retried in a loop. Covers stay in `cover_textures` until
   the book is removed from the library.
-- Release binary budget: keep `jpdf.exe` around 16.4 MB (icon + version resource +
-  update client added ~0.2 MB), `jpdf-cli` around 6 MB. Do not add runtime
+- Release binary budget: keep `jpdf.exe` around 17.1 MB (16.4 MB + ~0.7 MB for the
+  three bundled Source Sans 3 faces), `jpdf-cli` around 6.2 MB. Do not add runtime
   dependencies, eframe/egui features, fonts or colours without a measured reason.
   The updater uses only system WinHTTP + an in-tree SHA-256 (no HTTP/TLS crates).
   `winresource` is a Windows-only **build** dependency (never linked into the app);
@@ -358,8 +376,8 @@ The installer is part of the product; keep it in sync with the app.
 - **Icon pipeline:** edit `src/icon.rs`, run `cargo run --release --example gen_icon`
   (writes `assets/jpdf.ico`: DIB entries 16–128 px + PNG 256 px), commit the `.ico`,
   rebuild release (build.rs embeds icon + version fields) and rebuild the installer
-  (`SetupIconFile` + exe `DefaultIcon`). All consumers share the one oxblood-book
-  geometry.
+  (`SetupIconFile` + exe `DefaultIcon`). All consumers share the one black-tile /
+  red-J geometry.
 - **Verification when touched:** `.\installer\build.ps1`; silent install
   (`jpdf-setup-*.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`); check
   `%LOCALAPPDATA%\Programs\jpdf\jpdf.exe` version info + embedded icon, Start Menu

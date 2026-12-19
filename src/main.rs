@@ -36,7 +36,7 @@ fn main() -> eframe::Result<()> {
             .with_icon(Arc::new(jpdf::icon::app_icon()))
             .with_inner_size([1200.0, 780.0])
             .with_min_inner_size([840.0, 560.0]),
-        // Native Segoe UI + Georgia are loaded from `%WINDIR%\Fonts` by
+        // Bundled Source Sans 3 (+ system Consolas for hints) is loaded by
         // `theme::install_fonts`; skip egui's system-font fallback scan.
         system_font_fallback: false,
         ..Default::default()

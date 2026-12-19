@@ -7,6 +7,7 @@
 
 use crate::covers::CoverLoader;
 use crate::engine::{self, RenderManager, RenderResult};
+use crate::icon;
 use crate::icons::{Icon, paint_icon};
 use crate::model::{Annotation, LayoutMode, MarkColor, Rotation, ZoomMode};
 use crate::storage::{BookRecord, DefaultZoom, Settings, Storage, ThemePref};
@@ -15,8 +16,8 @@ use crate::update::{self, DownloadProgress, LatestRelease, UpdateState};
 use crate::viewer::{EngineRequest, SaveStatus, Tool, Viewer, ViewerConfig};
 use crate::widgets::{
     ButtonKind, button, button_width, icon_button, menu_divider, menu_item, paint_clamped,
-    paint_ribbon, paint_truncated, popover_frame, rail_button, segmented, segmented_width,
-    swatch_dot, switch, text_width, toolbar_button, toolbar_button_width,
+    paint_truncated, popover_frame, rail_button, segmented, segmented_width, swatch_dot, switch,
+    text_width, toolbar_button, toolbar_button_width,
 };
 use eframe::egui::text::LayoutJob;
 use eframe::egui::{
@@ -153,11 +154,18 @@ pub struct JpdfApp {
     startup_notes_at: Option<Instant>,
     startup_check_at: Option<Instant>,
     update_closing: bool,
+    /// App icon bitmaps reused for the sidebar, top-bar and empty-state wordmark:
+    /// dark variant (charcoal tile) for dark mode, inverted light variant (white
+    /// tile) for light mode.
+    logo_dark: TextureHandle,
+    logo_light: TextureHandle,
+    /// Dark-state of the window/taskbar icon last sent to the viewport.
+    window_icon_dark: Option<bool>,
 }
 
 impl JpdfApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_file: Option<PathBuf>) -> Self {
-        // Real faces with distinct jobs: native UI sans + editorial serif.
+        // Bundled Source Sans 3 (regular/semibold/bold) + Consolas for hints.
         theme::install_fonts(&cc.egui_ctx);
         let mut toast: Option<(String, Instant)> = None;
         let storage = match Storage::open_default() {
@@ -174,6 +182,13 @@ impl JpdfApp {
         };
         let settings = storage.settings();
         theme::apply(&cc.egui_ctx, settings.theme);
+        let load_logo = |name: &str, variant: icon::Variant| {
+            let (size, rgba) = icon::logo_texture_rgba(variant);
+            let image = egui::ColorImage::from_rgba_unmultiplied([size, size], &rgba);
+            cc.egui_ctx.load_texture(name, image, TextureOptions::LINEAR)
+        };
+        let logo_dark = load_logo("jpdf-logo-dark", icon::Variant::Dark);
+        let logo_light = load_logo("jpdf-logo-light", icon::Variant::Light);
         let engine = RenderManager::new({
             let ctx = cc.egui_ctx.clone();
             move || ctx.request_repaint()
@@ -227,9 +242,17 @@ impl JpdfApp {
             startup_notes_at,
             startup_check_at,
             update_closing: false,
+            logo_dark,
+            logo_light,
+            window_icon_dark: None,
         };
         app.refresh_books();
         app
+    }
+
+    /// Logo texture matching the active theme (inverted tile in light mode).
+    fn logo(&self, dark: bool) -> &TextureHandle {
+        if dark { &self.logo_dark } else { &self.logo_light }
     }
 
     fn refresh_books(&mut self) {
@@ -726,7 +749,7 @@ impl JpdfApp {
                 Frame::NONE
                     .fill(pal.surface)
                     .stroke(Stroke::new(1.0, pal.hairline))
-                    .corner_radius(CornerRadius::same(8))
+                    .corner_radius(CornerRadius::same(6))
                     .inner_margin(Margin::same(24))
                     .shadow(popover_shadow(pal)),
             )
@@ -784,7 +807,7 @@ impl JpdfApp {
                     } => {
                         ui.label(
                             RichText::new("Updating jpdf")
-                                .font(fonts::serif(22.0))
+                                .font(fonts::ui_medium(22.0))
                                 .color(pal.ink),
                         );
                         ui.add_space(20.0);
@@ -1037,8 +1060,11 @@ impl JpdfApp {
             drawer_open,
             page_input,
             fullscreen,
+            logo_dark,
+            logo_light,
             ..
         } = self;
+        let logo_texture = if pal.dark { logo_dark } else { logo_light };
         let Some(viewer) = viewer.as_mut() else {
             *open_menu = None;
             return None;
@@ -1050,24 +1076,25 @@ impl JpdfApp {
         let base = Id::unique("jpdf-topbar");
 
         // ---- Wordmark: returns to the library ----
-        let wm_font = fonts::serif_bold(20.0);
-        let wm_text_w = text_width(ui, "jpdf", wm_font.clone());
+        let wm_icon = 20.0;
+        let wm_text_w = text_width(ui, "jpdf", fonts::ui_bold(20.0));
         let wm_rect = Rect::from_min_size(
             pos2(left_x, cy - 16.0),
-            vec2(6.0 + 4.0 + 7.0 + wm_text_w + 6.0, 32.0),
+            vec2(6.0 + wm_icon + 7.0 + wm_text_w + 8.0, 32.0),
         );
         let wm = ui.interact(wm_rect, base.with("wordmark"), Sense::click());
         {
             let painter = ui.painter().with_clip_rect(ui.clip_rect());
             if wm.hovered() {
-                painter.rect_filled(wm_rect, CornerRadius::same(6), pal.hover);
+                painter.rect_filled(wm_rect, CornerRadius::same(4), pal.hover);
             }
-            paint_ribbon(&painter, pos2(wm_rect.min.x + 6.0 + 2.0, cy), 18.0, pal.accent);
-            painter.text(
-                pos2(wm_rect.min.x + 6.0 + 4.0 + 7.0, cy),
-                Align2::LEFT_CENTER,
-                "jpdf",
-                wm_font,
+            paint_wordmark(
+                &painter,
+                logo_texture,
+                wm_rect.min.x + 6.0,
+                cy,
+                wm_icon,
+                20.0,
                 pal.ink,
             );
         }
@@ -1103,7 +1130,7 @@ impl JpdfApp {
         let center_w = prev_w + inner_gap + center_body_w + inner_gap + next_w;
         let center_x0 = bar.center().x - center_w * 0.5;
 
-        // ---- Divider + book title (serif, truncated before the centre cluster) ----
+        // ---- Divider + book title (truncated before the centre cluster) ----
         let div_x = wm_rect.max.x + 6.0;
         let title_x = div_x + 10.0;
         let title_max = ((center_x0 - 14.0) - title_x).clamp(0.0, 280.0);
@@ -1119,7 +1146,7 @@ impl JpdfApp {
                     pos2(title_x, cy - 9.0),
                     title_max,
                     &viewer.title,
-                    fonts::serif(14.5),
+                    fonts::ui_medium(14.0),
                     pal.ink,
                 );
             }
@@ -1532,7 +1559,7 @@ impl JpdfApp {
                 pos2(head.min.x + 16.0, head.min.y + 12.0),
                 Align2::LEFT_TOP,
                 "Marks",
-                fonts::serif(19.0),
+                fonts::ui_medium(19.0),
                 pal.ink,
             );
             let count = viewer.annotations.len();
@@ -1657,9 +1684,9 @@ impl JpdfApp {
                         {
                             let painter = ui.painter().with_clip_rect(ui.clip_rect());
                             if is_focused {
-                                painter.rect_filled(bg, CornerRadius::same(6), pal.accent_soft);
+                                painter.rect_filled(bg, CornerRadius::same(4), pal.accent_soft);
                             } else if hovered {
-                                painter.rect_filled(bg, CornerRadius::same(6), pal.hover);
+                                painter.rect_filled(bg, CornerRadius::same(4), pal.hover);
                             }
                             // Colour dot.
                             let [r, g, b] = row.color.rgb();
@@ -1684,7 +1711,7 @@ impl JpdfApp {
                             if del_hover {
                                 painter.rect_filled(
                                     del_rect,
-                                    CornerRadius::same(6),
+                                    CornerRadius::same(4),
                                     if is_focused { pal.surface } else { pal.surface_alt },
                                 );
                             }
@@ -1796,24 +1823,22 @@ impl JpdfApp {
     // Home: sidebar + library / settings pages
     // ---------------------------------------------------------------------
 
-    fn sidebar_ui(ui: &mut Ui, pal: &Palette, page: &mut HomePage) -> Option<AppCmd> {
+    fn sidebar_ui(
+        ui: &mut Ui,
+        pal: &Palette,
+        page: &mut HomePage,
+        logo: &TextureHandle,
+    ) -> Option<AppCmd> {
         let mut cmd = None;
         let rect = ui.max_rect();
         let left = rect.min.x + 16.0;
         let width = rect.width() - 32.0;
 
-        // Wordmark.
+        // Wordmark: app icon tile + "jpdf" in Source Sans 3 Bold.
         let top = rect.min.y + 20.0;
         {
             let painter = ui.painter().with_clip_rect(ui.clip_rect());
-            paint_ribbon(&painter, pos2(left + 2.0, top + 12.0), 20.0, pal.accent);
-            painter.text(
-                pos2(left + 11.0, top + 12.0),
-                Align2::LEFT_CENTER,
-                "jpdf",
-                fonts::serif_bold(22.0),
-                pal.ink,
-            );
+            paint_wordmark(&painter, logo, left, top + 12.0, 24.0, 22.0, pal.ink);
         }
 
         // Primary action: Open PDF… with its shortcut hint.
@@ -1835,14 +1860,14 @@ impl JpdfApp {
             {
                 let painter = ui.painter().with_clip_rect(ui.clip_rect());
                 if active {
-                    painter.rect_filled(row, CornerRadius::same(6), pal.accent_soft);
+                    painter.rect_filled(row, CornerRadius::same(4), pal.accent_soft);
                     painter.rect_filled(
                         Rect::from_min_size(row.min + vec2(0.0, 7.0), vec2(2.0, 20.0)),
                         CornerRadius::same(1),
                         pal.accent,
                     );
                 } else if hovered {
-                    painter.rect_filled(row, CornerRadius::same(6), pal.hover);
+                    painter.rect_filled(row, CornerRadius::same(4), pal.hover);
                 }
                 let fg = if active {
                     pal.accent_text
@@ -1907,14 +1932,15 @@ impl JpdfApp {
                 let margin = ((avail_w - 980.0) * 0.5).clamp(28.0, 160.0);
                 let content_w = (avail_w - 2.0 * margin).max(200.0);
 
-                // One editorial serif title with a quiet count beside its baseline.
-                let (header, _) = ui.allocate_exact_size(vec2(avail_w, 84.0), Sense::hover());
+                // Screen title with a quiet count beside its baseline.
+                let (header, _) = ui.allocate_exact_size(vec2(avail_w, 80.0), Sense::hover());
                 let left = header.min.x + margin;
                 {
                     let painter = ui.painter().with_clip_rect(ui.clip_rect());
-                    let galley = painter.layout_no_wrap("Library".to_string(), fonts::serif(30.0), pal.ink);
+                    let galley =
+                        painter.layout_no_wrap("Library".to_string(), fonts::ui_medium(24.0), pal.ink);
                     let size = galley.size();
-                    let title_pos = pos2(left, header.min.y + 26.0);
+                    let title_pos = pos2(left, header.min.y + 24.0);
                     painter.galley(title_pos, galley, pal.ink);
                     let count = match self.books.len() {
                         0 => "No books yet".to_string(),
@@ -1922,10 +1948,10 @@ impl JpdfApp {
                         n => format!("{n} books"),
                     };
                     painter.text(
-                        pos2(left + size.x + 14.0, title_pos.y + size.y - 3.0),
+                        pos2(left + size.x + 12.0, title_pos.y + size.y - 3.0),
                         Align2::LEFT_BOTTOM,
                         count,
-                        fonts::ui(12.5),
+                        fonts::ui(12.0),
                         pal.muted,
                     );
                 }
@@ -1933,21 +1959,26 @@ impl JpdfApp {
                 if self.books.is_empty() {
                     let (rect, _) = ui.allocate_exact_size(vec2(avail_w, 300.0), Sense::hover());
                     let cx = rect.center().x;
-                    let top = rect.min.y + 52.0;
+                    let top = rect.min.y + 46.0;
                     let bw = button_width(ui, "Open PDF…", Some(Icon::FolderOpen), 0.0);
-                    let btn_rect = Rect::from_center_size(pos2(cx, top + 122.0), vec2(bw, 30.0));
+                    let btn_rect = Rect::from_center_size(pos2(cx, top + 132.0), vec2(bw, 30.0));
                     {
                         let painter = ui.painter().with_clip_rect(ui.clip_rect());
-                        paint_ribbon(&painter, pos2(cx, top + 8.0), 24.0, pal.accent);
+                        painter.image(
+                            self.logo(pal.dark).id(),
+                            Rect::from_center_size(pos2(cx, top + 22.0), Vec2::splat(44.0)),
+                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
                         painter.text(
-                            pos2(cx, top + 34.0),
+                            pos2(cx, top + 56.0),
                             Align2::CENTER_TOP,
                             "Your library is empty",
-                            fonts::serif(22.0),
+                            fonts::ui_medium(21.0),
                             pal.ink,
                         );
                         painter.text(
-                            pos2(cx, top + 72.0),
+                            pos2(cx, top + 92.0),
                             Align2::CENTER_TOP,
                             "Open a PDF to start reading. Files stay on this computer.",
                             fonts::ui(13.0),
@@ -1986,7 +2017,7 @@ impl JpdfApp {
                 let card_w = ((content_w - gap_x * (cols - 1) as f32) / cols as f32).min(214.0);
                 let grid_left = left;
                 let cover_h = (card_w * 4.0 / 3.0).round();
-                let text_h = 66.0_f32;
+                let text_h = 82.0_f32;
                 let cell_h = cover_h + text_h;
                 let rows = self.books.len().div_ceil(cols);
                 let grid_h = rows as f32 * cell_h + rows.saturating_sub(1) as f32 * gap_y + 36.0;
@@ -2031,21 +2062,18 @@ impl JpdfApp {
                     let delete_clicked = del.as_ref().is_some_and(|r| r.clicked());
                     let hovered = !missing && (response.hovered() || del_hover);
 
-                    // Soft layered shadow; a held hover deepens it slightly.
+                    // Tight desktop shadow (three steps); a held hover deepens it.
                     let strength = if hovered { 1.35 } else { 1.0 };
                     let base_alpha = pal.page_shadow.a() as f32 / 255.0;
                     for (expand, dy, mul) in [
-                        (12.0_f32, 6.0_f32, 0.08_f32),
-                        (9.0, 4.6, 0.12),
-                        (6.5, 3.4, 0.18),
-                        (4.5, 2.4, 0.26),
-                        (3.0, 1.5, 0.40),
-                        (1.8, 0.8, 0.65),
+                        (5.0_f32, 2.5_f32, 0.12_f32),
+                        (2.6, 1.3, 0.24),
+                        (1.0, 0.5, 0.46),
                     ] {
                         let alpha = (base_alpha * mul * strength).clamp(0.0, 0.7);
                         painter.rect_filled(
                             cover.expand(expand).translate(vec2(0.0, dy)),
-                            CornerRadius::same(6),
+                            CornerRadius::same(4),
                             with_alpha(pal.page_shadow, alpha),
                         );
                     }
@@ -2090,7 +2118,7 @@ impl JpdfApp {
                             cover.width() - 32.0,
                             5,
                             &book.title,
-                            fonts::serif(15.0),
+                            fonts::ui_medium(15.0),
                             pal.ink,
                         );
                     }
@@ -2101,30 +2129,14 @@ impl JpdfApp {
                         StrokeKind::Inside,
                     );
 
-                    // Reading ribbon along the cover's bottom edge.
-                    if !missing && book.last_page > 1 {
-                        let progress = (book.last_page as f32 / book.page_count.max(1) as f32).clamp(0.0, 1.0);
-                        let bar_y = cover.max.y - 3.0;
-                        let track = Rect::from_min_max(
-                            pos2(cover.min.x + 1.0, bar_y),
-                            pos2(cover.max.x - 1.0, bar_y + 2.0),
-                        );
-                        painter.rect_filled(track, CornerRadius::same(1), with_alpha(pal.accent, 0.22));
-                        if progress > 0.0 {
-                            let filled =
-                                Rect::from_min_max(track.min, pos2(track.min.x + track.width() * progress, track.max.y));
-                            painter.rect_filled(filled, CornerRadius::same(1), pal.accent);
-                        }
-                    }
-
-                    // Title (serif, up to two lines) and a concrete meta line.
-                    paint_clamped(
+                    // Title (semibold, up to two lines) and a concrete meta line.
+                    let title_size = paint_clamped(
                         &painter,
                         pos2(cover.min.x, cover.max.y + 10.0),
                         card_w,
                         2,
                         &book.title,
-                        fonts::serif(14.5),
+                        fonts::ui_medium(14.0),
                         if missing { pal.muted } else { pal.ink },
                     );
                     let (meta, meta_color) = if missing {
@@ -2136,14 +2148,34 @@ impl JpdfApp {
                     } else {
                         (format!("{} pages", book.page_count), pal.muted)
                     };
+                    let meta_y = cover.max.y + 10.0 + title_size.y + 1.0;
                     paint_truncated(
                         &painter,
-                        pos2(cover.min.x, cover.max.y + 50.0),
+                        pos2(cover.min.x, meta_y),
                         card_w,
                         &meta,
-                        fonts::ui(12.0),
+                        fonts::ui(11.5),
                         meta_color,
                     );
+
+                    // Reading progress sits under the meta line (no strip over the cover).
+                    if !missing && book.last_page > 1 {
+                        let progress =
+                            (book.last_page as f32 / book.page_count.max(1) as f32).clamp(0.0, 1.0);
+                        let bar_y = meta_y + 19.0;
+                        let track = Rect::from_min_max(
+                            pos2(cover.min.x, bar_y),
+                            pos2(cover.max.x, bar_y + 3.0),
+                        );
+                        painter.rect_filled(track, CornerRadius::same(2), with_alpha(pal.accent, 0.20));
+                        if progress > 0.0 {
+                            let filled = Rect::from_min_max(
+                                track.min,
+                                pos2(track.min.x + track.width() * progress, track.max.y),
+                            );
+                            painter.rect_filled(filled, CornerRadius::same(2), pal.accent);
+                        }
+                    }
 
                     // Remove button appears on hover (top-right of the cover).
                     if hovered {
@@ -2200,11 +2232,11 @@ impl JpdfApp {
                 let left_pad = ((avail_w - content_w) * 0.5).max(28.0);
                 ui.add_space(26.0);
 
-                // Editorial heading.
+                // Screen heading.
                 let (heading, _) = ui.allocate_exact_size(vec2(avail_w, 48.0), Sense::hover());
                 {
                     let painter = ui.painter().with_clip_rect(ui.clip_rect());
-                    let galley = painter.layout_no_wrap("Settings".to_string(), fonts::serif(30.0), pal.ink);
+                    let galley = painter.layout_no_wrap("Settings".to_string(), fonts::ui_medium(24.0), pal.ink);
                     let size = galley.size();
                     let pos = pos2(heading.min.x + left_pad, heading.min.y);
                     painter.galley(pos, galley, pal.ink);
@@ -2476,7 +2508,7 @@ impl JpdfApp {
         } else {
             18.0
         };
-        // An ink chip: dark on the paper theme, paper on the lamplight theme.
+        // Inverse chip: near-black on the light theme, paper on the dark theme.
         let fill = pal.ink;
         let fg = if pal.dark { pal.desk } else { pal.surface };
         egui::Area::new(Id::unique("jpdf-toast"))
@@ -2487,7 +2519,7 @@ impl JpdfApp {
             .show(ctx, |ui| {
                 Frame::NONE
                     .fill(fill)
-                    .corner_radius(CornerRadius::same(6))
+                    .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::symmetric(14, 9))
                     .shadow(popover_shadow(pal))
                     .show(ui, |ui| {
@@ -2505,6 +2537,15 @@ impl eframe::App for JpdfApp {
         self.handle_shortcuts(&ctx);
 
         let pal = theme::active_palette(&ctx);
+        // Keep the runtime window/taskbar icon in sync with the theme: the light
+        // theme uses the inverted (white-tile) logo variant.
+        if self.window_icon_dark != Some(pal.dark) {
+            let variant = if pal.dark { icon::Variant::Dark } else { icon::Variant::Light };
+            ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(
+                icon::app_icon_variant(variant),
+            ))));
+            self.window_icon_dark = Some(pal.dark);
+        }
         let budget = self.settings.cache_budget_mb as usize * 1024 * 1024;
 
         // Collect finished engine work.
@@ -2597,10 +2638,11 @@ impl eframe::App for JpdfApp {
             self.sync_viewer();
             self.dispatch_requests();
         } else {
+            let home_logo = if pal.dark { &self.logo_dark } else { &self.logo_light };
             let side = egui::Panel::left("jpdf-sidebar")
                 .exact_size(metrics::SIDEBAR_WIDTH)
                 .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
-                .show(ui, |ui| Self::sidebar_ui(ui, &pal, &mut self.home_page));
+                .show(ui, |ui| Self::sidebar_ui(ui, &pal, &mut self.home_page, home_logo));
             if let Some(c) = side.inner {
                 cmd = Some(c);
             }
@@ -2643,12 +2685,37 @@ impl eframe::App for JpdfApp {
 // Chrome widgets & helpers
 // -------------------------------------------------------------------------
 
-/// Modal title row: Georgia serif title on the left, 30 px close button on the right.
+/// Wordmark lockup: the app icon tile followed by "jpdf" in Source Sans 3 Bold.
+/// Returns the right edge of the painted wordmark.
+fn paint_wordmark(
+    painter: &egui::Painter,
+    logo: &TextureHandle,
+    left: f32,
+    cy: f32,
+    icon_size: f32,
+    font_size: f32,
+    color: Color32,
+) -> f32 {
+    let icon_rect = Rect::from_min_size(pos2(left, cy - icon_size * 0.5), Vec2::splat(icon_size));
+    painter.image(
+        logo.id(),
+        icon_rect,
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+    let text_x = icon_rect.max.x + 7.0;
+    let galley = painter.layout_no_wrap("jpdf".to_owned(), fonts::ui_bold(font_size), color);
+    let size = galley.size();
+    painter.galley(pos2(text_x, cy - size.y * 0.5), galley, color);
+    text_x + size.x
+}
+
+/// Modal title row: semibold title on the left, 30 px close button on the right.
 fn update_dialog_header(ui: &mut Ui, pal: &Palette, title: &str, close_requested: &mut bool) {
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(title)
-                .font(fonts::serif(22.0))
+                .font(fonts::ui_medium(22.0))
                 .color(pal.ink),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2664,7 +2731,7 @@ fn update_notes_well(ui: &mut Ui, pal: &Palette, notes: &str) {
     Frame::NONE
         .fill(pal.input_bg)
         .stroke(Stroke::new(1.0, pal.hairline_soft))
-        .corner_radius(CornerRadius::same(6))
+        .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -2715,7 +2782,7 @@ fn zoom_cluster(
     viewer: &Viewer,
 ) -> (Option<ZoomHit>, Response) {
     let painter = ui.painter().with_clip_rect(ui.clip_rect());
-    let radius = CornerRadius::same(6);
+    let radius = CornerRadius::same(4);
     painter.rect_filled(rect, radius, pal.surface_alt);
     painter.rect_stroke(
         rect.shrink(0.5),
@@ -2736,7 +2803,7 @@ fn zoom_cluster(
         let response = ui.interact(area, id.with(id_part), Sense::click());
         let hovered = response.hovered();
         if hovered {
-            painter.rect_filled(area, CornerRadius::same(4), pal.hover);
+            painter.rect_filled(area, CornerRadius::same(3), pal.hover);
         }
         paint_icon(
             &painter,
@@ -2756,7 +2823,7 @@ fn zoom_cluster(
     let pct_response = ui.interact(pct_rect, id.with("percent"), Sense::click());
     let hovered = pct_response.hovered();
     if hovered {
-        painter.rect_filled(pct_rect, CornerRadius::same(4), pal.hover);
+        painter.rect_filled(pct_rect, CornerRadius::same(3), pal.hover);
     }
     let percent = format!("{}%", (viewer.last_scale * 100.0).round().max(1.0) as i64);
     painter.text(
@@ -2780,7 +2847,7 @@ fn zoom_cluster(
 fn open_pdf_button(ui: &mut Ui, pal: &Palette, rect: Rect) -> Response {
     let response = ui.interact(rect, ui.scope_id().with("jpdf-open-pdf"), Sense::click());
     let hovered = response.hovered();
-    let radius = CornerRadius::same(6);
+    let radius = CornerRadius::same(4);
     let fg = pal.on_accent;
     {
         let painter = ui.painter().with_clip_rect(ui.clip_rect());
@@ -2803,8 +2870,8 @@ fn open_pdf_button(ui: &mut Ui, pal: &Palette, rect: Rect) -> Response {
             pos2(rect.max.x - 10.0, rect.center().y),
             Align2::RIGHT_CENTER,
             "Ctrl O",
-            fonts::mono(9.5),
-            with_alpha(fg, 0.7),
+            fonts::mono(10.0),
+            with_alpha(fg, 0.72),
         );
     }
     if hovered {
@@ -2828,7 +2895,7 @@ fn settings_panel(ui: &mut Ui, pal: &Palette, add_rows: impl FnOnce(&mut Ui)) {
     Frame::NONE
         .fill(pal.surface)
         .stroke(Stroke::new(1.0, pal.hairline))
-        .corner_radius(CornerRadius::same(6))
+        .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::same(0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());

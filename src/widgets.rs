@@ -39,7 +39,7 @@ pub fn icon_button(
         ui.allocate_exact_size(Vec2::splat(30.0), if enabled { Sense::click() } else { Sense::hover() });
     let painter = ui.painter().with_clip_rect(ui.clip_rect());
     let hovered = enabled && response.hovered();
-    let radius = CornerRadius::same(6);
+    let radius = CornerRadius::same(4);
     let fg = if !enabled {
         pal.faint
     } else if active {
@@ -77,7 +77,7 @@ pub fn rail_button(
 ) -> Response {
     let response = ui.interact(rect, id, Sense::click());
     let painter = ui.painter().with_clip_rect(ui.clip_rect());
-    let radius = CornerRadius::same(6);
+    let radius = CornerRadius::same(4);
     let fg = if active {
         painter.rect_filled(rect, radius, pal.accent_soft);
         // Edge indicator: a second, non-colour cue at the rail's left edge.
@@ -151,7 +151,7 @@ pub fn button_width(ui: &Ui, label: &str, icon: Option<Icon>, min_width: f32) ->
     (icon_width + gap + label_width + 24.0).max(min_width).max(30.0)
 }
 
-/// Labelled button (30 px tall, 6 px radius).
+/// Labelled button (30 px tall, 4 px radius).
 pub fn button(
     ui: &mut Ui,
     pal: &Palette,
@@ -173,7 +173,7 @@ pub fn button(
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), sense);
     let hovered = enabled && response.hovered();
     let painter = ui.painter().with_clip_rect(ui.clip_rect());
-    let radius = CornerRadius::same(6);
+    let radius = CornerRadius::same(4);
 
     let (fill, border, fg) = match kind {
         ButtonKind::Primary => {
@@ -270,7 +270,7 @@ pub fn segmented<T: Copy + PartialEq>(
     let total_w = seg_w * options.len() as f32 + 4.0;
     let (rect, _) = ui.allocate_exact_size(vec2(total_w, 26.0), Sense::hover());
     let painter = ui.painter().with_clip_rect(ui.clip_rect());
-    let radius = CornerRadius::same(6);
+    let radius = CornerRadius::same(4);
     painter.rect_filled(rect, radius, pal.surface_alt);
     painter.rect_stroke(
         rect.shrink(0.5),
@@ -287,15 +287,15 @@ pub fn segmented<T: Copy + PartialEq>(
         let response = ui.interact(seg, ui.scope_id().with(("segmented", index, label)), Sense::click());
         let active = *value == selected;
         if active {
-            painter.rect_filled(seg, CornerRadius::same(4), pal.surface);
+            painter.rect_filled(seg, CornerRadius::same(3), pal.surface);
             painter.rect_stroke(
                 seg.shrink(0.5),
-                CornerRadius::same(4),
+                CornerRadius::same(3),
                 Stroke::new(1.0, pal.hairline),
                 StrokeKind::Inside,
             );
         } else if response.hovered() {
-            painter.rect_filled(seg, CornerRadius::same(4), pal.hover);
+            painter.rect_filled(seg, CornerRadius::same(3), pal.hover);
         }
         let color = if active {
             pal.ink
@@ -342,7 +342,7 @@ pub fn switch(ui: &mut Ui, pal: &Palette, on: &mut bool, tooltip: &str) -> bool 
     );
     let knob_x = if *on { track.max.x - 9.0 } else { track.min.x + 9.0 };
     let knob_center = pos2(knob_x, track.center().y);
-    // An "on" knob is dark on the oxblood fill; the "off" knob is paper with a hairline.
+    // An "on" knob is white on the signal-red fill; the "off" knob is surface with a hairline.
     if *on {
         painter.circle_filled(knob_center, 6.0, knob);
     } else {
@@ -448,7 +448,7 @@ fn badge_label(count: usize) -> String {
 
 /// 30 px labelled toolbar button painted into an explicit rectangle (used by
 /// the top bar so its groups can be centred precisely). `active` gives the
-/// oxblood-soft tile + hairline, the same active language as the rail.
+/// accent-soft tile + hairline, the same active language as the rail.
 #[allow(clippy::too_many_arguments)]
 pub fn toolbar_button(
     ui: &mut Ui,
@@ -463,7 +463,7 @@ pub fn toolbar_button(
 ) -> Response {
     let response = ui.interact(rect, id, Sense::click());
     let hovered = response.hovered();
-    let radius = CornerRadius::same(6);
+    let radius = CornerRadius::same(4);
     let painter = ui.painter().with_clip_rect(ui.clip_rect());
     if active {
         painter.rect_filled(rect, radius, pal.accent_soft);
@@ -530,18 +530,12 @@ pub fn toolbar_button(
     }
 }
 
-/// The bookbinder's ribbon mark: a short oxblood bar (wordmark + empty states).
-pub fn paint_ribbon(painter: &eframe::egui::Painter, center: Pos2, height: f32, color: Color32) {
-    let rect = Rect::from_center_size(center, vec2(4.0, height));
-    painter.rect_filled(rect, CornerRadius::same(1), color);
-}
-
 /// Frame for floating surfaces (popovers, selection bar, note editor).
 pub fn popover_frame(pal: &Palette) -> eframe::egui::Frame {
     eframe::egui::Frame::NONE
         .fill(pal.surface)
         .stroke(Stroke::new(1.0, pal.hairline))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(6))
         .inner_margin(eframe::egui::Margin::same(6))
         .shadow(popover_shadow(pal))
 }
