@@ -339,22 +339,12 @@ impl JpdfApp {
         .clamp(1, page_count);
 
         let remember = self.settings.remember_view && existing.is_some();
-        let (zoom, layout, rotation_locked, rotation) = if remember {
-            (
-                record.zoom,
-                record.layout,
-                record.rotation_locked,
-                if record.rotation_locked {
-                    record.rotation
-                } else {
-                    Rotation::ZERO
-                },
-            )
+        let (zoom, layout, rotation) = if remember {
+            (record.zoom, record.layout, record.rotation)
         } else {
             (
                 self.settings.default_zoom_mode(),
                 self.settings.default_layout,
-                false,
                 Rotation::ZERO,
             )
         };
@@ -366,7 +356,6 @@ impl JpdfApp {
             zoom,
             layout,
             rotation,
-            rotation_locked,
             initial_page,
         };
         Ok((config, bytes))
@@ -405,17 +394,11 @@ impl JpdfApp {
             let _ = storage.save_progress(viewer.book_id, viewer.page);
         }
         if viewer.take_view_dirty() {
-            let saved_rotation = if viewer.rotation_locked {
-                viewer.rotation
-            } else {
-                Rotation::ZERO
-            };
             let _ = storage.save_view(
                 viewer.book_id,
                 viewer.zoom,
                 viewer.layout,
-                saved_rotation,
-                viewer.rotation_locked,
+                viewer.rotation,
             );
         }
     }
@@ -1940,7 +1923,7 @@ impl JpdfApp {
 
         // Rotation controls (left, next to the layout switch).
         let rot_x = seg_rect.max.x + 6.0;
-        let rot_rect = Rect::from_min_size(pos2(rot_x, cy - 15.0), vec2(30.0 * 3.0 + 2.0 * 2.0, 30.0));
+        let rot_rect = Rect::from_min_size(pos2(rot_x, cy - 15.0), vec2(30.0 * 2.0 + 2.0, 30.0));
         {
             let mut child = ui.new_child(
                 UiBuilder::new()
@@ -1953,24 +1936,6 @@ impl JpdfApp {
             child.add_space(2.0);
             if icon_button(&mut child, pal, Icon::RotateCw, "Rotate right", false, true).clicked() {
                 viewer.rotate_by(90);
-            }
-            child.add_space(2.0);
-            let lock_icon = if viewer.rotation_locked {
-                Icon::Lock
-            } else {
-                Icon::Unlock
-            };
-            if icon_button(
-                &mut child,
-                pal,
-                lock_icon,
-                "Lock rotation",
-                viewer.rotation_locked,
-                true,
-            )
-            .clicked()
-            {
-                viewer.toggle_rotation_lock();
             }
         }
 
@@ -2463,7 +2428,7 @@ impl JpdfApp {
                                 ui,
                                 pal,
                                 "Remember view for each book",
-                                "Restore zoom, layout and locked rotation per book.",
+                                "Restore zoom, layout and rotation per book.",
                                 false,
                                 56.0,
                                 |ui| switch(ui, pal, remember, ""),

@@ -110,7 +110,6 @@ pub struct ViewerConfig {
     pub zoom: ZoomMode,
     pub layout: LayoutMode,
     pub rotation: Rotation,
-    pub rotation_locked: bool,
     pub initial_page: usize,
 }
 
@@ -225,7 +224,6 @@ pub struct Viewer {
     pub layout: LayoutMode,
     pub zoom: ZoomMode,
     pub rotation: Rotation,
-    pub rotation_locked: bool,
     scroll: Vec2,
     pending_anchor: Option<Anchor>,
     pending_jump: Option<usize>,
@@ -298,7 +296,6 @@ impl Viewer {
             zoom,
             layout,
             rotation,
-            rotation_locked,
             initial_page,
         } = config;
         let page_count = info.page_count();
@@ -315,7 +312,6 @@ impl Viewer {
             layout,
             zoom,
             rotation,
-            rotation_locked,
             scroll: Vec2::ZERO,
             pending_anchor: None,
             pending_jump: if scroll_layout && page > 1 { Some(page) } else { None },
@@ -802,11 +798,6 @@ impl Viewer {
         });
         self.pending_jump = None;
         self.zoom_settling_until = None;
-        self.view_dirty = true;
-    }
-
-    pub fn toggle_rotation_lock(&mut self) {
-        self.rotation_locked = !self.rotation_locked;
         self.view_dirty = true;
     }
 
@@ -3218,7 +3209,6 @@ mod tests {
             zoom: ZoomMode::Width,
             layout: LayoutMode::Scroll,
             rotation: Rotation::ZERO,
-            rotation_locked: false,
             added_at: 0,
             last_opened_at: 0,
         };
@@ -3240,7 +3230,6 @@ mod tests {
                 zoom: ZoomMode::Width,
                 layout: LayoutMode::Scroll,
                 rotation: Rotation::ZERO,
-                rotation_locked: false,
                 initial_page: 1,
             },
         )

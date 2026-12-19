@@ -110,7 +110,6 @@ pub struct BookRecord {
     pub zoom: ZoomMode,
     pub layout: LayoutMode,
     pub rotation: Rotation,
-    pub rotation_locked: bool,
     pub added_at: i64,
     pub last_opened_at: i64,
 }
@@ -163,7 +162,6 @@ CREATE TABLE IF NOT EXISTS books (
     custom_scale REAL NOT NULL DEFAULT 1.0,
     layout TEXT NOT NULL DEFAULT 'scroll',
     rotation INTEGER NOT NULL DEFAULT 0,
-    rotation_locked INTEGER NOT NULL DEFAULT 0,
     added_at INTEGER NOT NULL,
     last_opened_at INTEGER NOT NULL
 );
@@ -254,7 +252,6 @@ impl Storage {
         let custom_scale: f64 = row.get(6)?;
         let layout: String = row.get(7)?;
         let rotation: i64 = row.get(8)?;
-        let locked: i64 = row.get(9)?;
         let zoom = match zoom.as_str() {
             "height" => ZoomMode::Height,
             "custom" => ZoomMode::Custom(custom_scale as f32),
@@ -271,13 +268,12 @@ impl Storage {
             zoom,
             layout: LayoutMode::parse(&layout),
             rotation: Rotation::from_degrees(rotation as i32),
-            rotation_locked: locked != 0,
-            added_at: row.get(10)?,
-            last_opened_at: row.get(11)?,
+            added_at: row.get(9)?,
+            last_opened_at: row.get(10)?,
         })
     }
 
-    const BOOK_COLUMNS: &'static str = "id, path, title, page_count, last_page, zoom, custom_scale, layout, rotation, rotation_locked, added_at, last_opened_at";
+    const BOOK_COLUMNS: &'static str = "id, path, title, page_count, last_page, zoom, custom_scale, layout, rotation, added_at, last_opened_at";
 
     pub fn book_by_path(&self, path: &str) -> Option<BookRecord> {
         self.conn
@@ -357,7 +353,6 @@ impl Storage {
         zoom: ZoomMode,
         layout: LayoutMode,
         rotation: Rotation,
-        rotation_locked: bool,
     ) -> rusqlite::Result<()> {
         let (zoom_name, custom_scale) = match zoom {
             ZoomMode::Width => ("width", 1.0_f32),
@@ -365,14 +360,13 @@ impl Storage {
             ZoomMode::Custom(scale) => ("custom", scale),
         };
         self.conn.execute(
-            "UPDATE books SET zoom = ?2, custom_scale = ?3, layout = ?4, rotation = ?5, rotation_locked = ?6 WHERE id = ?1",
+            "UPDATE books SET zoom = ?2, custom_scale = ?3, layout = ?4, rotation = ?5 WHERE id = ?1",
             params![
                 book_id,
                 zoom_name,
                 custom_scale as f64,
                 layout.name(),
-                rotation.degrees() as i64,
-                rotation_locked as i64
+                rotation.degrees() as i64
             ],
         )?;
         Ok(())
@@ -617,14 +611,13 @@ mod tests {
         assert_eq!(b.last_page, 1);
         assert_eq!(b.page_count, 300);
         s.save_progress(b.id, 42).unwrap();
-        s.save_view(b.id, ZoomMode::Custom(1.5), LayoutMode::Paged, Rotation::from_degrees(90), true)
+        s.save_view(b.id, ZoomMode::Custom(1.5), LayoutMode::Paged, Rotation::from_degrees(90))
             .unwrap();
         let again = s.touch_book(r"C:\Books\Math.pdf", "Math", 300).unwrap();
         assert_eq!(again.last_page, 42);
         assert_eq!(again.zoom, ZoomMode::Custom(1.5));
         assert_eq!(again.layout, LayoutMode::Paged);
         assert_eq!(again.rotation.degrees(), 90);
-        assert!(again.rotation_locked);
         assert_eq!(s.books().len(), 1);
         s.remove_book(b.id).unwrap();
         assert!(s.books().is_empty());

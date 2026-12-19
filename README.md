@@ -40,12 +40,12 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 - A **reading ribbon** in the status bar shows reading percentage inside its knob
   and bookmark ticks; click a tick to jump to that bookmark, or click/drag the
   ribbon to jump anywhere
-- Rotate left/right and rotation lock per book in the status bar
+- Rotate left/right buttons in the status bar; rotation is remembered per book
 - Full screen (`F11`, also in the zoom menu)
 - Text selection with a floating bar: **Copy** or turn the selection into a
   highlight in one click; `Ctrl`+`C` also copies
 - Mark undo/redo buttons in the top bar (`Ctrl`+`Z`, `Ctrl`+`Y` / `Ctrl`+`Shift`+`Z`)
-- **Reopens every book exactly where you left off** (page, zoom, layout, locked rotation)
+- **Reopens every book exactly where you left off** (page, zoom, layout, rotation)
 
 **Marks** (Select, Note and Marker on a slim left rail, plus the Bookmark button)
 

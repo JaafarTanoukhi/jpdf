@@ -168,7 +168,7 @@ tight shadows. It is a study instrument, not a marketing page.
 | Copy | Terse, concrete, sentence case, no exclamation marks | "Open PDF…", "Marks saved", "2 books". No "effortlessly", no title-case-everything. |
 
 It is explicitly **not** a reskin of Rawan's Concour. Feature parity is kept
-(view, zoom, rotate, lock, fullscreen, scroll/paged, highlight/note/marker, bookmarks, undo/redo, right-click erase,
+(view, zoom, rotate, fullscreen, scroll/paged, highlight/note/marker, bookmarks, undo/redo, right-click erase,
 marks list, settings, resume, copy); the presentation is new.
 
 ### 2.1 Colour tokens
@@ -325,7 +325,7 @@ all-caps); concrete numerals for page counts.
   hairline, and the 26 px palette dots of the active colour tool only (4 note, 4
   marker). Keyboard: V, N, P.
 - **Status bar** (32 px): layout switch left (segmented Scroll / Pages), then
-  Rotate left / Rotate right / Lock rotation 30 px icon buttons; reading ribbon
+  Rotate left / Rotate right 30 px icon buttons; reading ribbon
   centre (track in hairline, accent fill, 24 px paper knob with 2 px accent ring
   showing the reading percentage inside, 15 px accent halo on hover/drag, small
   bookmark-logo markers on the track that jump to their page when clicked,
@@ -409,7 +409,7 @@ all-caps); concrete numerals for page counts.
   window) on the left, right-aligned control on the right.
   - Reading: two switches, Default zoom segmented (Fit width / Fit height / 100%),
     Default layout segmented (Scroll / Pages). Captions: "Jump to the last page you
-    were reading.", "Restore zoom, layout and locked rotation per book.", "For new
+    were reading.", "Restore zoom, layout and rotation per book.", "For new
     books, and when a book has no saved view.", "Continuous scroll or one page at
     a time."
   - Marks: Group marks by segmented (By mark / By page; default By mark; shared
@@ -473,8 +473,8 @@ all-caps); concrete numerals for page counts.
   click.
 - Default zoom / layout captions updated as above; the Page cache caption is
   "Memory kept for rendered pages (more speeds up revisits)."
-- **Status bar**: layout switch left; Rotate left / Rotate right / Lock rotation
-  buttons next; reading ribbon filling the middle (thin page-position track;
+- **Status bar**: layout switch left; Rotate left / Rotate right buttons next;
+  reading ribbon filling the middle (thin page-position track;
   knob at `(page-1)/(count-1)` showing the percentage inside; bookmark-logo
   markers click to jump; click or drag anywhere else on it to scrub straight to
   that page — in the live app the knob quantises to pages as you drag); status

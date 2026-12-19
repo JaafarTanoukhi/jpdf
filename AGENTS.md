@@ -99,8 +99,9 @@ cargo build --release --bin jpdf --bin jpdf-cli
 
 Keep all existing features working: library with rendered cover cards, resume page,
 per-book view memory, Scroll/Pages layouts, zoom range 10%–1000% (buttons, `Ctrl`+wheel
-anchored at pointer, pinch, fit width/height, 100%), rotation + per-book lock
-(status-bar buttons), full screen (`F11` and the zoom menu), text selection & copy,
+anchored at pointer, pinch, fit width/height, 100%), rotation buttons in the
+status bar (rotation remembered per book), full screen (`F11` and the zoom menu),
+text selection & copy,
 highlights (5 colours, select text then pick a colour), sticky note cards (4 colours;
 hover expands, click pins open, drag moves across pages, Minimize/Edit/Delete on the
 card, editor popover), marker (4 colours), bookmarks (rail button click + drag onto a
