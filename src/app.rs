@@ -3456,7 +3456,10 @@ impl JpdfApp {
                         let strip_bottom = pane_layout.rect.min.y
                             + metrics::TABSTRIP_HEIGHT.min(pane_layout.rect.height());
                         if pos.y >= strip_bottom {
-                            self.zoom_focus = None;
+                            self.zoom_focus = self
+                                .workspace
+                                .pane(pane)
+                                .and_then(|pane| pane.active);
                         }
                     }
                 }
@@ -4061,7 +4064,7 @@ impl JpdfApp {
                         .input(|i| i.pointer.latest_pos())
                         .is_some_and(|pos| stage_rect.contains(pos))
                 {
-                    *zoom_focus = None;
+                    *zoom_focus = popout.active;
                 }
                 if let Some(tab_id) = popout.active
                     && let Some(tab) = tabs.get_mut(&tab_id)

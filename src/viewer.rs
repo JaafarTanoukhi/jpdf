@@ -1472,6 +1472,9 @@ impl Viewer {
                         );
                     }
                 }
+                if doc.has_bookmark(geom.page + 1) {
+                    paint_page_bookmark_badge(&painter, pal, geom);
+                }
             }
         }
         // Touch the textures we just painted (LRU bookkeeping).
@@ -2682,6 +2685,29 @@ fn paint_page_sheet(painter: &egui::Painter, pal: &Palette, geom: &PageGeom) {
         CornerRadius::same(0),
         Stroke::new(1.0, pal.page_border),
         StrokeKind::Outside,
+    );
+}
+
+/// Accent bookmark badge pinned to a bookmarked page's top-right corner so the
+/// bookmark is visible on the page itself (in addition to the reading-ribbon
+/// tick). Drawn upright in screen space inside the displayed page rect.
+fn paint_page_bookmark_badge(painter: &egui::Painter, pal: &Palette, geom: &PageGeom) {
+    let size = 24.0;
+    let margin = 10.0;
+    let rect = Rect::from_min_size(
+        pos2(
+            geom.rect.max.x - margin - size,
+            geom.rect.min.y + margin,
+        ),
+        Vec2::splat(size),
+    );
+    painter.rect_filled(rect, CornerRadius::same(4), pal.accent);
+    paint_icon(
+        painter,
+        Rect::from_center_size(rect.center(), Vec2::splat(14.0)),
+        Icon::Bookmark,
+        pal.on_accent,
+        1.7,
     );
 }
 

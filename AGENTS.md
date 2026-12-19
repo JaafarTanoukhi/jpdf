@@ -287,11 +287,14 @@ aspect-fit rendered covers; settings column max 680 px, row height 60 px.
   bar and shortcuts; clicking a pane (stage or tab) focuses it. Clicking a tab
   focuses that tab's zoom target (accent-soft active tab style); zoom in/out
   (Ctrl+wheel/pinch, Ctrl+`+`/`-`/`0`, zoom cluster, zoom menu, Fit width/height,
-  Actual size) applies only to the focused tab. Clicking the document stage, a
-  page or empty tab-strip space clears zoom focus from all tabs (all selected
-  tabs render neutral) while control clicks keep it; with no focused tab, every
+  Actual size) applies only to the focused tab. Clicking the document stage or a
+  page focuses that pane's active tab for zoom; clicking empty tab-strip space
+  clears zoom focus from all tabs (all selected tabs render neutral) while
+  control clicks keep it; with no focused tab, every
   zoom action applies to every open tab using the same relative step (Fit/mode
-  actions set that mode on all). Splits/tabs empty
+  actions set that mode on all). Bookmarked pages show an accent bookmark badge
+  (24 px, radius 4, white bookmark icon) pinned 10 px from the page's displayed
+  top-right corner in every view, in addition to the ribbon tick. Splits/tabs empty
   collapse automatically; closing the last main tab returns to the library (tabs
   in pop-outs keep those windows alive). Workspace state is saved to
   `workspace.json` in the data folder (debounced by dirty flags, always on exit)

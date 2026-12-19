@@ -357,6 +357,12 @@ all-caps); concrete numerals for page counts.
   area; footer with Delete (danger ghost, existing notes only) and Save (primary;
   enabled only with text). Esc or outside focus change does not lose text — Save
   commits, X discards.
+- **Bookmark page badge:** every bookmarked page draws a 24×24 px `accent` badge
+  (4 px radius) with a white (`on_accent`) 14 px `Icon::Bookmark` at 10 px inset
+  from the displayed page sheet's top-right corner; painted after the page bitmap
+  and upright regardless of rotation, in every pane/pop-out view (shared
+  document). It does not capture pointer events; the reading-ribbon tick and
+  rail Bookmark toggle remain.
 - **Mark actions**: hovering any highlight, marker stroke or note card applies a
   subtle brighten/bolden of the mark's own colour (no halo). Clicking a highlight
   or marker stroke opens a floating `popover_frame` with Edit and Delete
@@ -399,9 +405,10 @@ all-caps); concrete numerals for page counts.
   - Selected tab without zoom focus (or inactive pane): `surface_alt` fill, 1 px
     `hairline_soft`, `ink` `ui_medium` title. Clicking a tab focuses it for zoom
     (wheel/pinch/shortcuts/zoom cluster/menu/Fit modes apply only to it). Clicking
-    the stage/page/empty tab-strip space clears focus from all tabs; with no
-    focused tab every zoom action applies to every open tab with the same relative
-    step (Fit/mode actions set that mode on all). Clicking controls/settings keeps
+    the document stage/page/canvas focuses that pane's active tab for zoom;
+    clicking empty tab-strip space clears focus from all tabs; with no focused tab
+    every zoom action applies to every open tab with the same relative step
+    (Fit/mode actions set that mode on all). Clicking controls/settings keeps
     focus.
   - Inactive tab: transparent, `muted` `ui` 12.5 title; hover wash `hover` +
     `ink`; dragged tab gets `pressed` wash. A floating `surface` ghost chip with

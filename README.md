@@ -35,9 +35,10 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   viewer; switch tabs, close with X, reorder by dragging, move to another pane
   (drop in its centre), or split side-by-side/top-bottom by dropping on a pane
   edge. Drag the gap divider to resize splits. Clicking a tab focuses it for
-  zoom (accent highlight), so zooming only affects that tab; clicking the page or
-  empty space clears tab focus, and zoom then applies the same relative step to
-  every open tab. Zoom buttons/menu/shortcuts follow the same focused-vs-all rule.
+  zoom (accent highlight), so zooming only affects that tab; clicking the page
+  or canvas focuses that pane's active tab, while clicking empty tab-strip space
+  clears tab focus and zoom then applies the same relative step to every open
+  tab. Zoom buttons/menu/shortcuts follow the same focused-vs-all rule.
 - Opening the same PDF again (library card, `Ctrl`+`O`, drop, `+`) adds another
   tab/view over the **same in-memory document** — no second parse or cache;
   each tab keeps its own page, scroll, zoom, layout, rotation and tool, while
@@ -80,8 +81,9 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 - **Marker** (`P`) — freehand marker strokes (4 colours)
 - **Bookmark** — click the rail button to toggle a bookmark on the current page, or
   drag it onto a page to bookmark that page; bookmarks show as ticks on the reading
-  ribbon. Single bookmark by default (bookmarking another page moves it); enable
-  **Multiple bookmarks** in Settings for several
+  ribbon and an accent bookmark badge on the page's top-right corner. Single
+  bookmark by default (bookmarking another page moves it); enable **Multiple
+  bookmarks** in Settings for several
 - Hover any mark for a subtle highlight; click a highlight or marker stroke for
   **Edit** (recolour) and **Delete**. Hold right-click to erase marks under the
   pointer (one undo step per gesture)
