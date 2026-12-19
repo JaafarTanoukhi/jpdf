@@ -21,37 +21,51 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   bars, "Page 4 of 586" meta, hover remove, missing-file state, typographic
   placeholder while a cover renders
 - **Settings is a page**, not a modal: Reading (reopen where I left off, remember
-  view per book, default zoom, default layout), Appearance (System / Light / Dark
-  theme — light and dark "Charcoal"), Memory (page cache slider), **Updates**
-  (check for updates), and on Windows a **Windows** group with *Default PDF app →
-  Set as default…* (opens Windows Default apps for jpdf)
+  view per book, default zoom, default layout), Marks (group marks by — *By mark*
+  by default, or *By page*; multiple bookmarks off by default), Appearance
+  (System / Light / Dark theme — light and dark "Charcoal"), Memory (page cache
+  slider), **Updates** (check for updates), and on Windows a **Windows** group
+  with *Default PDF app → Set as default…* (opens Windows Default apps for jpdf)
 - Drop a PDF anywhere or use `Ctrl`+`O`
 
 **Reading**
 
 - Continuous **Scroll** or one-page **Pages** layout (status-bar switch)
 - **Top bar**: book title, centred `‹ 4 / 329 ›` page navigator whose number you can
-  click and type into, zoom cluster, **Marks** drawer toggle, **View** menu
-- Zoom: `− 100% +` cluster and menu, `Ctrl`+wheel (anchored under the cursor),
-  `Ctrl`+`+`/`-`, pinch, Fit width, Fit height, reset to 100% (`Ctrl`+`0`, 10%–1000%)
-- A **reading ribbon** in the status bar shows position in the book; click or drag
-  it to jump anywhere
-- Rotate left/right, rotation lock per book (View menu)
-- Full screen (`F11`)
+  click and type into, undo/redo buttons, zoom cluster, and the **Marks** drawer
+  toggle (shown once the book has at least one mark)
+- Zoom: `− 100% +` cluster and menu (Fit width, Fit height, 100%, zoom steps and
+  Full screen), `Ctrl`+wheel (anchored under the cursor), `Ctrl`+`+`/`-`, pinch,
+  reset to 100% (`Ctrl`+`0`, 10%–1000%)
+- A **reading ribbon** in the status bar shows reading percentage inside its knob
+  and bookmark ticks; click a tick to jump to that bookmark, or click/drag the
+  ribbon to jump anywhere
+- Rotate left/right and rotation lock per book in the status bar
+- Full screen (`F11`, also in the zoom menu)
 - Text selection with a floating bar: **Copy** or turn the selection into a
   highlight in one click; `Ctrl`+`C` also copies
+- Mark undo/redo buttons in the top bar (`Ctrl`+`Z`, `Ctrl`+`Y` / `Ctrl`+`Shift`+`Z`)
 - **Reopens every book exactly where you left off** (page, zoom, layout, locked rotation)
 
-**Marks** (same tools and palettes as the site, on a slim left rail)
+**Marks** (Select, Note and Marker on a slim left rail, plus the Bookmark button)
 
 - **Select** (`V`) — select text; selection bar offers 5 highlight colours + Copy
-- **Highlight** (`H`) — drag over text to highlight (5 colours)
-- **Note** (`N`) — click a page to drop a sticky note; write/edit/delete in a
-  popover (4 colours); click a pin to edit
-- **Draw** (`P`) — freehand pen strokes (4 colours)
-- **Erase** (`E`) — red halo preview on hover, click to remove a mark
-- **Marks drawer**: grouped by page, colour dot + type + snippet, click to jump
-  with an amber focus pulse, hover/focus delete, live count badge
+- **Note** (`N`) — click a page to drop a sticky note card; the card shows its text
+  (hover expands it, click pins it open until minimized), drag the card to move it
+  anywhere or across pages, with Minimize, Edit (text + 4 colours in a popover) and
+  Delete buttons on the card
+- **Marker** (`P`) — freehand marker strokes (4 colours)
+- **Bookmark** — click the rail button to toggle a bookmark on the current page, or
+  drag it onto a page to bookmark that page; bookmarks show as ticks on the reading
+  ribbon. Single bookmark by default (bookmarking another page moves it); enable
+  **Multiple bookmarks** in Settings for several
+- Hover any mark for a subtle highlight; click a highlight or marker stroke for
+  **Edit** (recolour) and **Delete**. Hold right-click to erase marks under the
+  pointer (one undo step per gesture)
+- **Marks drawer**: toggle between **By mark** (Bookmarks, Notes, Highlights,
+  Drawings) and **By page**; type icon (bookmark, sticky note, highlighter, pen) +
+  label + snippet, click to jump with an amber focus pulse, hover/focus delete,
+  live count badge
 - Everything is saved locally the moment you make it, in normalized page
   coordinates so marks stay put at every zoom level and rotation
 
@@ -60,7 +74,9 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 | Keys | Action |
 | --- | --- |
 | `Ctrl`+`O` | Open a PDF |
-| `V` / `H` / `N` / `P` / `E` | Select / Highlight / Note / Draw / Erase tool |
+| `V` / `N` / `P` | Select / Note / Marker tool |
+| `Ctrl`+`Z` | Undo mark change |
+| `Ctrl`+`Y` / `Ctrl`+`Shift`+`Z` | Redo mark change |
 | `Ctrl`+wheel / pinch | Zoom at the pointer |
 | `Ctrl`+`+` / `Ctrl`+`-` | Zoom in / out |
 | `Ctrl`+`0` | Reset zoom to 100% |
@@ -71,9 +87,10 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 | `F11` | Toggle full screen |
 | `Esc` | Cancel page field, close popover, clear selection, exit full screen |
 
-Mouse: `Ctrl`+wheel zooms, middle-button drag pans, wheel scrolls, scrollbar thumbs,
-the reading ribbon and the page-cache slider can be dragged; clicking the page
-number in the top bar lets you type a page.
+Mouse: `Ctrl`+wheel zooms, middle-button drag pans, wheel scrolls, right-click hold
+erases marks, scrollbar thumbs, note cards, the bookmark rail button, the reading
+ribbon and the page-cache slider can be dragged; clicking the page number in the
+top bar lets you type a page.
 
 ## Install on Windows
 
@@ -299,7 +316,7 @@ other. For ad-hoc profiling on any PDF use `jpdf-cli bench <pdf> [pages] [width_
   ~9 ms/page average at 900 px width on one worker (10-page benchmark, 90 ms total).
   Note: this particular PDF embeds its text as Type 3 glyphs with an essentially empty
   `ToUnicode` map, so copied/selected text from it is garbled in any PDF reader; rendering,
-  zooming, highlighting by area, notes, drawing and erase all work normally.
+  zooming, highlighting by area, notes, drawing and right-click erase all work normally.
 - **Mechanics Book** (Serway, 586 pages — figures, photos, integrals, tables, two-column
   problems): renders correctly (p. 55 figures/integrals page verified). ~7.6 ms/page
   average at 900 px width on one worker (10-page benchmark, 76 ms total); text layer is

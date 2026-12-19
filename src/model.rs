@@ -327,9 +327,10 @@ pub enum AnnotationKind {
     Ink {
         points: Vec<NormPoint>,
     },
+    Bookmark {},
 }
 
-/// A highlight, sticky note or ink stroke on a page.
+/// A highlight, sticky note, ink stroke or bookmark on a page.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Annotation {
     pub id: String,
@@ -345,6 +346,7 @@ impl Annotation {
             AnnotationKind::Highlight { .. } => "highlight",
             AnnotationKind::Note { .. } => "note",
             AnnotationKind::Ink { .. } => "ink",
+            AnnotationKind::Bookmark {} => "bookmark",
         }
     }
 
@@ -353,6 +355,7 @@ impl Annotation {
             AnnotationKind::Highlight { .. } => "Highlight",
             AnnotationKind::Note { .. } => "Note",
             AnnotationKind::Ink { .. } => "Drawing",
+            AnnotationKind::Bookmark {} => "Bookmark",
         }
     }
 
@@ -367,6 +370,7 @@ impl Annotation {
             }
             AnnotationKind::Note { text, .. } => text.clone(),
             AnnotationKind::Ink { .. } => "Pen mark".to_string(),
+            AnnotationKind::Bookmark {} => format!("Page {}", self.page),
         }
     }
 
@@ -376,10 +380,11 @@ impl Annotation {
             AnnotationKind::Note { y, .. } => *y,
             AnnotationKind::Highlight { rects, .. } => rects.first().map(|r| r.y).unwrap_or(0.0),
             AnnotationKind::Ink { points } => points.first().map(|p| p.y).unwrap_or(0.0),
+            AnnotationKind::Bookmark {} => 0.0,
         }
     }
 
-    /// Bounding box in natural page space, if the mark has one (notes do not).
+    /// Bounding box in natural page space, if the mark has one (notes and bookmarks do not).
     pub fn bounds(&self) -> Option<NormRect> {
         match &self.kind {
             AnnotationKind::Highlight { rects, .. } => rects
@@ -398,7 +403,7 @@ impl Annotation {
                 }
                 Some(NormRect::new(min_x, min_y, max_x - min_x, max_y - min_y))
             }
-            AnnotationKind::Note { .. } => None,
+            AnnotationKind::Note { .. } | AnnotationKind::Bookmark {} => None,
         }
     }
 }

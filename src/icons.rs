@@ -39,11 +39,13 @@ pub enum Icon {
     Bookmark,
     ChevronDown,
     ArrowUpRight,
+    Undo,
+    Redo,
 }
 
 impl Icon {
     /// Total number of icons (keeps exhaustive matches honest in tests).
-    pub const COUNT: usize = 34;
+    pub const COUNT: usize = 36;
 }
 
 /// Paint `icon` centered inside `rect`.
@@ -323,6 +325,18 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
         Icon::ArrowUpRight => {
             seg(6.5, 17.5, 17.0, 7.0);
             line(vec![p(9.5, 7.0), p(17.0, 7.0), p(17.0, 14.5)]);
+        }
+        Icon::Undo => {
+            line(vec![p(9.5, 4.5), p(4.5, 9.5), p(9.5, 14.5)]);
+            line(vec![p(4.5, 9.5), p(14.5, 9.5)]);
+            line(arc(14.5, 14.5, 5.0, -90.0, 180.0));
+            line(vec![p(14.5, 19.5), p(11.0, 19.5)]);
+        }
+        Icon::Redo => {
+            line(vec![p(14.5, 4.5), p(19.5, 9.5), p(14.5, 14.5)]);
+            line(vec![p(19.5, 9.5), p(9.5, 9.5)]);
+            line(arc(9.5, 14.5, 5.0, -90.0, -180.0));
+            line(vec![p(9.5, 19.5), p(13.0, 19.5)]);
         }
     }
 }

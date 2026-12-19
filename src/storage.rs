@@ -40,6 +40,14 @@ impl DefaultZoom {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MarkGrouping {
+    #[default]
+    ByMark,
+    ByPage,
+}
+
 /// User preferences, editable from the settings window and stored as one JSON row.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -54,6 +62,10 @@ pub struct Settings {
     pub theme: ThemePref,
     /// Memory budget for cached page bitmaps.
     pub cache_budget_mb: u32,
+    /// Keep more than one bookmark per book.
+    pub multiple_bookmarks: bool,
+    /// Default grouping of the Marks drawer (also toggled from the drawer).
+    pub group_marks_by: MarkGrouping,
 }
 
 impl Default for Settings {
@@ -65,6 +77,8 @@ impl Default for Settings {
             default_layout: LayoutMode::Scroll,
             theme: ThemePref::Light,
             cache_budget_mb: DEFAULT_CACHE_MB,
+            multiple_bookmarks: false,
+            group_marks_by: MarkGrouping::ByMark,
         }
     }
 }
@@ -558,17 +572,42 @@ mod tests {
     fn settings_round_trip_with_defaults() {
         let s = Storage::open_in_memory().unwrap();
         assert_eq!(s.settings(), Settings::default());
+        assert!(!s.settings().multiple_bookmarks);
+        assert_eq!(s.settings().group_marks_by, MarkGrouping::ByMark);
         let mut custom = Settings::default();
         custom.resume_last_position = false;
         custom.default_zoom = DefaultZoom::Actual;
         custom.theme = ThemePref::Dark;
         custom.cache_budget_mb = 9999;
+        custom.multiple_bookmarks = true;
+        custom.group_marks_by = MarkGrouping::ByPage;
         s.save_settings(&custom).unwrap();
         let loaded = s.settings();
         assert!(!loaded.resume_last_position);
         assert_eq!(loaded.default_zoom, DefaultZoom::Actual);
         assert_eq!(loaded.theme, ThemePref::Dark);
         assert_eq!(loaded.cache_budget_mb, 2048);
+        assert!(loaded.multiple_bookmarks);
+        assert_eq!(loaded.group_marks_by, MarkGrouping::ByPage);
+    }
+
+    #[test]
+    fn bookmark_annotations_round_trip() {
+        let mut s = Storage::open_in_memory().unwrap();
+        let b = s.touch_book(r"C:\Books\Bio.pdf", "Bio", 10).unwrap();
+        let bookmark = Annotation {
+            id: "bm1".into(),
+            page: 3,
+            color: MarkColor::Red,
+            kind: AnnotationKind::Bookmark {},
+        };
+        s.replace_page_annotations(b.id, 3, &[bookmark]).unwrap();
+        let loaded = s.annotations_for_book(b.id);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "bm1");
+        assert_eq!(loaded[0].label(), "Bookmark");
+        assert_eq!(loaded[0].snippet(), "Page 3");
+        assert!(matches!(loaded[0].kind, AnnotationKind::Bookmark {}));
     }
 
     #[test]

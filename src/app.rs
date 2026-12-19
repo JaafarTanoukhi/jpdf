@@ -10,7 +10,7 @@ use crate::engine::{self, RenderManager, RenderResult};
 use crate::icon;
 use crate::icons::{Icon, paint_icon};
 use crate::model::{Annotation, LayoutMode, MarkColor, Rotation, ZoomMode};
-use crate::storage::{BookRecord, DefaultZoom, Settings, Storage, ThemePref};
+use crate::storage::{BookRecord, DefaultZoom, MarkGrouping, Settings, Storage, ThemePref};
 use crate::theme::{self, Palette, fonts, metrics, popover_shadow, with_alpha};
 use crate::update::{self, DownloadProgress, LatestRelease, UpdateState};
 use crate::viewer::{EngineRequest, SaveStatus, Tool, Viewer, ViewerConfig};
@@ -22,7 +22,7 @@ use crate::widgets::{
 use eframe::egui::text::LayoutJob;
 use eframe::egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Key, KeyboardShortcut, Layout,
-    Margin, Modifiers, Order, Popup, PopupCloseBehavior, PopupKind, Rect, RectAlign, Response,
+    Margin, Modifiers, Order, Pos2, Popup, PopupCloseBehavior, PopupKind, Rect, RectAlign, Response,
     RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, UiBuilder,
     Vec2, ViewportCommand, pos2, vec2,
 };
@@ -43,7 +43,6 @@ enum HomePage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MenuId {
     Zoom,
-    View,
 }
 
 /// Inline page-number editor in the centre of the top bar.
@@ -59,7 +58,6 @@ enum AppCmd {
     OpenBook(PathBuf),
     Home,
     RemoveBook(i64),
-    OpenSettings,
     ToggleFullscreen,
 }
 
@@ -144,6 +142,7 @@ pub struct JpdfApp {
     initial_file: Option<PathBuf>,
     open_menu: Option<MenuId>,
     page_input: Option<PageInput>,
+    bookmark_drag: bool,
     // Update checker and self-updater (Settings → Updates, launch check, dialogs).
     update_state: UpdateState,
     update_tx: Sender<UpdateEvent>,
@@ -233,6 +232,7 @@ impl JpdfApp {
             initial_file,
             open_menu: None,
             page_input: None,
+            bookmark_drag: false,
             update_state,
             update_tx,
             update_rx,
@@ -927,7 +927,7 @@ impl JpdfApp {
             } else if self.open_menu.is_some() {
                 // The popup closes itself on Escape; keep our state in sync.
                 self.open_menu = None;
-            } else if !wants_keyboard {
+            } else if !self.bookmark_drag {
                 if self.viewer.is_none() && self.home_page == HomePage::Settings {
                     self.home_page = HomePage::Library;
                 } else if let Some(viewer) = self.viewer.as_mut() {
@@ -973,6 +973,21 @@ impl JpdfApp {
         if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Num0))) {
             viewer.reset_zoom_100();
         }
+        // Undo / redo marks.
+        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Z))) {
+            viewer.undo();
+        }
+        if ctx.input_mut(|i| {
+            i.consume_shortcut(&KeyboardShortcut::new(
+                Modifiers {
+                    shift: true,
+                    ..Modifiers::COMMAND
+                },
+                Key::Z,
+            )) || i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Y))
+        }) {
+            viewer.redo();
+        }
         // Ctrl+= / Ctrl+- (and Ctrl++) zoom in steps, matching the on-screen cluster.
         if ctx.input_mut(|i| {
             i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Equals))
@@ -983,8 +998,8 @@ impl JpdfApp {
         if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Minus))) {
             viewer.zoom_by(1.0 / 1.2);
         }
-        // Tools: V select, H highlight, N note, P pen, E eraser.
-        for tool in [Tool::Select, Tool::Highlighter, Tool::Note, Tool::Pen, Tool::Eraser] {
+        // Tools: V select, N note, P marker.
+        for tool in [Tool::Select, Tool::Note, Tool::Marker] {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, tool.key())) {
                 viewer.set_tool(tool);
             }
@@ -1034,12 +1049,6 @@ impl JpdfApp {
                     self.set_toast(format!("Couldn't remove the book: {error}"));
                 }
                 self.refresh_books();
-            }
-            AppCmd::OpenSettings => {
-                if self.viewer.is_some() {
-                    self.close_viewer(ctx);
-                }
-                self.home_page = HomePage::Settings;
             }
             AppCmd::ToggleFullscreen => {
                 self.fullscreen = !self.fullscreen;
@@ -1106,12 +1115,19 @@ impl JpdfApp {
             cmd = Some(AppCmd::Home);
         }
 
-        // ---- Right cluster metrics (zoom + Marks + View) ----
+        // ---- Right cluster metrics (undo/redo + zoom + Marks when present) ----
         let zoom_w = 108.0_f32;
-        let view_w = toolbar_button_width(ui, "View", Some(Icon::Settings), None);
+        let history_w = 30.0 + 2.0 + 30.0;
+        let history_gap = 13.0;
         let marks_count = viewer.annotations.len();
-        let marks_w = toolbar_button_width(ui, "Marks", Some(Icon::Bookmark), Some(marks_count));
-        let right_total = zoom_w + 17.0 + marks_w + 2.0 + view_w;
+        let show_marks = marks_count > 0;
+        let marks_w = if show_marks {
+            toolbar_button_width(ui, "Marks", Some(Icon::Bookmark), Some(marks_count))
+        } else {
+            0.0
+        };
+        let marks_gap = if show_marks { 17.0 } else { 0.0 };
+        let right_total = history_w + history_gap + zoom_w + marks_gap + marks_w;
         let right_start = bar.max.x - 10.0 - right_total;
 
         // ---- Centre cluster metrics (previous + page label/field + next) ----
@@ -1304,8 +1320,44 @@ impl JpdfApp {
             }
         }
 
-        // ---- Right cluster: zoom | Marks · View ----
-        let zoom_rect = Rect::from_min_size(pos2(right_start, cy - 15.0), vec2(zoom_w, 30.0));
+        // ---- Right cluster: undo/redo | zoom | Marks (once marks exist) ----
+        let history_rect = Rect::from_min_size(pos2(right_start, cy - 15.0), vec2(history_w, 30.0));
+        {
+            let mut child = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(history_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            if icon_button(
+                &mut child,
+                pal,
+                Icon::Undo,
+                "Undo (Ctrl+Z)",
+                false,
+                viewer.can_undo(),
+            )
+            .clicked()
+            {
+                viewer.undo();
+            }
+            child.add_space(2.0);
+            if icon_button(
+                &mut child,
+                pal,
+                Icon::Redo,
+                "Redo (Ctrl+Y)",
+                false,
+                viewer.can_redo(),
+            )
+            .clicked()
+            {
+                viewer.redo();
+            }
+        }
+        let zoom_rect = Rect::from_min_size(
+            pos2(right_start + history_w + history_gap, cy - 15.0),
+            vec2(zoom_w, 30.0),
+        );
         let (zoom_hit, pct_resp) = zoom_cluster(ui, pal, zoom_rect, base.with("zoom"), viewer);
         match zoom_hit {
             Some(ZoomHit::Out) => viewer.zoom_by(1.0 / 1.2),
@@ -1321,59 +1373,50 @@ impl JpdfApp {
         }
         {
             let painter = ui.painter().with_clip_rect(ui.clip_rect());
-            let div2 = zoom_rect.max.x + 8.5;
+            let div_hist = history_rect.max.x + 6.0;
             painter.line_segment(
-                [pos2(div2, cy - 10.0), pos2(div2, cy + 10.0)],
+                [pos2(div_hist, cy - 10.0), pos2(div_hist, cy + 10.0)],
                 Stroke::new(1.0, pal.hairline),
             );
         }
-        let marks_rect = Rect::from_min_size(pos2(zoom_rect.max.x + 17.0, cy - 15.0), vec2(marks_w, 30.0));
-        let marks_tip = if *drawer_open {
-            "Hide marks"
-        } else {
-            "Show highlights, notes and drawings"
-        };
-        if toolbar_button(
-            ui,
-            pal,
-            marks_rect,
-            base.with("marks"),
-            Some(Icon::Bookmark),
-            "Marks",
-            Some(marks_count),
-            *drawer_open,
-            marks_tip,
-        )
-        .clicked()
-        {
-            *drawer_open = !*drawer_open;
-        }
-        let view_rect = Rect::from_min_size(pos2(marks_rect.max.x + 2.0, cy - 15.0), vec2(view_w, 30.0));
-        let view_open = *open_menu == Some(MenuId::View);
-        let view_resp = toolbar_button(
-            ui,
-            pal,
-            view_rect,
-            base.with("view"),
-            Some(Icon::Settings),
-            "View",
-            None,
-            view_open,
-            "Rotate, lock rotation, full screen, settings",
-        );
-        if view_resp.clicked() {
-            *open_menu = if view_open { None } else { Some(MenuId::View) };
+        if show_marks {
+            {
+                let painter = ui.painter().with_clip_rect(ui.clip_rect());
+                let div2 = zoom_rect.max.x + 8.5;
+                painter.line_segment(
+                    [pos2(div2, cy - 10.0), pos2(div2, cy + 10.0)],
+                    Stroke::new(1.0, pal.hairline),
+                );
+            }
+            let marks_rect = Rect::from_min_size(pos2(zoom_rect.max.x + 17.0, cy - 15.0), vec2(marks_w, 30.0));
+            let marks_tip = if *drawer_open {
+                "Hide marks"
+            } else {
+                "Show highlights, notes and drawings"
+            };
+            if toolbar_button(
+                ui,
+                pal,
+                marks_rect,
+                base.with("marks"),
+                Some(Icon::Bookmark),
+                "Marks",
+                Some(marks_count),
+                *drawer_open,
+                marks_tip,
+            )
+            .clicked()
+            {
+                *drawer_open = !*drawer_open;
+            }
         }
 
-        // ---- Menus ----
-        if let Some(menu) = *open_menu {
-            let (anchor, menu_w) = match menu {
-                MenuId::Zoom => (&pct_resp, 200.0),
-                MenuId::View => (&view_resp, 236.0),
-            };
+        // ---- Zoom menu (with Full screen) ----
+        if let Some(MenuId::Zoom) = *open_menu {
+            let menu_w = 200.0;
             let mut open = true;
             let mut picked = false;
-            Popup::from_response(anchor)
+            Popup::from_response(&pct_resp)
                 .open_bool(&mut open)
                 .kind(PopupKind::Menu)
                 .layout(Layout::top_down_justified(Align::Min))
@@ -1385,111 +1428,85 @@ impl JpdfApp {
                 .show(|ui| {
                     ui.set_width(menu_w - 12.0);
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    match menu {
-                        MenuId::Zoom => {
-                            let at_100 =
-                                matches!(viewer.zoom, ZoomMode::Custom(scale) if (scale - 1.0).abs() < 0.005);
-                            if menu_item(
-                                ui,
-                                pal,
-                                Some(Icon::FitWidth),
-                                "Fit width",
-                                None,
-                                Some(viewer.zoom == ZoomMode::Width),
-                            )
-                            .clicked()
-                            {
-                                viewer.set_zoom_mode(ZoomMode::Width);
-                                picked = true;
-                            }
-                            if menu_item(
-                                ui,
-                                pal,
-                                Some(Icon::FitHeight),
-                                "Fit height",
-                                None,
-                                Some(viewer.zoom == ZoomMode::Height),
-                            )
-                            .clicked()
-                            {
-                                viewer.set_zoom_mode(ZoomMode::Height);
-                                picked = true;
-                            }
-                            if menu_item(ui, pal, Some(Icon::Square), "Actual size (100%)", None, Some(at_100))
-                                .clicked()
-                            {
-                                viewer.reset_zoom_100();
-                                picked = true;
-                            }
-                            menu_divider(ui, pal);
-                            if menu_item(ui, pal, Some(Icon::Plus), "Zoom in", None, None).clicked() {
-                                viewer.zoom_by(1.2);
-                                picked = true;
-                            }
-                            if menu_item(ui, pal, Some(Icon::Minus), "Zoom out", None, None).clicked() {
-                                viewer.zoom_by(1.0 / 1.2);
-                                picked = true;
-                            }
-                        }
-                        MenuId::View => {
-                            if menu_item(ui, pal, Some(Icon::RotateCcw), "Rotate left", None, None).clicked() {
-                                viewer.rotate_by(-90);
-                                picked = true;
-                            }
-                            if menu_item(ui, pal, Some(Icon::RotateCw), "Rotate right", None, None).clicked() {
-                                viewer.rotate_by(90);
-                                picked = true;
-                            }
-                            // Toggle: stays open so the check mark can be seen.
-                            if menu_item(
-                                ui,
-                                pal,
-                                Some(Icon::Lock),
-                                "Lock rotation",
-                                None,
-                                Some(viewer.rotation_locked),
-                            )
-                            .clicked()
-                            {
-                                viewer.toggle_rotation_lock();
-                            }
-                            menu_divider(ui, pal);
-                            let (fs_icon, fs_label) = if *fullscreen {
-                                (Icon::ExitFullscreen, "Exit full screen")
-                            } else {
-                                (Icon::Fullscreen, "Full screen")
-                            };
-                            if menu_item(ui, pal, Some(fs_icon), fs_label, Some("F11"), None).clicked() {
-                                cmd = Some(AppCmd::ToggleFullscreen);
-                                picked = true;
-                            }
-                            menu_divider(ui, pal);
-                            if menu_item(ui, pal, Some(Icon::Gear), "Settings…", None, None).clicked() {
-                                cmd = Some(AppCmd::OpenSettings);
-                                picked = true;
-                            }
-                        }
+                    let at_100 =
+                        matches!(viewer.zoom, ZoomMode::Custom(scale) if (scale - 1.0).abs() < 0.005);
+                    if menu_item(
+                        ui,
+                        pal,
+                        Some(Icon::FitWidth),
+                        "Fit width",
+                        None,
+                        Some(viewer.zoom == ZoomMode::Width),
+                    )
+                    .clicked()
+                    {
+                        viewer.set_zoom_mode(ZoomMode::Width);
+                        picked = true;
+                    }
+                    if menu_item(
+                        ui,
+                        pal,
+                        Some(Icon::FitHeight),
+                        "Fit height",
+                        None,
+                        Some(viewer.zoom == ZoomMode::Height),
+                    )
+                    .clicked()
+                    {
+                        viewer.set_zoom_mode(ZoomMode::Height);
+                        picked = true;
+                    }
+                    if menu_item(ui, pal, Some(Icon::Square), "Actual size (100%)", None, Some(at_100))
+                        .clicked()
+                    {
+                        viewer.reset_zoom_100();
+                        picked = true;
+                    }
+                    menu_divider(ui, pal);
+                    if menu_item(ui, pal, Some(Icon::Plus), "Zoom in", None, None).clicked() {
+                        viewer.zoom_by(1.2);
+                        picked = true;
+                    }
+                    if menu_item(ui, pal, Some(Icon::Minus), "Zoom out", None, None).clicked() {
+                        viewer.zoom_by(1.0 / 1.2);
+                        picked = true;
+                    }
+                    menu_divider(ui, pal);
+                    let (fs_icon, fs_label) = if *fullscreen {
+                        (Icon::ExitFullscreen, "Exit full screen")
+                    } else {
+                        (Icon::Fullscreen, "Full screen")
+                    };
+                    if menu_item(ui, pal, Some(fs_icon), fs_label, Some("F11"), None).clicked() {
+                        cmd = Some(AppCmd::ToggleFullscreen);
+                        picked = true;
                     }
                 });
             if picked {
                 open = false;
             }
-            *open_menu = if open { Some(menu) } else { None };
+            *open_menu = if open { Some(MenuId::Zoom) } else { None };
         }
 
         cmd
     }
 
     fn rail_ui(&mut self, ui: &mut Ui, pal: &Palette) {
-        let JpdfApp { viewer, .. } = self;
+        let JpdfApp {
+            viewer,
+            settings,
+            bookmark_drag,
+            ..
+        } = self;
         let Some(viewer) = viewer.as_mut() else {
             return;
         };
+        let multiple = settings.multiple_bookmarks;
         let rail = ui.max_rect();
         let cx = rail.center().x;
         let base = Id::unique("jpdf-rail");
         let mut y = rail.min.y + 10.0;
-        for tool in [Tool::Select, Tool::Highlighter, Tool::Note, Tool::Pen, Tool::Eraser] {
+        for tool in [Tool::Select, Tool::Note, Tool::Marker] {
             let rect = Rect::from_min_size(pos2(cx - 18.0, y), Vec2::splat(36.0));
             if rail_button(
                 ui,
@@ -1516,12 +1533,85 @@ impl JpdfApp {
             );
         }
         y += 13.0;
+        // Bookmark button: click toggles the current page, drag drops on a page.
+        {
+            let rect = Rect::from_min_size(pos2(cx - 18.0, y), Vec2::splat(36.0));
+            let response = ui.interact(rect, base.with("bookmark"), Sense::click_and_drag());
+            let active = viewer.has_bookmark(viewer.page);
+            let dragging = *bookmark_drag;
+            let hovered = response.hovered() || dragging;
+            let painter = ui.painter().with_clip_rect(ui.clip_rect());
+            let radius = CornerRadius::same(4);
+            let fg = if active {
+                painter.rect_filled(rect, radius, pal.accent_soft);
+                let bar = Rect::from_min_size(
+                    pos2(rect.min.x - 6.0, rect.center().y - 9.0),
+                    vec2(2.0, 18.0),
+                );
+                painter.rect_filled(bar, CornerRadius::same(1), pal.accent);
+                pal.accent_text
+            } else if dragging {
+                painter.rect_filled(rect, radius, pal.pressed);
+                pal.ink
+            } else if hovered {
+                painter.rect_filled(rect, radius, pal.hover);
+                pal.ink
+            } else {
+                pal.text
+            };
+            paint_icon(
+                &painter,
+                Rect::from_center_size(rect.center(), Vec2::splat(18.0)),
+                Icon::Bookmark,
+                fg,
+                1.65,
+            );
+            if response.hovered() || dragging {
+                ui.ctx().set_cursor_icon(if dragging {
+                    CursorIcon::Grabbing
+                } else {
+                    CursorIcon::PointingHand
+                });
+            }
+            let response = if !dragging {
+                let tip = if active {
+                    "Remove bookmark"
+                } else {
+                    "Bookmark this page"
+                };
+                response.on_hover_text(tip)
+            } else {
+                response
+            };
+            if response.clicked() {
+                viewer.bookmark_page(viewer.page, multiple, true);
+            }
+            if response.drag_started() {
+                *bookmark_drag = true;
+            }
+            if *bookmark_drag && !ui.input(|i| i.pointer.primary_down()) {
+                if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
+                    viewer.bookmark_page_at(pos, multiple);
+                }
+                *bookmark_drag = false;
+            }
+            y += 40.0;
+        }
+        y += 2.0;
+        {
+            let painter = ui.painter().with_clip_rect(ui.clip_rect());
+            painter.hline(
+                (cx - 12.0)..=(cx + 12.0),
+                y.round() + 0.5,
+                Stroke::new(1.0, pal.hairline_soft),
+            );
+        }
+        y += 13.0;
         // Colour dots for the active annotation tool only.
         let palette: Option<(&'static [MarkColor], MarkColor, &'static str)> = match viewer.tool {
-            Tool::Highlighter => Some((MarkColor::highlight_palette(), viewer.highlight_color, "highlight")),
             Tool::Note => Some((MarkColor::note_palette(), viewer.note_color, "note")),
-            Tool::Pen => Some((MarkColor::pen_palette(), viewer.pen_color, "pen")),
-            Tool::Select | Tool::Eraser => None,
+            Tool::Marker => Some((MarkColor::pen_palette(), viewer.pen_color, "marker")),
+            Tool::Select => None,
         };
         if let Some((colors, current, noun)) = palette {
             for color in colors {
@@ -1534,10 +1624,9 @@ impl JpdfApp {
                 let tip = format!("{} {}", color.capitalize(), noun);
                 if swatch_dot(&mut child, pal, *color, current == *color, &tip).clicked() {
                     match viewer.tool {
-                        Tool::Highlighter => viewer.highlight_color = *color,
                         Tool::Note => viewer.note_color = *color,
-                        Tool::Pen => viewer.pen_color = *color,
-                        Tool::Select | Tool::Eraser => {}
+                        Tool::Marker => viewer.pen_color = *color,
+                        Tool::Select => {}
                     }
                 }
                 y += 28.0;
@@ -1546,38 +1635,31 @@ impl JpdfApp {
     }
 
     fn drawer_ui(&mut self, ui: &mut Ui, pal: &Palette) -> Option<AppCmd> {
-        let JpdfApp { viewer, drawer_open, .. } = self;
+        let JpdfApp {
+            viewer,
+            drawer_open,
+            settings,
+            storage,
+            ..
+        } = self;
         let Some(viewer) = viewer.as_mut() else {
             return None;
         };
 
         // Header.
-        let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 66.0), Sense::hover());
+        let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
         {
             let painter = ui.painter().with_clip_rect(ui.clip_rect());
             painter.text(
-                pos2(head.min.x + 16.0, head.min.y + 12.0),
+                pos2(head.min.x + 16.0, head.min.y + 14.0),
                 Align2::LEFT_TOP,
                 "Marks",
                 fonts::ui_medium(19.0),
                 pal.ink,
             );
-            let count = viewer.annotations.len();
-            let subtitle = match count {
-                0 => "No marks in this book".to_string(),
-                1 => "1 mark in this book".to_string(),
-                n => format!("{n} marks in this book"),
-            };
-            painter.text(
-                pos2(head.min.x + 16.0, head.min.y + 38.0),
-                Align2::LEFT_TOP,
-                subtitle,
-                fonts::ui(12.0),
-                pal.muted,
-            );
             painter.hline(head.x_range(), head.max.y - 0.5, Stroke::new(1.0, pal.hairline));
         }
-        let close_rect = Rect::from_min_size(pos2(head.max.x - 10.0 - 30.0, head.min.y + 11.0), vec2(30.0, 30.0));
+        let close_rect = Rect::from_min_size(pos2(head.max.x - 10.0 - 30.0, head.min.y + 9.0), vec2(30.0, 30.0));
         {
             let mut child = ui.new_child(
                 UiBuilder::new()
@@ -1586,6 +1668,29 @@ impl JpdfApp {
             );
             if icon_button(&mut child, pal, Icon::X, "Close marks", false, true).clicked() {
                 *drawer_open = false;
+            }
+        }
+
+        // Grouping toggle (updates the shared setting).
+        let options = [
+            (MarkGrouping::ByMark, "By mark"),
+            (MarkGrouping::ByPage, "By page"),
+        ];
+        let (toggle_row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+        let seg_w = segmented_width(ui, &options);
+        let seg_rect = Rect::from_min_size(
+            pos2(toggle_row.min.x + 16.0, toggle_row.center().y - 13.0),
+            vec2(seg_w, 26.0),
+        );
+        {
+            let mut child = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(seg_rect)
+                    .layout(Layout::left_to_right(Align::Min)),
+            );
+            if let Some(value) = segmented(&mut child, pal, &options, settings.group_marks_by) {
+                settings.group_marks_by = value;
+                let _ = storage.save_settings(settings);
             }
         }
 
@@ -1622,22 +1727,63 @@ impl JpdfApp {
             id: String,
             label: &'static str,
             snippet: String,
-            color: MarkColor,
+            icon: Icon,
         }
-        let focused = viewer.focused_id().map(str::to_string);
-        let mut groups: Vec<(usize, Vec<Row>)> = Vec::new();
-        for ann in viewer.sorted_annotations() {
-            let row = Row {
-                id: ann.id.clone(),
-                label: ann.label(),
-                snippet: ann.snippet(),
-                color: ann.color,
-            };
-            match groups.last_mut() {
-                Some((page, rows)) if *page == ann.page => rows.push(row),
-                _ => groups.push((ann.page, vec![row])),
+        let icon_for = |kind: &str| -> Icon {
+            match kind {
+                "bookmark" => Icon::Bookmark,
+                "note" => Icon::StickyNote,
+                "highlight" => Icon::Highlighter,
+                _ => Icon::PenLine,
             }
-        }
+        };
+        let focused = viewer.focused_id().map(str::to_string);
+        let grouped: Vec<(String, Vec<Row>)> = match settings.group_marks_by {
+            MarkGrouping::ByMark => {
+                const CATEGORIES: [(&str, &str); 4] = [
+                    ("bookmark", "Bookmarks"),
+                    ("note", "Notes"),
+                    ("highlight", "Highlights"),
+                    ("ink", "Drawings"),
+                ];
+                let sorted = viewer.sorted_annotations();
+                CATEGORIES
+                    .iter()
+                    .filter_map(|(kind, title)| {
+                        let rows: Vec<Row> = sorted
+                            .iter()
+                            .filter(|ann| ann.kind_name() == *kind)
+                            .map(|ann| Row {
+                                id: ann.id.clone(),
+                                label: ann.label(),
+                                snippet: ann.snippet(),
+                                icon: icon_for(ann.kind_name()),
+                            })
+                            .collect();
+                        (!rows.is_empty()).then(|| ((*title).to_string(), rows))
+                    })
+                    .collect()
+            }
+            MarkGrouping::ByPage => {
+                let mut groups: Vec<(String, Vec<Row>)> = Vec::new();
+                let mut current_page = 0usize;
+                for ann in viewer.sorted_annotations() {
+                    let row = Row {
+                        id: ann.id.clone(),
+                        label: ann.label(),
+                        snippet: ann.snippet(),
+                        icon: icon_for(ann.kind_name()),
+                    };
+                    if groups.is_empty() || current_page != ann.page {
+                        current_page = ann.page;
+                        groups.push((format!("Page {}", ann.page), vec![row]));
+                    } else if let Some((_, rows)) = groups.last_mut() {
+                        rows.push(row);
+                    }
+                }
+                groups
+            }
+        };
 
         let mut action: Option<(String, bool)> = None; // (mark id, delete?)
         ScrollArea::vertical()
@@ -1645,15 +1791,14 @@ impl JpdfApp {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add_space(6.0);
-                for (page, rows) in &groups {
+                for (title, rows) in &grouped {
                     let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
                     {
                         let painter = ui.painter().with_clip_rect(ui.clip_rect());
                         let font = fonts::ui_medium(11.5);
-                        let text = format!("Page {page}");
-                        let tw = text_width(ui, &text, font.clone());
+                        let tw = text_width(ui, title, font.clone());
                         let x = header.min.x + 16.0;
-                        painter.text(pos2(x, header.center().y), Align2::LEFT_CENTER, &text, font, pal.muted);
+                        painter.text(pos2(x, header.center().y), Align2::LEFT_CENTER, title, font, pal.muted);
                         painter.hline(
                             (x + tw + 8.0)..=(header.max.x - 16.0),
                             header.center().y.round() + 0.5,
@@ -1688,13 +1833,25 @@ impl JpdfApp {
                             } else if hovered {
                                 painter.rect_filled(bg, CornerRadius::same(4), pal.hover);
                             }
-                            // Colour dot.
-                            let [r, g, b] = row.color.rgb();
-                            let dot = pos2(bg.min.x + 15.0, rect.min.y + 19.0);
-                            painter.circle_filled(dot, 4.5, Color32::from_rgb(r, g, b));
-                            painter.circle_stroke(dot, 4.0, Stroke::new(1.0, Color32::from_black_alpha(36)));
-                            // Type label + snippet.
+                            // Type icon.
                             let label_color = if is_focused { pal.accent_text } else { pal.ink };
+                            paint_icon(
+                                &painter,
+                                Rect::from_center_size(
+                                    pos2(bg.min.x + 16.0, rect.min.y + 19.0),
+                                    Vec2::splat(15.0),
+                                ),
+                                row.icon,
+                                if is_focused {
+                                    pal.accent_text
+                                } else if hovered {
+                                    pal.ink
+                                } else {
+                                    pal.muted
+                                },
+                                1.6,
+                            );
+                            // Type label + snippet.
                             paint_truncated(
                                 &painter,
                                 pos2(bg.min.x + 28.0, rect.min.y + 9.0),
@@ -1772,6 +1929,42 @@ impl JpdfApp {
             }
         }
 
+        // Rotation controls (left, next to the layout switch).
+        let rot_x = seg_rect.max.x + 6.0;
+        let rot_rect = Rect::from_min_size(pos2(rot_x, cy - 15.0), vec2(30.0 * 3.0 + 2.0 * 2.0, 30.0));
+        {
+            let mut child = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(rot_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            if icon_button(&mut child, pal, Icon::RotateCcw, "Rotate left", false, true).clicked() {
+                viewer.rotate_by(-90);
+            }
+            child.add_space(2.0);
+            if icon_button(&mut child, pal, Icon::RotateCw, "Rotate right", false, true).clicked() {
+                viewer.rotate_by(90);
+            }
+            child.add_space(2.0);
+            let lock_icon = if viewer.rotation_locked {
+                Icon::Lock
+            } else {
+                Icon::Unlock
+            };
+            if icon_button(
+                &mut child,
+                pal,
+                lock_icon,
+                "Lock rotation",
+                viewer.rotation_locked,
+                true,
+            )
+            .clicked()
+            {
+                viewer.toggle_rotation_lock();
+            }
+        }
+
         // Status message at the right.
         let (status, color) = status_line(viewer, pal);
         let status_font = fonts::ui(12.0);
@@ -1782,8 +1975,8 @@ impl JpdfApp {
         };
         let status_w = full_status_w.min(320.0);
 
-        // Reading ribbon between the switch and the status.
-        let ribbon_left = seg_rect.max.x + 14.0;
+        // Reading ribbon between the rotation controls and the status.
+        let ribbon_left = rot_rect.max.x + 14.0;
         let ribbon_right = if status.is_empty() {
             bar.max.x - 12.0
         } else {
@@ -1791,7 +1984,7 @@ impl JpdfApp {
         };
         let ribbon_w = (ribbon_right - ribbon_left).max(0.0);
         if ribbon_w >= 80.0 {
-            let ribbon_rect = Rect::from_min_size(pos2(ribbon_left, cy - 10.0), vec2(ribbon_w, 20.0));
+            let ribbon_rect = Rect::from_min_size(pos2(ribbon_left, cy - 13.0), vec2(ribbon_w, 26.0));
             let mut child = ui.new_child(
                 UiBuilder::new()
                     .max_rect(ribbon_rect)
@@ -1905,21 +2098,6 @@ impl JpdfApp {
             y += 36.0;
         }
 
-        // Footer.
-        let line_y = rect.max.y - 48.0;
-        let painter = ui.painter().with_clip_rect(ui.clip_rect());
-        painter.hline(
-            (rect.min.x + 16.0)..=(rect.max.x - 16.0),
-            line_y.round() + 0.5,
-            Stroke::new(1.0, pal.hairline_soft),
-        );
-        painter.text(
-            pos2(left, line_y + 17.0),
-            Align2::LEFT_CENTER,
-            "Books stay on this computer.",
-            fonts::ui(11.5),
-            pal.muted,
-        );
         cmd
     }
 
@@ -2325,6 +2503,44 @@ impl JpdfApp {
                             }
                         });
 
+                        // ---- Marks ----
+                        group_label(ui, pal, "Marks");
+                        let grouping = &mut settings.group_marks_by;
+                        let multiple_bookmarks = &mut settings.multiple_bookmarks;
+                        settings_panel(ui, pal, |ui| {
+                            let picked_grouping = setting_row(
+                                ui,
+                                pal,
+                                "Group marks by",
+                                "Default order for the Marks panel.",
+                                false,
+                                160.0,
+                                |ui| {
+                                    segmented(
+                                        ui,
+                                        pal,
+                                        &[
+                                            (MarkGrouping::ByMark, "By mark"),
+                                            (MarkGrouping::ByPage, "By page"),
+                                        ],
+                                        *grouping,
+                                    )
+                                },
+                            );
+                            if let Some(value) = picked_grouping {
+                                *grouping = value;
+                            }
+                            setting_row(
+                                ui,
+                                pal,
+                                "Multiple bookmarks",
+                                "Keep more than one bookmark per book.",
+                                true,
+                                56.0,
+                                |ui| switch(ui, pal, multiple_bookmarks, ""),
+                            );
+                        });
+
                         // ---- Appearance ----
                         group_label(ui, pal, "Appearance");
                         let theme_pref = &mut settings.theme;
@@ -2571,6 +2787,14 @@ impl eframe::App for JpdfApp {
             }
         }
 
+        if self.drawer_open
+            && self
+                .viewer
+                .as_ref()
+                .is_some_and(|viewer| viewer.annotations.is_empty())
+        {
+            self.drawer_open = false;
+        }
         let mut cmd: Option<AppCmd> = None;
         if self.viewer.is_some() {
             let top = egui::Panel::top("jpdf-topbar")
@@ -2665,6 +2889,22 @@ impl eframe::App for JpdfApp {
             }
         }
 
+        if self.bookmark_drag {
+            if let Some(pos) = ctx.pointer_latest_pos() {
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    Order::Foreground,
+                    Id::unique("jpdf-bookmark-ghost"),
+                ));
+                paint_icon(
+                    &painter,
+                    Rect::from_center_size(pos + vec2(8.0, 10.0), Vec2::splat(18.0)),
+                    Icon::Bookmark,
+                    pal.accent_text,
+                    1.7,
+                );
+                ctx.set_cursor_icon(CursorIcon::Grabbing);
+            }
+        }
         if let Some(cmd) = cmd {
             self.handle_cmd(&ctx, cmd);
         }
@@ -3053,20 +3293,59 @@ fn status_line(viewer: &Viewer, pal: &Palette) -> (String, Color32) {
     (String::new(), pal.muted)
 }
 
-/// Reading ribbon: a thin page-position track with a draggable knob. Dragging
-/// or clicking scrubs straight to that page.
+/// Reading ribbon: a thin page-position track with a draggable knob showing
+/// the reading percentage, plus bookmark ticks that jump straight to a page.
 fn reading_ribbon(ui: &mut Ui, pal: &Palette, viewer: &mut Viewer, width: f32) {
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 20.0), Sense::click_and_drag());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click_and_drag());
     let count = viewer.page_count().max(1);
     let enabled = count > 1;
     let track = Rect::from_min_max(
-        pos2(rect.min.x + 8.0, rect.center().y - 2.0),
-        pos2(rect.max.x - 8.0, rect.center().y + 2.0),
+        pos2(rect.min.x + 14.0, rect.center().y - 2.0),
+        pos2(rect.max.x - 14.0, rect.center().y + 2.0),
     );
+    let bookmarks = viewer.bookmarks();
+    let bookmark_t = |page: usize| -> f32 {
+        if count > 1 {
+            (page.saturating_sub(1) as f32 / (count - 1) as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let bookmark_at = |pos: Pos2| -> Option<usize> {
+        if !enabled {
+            return None;
+        }
+        bookmarks.iter().copied().find(|page| {
+            let x = track.min.x + track.width() * bookmark_t(*page);
+            (pos.x - x).abs() <= 7.0
+        })
+    };
+    let mut jumped: Option<usize> = None;
+    for &page in &bookmarks {
+        let x = track.min.x + track.width() * bookmark_t(page);
+        let hit = Rect::from_center_size(pos2(x, rect.center().y), vec2(16.0, rect.height()));
+        let resp = ui.interact(
+            hit,
+            Id::unique("jpdf-ribbon-bookmark").with(page),
+            Sense::click(),
+        );
+        if resp.clicked() {
+            jumped = Some(page);
+        }
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let _ = resp.on_hover_text(format!("Page {page}"));
+    }
+    if let Some(page) = jumped {
+        viewer.go_to_page(page);
+    }
     let holding = response.is_pointer_button_down_on() || response.dragged() || response.clicked();
     if enabled
+        && jumped.is_none()
         && holding
         && let Some(pos) = response.interact_pointer_pos()
+        && bookmark_at(pos).is_none()
     {
         let t = ((pos.x - track.min.x) / track.width().max(1.0)).clamp(0.0, 1.0);
         let page = ((t * (count - 1) as f32).round() as usize + 1).clamp(1, count);
@@ -3092,14 +3371,40 @@ fn reading_ribbon(ui: &mut Ui, pal: &Palette, viewer: &mut Viewer, width: f32) {
             );
         }
         if active {
-            painter.circle_filled(pos2(x, track.center().y), 11.0, with_alpha(pal.accent, 0.18));
+            painter.circle_filled(pos2(x, track.center().y), 15.0, with_alpha(pal.accent, 0.16));
+        }
+        for &page in &bookmarks {
+            let bx = track.min.x + track.width() * bookmark_t(page);
+            let center = pos2(bx, track.center().y);
+            painter.circle_filled(center, 8.0, pal.surface);
+            paint_icon(
+                &painter,
+                Rect::from_center_size(center, Vec2::splat(12.0)),
+                Icon::Bookmark,
+                pal.ink,
+                1.5,
+            );
         }
         let knob = pos2(x, track.center().y);
-        painter.circle_filled(knob, 7.0, pal.surface);
+        painter.circle_filled(knob, 12.0, pal.surface);
         painter.circle_stroke(
             knob,
-            6.0,
+            11.0,
             Stroke::new(1.8, if enabled { pal.accent } else { pal.faint }),
+        );
+        let percent = if count <= 1 {
+            100.0
+        } else {
+            progress * 100.0
+        };
+        let label = format!("{}%", percent.round() as u32);
+        let color = if enabled { pal.accent_text } else { pal.faint };
+        painter.text(
+            knob,
+            Align2::CENTER_CENTER,
+            label,
+            fonts::ui_medium(8.5),
+            color,
         );
     }
     if enabled {

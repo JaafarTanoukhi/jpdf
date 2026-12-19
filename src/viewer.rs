@@ -13,12 +13,14 @@ use crate::model::{
     Annotation, AnnotationKind, LayoutMode, MarkColor, NormPoint, NormRect, Rotation, ZoomMode,
     clamp_scale, clamp_to_page, new_mark_id, rotate_point, rotate_rect, unrotate_point,
 };
-use crate::storage::{BookRecord, clamp_point, limits};
+use crate::storage::{BookRecord, clamp_point, limits, round_norm};
 use crate::theme::{Palette, fonts, popover_shadow, with_alpha};
 use crate::widgets::{ButtonKind, button, icon_button, popover_frame, swatch_dot};
+use eframe::egui::text::LayoutJob;
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Layout, Margin, Order, Pos2,
-    Rect, Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Galley, Id, Key, Layout, Margin, Order,
+    Pos2, Rect, Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, pos2,
+    vec2,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -30,39 +32,41 @@ pub const SCROLLBAR_GUTTER: f32 = 14.0;
 const OVERSCAN_FRACTION: f32 = 0.75;
 const ZOOM_DEBOUNCE: Duration = Duration::from_millis(140);
 const FOCUS_DURATION: f32 = 2.4;
-const PIN_SIZE: f32 = 26.0;
-const PIN_HIT_RADIUS: f32 = 15.0;
 const TEXT_HIT_RADIUS_PT: f32 = 14.0;
 /// Upper bound for cached text layers so long sessions stay bounded.
 const MAX_CACHED_TEXT_PAGES: usize = 64;
+const MAX_UNDO_STEPS: usize = 100;
+
+// Sticky note cards.
+const NOTE_COLLAPSED_W: f32 = 190.0;
+const NOTE_EXPANDED_W: f32 = 280.0;
+const NOTE_PAD: f32 = 10.0;
+const NOTE_HEADER_H: f32 = 24.0;
+const NOTE_MAX_TEXT_H: f32 = 220.0;
+const NOTE_BUTTON: f32 = 22.0;
+const NOTE_FONT_SIZE: f32 = 12.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Select,
-    Highlighter,
     Note,
-    Pen,
-    Eraser,
+    Marker,
 }
 
 impl Tool {
     pub fn label(self) -> &'static str {
         match self {
             Tool::Select => "Select",
-            Tool::Highlighter => "Highlight",
             Tool::Note => "Note",
-            Tool::Pen => "Draw",
-            Tool::Eraser => "Erase",
+            Tool::Marker => "Marker",
         }
     }
 
     pub fn tooltip(self) -> &'static str {
         match self {
             Tool::Select => "Select text (V) · Ctrl+C copies",
-            Tool::Highlighter => "Highlight text (H)",
             Tool::Note => "Add a sticky note (N)",
-            Tool::Pen => "Draw with pen (P)",
-            Tool::Eraser => "Erase a mark (E)",
+            Tool::Marker => "Marker (P)",
         }
     }
 
@@ -70,20 +74,16 @@ impl Tool {
     pub fn key(self) -> Key {
         match self {
             Tool::Select => Key::V,
-            Tool::Highlighter => Key::H,
             Tool::Note => Key::N,
-            Tool::Pen => Key::P,
-            Tool::Eraser => Key::E,
+            Tool::Marker => Key::P,
         }
     }
 
     pub fn icon(self) -> Icon {
         match self {
             Tool::Select => Icon::Select,
-            Tool::Highlighter => Icon::Highlighter,
             Tool::Note => Icon::StickyNote,
-            Tool::Pen => Icon::PenLine,
-            Tool::Eraser => Icon::Eraser,
+            Tool::Marker => Icon::PenLine,
         }
     }
 }
@@ -179,6 +179,33 @@ struct InkDraft {
     points: Vec<NormPoint>,
 }
 
+struct NoteDrag {
+    id: String,
+    press: Pos2,
+    grab: Vec2,
+    moved: bool,
+    history_recorded: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum NoteAction {
+    Minimize,
+    Edit,
+    Delete,
+}
+
+struct NoteCardGeom {
+    id: String,
+    expanded: bool,
+    rect: Rect,
+    hover_rect: Rect,
+    body: Rect,
+    galley: Arc<Galley>,
+    full_text_h: f32,
+    max_scroll: f32,
+    buttons: [Option<(NoteAction, Rect)>; 3],
+}
+
 struct FocusState {
     id: String,
     started: Instant,
@@ -213,7 +240,6 @@ pub struct Viewer {
     // Marks and tools.
     pub annotations: Vec<Annotation>,
     pub tool: Tool,
-    pub highlight_color: MarkColor,
     pub note_color: MarkColor,
     pub pen_color: MarkColor,
     pub save_state: SaveStatus,
@@ -227,6 +253,18 @@ pub struct Viewer {
     ink: Option<InkDraft>,
     popover_rect: Option<Rect>,
     scrollbar_drag: bool,
+    selected_mark: Option<String>,
+    mark_edit_mode: bool,
+    mark_bar_rect: Option<Rect>,
+    note_pinned: Option<String>,
+    note_hover_suppressed: Option<String>,
+    note_scroll: HashMap<String, f32>,
+    note_drag: Option<NoteDrag>,
+
+    // Mark undo/redo (whole-annotation snapshots).
+    undo_stack: Vec<Vec<Annotation>>,
+    redo_stack: Vec<Vec<Annotation>>,
+    erase_history_pending: Option<Vec<Annotation>>,
 
     // Caches and engine I/O.
     textures: HashMap<RenderKey, CachedTexture>,
@@ -284,7 +322,6 @@ impl Viewer {
             last_render_ms: None,
             annotations,
             tool: Tool::Select,
-            highlight_color: MarkColor::Yellow,
             note_color: MarkColor::Yellow,
             pen_color: MarkColor::Red,
             save_state: SaveStatus::Idle,
@@ -296,6 +333,16 @@ impl Viewer {
             ink: None,
             popover_rect: None,
             scrollbar_drag: false,
+            selected_mark: None,
+            mark_edit_mode: false,
+            mark_bar_rect: None,
+            note_pinned: None,
+            note_hover_suppressed: None,
+            note_scroll: HashMap::new(),
+            note_drag: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            erase_history_pending: None,
             textures: HashMap::new(),
             texture_clock: 0,
             texture_bytes: 0,
@@ -375,6 +422,187 @@ impl Viewer {
 
     pub fn clear_selection(&mut self) {
         self.selection = None;
+        self.selected_mark = None;
+        self.mark_edit_mode = false;
+        self.mark_bar_rect = None;
+    }
+
+    pub fn clear_transient_ui(&mut self) {
+        self.clear_selection();
+        self.note_draft = None;
+        self.popover_rect = None;
+    }
+
+    // ---------------------------------------------------------------------
+    // Undo / redo (marks only)
+    // ---------------------------------------------------------------------
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    fn push_undo(&mut self, previous: Vec<Annotation>) {
+        self.undo_stack.push(previous);
+        if self.undo_stack.len() > MAX_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn record_history(&mut self) {
+        let snapshot = self.annotations.clone();
+        self.push_undo(snapshot);
+    }
+
+    fn after_history_change(&mut self, other: &[Annotation]) {
+        let mut pages: HashSet<usize> = self.annotations.iter().map(|a| a.page).collect();
+        pages.extend(other.iter().map(|a| a.page));
+        for page in pages {
+            self.mark_page_dirty(page);
+        }
+        let ids: HashSet<String> = self.annotations.iter().map(|a| a.id.clone()).collect();
+        if self.selected_mark.as_ref().is_some_and(|id| !ids.contains(id)) {
+            self.selected_mark = None;
+        }
+        if self.selected_mark.is_none() {
+            self.mark_edit_mode = false;
+            self.mark_bar_rect = None;
+        }
+        if self.note_pinned.as_ref().is_some_and(|id| !ids.contains(id)) {
+            self.note_pinned = None;
+        }
+        if self
+            .note_hover_suppressed
+            .as_ref()
+            .is_some_and(|id| !ids.contains(id))
+        {
+            self.note_hover_suppressed = None;
+        }
+        if self.note_drag.as_ref().is_some_and(|d| !ids.contains(&d.id)) {
+            self.note_drag = None;
+        }
+        if self
+            .note_draft
+            .as_ref()
+            .and_then(|d| d.id.as_ref())
+            .is_some_and(|id| !ids.contains(id))
+        {
+            self.note_draft = None;
+            self.popover_rect = None;
+        }
+        if self.focus.as_ref().is_some_and(|f| !ids.contains(&f.id)) {
+            self.focus = None;
+        }
+        self.note_scroll.retain(|id, _| ids.contains(id));
+        self.erase_history_pending = None;
+    }
+
+    pub fn undo(&mut self) {
+        let Some(previous) = self.undo_stack.pop() else {
+            return;
+        };
+        let current = std::mem::replace(&mut self.annotations, previous);
+        self.after_history_change(&current);
+        self.redo_stack.push(current);
+    }
+
+    pub fn redo(&mut self) {
+        let Some(next) = self.redo_stack.pop() else {
+            return;
+        };
+        let current = std::mem::replace(&mut self.annotations, next);
+        self.after_history_change(&current);
+        self.undo_stack.push(current);
+        if self.undo_stack.len() > MAX_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Bookmarks
+    // ---------------------------------------------------------------------
+
+    pub fn bookmarks(&self) -> Vec<usize> {
+        let mut pages: Vec<usize> = self
+            .annotations
+            .iter()
+            .filter(|a| matches!(a.kind, AnnotationKind::Bookmark {}))
+            .map(|a| a.page)
+            .collect();
+        pages.sort_unstable();
+        pages.dedup();
+        pages
+    }
+
+    pub fn has_bookmark(&self, page: usize) -> bool {
+        self.annotations
+            .iter()
+            .any(|a| a.page == page && matches!(a.kind, AnnotationKind::Bookmark {}))
+    }
+
+    /// Click behaviour: toggle a bookmark on `page`. Drag-drop behaviour
+    /// (`toggle == false`) only adds/moves a bookmark. With multiple bookmarks
+    /// disabled, only one bookmark is kept per book.
+    pub fn bookmark_page(&mut self, page: usize, multiple: bool, toggle: bool) {
+        let page = page.clamp(1, self.page_count.max(1));
+        let existing = self
+            .annotations
+            .iter()
+            .find(|a| a.page == page && matches!(a.kind, AnnotationKind::Bookmark {}))
+            .map(|a| a.id.clone());
+        if let Some(id) = existing {
+            if toggle {
+                self.remove_annotation(&id);
+            }
+            return;
+        }
+        let count_on_page = self.annotations.iter().filter(|a| a.page == page).count();
+        if count_on_page >= limits::MAX_ANNOTATIONS_PER_PAGE {
+            self.set_notice("This page has too many marks to save. Remove a few and try again.");
+            return;
+        }
+        let previous: Vec<String> = if multiple {
+            Vec::new()
+        } else {
+            self.annotations
+                .iter()
+                .filter(|a| matches!(a.kind, AnnotationKind::Bookmark {}))
+                .map(|a| a.id.clone())
+                .collect()
+        };
+        self.record_history();
+        for id in &previous {
+            self.remove_annotation_now(id);
+        }
+        self.annotations.push(Annotation {
+            id: new_mark_id(),
+            page,
+            color: MarkColor::Red,
+            kind: AnnotationKind::Bookmark {},
+        });
+        self.mark_page_dirty(page);
+    }
+
+    pub fn bookmark_page_at(&mut self, screen_pos: Pos2, multiple: bool) {
+        let Some(layout) = &self.last_layout else {
+            return;
+        };
+        if let Some(geom) = layout.pages.iter().find(|g| g.rect.contains(screen_pos)) {
+            self.bookmark_page(geom.page + 1, multiple, false);
+        }
+    }
+
+    pub fn page_at_screen(&self, screen_pos: Pos2) -> Option<usize> {
+        let layout = self.last_layout.as_ref()?;
+        layout
+            .pages
+            .iter()
+            .find(|g| g.rect.contains(screen_pos))
+            .map(|g| g.page + 1)
     }
 
     pub fn set_notice(&mut self, message: impl Into<String>) {
@@ -417,7 +645,12 @@ impl Viewer {
                 .map(|r| r.y + r.h * 0.5)
                 .unwrap_or(0.0),
             AnnotationKind::Ink { points } => points.first().map(|p| p.y).unwrap_or(0.0),
+            AnnotationKind::Bookmark {} => 0.0,
         };
+        if matches!(annotation.kind, AnnotationKind::Note { .. }) {
+            self.note_pinned = Some(id.to_string());
+            self.note_hover_suppressed = None;
+        }
         self.focus = Some(FocusState {
             id: id.to_string(),
             started: Instant::now(),
@@ -583,9 +816,10 @@ impl Viewer {
         if self.tool != Tool::Select {
             self.selection = None;
         }
-        if self.tool != Tool::Pen {
-            // A stroke in progress is finished on release; nothing to do here.
-        }
+        self.selected_mark = None;
+        self.mark_edit_mode = false;
+        self.mark_bar_rect = None;
+        self.note_drag = None;
     }
 
     // ---------------------------------------------------------------------
@@ -610,13 +844,16 @@ impl Viewer {
             self.set_notice("This page has too many marks to save. Remove a few and try again.");
             return false;
         }
+        self.record_history();
         let page = annotation.page;
         self.annotations.push(annotation);
         self.mark_page_dirty(page);
         true
     }
 
-    pub fn remove_annotation(&mut self, id: &str) {
+    /// Remove a mark and clean up any transient UI that pointed at it, without
+    /// touching the undo history.
+    fn remove_annotation_now(&mut self, id: &str) {
         let Some(index) = self.annotations.iter().position(|a| a.id == id) else {
             return;
         };
@@ -629,10 +866,48 @@ impl Viewer {
             self.note_draft = None;
             self.popover_rect = None;
         }
+        if self.selected_mark.as_deref() == Some(id) {
+            self.selected_mark = None;
+            self.mark_edit_mode = false;
+            self.mark_bar_rect = None;
+        }
+        if self.note_pinned.as_deref() == Some(id) {
+            self.note_pinned = None;
+        }
+        if self.note_hover_suppressed.as_deref() == Some(id) {
+            self.note_hover_suppressed = None;
+        }
+        if self.note_drag.as_ref().is_some_and(|d| d.id == id) {
+            self.note_drag = None;
+        }
+        self.note_scroll.remove(id);
+    }
+
+    pub fn remove_annotation(&mut self, id: &str) {
+        if !self.annotations.iter().any(|a| a.id == id) {
+            return;
+        }
+        self.record_history();
+        self.remove_annotation_now(id);
+    }
+
+    /// Remove a mark as part of the right-click erase gesture; the whole
+    /// gesture is one undo step.
+    fn erase_annotation(&mut self, id: &str) {
+        if !self.annotations.iter().any(|a| a.id == id) {
+            return;
+        }
+        if let Some(snapshot) = self.erase_history_pending.take() {
+            self.push_undo(snapshot);
+        }
+        self.remove_annotation_now(id);
     }
 
     fn open_note(&mut self, annotation: &Annotation) {
         if let AnnotationKind::Note { x, y, text } = &annotation.kind {
+            self.selected_mark = None;
+            self.mark_edit_mode = false;
+            self.mark_bar_rect = None;
             self.note_draft = Some(NoteDraft {
                 id: Some(annotation.id.clone()),
                 page: annotation.page,
@@ -939,6 +1214,157 @@ impl Viewer {
         layout
     }
 
+    /// Where a dragged sticky note would land under `pos`, clamped to the page
+    /// under the pointer: `(old_page, new_page, new_x, new_y)`.
+    fn note_drag_target(
+        &self,
+        id: &str,
+        layout: &PageLayout,
+        pos: Pos2,
+        grab: Vec2,
+    ) -> Option<(usize, usize, f32, f32)> {
+        let geom = layout.pages.iter().find(|g| g.rect.contains(pos))?;
+        let desired = pos - grab;
+        let u = (desired.x - geom.rect.min.x) / geom.rect.width().max(1.0);
+        let v = (desired.y - geom.rect.min.y) / geom.rect.height().max(1.0);
+        let natural = unrotate_point(NormPoint { x: u, y: v }, geom.rot);
+        let new_x = round_norm(natural.x);
+        let new_y = round_norm(natural.y);
+        let new_page = geom.page + 1;
+        let ann = self.annotations.iter().find(|a| a.id == id)?;
+        let AnnotationKind::Note { x, y, .. } = &ann.kind else {
+            return None;
+        };
+        if ann.page == new_page && (*x - new_x).abs() < 0.0001 && (*y - new_y).abs() < 0.0001 {
+            return None;
+        }
+        Some((ann.page, new_page, new_x, new_y))
+    }
+
+    /// Lay out the visible sticky-note cards for the current frame. The card is
+    /// collapsed (~190 px, 3 clamped lines) unless hovered or pinned open
+    /// (~280 px, full text with inner scrolling for long notes).
+    fn layout_note_cards(
+        &self,
+        painter: &egui::Painter,
+        layout: &PageLayout,
+        stage: Rect,
+        pal: &Palette,
+        pointer: Option<Pos2>,
+    ) -> Vec<NoteCardGeom> {
+        let mut cards = Vec::new();
+        let text_font = fonts::ui(NOTE_FONT_SIZE);
+        let text_color = pal.pin_ink;
+        let editing_id = self.note_draft.as_ref().and_then(|d| d.id.as_deref());
+        for ann in &self.annotations {
+            let AnnotationKind::Note { x, y, text } = &ann.kind else {
+                continue;
+            };
+            if editing_id == Some(ann.id.as_str()) {
+                continue;
+            }
+            let Some(geom) = ann.page.checked_sub(1).and_then(|page| layout.geom(page)) else {
+                continue;
+            };
+            if !geom.rect.expand(NOTE_EXPANDED_W).intersects(stage) {
+                continue;
+            }
+
+            // Collapsed: narrow card, clamped to three lines.
+            let col_w = NOTE_COLLAPSED_W;
+            let mut col_job = LayoutJob::simple(
+                text.clone(),
+                text_font.clone(),
+                text_color,
+                col_w - 2.0 * NOTE_PAD,
+            );
+            col_job.wrap.max_rows = 3;
+            col_job.wrap.overflow_character = Some('…');
+            let col_galley = painter.layout_job(col_job);
+            let col_h = (col_galley.size().y + 2.0 * NOTE_PAD).max(40.0);
+            let col_origin = note_card_origin(geom, *x, *y, col_w, col_h);
+            let col_rect = Rect::from_min_size(col_origin, vec2(col_w, col_h));
+
+            // Expanded: wider card with a header and the full text (capped
+            // height, scrollable inside when the note is very long).
+            let exp_w = NOTE_EXPANDED_W;
+            let exp_job = LayoutJob::simple(
+                text.clone(),
+                text_font.clone(),
+                text_color,
+                exp_w - 2.0 * NOTE_PAD,
+            );
+            let exp_galley = painter.layout_job(exp_job);
+            let full_text_h = exp_galley.size().y;
+            let view_h = full_text_h.min(NOTE_MAX_TEXT_H).max(1.0);
+            let exp_h = NOTE_PAD + NOTE_HEADER_H + 4.0 + view_h + NOTE_PAD;
+            let exp_origin = note_card_origin(geom, *x, *y, exp_w, exp_h);
+            let exp_rect = Rect::from_min_size(exp_origin, vec2(exp_w, exp_h));
+
+            let hovered = pointer.is_some_and(|p| col_rect.contains(p) || exp_rect.contains(p));
+            let suppressed = self.note_hover_suppressed.as_deref() == Some(ann.id.as_str());
+            let expanded = self.note_pinned.as_deref() == Some(ann.id.as_str())
+                || (!suppressed && hovered);
+
+            let (rect, galley, body_h, max_scroll) = if expanded {
+                (
+                    exp_rect,
+                    exp_galley,
+                    view_h,
+                    (full_text_h - view_h).max(0.0),
+                )
+            } else {
+                (
+                    col_rect,
+                    col_galley,
+                    (col_rect.height() - 2.0 * NOTE_PAD).max(1.0),
+                    0.0,
+                )
+            };
+
+            let mut buttons: [Option<(NoteAction, Rect)>; 3] = [None, None, None];
+            let body_top = if expanded {
+                let by = rect.min.y + NOTE_PAD + (NOTE_HEADER_H - NOTE_BUTTON) * 0.5;
+                let delete = Rect::from_min_size(
+                    pos2(rect.max.x - NOTE_PAD - NOTE_BUTTON, by),
+                    Vec2::splat(NOTE_BUTTON),
+                );
+                let edit = Rect::from_min_size(
+                    pos2(delete.min.x - 2.0 - NOTE_BUTTON, by),
+                    Vec2::splat(NOTE_BUTTON),
+                );
+                let minimize = Rect::from_min_size(
+                    pos2(edit.min.x - 2.0 - NOTE_BUTTON, by),
+                    Vec2::splat(NOTE_BUTTON),
+                );
+                buttons = [
+                    Some((NoteAction::Minimize, minimize)),
+                    Some((NoteAction::Edit, edit)),
+                    Some((NoteAction::Delete, delete)),
+                ];
+                rect.min.y + NOTE_PAD + NOTE_HEADER_H + 4.0
+            } else {
+                rect.min.y + NOTE_PAD
+            };
+            let body = Rect::from_min_size(
+                pos2(rect.min.x + NOTE_PAD, body_top),
+                vec2((rect.width() - 2.0 * NOTE_PAD).max(1.0), body_h),
+            );
+            cards.push(NoteCardGeom {
+                id: ann.id.clone(),
+                expanded,
+                rect,
+                hover_rect: exp_rect,
+                body,
+                galley,
+                full_text_h,
+                max_scroll,
+                buttons,
+            });
+        }
+        cards
+    }
+
     // ---------------------------------------------------------------------
     // Stage UI
     // ---------------------------------------------------------------------
@@ -1065,9 +1491,13 @@ impl Viewer {
 
         // ---- Inputs ----
         let pointer = ui.input(|i| i.pointer.latest_pos());
-        let popover_block = self
-            .popover_rect
-            .is_some_and(|r| pointer.is_some_and(|p| r.contains(p)))
+        let bar_block = self
+            .mark_bar_rect
+            .is_some_and(|r| pointer.is_some_and(|p| r.contains(p)));
+        let popover_block = bar_block
+            || self
+                .popover_rect
+                .is_some_and(|r| pointer.is_some_and(|p| r.contains(p)))
             || blocked
                 .iter()
                 .any(|r| pointer.is_some_and(|p| r.contains(p)));
@@ -1089,17 +1519,54 @@ impl Viewer {
             |p: Pos2| (has_v_scroll && v_zone.contains(p)) || (has_h_scroll && h_zone.contains(p));
         let interactive_pointer = pointer_in_stage.filter(|p| !in_scroll_zone(*p) && !popover_block);
 
+        // Sticky note cards for this frame (hover, inner scroll, and hit tests).
+        let cards = self.layout_note_cards(&painter, &layout, stage, pal, pointer_in_stage);
+        if let Some(suppressed) = self.note_hover_suppressed.clone() {
+            let still_over = pointer_in_stage.is_some_and(|p| {
+                cards
+                    .iter()
+                    .find(|c| c.id == suppressed)
+                    .is_some_and(|c| c.hover_rect.contains(p))
+            });
+            if !still_over {
+                self.note_hover_suppressed = None;
+            }
+        }
+
         // Wheel scrolling (not when a drag interaction owns the pointer).
+        // An expanded note with overflow scrolls its own text first.
         let scroll_delta = ui.input(|i| i.smooth_scroll_delta);
         let zoom_delta = ui.input(|i| i.zoom_delta());
         let middle_drag = ui.input(|i| i.pointer.middle_down());
-        if pointer_in_stage.is_some() && !popover_block && !scroll_drag && self.ink.is_none() {
+        let mut note_scroll_used = false;
+        if scroll_delta.y != 0.0 && !popover_block {
+            if let Some(pos) = pointer_in_stage.filter(|p| !in_scroll_zone(*p)) {
+                if let Some(card) = cards
+                    .iter()
+                    .rev()
+                    .find(|c| c.expanded && c.max_scroll > 0.0 && c.rect.contains(pos))
+                {
+                    let offset = self.note_scroll.entry(card.id.clone()).or_insert(0.0);
+                    *offset = (*offset - scroll_delta.y).clamp(0.0, card.max_scroll);
+                    note_scroll_used = true;
+                }
+            }
+        }
+        if pointer_in_stage.is_some()
+            && !popover_block
+            && !scroll_drag
+            && self.ink.is_none()
+            && self.note_drag.is_none()
+            && !note_scroll_used
+        {
             if middle_drag {
                 let delta = ui.input(|i| i.pointer.delta());
                 self.scroll -= delta;
                 layout = self.compute_layout(stage, self.scroll);
             } else if scroll_delta != Vec2::ZERO {
-                self.scroll += scroll_delta;
+                // egui reports how the content should move; `scroll` grows as
+                // the content moves up, so apply the delta with the opposite sign.
+                self.scroll -= scroll_delta;
                 layout = self.compute_layout(stage, self.scroll);
             }
             let clamped = vec2(
@@ -1226,28 +1693,21 @@ impl Viewer {
         // ---- Pointer handling ----
         let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
         let primary_down = ui.input(|i| i.pointer.primary_down());
+        let secondary_pressed = ui.input(|i| i.pointer.secondary_pressed());
+        let secondary_down = ui.input(|i| i.pointer.secondary_down());
+        let press_origin = ui.input(|i| i.pointer.press_origin());
         let pointer_raw = pointer;
 
-        // Hover feedback targets (computed before painting marks).
-        let eraser_target: Option<String> = if self.tool == Tool::Eraser && !popover_block {
-            interactive_pointer.and_then(|pos| {
-                layout
-                    .pages
-                    .iter()
-                    .find(|g| g.rect.contains(pos))
-                    .and_then(|geom| hit_mark(&self.annotations, geom, pos))
-            })
-        } else {
-            None
-        };
-        let hovered_pin: Option<String> = match (interactive_pointer, self.tool) {
-            (Some(pos), Tool::Select | Tool::Highlighter | Tool::Note | Tool::Pen) => {
-                hit_pin(&self.annotations, &layout, pos)
-            }
-            _ => None,
-        };
+        let press_on_page = press_origin.is_some_and(|p| {
+            stage.contains(p)
+                && !in_scroll_zone(p)
+                && !self.popover_rect.is_some_and(|r| r.contains(p))
+                && !self.mark_bar_rect.is_some_and(|r| r.contains(p))
+                && !blocked.iter().any(|r| r.contains(p))
+        });
+        let erase_active = secondary_down && press_on_page;
 
-        // Press.
+        // Primary press.
         if primary_pressed {
             if let Some(pos) = interactive_pointer {
                 let geom_here = layout
@@ -1255,85 +1715,202 @@ impl Viewer {
                     .iter()
                     .find(|g| g.rect.expand(2.0).contains(pos))
                     .cloned();
-                match self.tool {
-                    Tool::Eraser => {
-                        if let Some(geom) = &geom_here {
-                            if let Some(id) = hit_mark(&self.annotations, geom, pos) {
-                                self.remove_annotation(&id);
+                let card_hit = cards
+                    .iter()
+                    .rev()
+                    .find(|c| c.rect.contains(pos))
+                    .map(|c| {
+                        let action = c
+                            .buttons
+                            .iter()
+                            .flatten()
+                            .find(|(_, rect)| rect.contains(pos))
+                            .map(|(action, _)| *action);
+                        (c.id.clone(), c.rect.min, action)
+                    });
+                let page_mark_hit = geom_here
+                    .as_ref()
+                    .and_then(|geom| hit_page_mark(&self.annotations, geom, pos));
+
+                if let Some((id, origin, action)) = card_hit {
+                    self.selected_mark = None;
+                    self.mark_edit_mode = false;
+                    self.mark_bar_rect = None;
+                    self.selection = None;
+                    match action {
+                        Some(NoteAction::Minimize) => {
+                            if self.note_pinned.as_deref() == Some(id.as_str()) {
+                                self.note_pinned = None;
                             }
+                            self.note_hover_suppressed = Some(id);
+                            self.note_drag = None;
                         }
-                    }
-                    Tool::Note => {
-                        if let Some(id) = hit_pin(&self.annotations, &layout, pos) {
-                            if let Some(ann) = self.annotations.iter().find(|a| a.id == id).cloned() {
+                        Some(NoteAction::Edit) => {
+                            if let Some(ann) =
+                                self.annotations.iter().find(|a| a.id == id).cloned()
+                            {
                                 self.open_note(&ann);
                             }
-                        } else if let Some(geom) = &geom_here {
-                            let pt = clamp_point(screen_to_natural_norm(geom, pos));
-                            self.note_draft = Some(NoteDraft {
-                                id: None,
-                                page: geom.page + 1,
-                                x: pt.x,
-                                y: pt.y,
-                                color: self.note_color,
-                                text: String::new(),
-                                focus_frames: 3,
+                            self.note_drag = None;
+                        }
+                        Some(NoteAction::Delete) => {
+                            self.remove_annotation(&id);
+                            self.note_drag = None;
+                        }
+                        None => {
+                            self.note_drag = Some(NoteDrag {
+                                id,
+                                press: pos,
+                                grab: pos - origin,
+                                moved: false,
+                                history_recorded: false,
                             });
-                            self.tool = Tool::Select;
                         }
                     }
-                    Tool::Pen => {
-                        if let Some(id) = hit_pin(&self.annotations, &layout, pos) {
-                            if let Some(ann) = self.annotations.iter().find(|a| a.id == id).cloned() {
-                                self.open_note(&ann);
+                } else if let Some(id) = page_mark_hit {
+                    self.selected_mark = Some(id);
+                    self.mark_edit_mode = false;
+                    self.selection = None;
+                } else {
+                    self.selected_mark = None;
+                    self.mark_edit_mode = false;
+                    match self.tool {
+                        Tool::Note => {
+                            if let Some(geom) = &geom_here {
+                                let pt = clamp_point(screen_to_natural_norm(geom, pos));
+                                self.note_draft = Some(NoteDraft {
+                                    id: None,
+                                    page: geom.page + 1,
+                                    x: pt.x,
+                                    y: pt.y,
+                                    color: self.note_color,
+                                    text: String::new(),
+                                    focus_frames: 3,
+                                });
+                                self.tool = Tool::Select;
                             }
-                        } else if let Some(geom) = &geom_here {
-                            let pt = clamp_point(screen_to_natural_norm(geom, pos));
-                            self.ink = Some(InkDraft {
-                                page: geom.page + 1,
-                                points: vec![pt],
-                            });
                         }
-                    }
-                    Tool::Select | Tool::Highlighter => {
-                        if let Some(id) = hit_pin(&self.annotations, &layout, pos) {
-                            if let Some(ann) = self.annotations.iter().find(|a| a.id == id).cloned() {
-                                self.open_note(&ann);
+                        Tool::Marker => {
+                            if let Some(geom) = &geom_here {
+                                let pt = clamp_point(screen_to_natural_norm(geom, pos));
+                                self.ink = Some(InkDraft {
+                                    page: geom.page + 1,
+                                    points: vec![pt],
+                                });
                             }
-                            self.selection = None;
-                        } else if let Some(geom) = &geom_here {
-                            let started = if let Some(text_page) = self.text_pages.get(&geom.page) {
-                                let natural = screen_to_natural_pt(geom, pos);
-                                if let Some(idx) =
-                                    text_page.nearest_glyph(natural.x, natural.y, TEXT_HIT_RADIUS_PT)
-                                {
-                                    self.selection = Some(SelectionState {
-                                        page: geom.page,
-                                        anchor: idx,
-                                        focus: idx,
-                                        dragging: true,
-                                        selection: text_page.selection(idx, idx),
-                                    });
-                                    true
+                        }
+                        Tool::Select => {
+                            if let Some(geom) = &geom_here {
+                                let started = if let Some(text_page) = self.text_pages.get(&geom.page) {
+                                    let natural = screen_to_natural_pt(geom, pos);
+                                    if let Some(idx) = text_page.nearest_glyph(
+                                        natural.x,
+                                        natural.y,
+                                        TEXT_HIT_RADIUS_PT,
+                                    ) {
+                                        self.selection = Some(SelectionState {
+                                            page: geom.page,
+                                            anchor: idx,
+                                            focus: idx,
+                                            dragging: true,
+                                            selection: text_page.selection(idx, idx),
+                                        });
+                                        true
+                                    } else {
+                                        false
+                                    }
                                 } else {
                                     false
+                                };
+                                if !started {
+                                    self.selection = None;
                                 }
                             } else {
-                                false
-                            };
-                            if !started {
                                 self.selection = None;
                             }
-                        } else {
-                            self.selection = None;
                         }
                     }
                 }
             }
         }
 
+        // Sticky note drag: follows the pointer (and changes page when it
+        // crosses into another page); a click without movement pins it open.
+        if primary_down {
+            if let Some(drag) = self.note_drag.as_ref() {
+                let id = drag.id.clone();
+                let press = drag.press;
+                let grab = drag.grab;
+                let moved = drag.moved;
+                let recorded = drag.history_recorded;
+                if let Some(pos) = pointer_raw {
+                    if moved || (pos - press).length() > 3.0 {
+                        if let Some((old_page, new_page, nx, ny)) =
+                            self.note_drag_target(&id, &layout, pos, grab)
+                        {
+                            if !recorded {
+                                self.record_history();
+                                self.note_hover_suppressed = None;
+                            }
+                            if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == id) {
+                                ann.page = new_page;
+                                if let AnnotationKind::Note { x, y, .. } = &mut ann.kind {
+                                    *x = nx;
+                                    *y = ny;
+                                }
+                            }
+                            if old_page != new_page {
+                                self.mark_page_dirty(old_page);
+                            }
+                            self.mark_page_dirty(new_page);
+                            if let Some(drag) = self.note_drag.as_mut() {
+                                drag.moved = true;
+                                drag.history_recorded = true;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(drag) = self.note_drag.take() {
+            if !drag.moved {
+                self.note_pinned = Some(drag.id);
+                self.note_hover_suppressed = None;
+            }
+        }
+
+        // Right-click hold acts as an eraser; the whole gesture is one undo step.
+        if secondary_pressed && press_on_page {
+            self.erase_history_pending = Some(self.annotations.clone());
+            self.selected_mark = None;
+            self.mark_edit_mode = false;
+            self.mark_bar_rect = None;
+            self.selection = None;
+            self.note_drag = None;
+        }
+        if erase_active {
+            if let Some(pos) = pointer_in_stage.filter(|p| !in_scroll_zone(*p) && !popover_block) {
+                let target = cards
+                    .iter()
+                    .rev()
+                    .find(|c| c.rect.contains(pos))
+                    .map(|c| c.id.clone())
+                    .or_else(|| {
+                        layout
+                            .pages
+                            .iter()
+                            .find(|g| g.rect.contains(pos))
+                            .and_then(|geom| hit_page_mark(&self.annotations, geom, pos))
+                    });
+                if let Some(id) = target {
+                    self.erase_annotation(&id);
+                }
+            }
+        }
+        if !secondary_down {
+            self.erase_history_pending = None;
+        }
+
         // Text selection drag / release.
-        let mut finish_highlighter = false;
         if let Some(sel) = &mut self.selection {
             if sel.dragging {
                 if primary_down {
@@ -1353,19 +1930,10 @@ impl Viewer {
                 } else {
                     sel.dragging = false;
                     if sel.anchor == sel.focus {
-                        finish_highlighter = false;
                         self.selection = None;
-                    } else if self.tool == Tool::Highlighter {
-                        finish_highlighter = true;
                     }
                 }
             }
-        } else {
-            finish_highlighter = false;
-        }
-        if finish_highlighter {
-            let color = self.highlight_color;
-            self.highlight_selection(color);
         }
 
         // Ink drag / release.
@@ -1403,6 +1971,28 @@ impl Viewer {
         }
 
         // ---- Marks, selection and live strokes ----
+        let cards = self.layout_note_cards(&painter, &layout, stage, pal, pointer_in_stage);
+        let stage_pointer = pointer_in_stage.filter(|p| !in_scroll_zone(*p) && !popover_block);
+        let mark_under = |pos: Pos2| -> Option<String> {
+            cards
+                .iter()
+                .rev()
+                .find(|c| c.rect.contains(pos))
+                .map(|c| c.id.clone())
+                .or_else(|| {
+                    layout
+                        .pages
+                        .iter()
+                        .find(|g| g.rect.contains(pos))
+                        .and_then(|geom| hit_page_mark(&self.annotations, geom, pos))
+                })
+        };
+        let hover_target: Option<String> = stage_pointer.and_then(&mark_under);
+        let erase_target: Option<String> = if erase_active {
+            stage_pointer.and_then(&mark_under)
+        } else {
+            None
+        };
         let pulse = self.focus.as_ref().map(|f| {
             let t = f.started.elapsed().as_secs_f32();
             let wave = 0.5 - 0.5 * (t * std::f32::consts::TAU / 0.9).cos();
@@ -1422,9 +2012,10 @@ impl Viewer {
             for ann in &marks {
                 if let AnnotationKind::Highlight { rects, .. } = &ann.kind {
                     let focused = pulse.and_then(|(id, a)| (id == ann.id).then_some(a));
-                    let erase_hover = eraser_target.as_deref() == Some(ann.id.as_str());
+                    let erase_hover = erase_target.as_deref() == Some(ann.id.as_str());
+                    let hovered = hover_target.as_deref() == Some(ann.id.as_str()) && !erase_hover;
                     let [r, g, b] = ann.color.rgb();
-                    let fill = Color32::from_rgba_unmultiplied(r, g, b, 97);
+                    let fill = Color32::from_rgba_unmultiplied(r, g, b, if hovered { 126 } else { 97 });
                     for rect in rects {
                         let screen = norm_rect_to_screen(geom, *rect);
                         if !screen.intersects(stage) {
@@ -1474,9 +2065,12 @@ impl Viewer {
                         continue;
                     }
                     let [r, g, b] = ann.color.rgb();
-                    let color = Color32::from_rgb(r, g, b);
+                    let base = Color32::from_rgb(r, g, b);
                     let focused = pulse.and_then(|(id, a)| (id == ann.id).then_some(a));
-                    let erase_hover = eraser_target.as_deref() == Some(ann.id.as_str());
+                    let erase_hover = erase_target.as_deref() == Some(ann.id.as_str());
+                    let hovered = hover_target.as_deref() == Some(ann.id.as_str()) && !erase_hover;
+                    let color = if hovered { brighten(base, 0.18) } else { base };
+                    let width = if hovered { 3.2 } else { 2.4 };
                     if let Some(a) = focused {
                         painter.add(Shape::line(
                             pts.clone(),
@@ -1489,10 +2083,10 @@ impl Viewer {
                             Stroke::new(11.0, with_alpha(pal.danger_page, 0.30)),
                         ));
                     }
-                    painter.add(Shape::line(pts.clone(), Stroke::new(2.4, color)));
+                    painter.add(Shape::line(pts.clone(), Stroke::new(width, color)));
                     // Round caps.
                     for end in [pts.first(), pts.last()].into_iter().flatten() {
-                        painter.circle_filled(*end, 1.2, color);
+                        painter.circle_filled(*end, width * 0.5, color);
                     }
                 }
             }
@@ -1534,39 +2128,28 @@ impl Viewer {
             }
         }
 
-        // Note pins.
-        for geom in &visible {
-            let page = geom.page + 1;
-            // Hide the note that is currently being edited under its popover.
-            let editing_id = self.note_draft.as_ref().and_then(|d| d.id.clone());
-            for ann in self.annotations.iter().filter(|a| a.page == page) {
-                let AnnotationKind::Note { x, y, .. } = &ann.kind else {
-                    continue;
-                };
-                if editing_id.as_deref() == Some(ann.id.as_str()) {
-                    continue;
-                }
-                let center = natural_to_screen(geom, NormPoint { x: *x, y: *y });
-                if !stage.expand(PIN_SIZE).contains(center) {
-                    continue;
-                }
-                let hovered = hovered_pin.as_deref() == Some(ann.id.as_str());
-                let focused = pulse.and_then(|(id, a)| (id == ann.id).then_some(a));
-                let erase_hover = eraser_target.as_deref() == Some(ann.id.as_str());
-                paint_note_pin(
-                    &painter,
-                    center,
-                    ann.color,
-                    hovered,
-                    focused,
-                    erase_hover,
-                    pal,
-                );
-            }
+        // Sticky note cards.
+        for card in &cards {
+            let Some(ann) = self.annotations.iter().find(|a| a.id == card.id) else {
+                continue;
+            };
+            let focused = pulse.and_then(|(id, a)| (id == card.id.as_str()).then_some(a));
+            let erase_hover = erase_target.as_deref() == Some(card.id.as_str());
+            let hovered = hover_target.as_deref() == Some(card.id.as_str()) && !erase_hover;
+            let scroll = self
+                .note_scroll
+                .get(&card.id)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, card.max_scroll);
+            paint_note_card(
+                &painter, ui, pal, ann, card, scroll, hovered, focused, erase_hover,
+            );
         }
 
-        // ---- Note popover & selection bar ----
+        // ---- Note popover, mark actions & selection bar ----
         self.note_popover(&ctx, pal, &layout);
+        self.mark_actions_bar(&ctx, pal, &layout);
         self.selection_bar(&ctx, pal, &layout);
 
         // ---- Slim overlay scrollbars ----
@@ -1592,25 +2175,24 @@ impl Viewer {
         // ---- Cursor feedback ----
         if let Some(pos) = interactive_pointer {
             let over_page = layout.pages.iter().any(|g| g.rect.contains(pos));
-            match self.tool {
-                Tool::Pen => ctx.set_cursor_icon(CursorIcon::Crosshair),
-                Tool::Note => {
-                    if hovered_pin.is_some() {
-                        ctx.set_cursor_icon(CursorIcon::PointingHand);
-                    } else if over_page {
-                        ctx.set_cursor_icon(CursorIcon::Copy);
+            if self.note_drag.as_ref().is_some_and(|d| d.moved) {
+                ctx.set_cursor_icon(CursorIcon::Grabbing);
+            } else if cards.iter().any(|c| c.rect.contains(pos)) || hover_target.is_some() {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+            } else if erase_active {
+                // Right-click erase uses the default cursor.
+            } else {
+                match self.tool {
+                    Tool::Marker => ctx.set_cursor_icon(CursorIcon::Crosshair),
+                    Tool::Note => {
+                        if over_page {
+                            ctx.set_cursor_icon(CursorIcon::Copy);
+                        }
                     }
-                }
-                Tool::Select | Tool::Highlighter => {
-                    if hovered_pin.is_some() {
-                        ctx.set_cursor_icon(CursorIcon::PointingHand);
-                    } else if over_page && !self.ink.is_some() {
-                        ctx.set_cursor_icon(CursorIcon::Text);
-                    }
-                }
-                Tool::Eraser => {
-                    if eraser_target.is_some() {
-                        ctx.set_cursor_icon(CursorIcon::PointingHand);
+                    Tool::Select => {
+                        if over_page && self.ink.is_none() {
+                            ctx.set_cursor_icon(CursorIcon::Text);
+                        }
                     }
                 }
             }
@@ -1884,30 +2466,39 @@ impl Viewer {
                     .collect();
                 if !text.is_empty() {
                     if let Some(id) = draft.id.clone() {
-                        if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == id) {
-                            ann.color = draft.color;
-                            if let AnnotationKind::Note { text: body, .. } = &mut ann.kind {
-                                *body = text;
+                        if self.annotations.iter().any(|a| a.id == id) {
+                            self.record_history();
+                            if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == id) {
+                                ann.color = draft.color;
+                                if let AnnotationKind::Note { text: body, .. } = &mut ann.kind {
+                                    *body = text;
+                                }
                             }
+                            self.mark_page_dirty(draft.page);
                         }
-                        self.mark_page_dirty(draft.page);
-                        self.note_draft = None;
-                        self.popover_rect = None;
-                    } else if self.add_annotation(Annotation {
-                        id: new_mark_id(),
-                        page: draft.page,
-                        color: draft.color,
-                        kind: AnnotationKind::Note {
-                            x: draft.x,
-                            y: draft.y,
-                            text,
-                        },
-                    }) {
                         self.note_draft = None;
                         self.popover_rect = None;
                     } else {
-                        self.note_draft = Some(draft);
-                        self.popover_rect = Some(rect);
+                        let new_id = new_mark_id();
+                        let added = self.add_annotation(Annotation {
+                            id: new_id.clone(),
+                            page: draft.page,
+                            color: draft.color,
+                            kind: AnnotationKind::Note {
+                                x: draft.x,
+                                y: draft.y,
+                                text,
+                            },
+                        });
+                        if added {
+                            self.note_pinned = Some(new_id);
+                            self.note_hover_suppressed = None;
+                            self.note_draft = None;
+                            self.popover_rect = None;
+                        } else {
+                            self.note_draft = Some(draft);
+                            self.popover_rect = Some(rect);
+                        }
                     }
                 } else {
                     self.note_draft = Some(draft);
@@ -1923,6 +2514,158 @@ impl Viewer {
                     self.popover_rect = Some(rect);
                 }
             }
+        }
+    }
+
+    /// Floating Edit / Delete bar for a selected highlight or marker stroke.
+    /// Edit swaps the buttons for the mark's colour dots.
+    fn mark_actions_bar(&mut self, ctx: &egui::Context, pal: &Palette, layout: &PageLayout) {
+        if self.note_draft.is_some() {
+            self.mark_bar_rect = None;
+            return;
+        }
+        let Some(id) = self.selected_mark.clone() else {
+            self.mark_bar_rect = None;
+            return;
+        };
+        let Some(ann) = self.annotations.iter().find(|a| a.id == id) else {
+            self.selected_mark = None;
+            self.mark_bar_rect = None;
+            return;
+        };
+        let is_highlight = match ann.kind {
+            AnnotationKind::Highlight { .. } => true,
+            AnnotationKind::Ink { .. } => false,
+            _ => {
+                self.selected_mark = None;
+                self.mark_edit_mode = false;
+                self.mark_bar_rect = None;
+                return;
+            }
+        };
+        let palette: &[MarkColor] = if is_highlight {
+            MarkColor::highlight_palette()
+        } else {
+            MarkColor::pen_palette()
+        };
+        let current_color = ann.color;
+        let page = ann.page;
+        let Some(geom) = ann.page.checked_sub(1).and_then(|p| layout.geom(p)) else {
+            self.mark_bar_rect = None;
+            return;
+        };
+        let union: Option<Rect> = match &ann.kind {
+            AnnotationKind::Highlight { rects, .. } => rects
+                .iter()
+                .map(|r| norm_rect_to_screen(geom, *r))
+                .reduce(|a, b| a.union(b)),
+            AnnotationKind::Ink { points } => {
+                if points.is_empty() {
+                    None
+                } else {
+                    let mut min = pos2(f32::INFINITY, f32::INFINITY);
+                    let mut max = pos2(f32::NEG_INFINITY, f32::NEG_INFINITY);
+                    for point in points {
+                        let s = natural_to_screen(geom, *point);
+                        min = pos2(min.x.min(s.x), min.y.min(s.y));
+                        max = pos2(max.x.max(s.x), max.y.max(s.y));
+                    }
+                    Some(Rect::from_min_max(min, max).expand(8.0))
+                }
+            }
+            _ => None,
+        };
+        let Some(union) = union else {
+            self.mark_bar_rect = None;
+            return;
+        };
+
+        let screen = ctx.content_rect();
+        let half_w = 96.0;
+        let min_cx = screen.min.x + half_w + 6.0;
+        let max_cx = (screen.max.x - half_w - 6.0).max(min_cx);
+        let cx = union.center().x.clamp(min_cx, max_cx);
+        let (pivot, anchor) = if union.min.y - 56.0 >= screen.min.y + 4.0 {
+            (Align2::CENTER_BOTTOM, pos2(cx, union.min.y - 8.0))
+        } else {
+            (Align2::CENTER_TOP, pos2(cx, union.max.y + 8.0))
+        };
+
+        let edit_mode = self.mark_edit_mode;
+        let mut edit_clicked = false;
+        let mut delete_clicked = false;
+        let mut picked: Option<MarkColor> = None;
+        let area = egui::Area::new(Id::unique("jpdf-mark-actions"))
+            .order(Order::Foreground)
+            .pivot(pivot)
+            .fixed_pos(anchor)
+            .show(ctx, |ui| {
+                popover_frame(pal).show(ui, |ui| {
+                    if edit_mode {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let noun = if is_highlight { "highlight" } else { "marker" };
+                            for color in palette {
+                                let tip = format!("{} {}", color.capitalize(), noun);
+                                if swatch_dot(ui, pal, *color, *color == current_color, &tip)
+                                    .clicked()
+                                {
+                                    picked = Some(*color);
+                                }
+                            }
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if button(
+                                ui,
+                                pal,
+                                "Edit",
+                                Some(Icon::PenLine),
+                                ButtonKind::Ghost,
+                                true,
+                                0.0,
+                            )
+                            .clicked()
+                            {
+                                edit_clicked = true;
+                            }
+                            if button(
+                                ui,
+                                pal,
+                                "Delete",
+                                Some(Icon::Trash),
+                                ButtonKind::Danger,
+                                true,
+                                0.0,
+                            )
+                            .clicked()
+                            {
+                                delete_clicked = true;
+                            }
+                        });
+                    }
+                });
+            });
+        self.mark_bar_rect = Some(area.response.rect);
+
+        if delete_clicked {
+            self.remove_annotation(&id);
+        } else if let Some(color) = picked {
+            let changed = self
+                .annotations
+                .iter()
+                .any(|a| a.id == id && a.color != color);
+            if changed {
+                self.record_history();
+                if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == id) {
+                    ann.color = color;
+                }
+                self.mark_page_dirty(page);
+            }
+            self.mark_edit_mode = false;
+        } else if edit_clicked {
+            self.mark_edit_mode = true;
         }
     }
 
@@ -2161,113 +2904,169 @@ fn draw_page_texture(painter: &egui::Painter, rect: Rect, texture: &TextureHandl
     painter.add(Shape::mesh(mesh));
 }
 
-fn paint_note_pin(
+fn note_card_origin(geom: &PageGeom, x: f32, y: f32, w: f32, h: f32) -> Pos2 {
+    let shown = rotate_point(
+        NormPoint {
+            x: x.clamp(0.0, 1.0),
+            y: y.clamp(0.0, 1.0),
+        },
+        geom.rot,
+    );
+    let px = geom.rect.min.x + shown.x * geom.rect.width();
+    let py = geom.rect.min.y + shown.y * geom.rect.height();
+    let min_x = geom.rect.min.x;
+    let max_x = (geom.rect.max.x - w).max(min_x);
+    let min_y = geom.rect.min.y;
+    let max_y = (geom.rect.max.y - h).max(min_y);
+    pos2(px.clamp(min_x, max_x), py.clamp(min_y, max_y))
+}
+
+fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let [ar, ag, ab, _] = a.to_srgba_unmultiplied();
+    let [br, bg, bb, _] = b.to_srgba_unmultiplied();
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(mix(ar, br), mix(ag, bg), mix(ab, bb))
+}
+
+fn brighten(color: Color32, amount: f32) -> Color32 {
+    mix_color(color, Color32::WHITE, amount)
+}
+
+fn paint_note_card(
     painter: &egui::Painter,
-    center: Pos2,
-    color: MarkColor,
+    ui: &mut Ui,
+    pal: &Palette,
+    ann: &Annotation,
+    card: &NoteCardGeom,
+    scroll: f32,
     hovered: bool,
     focused: Option<f32>,
     erase_hover: bool,
-    pal: &Palette,
 ) {
-    let size = if hovered { PIN_SIZE * 1.06 } else { PIN_SIZE };
-    let k = size / 26.0;
-    let rect = Rect::from_center_size(center, vec2(size, size));
-    let corner = CornerRadius {
-        nw: (8.0 * k).round() as u8,
-        ne: (8.0 * k).round() as u8,
-        sw: (2.0 * k).max(2.0).round() as u8,
-        se: (8.0 * k).round() as u8,
+    let [r, g, b] = ann.color.rgb();
+    let note = Color32::from_rgb(r, g, b);
+    let fill = mix_color(pal.paper, note, if hovered { 0.32 } else { 0.22 });
+    let border = if hovered {
+        with_alpha(pal.pin_ink, 0.42)
+    } else {
+        with_alpha(pal.pin_ink, 0.24)
     };
-    // Drop shadow.
-    painter.rect_filled(
-        rect.translate(vec2(0.0, 2.0)).expand(1.0),
-        corner,
-        Color32::from_black_alpha(34),
-    );
-    let [r, g, b] = color.rgb();
-    painter.rect_filled(
-        rect,
-        corner,
-        Color32::from_rgba_unmultiplied(r, g, b, 224),
-    );
-    // Paper border.
+    let radius = CornerRadius::same(4);
+    painter.rect_filled(card.rect, radius, fill);
     painter.rect_stroke(
-        rect.shrink(1.0),
-        corner,
-        Stroke::new(2.0, pal.paper),
+        card.rect.shrink(0.5),
+        radius,
+        Stroke::new(1.0, border),
         StrokeKind::Inside,
     );
+    let edge = Rect::from_min_size(
+        card.rect.min + vec2(0.0, 4.0),
+        vec2(3.0, (card.rect.height() - 8.0).max(0.0)),
+    );
+    painter.rect_filled(edge, CornerRadius::same(2), note);
     if let Some(a) = focused {
         painter.rect_stroke(
-            rect.expand(2.0),
-            corner,
+            card.rect.expand(2.0),
+            radius,
             Stroke::new(5.0, with_alpha(pal.amber, 0.20 + 0.35 * a)),
             StrokeKind::Middle,
         );
         painter.rect_stroke(
-            rect.expand(2.0),
-            corner,
+            card.rect.expand(2.0),
+            radius,
             Stroke::new(2.0, with_alpha(pal.amber, 0.60 + 0.40 * a)),
             StrokeKind::Middle,
         );
     }
     if erase_hover {
         painter.rect_stroke(
-            rect.expand(3.0),
-            corner,
+            card.rect.expand(3.0),
+            radius,
             Stroke::new(5.0, with_alpha(pal.danger_page, 0.28)),
             StrokeKind::Middle,
         );
         painter.rect_stroke(
-            rect.expand(2.0),
-            corner,
+            card.rect.expand(2.0),
+            radius,
             Stroke::new(2.0, pal.danger_page),
             StrokeKind::Middle,
         );
     }
-    let icon_rect = Rect::from_center_size(center, Vec2::splat(14.0));
-    paint_icon(painter, icon_rect, Icon::StickyNote, pal.pin_ink, 1.6);
+
+    // Header: colour swatch + minimize / edit / delete buttons (expanded only).
+    if card.expanded {
+        let dot = pos2(card.rect.min.x + NOTE_PAD + 4.0, card.rect.min.y + NOTE_PAD + NOTE_HEADER_H * 0.5);
+        painter.circle_filled(dot, 4.0, note);
+        painter.circle_stroke(dot, 4.0, Stroke::new(1.0, with_alpha(pal.pin_ink, 0.30)));
+        for (action, rect) in card.buttons.iter().flatten() {
+            let response = ui.interact(
+                *rect,
+                ui.make_persistent_id(("jpdf-note-btn", card.id.as_str(), *action)),
+                Sense::hover(),
+            );
+            let hovered_btn = response.hovered();
+            let (icon, tip, danger) = match action {
+                NoteAction::Minimize => (Icon::Minus, "Minimize note", false),
+                NoteAction::Edit => (Icon::PenLine, "Edit note", false),
+                NoteAction::Delete => (Icon::Trash, "Delete note", true),
+            };
+            if hovered_btn {
+                painter.rect_filled(*rect, CornerRadius::same(4), with_alpha(pal.pin_ink, 0.12));
+            }
+            let color = if hovered_btn && danger {
+                pal.danger_page
+            } else {
+                pal.pin_ink
+            };
+            paint_icon(
+                painter,
+                Rect::from_center_size(rect.center(), Vec2::splat(13.0)),
+                icon,
+                color,
+                1.6,
+            );
+            let _ = response.on_hover_text(tip);
+        }
+    }
+
+    // Text (expanded notes clip and scroll inside the body).
+    let y = card.body.min.y - if card.expanded { scroll } else { 0.0 };
+    if card.expanded {
+        let clipped = painter.with_clip_rect(card.body.intersect(painter.clip_rect()));
+        clipped.galley(pos2(card.body.min.x, y), card.galley.clone(), pal.pin_ink);
+    } else {
+        painter.galley(pos2(card.body.min.x, y), card.galley.clone(), pal.pin_ink);
+    }
+
+    if card.expanded && card.max_scroll > 0.0 {
+        let track = Rect::from_min_max(
+            pos2(card.rect.max.x - 6.0, card.body.min.y),
+            pos2(card.rect.max.x - 4.0, card.body.max.y),
+        );
+        painter.rect_filled(track, CornerRadius::same(1), with_alpha(pal.pin_ink, 0.12));
+        let ratio = (card.body.height() / card.full_text_h.max(1.0)).clamp(0.0, 1.0);
+        let thumb_h = (track.height() * ratio).clamp(18.0, track.height());
+        let t = (scroll / card.max_scroll).clamp(0.0, 1.0);
+        let thumb = Rect::from_min_size(
+            pos2(track.min.x, track.min.y + (track.height() - thumb_h) * t),
+            vec2(track.width(), thumb_h),
+        );
+        painter.rect_filled(thumb, CornerRadius::same(1), with_alpha(pal.pin_ink, 0.45));
+    }
 }
 
 // -------------------------------------------------------------------------
 // Hit testing
 // -------------------------------------------------------------------------
 
-/// Topmost note pin under `pos` (screen coordinates).
-fn hit_pin(annotations: &[Annotation], layout: &PageLayout, pos: Pos2) -> Option<String> {
-    for ann in annotations.iter().rev() {
-        if let AnnotationKind::Note { x, y, .. } = &ann.kind {
-            if let Some(geom) = ann
-                .page
-                .checked_sub(1)
-                .and_then(|page| layout.geom(page))
-            {
-                let center = natural_to_screen(geom, NormPoint { x: *x, y: *y });
-                if (center - pos).length() <= PIN_HIT_RADIUS {
-                    return Some(ann.id.clone());
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Topmost mark under `pos` for the eraser: pins first, then ink, then highlights.
-fn hit_mark(annotations: &[Annotation], geom: &PageGeom, pos: Pos2) -> Option<String> {
+/// Topmost highlight or marker stroke under `pos` on a page (notes are cards
+/// and are hit-tested separately).
+fn hit_page_mark(annotations: &[Annotation], geom: &PageGeom, pos: Pos2) -> Option<String> {
     let page = geom.page + 1;
     let on_page = || annotations.iter().rev().filter(move |a| a.page == page);
 
-    // 1. Note pins.
-    for ann in on_page() {
-        if let AnnotationKind::Note { x, y, .. } = &ann.kind {
-            let center = natural_to_screen(geom, NormPoint { x: *x, y: *y });
-            if (center - pos).length() <= PIN_HIT_RADIUS {
-                return Some(ann.id.clone());
-            }
-        }
-    }
-    // 2. Ink strokes within 8 px.
+    // 1. Ink strokes within 8 px.
     for ann in on_page() {
         if let AnnotationKind::Ink { points } = &ann.kind {
             let pts: Vec<Pos2> = points.iter().map(|p| natural_to_screen(geom, *p)).collect();
@@ -2276,7 +3075,7 @@ fn hit_mark(annotations: &[Annotation], geom: &PageGeom, pos: Pos2) -> Option<St
             }
         }
     }
-    // 3. Highlight rectangles.
+    // 2. Highlight rectangles.
     for ann in on_page() {
         if let AnnotationKind::Highlight { rects, .. } = &ann.kind {
             if rects
@@ -2416,6 +3215,112 @@ mod tests {
                 initial_page: 1,
             },
         )
+    }
+
+    #[test]
+    fn undo_and_redo_cover_marks_and_bookmarks() {
+        let mut viewer = test_viewer(4);
+        assert!(!viewer.can_undo());
+        assert!(!viewer.can_redo());
+
+        viewer.bookmark_page(2, false, true);
+        assert_eq!(viewer.bookmarks(), vec![2]);
+        viewer.bookmark_page(4, false, true);
+        assert_eq!(viewer.bookmarks(), vec![4]);
+
+        viewer.undo();
+        assert_eq!(viewer.bookmarks(), vec![2]);
+        assert!(viewer.can_redo());
+        viewer.redo();
+        assert_eq!(viewer.bookmarks(), vec![4]);
+
+        viewer.bookmark_page(4, false, true);
+        assert!(viewer.bookmarks().is_empty());
+        viewer.undo();
+        assert_eq!(viewer.bookmarks(), vec![4]);
+
+        viewer.bookmark_page(1, true, true);
+        assert_eq!(viewer.bookmarks(), vec![1, 4]);
+
+        // Notes and ink strokes go through the same history.
+        let added = viewer.add_annotation(Annotation {
+            id: "n1".into(),
+            page: 1,
+            color: MarkColor::Yellow,
+            kind: AnnotationKind::Note {
+                x: 0.2,
+                y: 0.3,
+                text: "Remember".into(),
+            },
+        });
+        assert!(added);
+        assert!(viewer.annotations.iter().any(|a| a.id == "n1"));
+        viewer.undo();
+        assert!(!viewer.annotations.iter().any(|a| a.id == "n1"));
+        viewer.redo();
+        assert!(viewer.annotations.iter().any(|a| a.id == "n1"));
+    }
+
+    #[test]
+    fn sticky_note_drag_moves_to_another_page() {
+        let mut viewer = test_viewer(3);
+        viewer.annotations.push(Annotation {
+            id: "n1".into(),
+            page: 1,
+            color: MarkColor::Yellow,
+            kind: AnnotationKind::Note {
+                x: 0.2,
+                y: 0.3,
+                text: "Move me".into(),
+            },
+        });
+        let stage = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 760.0));
+        let layout = viewer.compute_layout(stage, Vec2::ZERO);
+        let page2 = layout.geom(1).expect("page 2");
+        let (old_page, new_page, nx, ny) = viewer
+            .note_drag_target("n1", &layout, page2.rect.center(), Vec2::ZERO)
+            .expect("a drop target on page 2");
+        assert_eq!(old_page, 1);
+        assert_eq!(new_page, 2);
+        assert!((nx - 0.5).abs() < 0.01 && (ny - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn sticky_notes_expand_on_hover_and_pin() {
+        let ctx = egui::Context::default();
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            Order::Background,
+            Id::unique("jpdf-note-card-test"),
+        ));
+        let stage = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 760.0));
+        let pal = crate::theme::palette(false);
+        let mut viewer = test_viewer(1);
+        viewer.annotations.push(Annotation {
+            id: "n1".into(),
+            page: 1,
+            color: MarkColor::Yellow,
+            kind: AnnotationKind::Note {
+                x: 0.1,
+                y: 0.1,
+                text: "A longer sticky note that wraps across several lines in the card.".into(),
+            },
+        });
+        let layout = viewer.compute_layout(stage, Vec2::ZERO);
+        let geom = layout.geom(0).expect("page 1");
+        let origin = note_card_origin(geom, 0.1, 0.1, NOTE_COLLAPSED_W, 60.0);
+        let cards = viewer.layout_note_cards(&painter, &layout, stage, &pal, Some(origin + vec2(20.0, 20.0)));
+        assert_eq!(cards.len(), 1);
+        assert!(cards[0].expanded, "hover should expand the note");
+        assert!((cards[0].rect.width() - NOTE_EXPANDED_W).abs() < 0.1);
+        assert_eq!(cards[0].buttons.iter().flatten().count(), 3);
+
+        let cards = viewer.layout_note_cards(&painter, &layout, stage, &pal, None);
+        assert!(!cards[0].expanded, "unhovered unpinned note stays small");
+        assert!((cards[0].rect.width() - NOTE_COLLAPSED_W).abs() < 0.1);
+
+        viewer.note_pinned = Some("n1".into());
+        let cards = viewer.layout_note_cards(&painter, &layout, stage, &pal, None);
+        assert!(cards[0].expanded, "pinned note stays open");
     }
 
     #[test]

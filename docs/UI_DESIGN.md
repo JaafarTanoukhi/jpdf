@@ -168,7 +168,7 @@ tight shadows. It is a study instrument, not a marketing page.
 | Copy | Terse, concrete, sentence case, no exclamation marks | "Open PDF…", "Marks saved", "2 books". No "effortlessly", no title-case-everything. |
 
 It is explicitly **not** a reskin of Rawan's Concour. Feature parity is kept
-(view, zoom, rotate, lock, fullscreen, scroll/paged, highlight/note/pen/erase,
+(view, zoom, rotate, lock, fullscreen, scroll/paged, highlight/note/marker, bookmarks, undo/redo, right-click erase,
 marks list, settings, resume, copy); the presentation is new.
 
 ### 2.1 Colour tokens
@@ -201,9 +201,9 @@ Light ("Charcoal"):
 | `scrollbar` / `scrollbar_hover` | `rgba(30,30,30,0.25)` / `0.47` | Scrollbar thumbs |
 | `page_shadow` | `rgba(0,0,0,0.22)` | Page sheet / cover shadow |
 | `page_border` | `#C9C9C9` | Hairline around the page sheet and cover card |
-| `paper` | `#FFFFFF` | Constant paper white: page sheets, cover cards, note-pin ring (pages stay white in both themes) |
-| `pin_ink` | `#222A36` | Sticky-note glyph ink (sits on the user's note colour, not on a theme surface) |
-| `danger_page` | `#C22B1F` | Eraser-hover outline drawn on white page sheets (light) |
+| `paper` | `#FFFFFF` | Constant paper white: page sheets, cover cards, note card base (pages stay white in both themes) |
+| `pin_ink` | `#222A36` | Sticky-note card ink and icons (sits on the user's note colour, not on a theme surface) |
+| `danger_page` | `#C22B1F` | Right-click erase halo drawn on white page sheets (light) |
 | `scrim` | `rgba(0,0,0,0.35)` | Backdrop behind update modals (dims the app without hiding it) |
 
 Dark ("Charcoal"):
@@ -289,17 +289,17 @@ all-caps); concrete numerals for page counts.
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────┐
-│ Top bar 48  [icon jpdf]  Book title        ‹  4 / 586  ›        − 100% + │  Marks  ⚙View │
+│ Top bar 48  [icon jpdf] Title   ↶ ↷  ‹ 4 / 586 ›   − 100% + │ ♭ Marks 3   │
 ├──────┬───────────────────────────────────────────────────────┬─────────────┤
 │ Rail │                                                       │  Marks      │
 │ 48   │                desk (pages centred)                    │  drawer 296 │
-│ ▸    │                                                       │  grouped    │
-│ tools│                                                       │  by page    │
-│ +    │                                                       │             │
-│ dot  │                                                       │             │
-│ col  │                                                       │             │
+│ tools│                                                       │  By mark |  │
+│ ─    │                                                       │  By page    │
+│ book │                                                       │             │
+│ ─    │                                                       │             │
+│ dots │                                                       │             │
 ├──────┴───────────────────────────────────────────────────────┴─────────────┤
-│ Status bar 32   [Scroll | Pages]  ─────────●──────────────        Marks saved │
+│ Status bar 32 [Scroll|Pages] ↺ ↻ 🔒  ───●─── 12% ────      Marks saved      │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -310,47 +310,70 @@ all-caps); concrete numerals for page counts.
   `‹` / `4 / 329` / `›`; clicking the page label turns it into an inline field
   (input bg, 1 px accent border, 4 px radius) that selects the current number so
   typing replaces it; Enter or blur commits and clamps, Esc cancels. Right cluster:
-  zoom group `− 100% +` in one 30 px inset control (surface_alt, radius 4), hairline
-  divider, Marks toggle (label + count badge; active = accent_soft tile +
-  hairline), View menu button. Zoom and View open `egui::Popup` menus (width 200 /
-  236, `popover_frame`, 6 px gap, BOTTOM_END aligned):
-  - Zoom: Fit width ✓, Fit height ✓, Actual size (100%) ✓, divider, Zoom in, Zoom
-    out.
-  - View: Rotate left, Rotate right, Lock rotation ✓ (toggle; stays open so the
-    check is visible), divider, Full screen (`F11`), divider, Settings….
-- **Left rail**: Select, Highlight, Note, Pen, Erase (36 px targets, 40 px pitch;
-  active = accent-soft tile + 2 px accent bar on the rail's left edge + accent
-  icon), then a hairline and the 26 px palette dots of the active colour tool only
-  (5 highlight, 4 note, 4 pen). Keyboard: V, H, N, P, E.
-- **Status bar** (32 px): layout switch left (segmented Scroll / Pages); reading
-  ribbon centre (track in hairline, accent fill, 14 px paper knob with 2 px accent
-  ring, 11 px accent halo on hover/drag, tooltip "Page N of M · drag to jump");
-  status text right. See the interaction rules below for the exact status order.
-- **Marks drawer**: header "Marks" (`ui_medium` 19 px) + "N marks in this book" +
-  close; marks grouped under `Page N` with a trailing hairline; each row shows a
-  colour dot, type label (Highlight / Note / Drawing), 2-line snippet; hover wash
-  reveals delete (kept visible on the focused row); click jumps & pulses the mark
-  with the amber ring. Empty state explains how to make marks. Delete buttons stay
-  registered interactively every frame — only their painting is gated — so hovering
-  the delete button cannot cancel the row's hover state (same rule on library
-  cards).
+  Undo / Redo 30 px icon buttons (disabled = faint; tooltips include
+  `Ctrl+Z` / `Ctrl+Y`), hairline divider, zoom group `− 100% +` in one 30 px
+  inset control (surface_alt, radius 4), and — only once the book has at least one
+  mark — a hairline divider + Marks toggle (label + count badge; active =
+  accent_soft tile + hairline). There is no View menu.
+  - Zoom menu (200 px `popover_frame`): Fit width ✓, Fit height ✓, Actual size
+    (100%) ✓, divider, Zoom in, Zoom out, divider, Full screen (`F11`) /
+    Exit full screen.
+- **Left rail**: Select, Note, Marker (36 px targets, 40 px pitch; active =
+  accent-soft tile + 2 px accent bar on the rail's left edge + accent icon), a
+  hairline, the Bookmark button (36 px, active when the current page is
+  bookmarked; click toggles it, dragging it onto a page bookmarks that page), a
+  hairline, and the 26 px palette dots of the active colour tool only (4 note, 4
+  marker). Keyboard: V, N, P.
+- **Status bar** (32 px): layout switch left (segmented Scroll / Pages), then
+  Rotate left / Rotate right / Lock rotation 30 px icon buttons; reading ribbon
+  centre (track in hairline, accent fill, 24 px paper knob with 2 px accent ring
+  showing the reading percentage inside, 15 px accent halo on hover/drag, small
+  bookmark-logo markers on the track that jump to their page when clicked,
+  tooltip "Page N of M · drag to jump"); status text right. See the interaction
+  rules below for the exact status order.
+- **Marks drawer**: header "Marks" (`ui_medium` 19 px) + close (no subtitle);
+  By mark / By page segmented toggle (Bound to Settings → Marks → Group marks
+  by, default By mark). By page groups marks under `Page N` with a trailing
+  hairline, sorted by page. By mark groups under Bookmarks, Notes, Highlights,
+  Drawings (in that order), sorted by page within each group. Each row shows a
+  type icon (bookmark ribbon, sticky note, highlighter, pen), type label and a
+  2-line snippet; hover wash reveals delete (kept visible on the focused row);
+  click jumps & pulses the mark with the amber ring. Delete buttons stay
+  registered interactively every frame — only their painting is gated — so
+  hovering the delete button cannot cancel the row's hover state (same rule on
+  library cards).
+- **Sticky note cards**: notes are small paper-tinted cards anchored to page
+  coordinates (pal.pin_ink text; tint from the note colour over `paper`).
+  Collapsed width 190 px showing up to 3 clamped lines; hover or pin expands to
+  280 px with a header (colour dot + Minimize / Edit / Delete 22 px icon buttons
+  with tooltips) and the full text (capped height, scrolls inside when long).
+  Clicking pins the card open until minimized; dragging the card moves it freely,
+  including across pages. Hovering only slightly deepens the colour tint/border.
+- **Note popover**: opened from a card's Edit button (or saving a new note); 6 px
+  surface frame with 12 px padding and single popover shadow; title "New note"/
+  "Edit note" + 30 px close button; 4 note colour dots; focused multiline text
+  area; footer with Delete (danger ghost, existing notes only) and Save (primary;
+  enabled only with text). Esc or outside focus change does not lose text — Save
+  commits, X discards.
+- **Mark actions**: hovering any highlight, marker stroke or note card applies a
+  subtle brighten/bolden of the mark's own colour (no halo). Clicking a highlight
+  or marker stroke opens a floating `popover_frame` with Edit and Delete
+  buttons; Edit swaps them for the mark's colour dots (5 highlight, 4 marker) so
+  it can be recoloured. Holding right-click acts as an eraser over marks under the
+  pointer (red `danger_page` halo preview while held; one undo step per gesture).
+  Undo/redo covers mark edits only (add, move, recolour, edit, delete, bookmarks).
 - **Selection bar** (Select tool): once a drag selection is released, a compact
   `popover_frame` (6 px radius) floats centred above the selection (below it when there is no
   room): 5 highlighter colour dots + hairline divider + Copy. Choosing a dot commits
   that colour as a highlight and clears the selection; Copy copies the text and
   shows "Text copied to clipboard." in the status bar. It is hidden while dragging,
   while a note editor is open, and for whitespace-only selections.
-- **Note popover**: 6 px surface frame with 12 px padding and single popover
-  shadow; title "New note"/"Edit note" + 30 px close button; 4 note colour dots;
-  focused multiline text area; footer with Delete (danger ghost, existing notes
-  only) and Save (primary; enabled only with text). Esc or outside focus change does
-  not lose text — Save commits, X discards.
 - **Stage**: neutral gray desk; pages are white sheets with a 6-step layered soft shadow and
   1 px hairline; 12 px gap between sheets, 20 px padding; slim 6 px overlay
-  scrollbars; no floating widgets over the page. The only floating items above
-  pages are the note popover and the selection bar.
+  scrollbars. Floating items above pages are sticky note cards, the mark actions
+  bar, the note popover and the selection bar.
 - Annotation palette (user data, unchanged): highlighter yellow `#F6C945`,
-  green `#63D68F`, blue `#6EABF4`, pink `#F28AB8`, orange `#FBAB60`; pen red
+  green `#63D68F`, blue `#6EABF4`, pink `#F28AB8`, orange `#FBAB60`; marker red
   `#EF5B5B`, blue `#6EABF4`, black `#27344B`, green `#63D68F`.
 
 **Library**
@@ -358,7 +381,7 @@ all-caps); concrete numerals for page counts.
 - Left sidebar 204 px (surface): app icon tile (24 px) + `jpdf` wordmark in
   `ui_bold` 22 px, primary **Open PDF…** button (accent, radius 4) with its
   `Ctrl O` hint, nav items **Library** and **Settings** (active = accent-soft +
-  2 px accent bar + accent icon/text), footer "Books stay on this computer."
+  2 px accent bar + accent icon/text).
 - Top padding 22 px. Books are shown as covers in a left-aligned grid (min card
   168 px, max 5 columns, cards never wider than 214 px; fewer books → larger cards):
   3:4 paper cards, tight 3-step shadow that deepens on hover, hairline in
@@ -389,6 +412,9 @@ all-caps); concrete numerals for page counts.
     were reading.", "Restore zoom, layout and locked rotation per book.", "For new
     books, and when a book has no saved view.", "Continuous scroll or one page at
     a time."
+  - Marks: Group marks by segmented (By mark / By page; default By mark; shared
+    with the Marks drawer toggle) and a Multiple bookmarks switch (default off;
+    keeps more than one bookmark per book).
   - Appearance: Theme segmented (System / Light / Dark) — changes apply and persist
     immediately.
   - Memory: Page cache log slider (64–2048 MB, step 16, readout box "N MB").
@@ -403,8 +429,8 @@ all-caps); concrete numerals for page counts.
     the library or sidebar. The automatic check runs 500 ms after launch, quietly.
   - Footer: secondary "Reset to defaults" button + "Library file · <path>" in muted
     11.5 px (truncated; full path on hover).
-  - The Settings page is reachable from the home sidebar and from the viewer's
-    View menu (which closes the open book first, syncing progress and marks).
+  - The Settings page is reachable from the home sidebar (the wordmark returns to
+    the library, where Settings lives).
 - **Update modal** (`egui::Modal`): backdrop `pal.scrim`; surface panel at the
   window centre, 560 px wide, surface fill, 1 px hairline, 6 px radius, 24 px
   inner margin, single popover shadow. Header: `ui_medium` 22 px title left, 30 px close
@@ -447,12 +473,14 @@ all-caps); concrete numerals for page counts.
   click.
 - Default zoom / layout captions updated as above; the Page cache caption is
   "Memory kept for rendered pages (more speeds up revisits)."
-- **Status bar**: layout switch left; reading ribbon filling the middle (thin
-  page-position track; knob at `(page-1)/(count-1)`; click or drag anywhere on it
-  to scrub straight to that page — in the live app the knob quantises to pages as
-  you drag); status message right-aligned (priority: save error in danger → "Saving
-  marks…" → "Marks saved" → notice → "Text selected · Ctrl+C copies" → empty).
-  Status text truncates at 320 px with a hover tooltip for the full message.
+- **Status bar**: layout switch left; Rotate left / Rotate right / Lock rotation
+  buttons next; reading ribbon filling the middle (thin page-position track;
+  knob at `(page-1)/(count-1)` showing the percentage inside; bookmark-logo
+  markers click to jump; click or drag anywhere else on it to scrub straight to
+  that page — in the live app the knob quantises to pages as you drag); status
+  message right-aligned (priority: save error in danger → "Saving marks…" →
+  "Marks saved" → notice → "Text selected · Ctrl+C copies" → empty). Status text
+  truncates at 320 px with a hover tooltip for the full message.
 - **Current page rule**: while scrolling, the current page is the one whose centre
   is nearest the viewport's vertical centre (so focusing a mark near the top of a
   page no longer flips the indicator to the previous page).

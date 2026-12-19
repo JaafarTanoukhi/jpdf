@@ -99,12 +99,20 @@ cargo build --release --bin jpdf --bin jpdf-cli
 
 Keep all existing features working: library with rendered cover cards, resume page,
 per-book view memory, Scroll/Pages layouts, zoom range 10%–1000% (buttons, `Ctrl`+wheel
-anchored at pointer, pinch, fit width/height, 100%), rotation + per-book lock,
-full screen, text selection & copy, highlights (5 colours), sticky notes (4 colours,
-edit/delete), pen (4 colours), eraser with hover feedback, marks drawer (grouped by
-page, jump + focus pulse + delete), settings (resume, remember view, default zoom,
-default layout, Light/Dark/System, page-cache budget), drag & drop, keyboard
-shortcuts.
+anchored at pointer, pinch, fit width/height, 100%), rotation + per-book lock
+(status-bar buttons), full screen (`F11` and the zoom menu), text selection & copy,
+highlights (5 colours, select text then pick a colour), sticky note cards (4 colours;
+hover expands, click pins open, drag moves across pages, Minimize/Edit/Delete on the
+card, editor popover), marker (4 colours), bookmarks (rail button click + drag onto a
+page; single by default, multiple via Settings; ticks on the reading ribbon),
+subtle hover highlight on any mark with an Edit (recolour) / Delete bar for
+highlights and marker strokes, right-click hold-to-erase with a red halo preview,
+mark undo/redo (buttons + `Ctrl`+Z / `Ctrl`+Y / `Ctrl`+Shift+Z), text-selection
+highlight bar, marks drawer (By mark default — Bookmarks, Notes, Highlights,
+Drawings — or By page; jump + focus pulse + delete; button hidden until a mark
+exists), settings (resume, remember view, default zoom, default layout, group
+marks by, multiple bookmarks, Light/Dark/System, page-cache budget), drag & drop,
+keyboard shortcuts.
 
 Marks are stored in normalized natural-page coordinates; rendering rotation is applied
 at paint time only. The Analysis Book's text layer is garbled because of the PDF's own
@@ -244,18 +252,38 @@ aspect-fit rendered covers; settings column max 680 px, row height 60 px.
   inverted light variant (white tile, charcoal baseline, red J) in light mode; the
   runtime window/taskbar icon follows the theme too.
 - **Top bar:** custom-painted absolute layout so the wordmark/title, centred page
-  navigator and right cluster (`− 100% + | Marks · View`) stay aligned at 840 px
-  width. Book title is `ui_medium` 14 px, truncated. Page number is an inline
-  `TextEdit` that selects the current number on open; Enter or blur commits, Esc
-  cancels. Zoom menu and View menu are `egui::Popup` with `popover_frame`,
-  `menu_item`, `menu_divider`.
-- **Tool rail:** 36 px `rail_button`s (Select V, Highlight H, Note N, Pen P, Erase E),
-  hairline, then 26 px `swatch_dot`s for the active annotation tool only.
-- **Marks drawer:** grouped by page (`Page N` + hairline), rows with colour dot, type
-  label (ui_medium) and 2-line clamped snippet; delete revealed on hover/focus.
+  navigator and right cluster (Undo / Redo · `− 100% +` · Marks when the book has
+  marks) stay aligned at 840 px width. Book title is `ui_medium` 14 px, truncated.
+  Page number is an inline `TextEdit` that selects the current number on open;
+  Enter or blur commits, Esc cancels. There is no View menu; the zoom menu is an
+  `egui::Popup` (`popover_frame`, `menu_item`, `menu_divider`) containing Fit
+  width / Fit height / Actual size / Zoom in / Zoom out / Full screen (`F11`).
+  The Marks button is omitted until at least one annotation (or bookmark) exists.
+- **Tool rail:** 36 px `rail_button`s (Select V, Note N, Marker P), hairline,
+  Bookmark button (click toggles current page, drag onto a page bookmarks it),
+  hairline, then 26 px `swatch_dot`s for the active annotation tool only (4 note,
+  4 marker).
+- **Marks drawer:** header "Marks" + close only; By mark / By page segmented
+  toggle bound to `Settings.group_marks_by` (default By mark). By mark groups:
+  Bookmarks, Notes, Highlights, Drawings (sorted by page within a group); By page
+  groups under `Page N`. Rows show the mark-type icon (Bookmark / StickyNote /
+  Highlighter / PenLine), type label (ui_medium) and 2-line clamped snippet;
+  delete revealed on hover/focus. Reading-ribbon bookmark markers use the
+  bookmark icon on a small surface disc, not a plain dash.
 - **Selection bar:** floating `popover_frame` above a finished Select-tool selection
   with 5 highlight dots + Copy; hidden while dragging, whitespace-only, or editing a
   note. Clicking a dot commits a highlight directly.
+- **Sticky note cards:** paper-toned cards drawn on the page (pal.pin_ink text;
+  collapsed width 190 px, 3 clamped lines; hover or pinned expands to 280 px with
+  a header of Minimize / Edit / Delete icon buttons and full text, capped height
+  and inner wheel scroll when long). Hovering only slightly deepens tint/border;
+  click pins open until minimized; drag moves the card anywhere including across
+  pages. Right-click erase and undo/redo treat a card as a mark.
+- **Mark actions bar:** clicking a highlight or marker stroke shows a floating
+  `popover_frame` with Edit and Delete; Edit swaps to that mark's colour dots.
+  Hover highlight is a minimal brighten/bolden of the mark colour itself (no
+  halo); right-click hold shows the `danger_page` red halo and erases marks under
+  the pointer as one undo step.
 - **Note popover:** 6 px surface frame, 12 px padding, header + close, 4 note colour
   dots, focused multiline text area, Delete (left) + Save primary (right).
 - **Library cards:** 3:4 paper (`pal.paper`), 4 px radius, hairline, tight 3-step
@@ -267,7 +295,9 @@ aspect-fit rendered covers; settings column max 680 px, row height 60 px.
 - **Settings page:** flat panels (radius 4, hairline, no shadow), 60 px rows
   with title + caption and a right-aligned control (`switch`, `segmented`,
   `cache_slider`). Group labels are sentence-case muted ui_medium, not all-caps.
-  Groups: Reading (two switches, Default zoom, Default layout), Appearance (Theme),
+  Groups: Reading (two switches, Default zoom, Default layout), Marks (Group marks
+  by: By mark default / By page; Multiple bookmarks switch default off),
+  Appearance (Theme),
   Memory (Page cache), Windows (Default PDF app → "Set as default…"), and Updates
   ("Check for updates" / "Version X · checks GitHub at launch and from here." /
   secondary button "Check for updates", switching to a disabled "Checking…" while
@@ -563,5 +593,5 @@ Keep the behaviour contract intact:
    note popover, selection bar, menus.
 
 If a shortcut is documented in README, it must be implemented in
-`JpdfApp::handle_shortcuts` (tool keys V/H/N/P/E, `Ctrl`+`O`, `Ctrl`+`C`,
+`JpdfApp::handle_shortcuts` (tool keys V/N/P/E, `Ctrl`+`O`, `Ctrl`+`C`,
 `Ctrl`+`0`, `Ctrl`+`+`/`-`, arrows, PageUp/PageDown, Home/End, F11, Esc).
