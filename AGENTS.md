@@ -459,6 +459,70 @@ Keep the behaviour contract intact:
   `tests/test_release.py` must stay green. Local test updates use
   `cargo test`, Python tests, `installer/build.ps1`, and mock update servers.
 
+### GitHub remote, pushing & publishing
+
+- **Remote & auth:** `origin` is `https://github.com/JaafarTanoukhi/jpdf.git` —
+  public repo, default branch `master`, Actions enabled (default workflow
+  permissions `read`; `release.yml` declares `permissions: contents: write` and
+  publishes with the runner's `gh`). HTTPS pushes authenticate through Git
+  Credential Manager's stored GitHub login; set
+  `$env:GCM_INTERACTIVE = 'never'` in scripts. `gh` is not installed locally, so
+  query GitHub through the REST API. To get the stored token without printing
+  it, run `"protocol=https`nhost=github.com`n`n" | git credential fill` with
+  `GCM_INTERACTIVE=never`; its `password=` line is the token (`username=` is the
+  account). Send `Authorization: Bearer <token>`,
+  `Accept: application/vnd.github+json`, `User-Agent: jpdf-release`. Never echo
+  the credential/token or write it to a file.
+- **Publish only when asked:** never push, dispatch, tag or publish unless the
+  user explicitly asks; committing locally triggers nothing. To release from a
+  clean, green `master` (ahead of or equal to `release`): `git push origin
+  master`, then fast-forward the remote `release` branch without switching
+  local branches: `git push origin master:refs/heads/release`. Pushing `master`
+  alone never triggers a release; pushing `release` does. Never
+  `--force`/`--force-with-lease`; if rejected because `release` is ahead,
+  reconcile `master` first. Manual dispatch:
+  `POST /repos/JaafarTanoukhi/jpdf/actions/workflows/release.yml/dispatches`
+  with `{"ref":"release"}`.
+- **Watch the run:** `release.yml` runs on `windows-latest` (concurrency group
+  `jpdf-release`, `cancel-in-progress: false`). Wait ~4 s after pushing
+  `release`, then `GET /repos/JaafarTanoukhi/jpdf/actions/runs?per_page=5`, pick
+  the run with `name == "Release jpdf"` and `head_branch == "release"`, and
+  poll `GET .../actions/runs/{id}` about every 10 s until `status ==
+  "completed"`; check `GET .../actions/runs/{id}/jobs` for step results. Expect
+  ~12 min, with "Build jpdf.exe and installer" as the long step. Steps: Test
+  app and release versioning (`cargo test` + Python tests) → Prepare version
+  and release notes (`scripts/prepare_release.py`: patch bump relative to the
+  newest tag unless `Cargo.toml` was raised; regenerates notes from non-release
+  commit titles only if `RELEASE_NOTES.md` is unchanged since the previous tag)
+  → Verify prepared version (`cargo metadata`) → Ensure Inno Setup 6 is
+  available (choco fallback) → Build jpdf.exe and installer
+  (`installer/build.ps1`, copy to `dist\jpdf.exe`) → Commit, tag, and sync
+  master (commit `Cargo.toml`/`Cargo.lock`/`RELEASE_NOTES.md` as
+  `chore: release vX` only when changed, tag `vX`, fetch `origin/master`, merge
+  `release` into it, `git push --atomic origin release master vX`) → Publish
+  release (`gh release create vX dist\jpdf.exe dist\jpdf-setup-X.exe
+  --verify-tag --title "jpdf vX" --notes-file RELEASE_NOTES.md --latest`). Any
+  test, build, merge or push failure stops the run before publishing; never
+  report a release until the run is `completed`/`success`.
+- **Verify & sync after publishing:** `GET /releases/latest` must return the new
+  `vX` tag with `draft: false`, `prerelease: false`, title `jpdf vX`, the notes
+  body, and both assets (`jpdf.exe`, `jpdf-setup-X.exe`) with sizes and
+  `sha256:` digests; `git ls-remote origin` must list `master`, `release` and
+  `refs/tags/vX`. Fetch `origin` and fast-forward local `master` to
+  `origin/master` if the workflow created a release commit (none is created
+  when the version and notes were already prepared). Optionally confirm live:
+  a temp-data manual Settings → Updates check opens "You're up to date" with
+  the published notes, and a temp-copy self-update downloads the published
+  asset URL and verifies its digest. Never point test downloads at the real
+  `%APPDATA%\jpdf` or installed app; clean up temp data/staging/installs.
+- **History:** v0.1.0 (2026-12-19) is the first published release — run
+  50455118367 succeeded; `master`, `release` and tag `v0.1.0` are at `5d80ce8`
+  with no release commit; assets `jpdf.exe` (17,211,392 bytes,
+  `sha256:08b8d8898f2eac54c1e85b44326df6a6aa0e39b1fd19fd4fad1a7da4b4d7f593`)
+  and `jpdf-setup-0.1.0.exe` (7.55 MB). Since `v0.1.0` is tagged, the next
+  `release` push publishes `v0.1.1` unless `Cargo.toml` is raised for a
+  minor/major bump. Pull the release commit before making the next change.
+
 ## How to add or change a feature (checklist)
 
 1. **Name the job.** Who uses it, how often? Frequent → top bar, rail, status bar.
