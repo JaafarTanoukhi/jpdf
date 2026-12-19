@@ -574,7 +574,7 @@ Keep the behaviour contract intact:
 ## How to add or change a feature (checklist)
 
 1. **Name the job.** Who uses it, how often? Frequent → top bar, rail, status bar.
-   Occasional → popover from the View/zoom/Marks area. Rare → Settings page or an
+   Occasional → popover from the zoom/Marks area or the card/selection bars. Rare → Settings page or an
    inline row. Prefer progressive disclosure over adding a 17th visible button.
 2. **Reuse tokens and components;** if you need a new token, add it to both palettes,
    document it here and in `docs/UI_DESIGN.md`, and extend `theme::tests`.
@@ -593,5 +593,5 @@ Keep the behaviour contract intact:
    note popover, selection bar, menus.
 
 If a shortcut is documented in README, it must be implemented in
-`JpdfApp::handle_shortcuts` (tool keys V/N/P/E, `Ctrl`+`O`, `Ctrl`+`C`,
+`JpdfApp::handle_shortcuts` (tool keys V/N/P, `Ctrl`+`Z`/`Ctrl`+`Y` undo/redo, `Ctrl`+`O`, `Ctrl`+`C`,
 `Ctrl`+`0`, `Ctrl`+`+`/`-`, arrows, PageUp/PageDown, Home/End, F11, Esc).
