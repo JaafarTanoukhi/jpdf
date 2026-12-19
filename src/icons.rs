@@ -41,11 +41,12 @@ pub enum Icon {
     ArrowUpRight,
     Undo,
     Redo,
+    Columns,
 }
 
 impl Icon {
     /// Total number of icons (keeps exhaustive matches honest in tests).
-    pub const COUNT: usize = 36;
+    pub const COUNT: usize = 37;
 }
 
 /// Paint `icon` centered inside `rect`.
@@ -337,6 +338,10 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
             line(vec![p(19.5, 9.5), p(9.5, 9.5)]);
             line(arc(9.5, 14.5, 5.0, -90.0, -180.0));
             line(vec![p(9.5, 19.5), p(13.0, 19.5)]);
+        }
+        Icon::Columns => {
+            rounded_rect(3.5, 4.5, 20.5, 19.5, 2.2);
+            seg(12.0, 4.5, 12.0, 19.5);
         }
     }
 }

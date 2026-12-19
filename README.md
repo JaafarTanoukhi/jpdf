@@ -26,7 +26,27 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   (System / Light / Dark theme — light and dark "Charcoal"), Memory (page cache
   slider), **Updates** (check for updates), and on Windows a **Windows** group
   with *Default PDF app → Set as default…* (opens Windows Default apps for jpdf)
-- Drop a PDF anywhere or use `Ctrl`+`O`
+- Drop a PDF anywhere or use `Ctrl`+`O` (always opens in a new tab in the active
+  pane)
+
+**Tabs, splits & pop-outs**
+
+- Tabs and recursive split panes: each pane has its own tab strip above its
+  viewer; switch tabs, close with X, reorder by dragging, move to another pane
+  (drop in its centre), or split side-by-side/top-bottom by dropping on a pane
+  edge. Drag the gap divider to resize splits.
+- Opening the same PDF again (library card, `Ctrl`+`O`, drop, `+`) adds another
+  tab/view over the **same in-memory document** — no second parse or cache;
+  each tab keeps its own page, scroll, zoom, layout, rotation and tool, while
+  marks, notes, bookmarks and undo/redo stay shared live across every view.
+- Pop-out OS windows: right-click a tab → **Pop out tab**, or drag a tab outside
+  the window; the pop-out has its own tab strip, top bar, rail and status bar
+  and shares documents/caches with the main window. Dock back via the tab's
+  right-click menu **Dock to main window** / **Dock all tabs to main window** or
+  by dragging outside the pop-out.
+- The wordmark returns to the library without closing tabs; a **Workspace**
+  sidebar row returns to them. Open tabs, splits, active tabs, per-tab view
+  state and pop-out windows restore on launch.
 
 **Reading**
 
@@ -73,7 +93,7 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 
 | Keys | Action |
 | --- | --- |
-| `Ctrl`+`O` | Open a PDF |
+| `Ctrl`+`O` | Open a PDF in a new tab |
 | `V` / `N` / `P` | Select / Note / Marker tool |
 | `Ctrl`+`Z` | Undo mark change |
 | `Ctrl`+`Y` / `Ctrl`+`Shift`+`Z` | Redo mark change |
@@ -282,10 +302,15 @@ other. For ad-hoc profiling on any PDF use `jpdf-cli bench <pdf> [pages] [width_
 - **Pure Rust, no C/C++ runtime**: hayro (PDF parsing, fonts, JBIG2/JPEG 2000/CCITT codecs,
   scanline rasterizer) + egui/eframe on wgpu. No PDFium/MuPDF.
 - **Background render pool**: worker threads render pages off the UI thread (`available cores - 1`,
-  max 8). Each worker keeps its own hayro caches for the open book, so fonts, images and
-  glyph outlines parsed for one page are reused for the rest. Closing or switching a book
-  makes workers drop their parsed document and caches immediately, and stale queued jobs are
-  discarded instead of rendered.
+  max 8). Each worker keeps its own hayro caches per open document, so fonts, images and
+  glyph outlines parsed for one page are reused for the rest; multiple documents can be
+  open at once (one generation each) with warm workers preferring their own document.
+  Closing the last view of a book makes workers drop its parsed document and caches
+  immediately, and stale queued jobs are discarded instead of rendered.
+- **One shared document per PDF**: every tab, split pane and pop-out window pointing at
+  the same PDF shares a single `Document` (marks/undo, GPU page texture LRU, text cache,
+  failed/save state). A page rendered for one view is drawn instantly in all the others,
+  and re-opening the same PDF only adds a view over the existing document.
 - **Trimmed dependencies, real typography**: only the platform's graphics backend is
   compiled (DX12 on Windows), and the unused system-font provider (fontique) is left
   out. jpdf bundles Source Sans 3 (regular, semibold and bold, OFL — Adobe's
@@ -295,7 +320,9 @@ other. For ad-hoc profiling on any PDF use `jpdf-cli bench <pdf> [pages] [width_
   like a plain desktop tool, not the generic bundled egui font.
 - **Background cover worker**: library covers render on one dedicated thread with a
   fresh hayro cache per book (dropped right after the first page), so the library
-  stays interactive and cover rendering never competes with the reader's worker pool.
+  stays interactive and cover rendering never competes with the reader's worker pool
+  (it pauses while any workspace/pop-out stage is showing pages and resumes when only
+  the library/settings shell is visible).
 - **Compact text layers**: glyph strings are packed into one buffer per page and glyph records
   are fixed 32-byte entries (a 5,700-glyph page is ~184 KB instead of ~0.5 MB with thousands
   of tiny allocations). The text-layer cache is bounded to 64 pages, so long reading sessions
@@ -342,8 +369,10 @@ configurable cache budget in Settings.
 ## Where data lives
 
 - Library, reading positions, marks, settings: `%APPDATA%\jpdf\jpdf.db` (SQLite).
+- Open tabs/splits/pop-out window state: `%APPDATA%\jpdf\workspace.json`.
 - Acknowledged release notes version for the updater: `%APPDATA%\jpdf\updates.json`.
-  Set `JPDF_DATA_DIR` to use a different folder for both (handy for tests/portable use).
+  Set `JPDF_DATA_DIR` to use a different folder for all three (handy for
+  tests/portable use).
 - The PDF files themselves are never modified.
 
 ## Project layout
@@ -354,10 +383,13 @@ assets/fonts/        bundled Source Sans 3 (Regular / SemiBold / Bold) + OFL.txt
 src/
   main.rs            desktop entry point (jpdf.exe); `--default-apps` helper flag
   bin/jpdf-cli.rs    console info/render/bench helper
-  app.rs             app shell: sidebar, library, settings page, top bar + menus,
-                     tool rail, marks drawer, status bar + reading ribbon, shortcuts
-  viewer.rs          page layout, textures, zoom/scroll, text selection, selection bar,
-                     markup tools, note popover, scrollbars
+  app.rs             app shell: sidebar, library, settings page, workspace tabs/splits,
+                     pop-out OS windows, top bar + menus, tool rail, marks drawer,
+                     status bar + reading ribbon, shortcuts, workspace persistence
+  document.rs        shared per-PDF document: marks/undo, page & text caches, save state
+  workspace.rs       recursive pane tree, drop zones, divider layout, pop-outs, serde
+  viewer.rs          one tab's view: page layout, preview lookup, zoom/scroll, selection,
+                     selection bar, markup tools, note popover, scrollbars
   covers.rs          background first-page cover renderer for the library
   icon.rs            procedural app icon (one source for window, exe and .ico)
   shell.rs           opens Windows Default apps for jpdf (ms-settings URI)

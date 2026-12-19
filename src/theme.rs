@@ -82,6 +82,15 @@ pub mod metrics {
     pub const RAIL_WIDTH: f32 = 48.0;
     pub const DRAWER_WIDTH: f32 = 296.0;
     pub const SIDEBAR_WIDTH: f32 = 204.0;
+    /// Per-pane tab strip above every viewer stage.
+    pub const TABSTRIP_HEIGHT: f32 = 32.0;
+    /// Gap between split panes; the divider hit target sits in the middle.
+    pub const SPLIT_GAP: f32 = 6.0;
+    /// Tab widths (the strip shrinks tabs toward the minimum when crowded).
+    pub const TAB_MIN_WIDTH: f32 = 64.0;
+    pub const TAB_MAX_WIDTH: f32 = 208.0;
+    /// Close-button hit area inside a tab.
+    pub const TAB_CLOSE_SIZE: f32 = 20.0;
 }
 
 fn rgb(hex: u32) -> Color32 {

@@ -6,6 +6,7 @@
 //! `crate::widgets`; see `docs/UI_DESIGN.md` before adding or changing UI.
 
 use crate::covers::CoverLoader;
+use crate::document::Document;
 use crate::engine::{self, RenderManager, RenderResult};
 use crate::icon;
 use crate::icons::{Icon, paint_icon};
@@ -19,15 +20,21 @@ use crate::widgets::{
     paint_truncated, popover_frame, rail_button, segmented, segmented_width, swatch_dot, switch,
     text_width, toolbar_button, toolbar_button_width,
 };
+use crate::workspace::{
+    DropZone, PaneId, Popout, PopoutId, SplitAxis, TabId, Workspace, WorkspaceLayout,
+};
 use eframe::egui::text::LayoutJob;
 use eframe::egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Key, KeyboardShortcut, Layout,
     Margin, Modifiers, Order, Pos2, Popup, PopupCloseBehavior, PopupKind, Rect, RectAlign, Response,
     RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, UiBuilder,
-    Vec2, ViewportCommand, pos2, vec2,
+    Vec2, ViewportBuilder, ViewportCommand, ViewportId, pos2, vec2,
 };
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -57,8 +64,110 @@ enum AppCmd {
     OpenDialog,
     OpenBook(PathBuf),
     Home,
+    ShowWorkspace,
     RemoveBook(i64),
     ToggleFullscreen,
+}
+
+/// One open editor view: a shared document plus this tab's own camera/tool
+/// state. All tabs over the same PDF hold clones of the same `Document`.
+struct Tab {
+    doc: Rc<RefCell<Document>>,
+    viewer: Viewer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragOrigin {
+    Pane(PaneId),
+    Popout(PopoutId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragTarget {
+    /// Insert into a main pane's tab strip at this index.
+    Strip { pane: PaneId, index: usize },
+    /// Dock into a main pane: move (Centre) or split along an edge.
+    Zone { pane: PaneId, zone: DropZone },
+    /// Insert into a pop-out window's tab strip at this index.
+    PopoutStrip { popout: PopoutId, index: usize },
+    /// Released outside the window: pop the tab out (or dock it back from a
+    /// pop-out window).
+    Outside,
+}
+
+#[derive(Clone, Debug)]
+struct TabDrag {
+    tab: TabId,
+    origin: DragOrigin,
+    /// Pointer offset from the dragged tab's left edge (for the ghost chip).
+    grab_x: f32,
+    pointer: Pos2,
+    target: Option<DragTarget>,
+}
+
+#[derive(Default)]
+struct PopoutUi {
+    page_input: Option<PageInput>,
+    open_menu: Option<MenuId>,
+    fullscreen: bool,
+    bookmark_drag: bool,
+}
+
+#[derive(Default)]
+struct PopoutOutcome {
+    close_requested: bool,
+    actions: Vec<PopoutAction>,
+    changed: bool,
+}
+
+enum PopoutAction {
+    CloseTab(TabId),
+    DockTab(TabId),
+    DockAll,
+}
+
+const WORKSPACE_VERSION: u32 = 1;
+
+struct TopbarParams<'a> {
+    viewer: &'a mut Viewer,
+    page_input: &'a mut Option<PageInput>,
+    open_menu: &'a mut Option<MenuId>,
+    drawer_open: &'a mut bool,
+    fullscreen: &'a mut bool,
+    logo_dark: &'a TextureHandle,
+    logo_light: &'a TextureHandle,
+    /// Pop-out windows omit the wordmark and Marks drawer toggle.
+    popout: bool,
+    /// Unique per-window UI id salt (0 for the main window, popout id otherwise).
+    id_salt: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedTab {
+    id: TabId,
+    path: String,
+    page: usize,
+    zoom: ZoomMode,
+    layout: LayoutMode,
+    rotation: Rotation,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedWorkspace {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    workspace: Workspace,
+    #[serde(default)]
+    tabs: Vec<SavedTab>,
+    #[serde(default)]
+    next_tab_id: TabId,
+    #[serde(default)]
+    next_pane_id: PaneId,
+    #[serde(default)]
+    next_popout_id: PopoutId,
+    #[serde(default)]
+    show_library: bool,
 }
 
 /// Background update work reported to the UI thread (see `src/update.rs`).
@@ -127,7 +236,20 @@ pub struct JpdfApp {
     settings: Settings,
     applied_theme: Option<ThemePref>,
     engine: RenderManager,
-    viewer: Option<Viewer>,
+    /// One shared in-memory document per open PDF, keyed by normalized path.
+    documents: HashMap<String, Rc<RefCell<Document>>>,
+    /// Every open tab (main panes and pop-out windows), keyed by stable id.
+    tabs: HashMap<TabId, Tab>,
+    workspace: Workspace,
+    next_tab_id: TabId,
+    next_pane_id: PaneId,
+    next_popout_id: PopoutId,
+    show_library: bool,
+    workspace_dirty: bool,
+    covers_paused: bool,
+    window_title: String,
+    tab_drag: Option<TabDrag>,
+    popout_ui: HashMap<PopoutId, PopoutUi>,
     books: Vec<BookRecord>,
     missing_books: HashSet<i64>,
     covers: CoverLoader,
@@ -158,6 +280,8 @@ pub struct JpdfApp {
     /// tile) for light mode.
     logo_dark: TextureHandle,
     logo_light: TextureHandle,
+    icon_dark: Arc<eframe::egui::IconData>,
+    icon_light: Arc<eframe::egui::IconData>,
     /// Dark-state of the window/taskbar icon last sent to the viewport.
     window_icon_dark: Option<bool>,
 }
@@ -218,7 +342,18 @@ impl JpdfApp {
             applied_theme: Some(settings.theme),
             settings,
             engine,
-            viewer: None,
+            documents: HashMap::new(),
+            tabs: HashMap::new(),
+            workspace: Workspace::new(),
+            next_tab_id: 1,
+            next_pane_id: 1,
+            next_popout_id: 1,
+            show_library: true,
+            workspace_dirty: false,
+            covers_paused: false,
+            window_title: "jpdf".to_string(),
+            tab_drag: None,
+            popout_ui: HashMap::new(),
             books: Vec::new(),
             missing_books: HashSet::new(),
             covers,
@@ -244,9 +379,13 @@ impl JpdfApp {
             update_closing: false,
             logo_dark,
             logo_light,
+            icon_dark: Arc::new(icon::app_icon_variant(icon::Variant::Dark)),
+            icon_light: Arc::new(icon::app_icon_variant(icon::Variant::Light)),
             window_icon_dark: None,
         };
         app.refresh_books();
+        app.restore_workspace();
+        app.sync_covers();
         app
     }
 
@@ -267,10 +406,9 @@ impl JpdfApp {
         self.cover_textures.retain(|id, _| ids.contains(id));
         self.covers_requested.retain(|id| ids.contains(id));
         self.covers_failed.retain(|id| ids.contains(id));
-        // Queue the first render of any new cover only while the library is
-        // showing; background covers must not compete with an open book's
-        // disk reads and page renders.
-        if self.viewer.is_none() {
+        // Queue the first render of any new cover only while no viewer is
+        // showing; background covers must not compete with page renders.
+        if !self.covers_paused {
             for book in &self.books {
                 if !self.missing_books.contains(&book.id)
                     && !self.covers_requested.contains(&book.id)
@@ -301,17 +439,15 @@ impl JpdfApp {
     }
 
     fn open_path(&mut self, ctx: &egui::Context, path: &Path) {
-        match self.prepare_open(path) {
-            Ok((config, bytes)) => {
-                let generation = self.engine.open_document(bytes);
-                let viewer = Viewer::new(generation, config);
-                ctx.send_viewport_cmd(ViewportCommand::Title(format!("{} — jpdf", viewer.title)));
-                self.viewer = Some(viewer);
-                self.covers.set_paused(true);
+        match self.create_tab_for_path(path, None) {
+            Ok(tab) => {
+                self.insert_new_tab(tab);
+                self.show_library = false;
+                self.home_page = HomePage::Library;
                 self.drawer_open = false;
                 self.open_menu = None;
                 self.page_input = None;
-                self.home_page = HomePage::Library;
+                self.workspace_dirty = true;
                 self.refresh_books();
                 ctx.request_repaint();
             }
@@ -319,30 +455,17 @@ impl JpdfApp {
         }
     }
 
-    fn prepare_open(&mut self, path: &Path) -> Result<(ViewerConfig, Arc<Vec<u8>>), String> {
-        let raw = std::fs::read(path).map_err(|error| format!("Couldn't read {}: {error}", path.display()))?;
-        if raw.is_empty() {
-            return Err(format!("{} is empty.", path.display()));
-        }
-        let bytes = Arc::new(raw);
-        let info = engine::probe(&bytes)?;
-        let page_count = info.page_count();
-        let normalized = crate::storage::normalize_path(path);
-        let title = crate::storage::title_from_path(&normalized);
-        let existing = self.storage.book_by_path(&normalized);
-        let record = self
-            .storage
-            .touch_book(&normalized, &title, page_count)
-            .map_err(|error| format!("Couldn't update the library database: {error}"))?;
-
-        let initial_page = if self.settings.resume_last_position {
-            existing.as_ref().map(|b| b.last_page).unwrap_or(1)
+    /// Build the default view config for a freshly opened tab from settings
+    /// and the book's remembered view.
+    fn view_config_for(&self, record: &BookRecord, had_book: bool) -> ViewerConfig {
+        let page_count = record.page_count.max(1);
+        let initial_page = if self.settings.resume_last_position && had_book {
+            record.last_page
         } else {
             1
         }
         .clamp(1, page_count);
-
-        let remember = self.settings.remember_view && existing.is_some();
+        let remember = self.settings.remember_view && had_book;
         let (zoom, layout, rotation) = if remember {
             (record.zoom, record.layout, record.rotation)
         } else {
@@ -352,80 +475,511 @@ impl JpdfApp {
                 Rotation::ZERO,
             )
         };
-        let annotations = self.storage.annotations_for_book(record.id);
-        let config = ViewerConfig {
-            book: record,
-            info,
-            annotations,
+        ViewerConfig {
             zoom,
             layout,
             rotation,
             initial_page,
-        };
-        Ok((config, bytes))
+        }
     }
 
-    fn close_viewer(&mut self, ctx: &egui::Context) {
-        self.sync_viewer();
-        self.viewer = None;
-        self.engine.close_document();
-        self.drawer_open = false;
+    /// Create a tab for `path`. Reuses the shared in-memory `Document` when
+    /// the PDF is already open (no extra read, probe, engine generation or
+    /// cache); otherwise loads it once and registers its engine generation.
+    fn create_tab_for_path(
+        &mut self,
+        path: &Path,
+        restore_view: Option<ViewerConfig>,
+    ) -> Result<Tab, String> {
+        let normalized = crate::storage::normalize_path(path);
+        if let Some(doc) = self.documents.get(&normalized).cloned() {
+            let (title, page_count) = {
+                let doc_ref = doc.borrow();
+                (doc_ref.title.clone(), doc_ref.page_count)
+            };
+            let had_book = self.storage.book_by_path(&normalized).is_some();
+            let record = self
+                .storage
+                .touch_book(&normalized, &title, page_count)
+                .map_err(|error| format!("Couldn't update the library database: {error}"))?;
+            let config =
+                restore_view.unwrap_or_else(|| self.view_config_for(&record, had_book));
+            let viewer = Viewer::new(doc.clone(), config);
+            return Ok(Tab { doc, viewer });
+        }
+
+        let raw =
+            std::fs::read(path).map_err(|error| format!("Couldn't read {}: {error}", path.display()))?;
+        if raw.is_empty() {
+            return Err(format!("{} is empty.", path.display()));
+        }
+        let bytes = Arc::new(raw);
+        let info = engine::probe(&bytes)?;
+        let page_count = info.page_count();
+        let title = crate::storage::title_from_path(&normalized);
+        let had_book = self.storage.book_by_path(&normalized).is_some();
+        let record = self
+            .storage
+            .touch_book(&normalized, &title, page_count)
+            .map_err(|error| format!("Couldn't update the library database: {error}"))?;
+        let config = restore_view.unwrap_or_else(|| self.view_config_for(&record, had_book));
+        let annotations = self.storage.annotations_for_book(record.id);
+        let generation = self.engine.open_document(bytes);
+        let doc = Rc::new(RefCell::new(Document::new(
+            generation,
+            &record,
+            info,
+            annotations,
+        )));
+        self.documents.insert(normalized, doc.clone());
+        let viewer = Viewer::new(doc.clone(), config);
+        Ok(Tab { doc, viewer })
+    }
+
+    /// Insert a newly created tab into the active main pane (creating the root
+    /// pane when the main workspace is empty).
+    fn insert_new_tab(&mut self, tab: Tab) -> TabId {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.insert(id, tab);
+        let placed = if self.workspace.is_empty() {
+            false
+        } else if let Some(active) = self.workspace.active_pane() {
+            self.workspace.add_tab(active, id, None)
+        } else {
+            false
+        };
+        if !placed {
+            let pane = self.next_pane_id;
+            self.next_pane_id += 1;
+            self.workspace.set_root_pane(pane, id);
+        }
+        self.workspace_dirty = true;
+        id
+    }
+
+    /// Close a tab anywhere in the main workspace or a pop-out window. When
+    /// the document's last tab closes, release its engine generation and
+    /// shared in-memory document (textures/marks/text caches included).
+    fn close_tab(&mut self, tab_id: TabId) {
+        let Some(tab) = self.tabs.remove(&tab_id) else {
+            return;
+        };
+        self.workspace.remove_tab(tab_id);
+        let doc = tab.doc.clone();
+        drop(tab);
+        // Registry + this local clone are the only remaining references when
+        // no other tab/pop-out/viewer still shows this PDF.
+        if Rc::strong_count(&doc) <= 2 {
+            let generation = doc.borrow().generation;
+            self.documents.retain(|_, d| !Rc::ptr_eq(d, &doc));
+            self.engine.close_generation(generation);
+        }
+        self.workspace_dirty = true;
         self.open_menu = None;
         self.page_input = None;
-        self.covers.set_paused(false);
-        self.refresh_books();
-        ctx.send_viewport_cmd(ViewportCommand::Title("jpdf".to_string()));
+        if self.workspace.is_empty() {
+            self.show_library = true;
+            self.home_page = HomePage::Library;
+            self.drawer_open = false;
+        }
+        let live_popouts: HashSet<PopoutId> =
+            self.workspace.popouts.iter().map(|p| p.id).collect();
+        self.popout_ui.retain(|id, _| live_popouts.contains(id));
     }
 
-    /// Persist reading progress, view state and dirty mark pages of the open document.
-    fn sync_viewer(&mut self) {
-        let Some(viewer) = self.viewer.as_mut() else {
+    fn close_popout(&mut self, popout_id: PopoutId) {
+        let Some(popout) = self.workspace.popout(popout_id).cloned() else {
             return;
         };
-        let storage = &mut self.storage;
-        for page in viewer.take_dirty_pages() {
-            let marks: Vec<Annotation> = viewer
-                .annotations
-                .iter()
-                .filter(|a| a.page == page)
-                .cloned()
-                .collect();
-            match storage.replace_page_annotations(viewer.book_id, page, &marks) {
-                Ok(()) => viewer.set_saved(),
-                Err(error) => viewer.set_save_error(format!("Your marks couldn't be saved: {error}")),
+        for tab in popout.tabs {
+            self.close_tab(tab);
+        }
+        self.workspace.remove_popout(popout_id);
+        self.popout_ui.remove(&popout_id);
+        self.workspace_dirty = true;
+    }
+
+    /// Dock every tab of a pop-out back into the main workspace.
+    fn dock_popout(&mut self, popout_id: PopoutId) {
+        let was_empty = self.workspace.is_empty();
+        let candidate = self.next_pane_id;
+        let moved = self.workspace.dock_popout(popout_id, candidate);
+        if moved.is_empty() {
+            return;
+        }
+        if was_empty {
+            self.next_pane_id += 1;
+        }
+        self.popout_ui.remove(&popout_id);
+        self.show_library = false;
+        self.workspace_dirty = true;
+        self.open_menu = None;
+        self.page_input = None;
+    }
+
+    /// Move one tab out of a pop-out window into the active main pane.
+    fn dock_popout_tab(&mut self, tab: TabId, index: Option<usize>) {
+        let was_empty = self.workspace.is_empty();
+        self.workspace.remove_tab(tab);
+        if was_empty || self.workspace.is_empty() {
+            let pane = self.next_pane_id;
+            self.next_pane_id += 1;
+            self.workspace.set_root_pane(pane, tab);
+        } else if let Some(active) = self.workspace.active_pane() {
+            self.workspace.add_tab(active, tab, index);
+        } else {
+            let pane = self.next_pane_id;
+            self.next_pane_id += 1;
+            self.workspace.set_root_pane(pane, tab);
+        }
+        // Drop the popout UI state if the pop-out window became empty.
+        let live_popouts: HashSet<PopoutId> =
+            self.workspace.popouts.iter().map(|p| p.id).collect();
+        self.popout_ui.retain(|id, _| live_popouts.contains(id));
+        self.show_library = false;
+        self.workspace_dirty = true;
+        self.open_menu = None;
+        self.page_input = None;
+    }
+
+    /// Pop a tab out into its own OS window at `(x, y)` with the given size.
+    fn popout_tab(
+        &mut self,
+        tab: TabId,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) {
+        let popout_id = self.next_popout_id;
+        if self
+            .workspace
+            .popout_tab(tab, popout_id, x, y, width, height)
+        {
+            self.next_popout_id += 1;
+            self.workspace_dirty = true;
+            self.open_menu = None;
+            self.page_input = None;
+            if self.workspace.is_empty() {
+                self.show_library = true;
+                self.home_page = HomePage::Library;
+                self.drawer_open = false;
             }
-        }
-        if viewer.take_progress_dirty() {
-            let _ = storage.save_progress(viewer.book_id, viewer.page);
-        }
-        if viewer.take_view_dirty() {
-            let _ = storage.save_view(
-                viewer.book_id,
-                viewer.zoom,
-                viewer.layout,
-                viewer.rotation,
-            );
         }
     }
 
+    /// Default pop-out placement: a small cascade off the main window.
+    fn popout_tab_default(&mut self, ctx: &egui::Context, tab: TabId) {
+        let outer = ctx.input(|i| i.viewport().outer_rect);
+        let base = outer.map(|r| r.min).unwrap_or_else(|| pos2(80.0, 80.0));
+        let step = (self.workspace.popouts.len() as f32 * 28.0) % 160.0;
+        let width = outer.map(|r| r.width()).unwrap_or(1100.0).clamp(640.0, 1100.0);
+        let height = outer
+            .map(|r| r.height())
+            .unwrap_or(760.0)
+            .clamp(480.0, 820.0);
+        self.popout_tab(tab, base.x + 48.0 + step, base.y + 48.0 + step, width, height);
+    }
+
+    /// Persist reading progress, dirty mark pages (shared per document) and
+    /// per-tab view state (book memory + workspace restore).
+    fn sync_data(&mut self) {
+        let keys: Vec<String> = self.documents.keys().cloned().collect();
+        for key in keys {
+            let Some(doc_rc) = self.documents.get(&key).cloned() else {
+                continue;
+            };
+            let (book_id, dirty) = {
+                let mut doc = doc_rc.borrow_mut();
+                (doc.book_id, doc.take_dirty_pages())
+            };
+            for page in dirty {
+                let marks: Vec<Annotation> = {
+                    let doc = doc_rc.borrow();
+                    doc.annotations
+                        .iter()
+                        .filter(|a| a.page == page)
+                        .cloned()
+                        .collect()
+                };
+                match self.storage.replace_page_annotations(book_id, page, &marks) {
+                    Ok(()) => doc_rc.borrow_mut().set_saved(),
+                    Err(error) => {
+                        doc_rc
+                            .borrow_mut()
+                            .set_save_error(format!("Your marks couldn't be saved: {error}"));
+                    }
+                }
+            }
+        }
+        let tab_ids = self.all_tab_ids_in_order();
+        let mut changed = false;
+        for id in tab_ids {
+            let Some(tab) = self.tabs.get_mut(&id) else {
+                continue;
+            };
+            let book_id = tab.doc.borrow().book_id;
+            if tab.viewer.take_progress_dirty() {
+                let _ = self.storage.save_progress(book_id, tab.viewer.page);
+                changed = true;
+            }
+            if tab.viewer.take_view_dirty() {
+                let _ = self.storage.save_view(
+                    book_id,
+                    tab.viewer.zoom,
+                    tab.viewer.layout,
+                    tab.viewer.rotation,
+                );
+                changed = true;
+            }
+        }
+        if changed {
+            self.workspace_dirty = true;
+        }
+    }
+
+    fn all_tab_ids_in_order(&self) -> Vec<TabId> {
+        let mut ids = self.workspace.all_tabs();
+        for popout in &self.workspace.popouts {
+            ids.extend(popout.tabs.iter().copied());
+        }
+        ids
+    }
+
+    fn doc_rc_by_generation(&self, generation: u64) -> Option<Rc<RefCell<Document>>> {
+        self.documents
+            .values()
+            .find(|doc| doc.borrow().generation == generation)
+            .cloned()
+    }
+
+    /// Collect engine results for all open documents. Page bitmaps a view is
+    /// no longer waiting for are dropped before GPU upload; finished textures
+    /// land in the shared document cache so every tab/pane/window sees them.
+    fn drain_engine_results(&mut self, ctx: &egui::Context, budget: usize) {
+        for result in self.engine.drain() {
+            match result {
+                RenderResult::Page {
+                    generation,
+                    key,
+                    result,
+                } => {
+                    let Some(doc) = self.doc_rc_by_generation(generation) else {
+                        continue;
+                    };
+                    let wanted = doc.borrow().desired_render.contains(&key);
+                    if wanted {
+                        doc.borrow_mut()
+                            .on_page_rendered(ctx, key, result, budget);
+                    }
+                }
+                RenderResult::Text {
+                    generation,
+                    page,
+                    result,
+                } => {
+                    let Some(doc) = self.doc_rc_by_generation(generation) else {
+                        continue;
+                    };
+                    doc.borrow_mut().on_text_extracted(page, result);
+                }
+            }
+        }
+    }
+
+    fn clear_desired_sets(&mut self) {
+        for doc in self.documents.values() {
+            let mut doc = doc.borrow_mut();
+            doc.desired_render.clear();
+            doc.desired_text_pages.clear();
+        }
+    }
+
+    /// Push this frame's desired sets + requests to the engine across all open
+    /// documents (each document is the union of every visible view showing it).
     fn dispatch_requests(&mut self) {
-        let Some(viewer) = self.viewer.as_mut() else {
-            return;
-        };
-        let dropped_text = self.engine.retain_desired(
-            viewer.desired_render_keys(),
-            viewer.desired_text_pages(),
-        );
-        viewer.cancel_text_requests(&dropped_text);
-        for request in viewer.take_requests() {
-            match request {
-                EngineRequest::Render { key, scale, priority } => {
-                    self.engine.request_render(key, scale, priority);
-                }
-                EngineRequest::Text { page, priority } => {
-                    self.engine.request_text(page, priority);
+        let mut pages: HashSet<(u64, engine::RenderKey)> = HashSet::new();
+        let mut texts: HashSet<(u64, usize)> = HashSet::new();
+        for doc in self.documents.values() {
+            let doc = doc.borrow();
+            for key in &doc.desired_render {
+                pages.insert((doc.generation, *key));
+            }
+            for page in &doc.desired_text_pages {
+                texts.insert((doc.generation, *page));
+            }
+        }
+        let dropped = self.engine.retain_desired_multi(&pages, &texts);
+        for (generation, page) in dropped {
+            if let Some(doc) = self.doc_rc_by_generation(generation) {
+                doc.borrow_mut().cancel_text_requests(&[page]);
+            }
+        }
+        let ids: Vec<TabId> = self.tabs.keys().copied().collect();
+        for id in ids {
+            let Some(tab) = self.tabs.get_mut(&id) else {
+                continue;
+            };
+            let generation = tab.doc.borrow().generation;
+            let requests = tab.viewer.take_requests();
+            for request in requests {
+                match request {
+                    EngineRequest::Render {
+                        key,
+                        scale,
+                        priority,
+                    } => {
+                        self.engine
+                            .request_render_for(generation, key, scale, priority);
+                    }
+                    EngineRequest::Text { page, priority } => {
+                        self.engine.request_text_for(generation, page, priority);
+                    }
                 }
             }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Workspace persistence, window title and cover-worker pacing
+    // ---------------------------------------------------------------------
+
+    fn workspace_file_path() -> PathBuf {
+        crate::storage::data_dir().join("workspace.json")
+    }
+
+    fn restore_workspace(&mut self) {
+        let Ok(raw) = std::fs::read_to_string(Self::workspace_file_path()) else {
+            return;
+        };
+        let Ok(saved) = serde_json::from_str::<SavedWorkspace>(&raw) else {
+            return;
+        };
+        if saved.version > WORKSPACE_VERSION {
+            return;
+        }
+        let mut restored: HashMap<TabId, Tab> = HashMap::new();
+        let mut failed = 0usize;
+        for st in saved.tabs {
+            if restored.contains_key(&st.id) {
+                continue;
+            }
+            let config = ViewerConfig {
+                zoom: st.zoom,
+                layout: st.layout,
+                rotation: st.rotation,
+                initial_page: st.page,
+            };
+            match self.create_tab_for_path(Path::new(&st.path), Some(config)) {
+                Ok(tab) => {
+                    restored.insert(st.id, tab);
+                }
+                Err(_) => failed += 1,
+            }
+        }
+        let mut workspace = saved.workspace;
+        let valid: HashSet<TabId> = restored.keys().copied().collect();
+        workspace.retain_tabs(&valid);
+        let mut referenced = HashSet::new();
+        for pane in workspace.panes.values() {
+            referenced.extend(pane.tabs.iter().copied());
+        }
+        for popout in &workspace.popouts {
+            referenced.extend(popout.tabs.iter().copied());
+        }
+        restored.retain(|id, _| referenced.contains(id));
+        self.next_tab_id = saved
+            .next_tab_id
+            .max(restored.keys().copied().max().unwrap_or(0) + 1)
+            .max(1);
+        self.next_pane_id = saved
+            .next_pane_id
+            .max(workspace.panes.keys().copied().max().unwrap_or(0) + 1)
+            .max(1);
+        self.next_popout_id = saved
+            .next_popout_id
+            .max(workspace.popouts.iter().map(|p| p.id).max().unwrap_or(0) + 1)
+            .max(1);
+        self.tabs = restored;
+        self.workspace = workspace;
+        self.show_library = saved.show_library || self.workspace.is_empty();
+        self.workspace_dirty = false;
+        if failed > 0 && self.toast.is_none() {
+            let noun = if failed == 1 { "tab" } else { "tabs" };
+            self.set_toast(format!("Couldn't reopen {failed} saved {noun}."));
+        }
+    }
+
+    fn save_workspace(&self) {
+        let mut tabs: Vec<SavedTab> = self
+            .tabs
+            .iter()
+            .map(|(id, tab)| {
+                let doc = tab.doc.borrow();
+                SavedTab {
+                    id: *id,
+                    path: doc.path.clone(),
+                    page: tab.viewer.page,
+                    zoom: tab.viewer.zoom,
+                    layout: tab.viewer.layout,
+                    rotation: tab.viewer.rotation,
+                }
+            })
+            .collect();
+        tabs.sort_by_key(|tab| tab.id);
+        let saved = SavedWorkspace {
+            version: WORKSPACE_VERSION,
+            workspace: self.workspace.clone(),
+            tabs,
+            next_tab_id: self.next_tab_id,
+            next_pane_id: self.next_pane_id,
+            next_popout_id: self.next_popout_id,
+            show_library: self.show_library,
+        };
+        let Ok(json) = serde_json::to_string(&saved) else {
+            return;
+        };
+        let dir = crate::storage::data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("workspace.json");
+        let tmp = dir.join(format!("workspace.json.tmp-{}", std::process::id()));
+        if std::fs::write(&tmp, json.as_bytes()).is_ok() {
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::write(&path, json.as_bytes());
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    /// Pause background cover rendering while any viewer is showing pages.
+    fn sync_covers(&mut self) {
+        let reading = (!self.show_library && !self.workspace.is_empty())
+            || !self.workspace.popouts.is_empty();
+        if reading != self.covers_paused {
+            self.covers_paused = reading;
+            self.covers.set_paused(reading);
+            if !reading {
+                self.refresh_books();
+            }
+        }
+    }
+
+    fn sync_window_title(&mut self, ctx: &egui::Context) {
+        let desired = if !self.show_library && !self.workspace.is_empty() {
+            self.workspace
+                .active_tab()
+                .and_then(|id| self.tabs.get(&id))
+                .map(|tab| format!("{} — jpdf", tab.doc.borrow().title))
+                .unwrap_or_else(|| "jpdf".to_string())
+        } else {
+            "jpdf".to_string()
+        };
+        if desired != self.window_title {
+            self.window_title = desired.clone();
+            ctx.send_viewport_cmd(ViewportCommand::Title(desired));
         }
     }
 
@@ -921,16 +1475,21 @@ impl JpdfApp {
                 // The popup closes itself on Escape; keep our state in sync.
                 self.open_menu = None;
             } else if !self.bookmark_drag {
-                if self.viewer.is_none() && self.home_page == HomePage::Settings {
-                    self.home_page = HomePage::Library;
-                } else if let Some(viewer) = self.viewer.as_mut() {
-                    if viewer.has_note_popover() {
-                        viewer.close_note_popover();
+                let workspace_visible = !self.show_library && !self.workspace.is_empty();
+                if !workspace_visible {
+                    if self.home_page == HomePage::Settings {
+                        self.home_page = HomePage::Library;
+                    }
+                } else if let Some(tab_id) = self.workspace.active_tab()
+                    && let Some(tab) = self.tabs.get_mut(&tab_id)
+                {
+                    if tab.viewer.has_note_popover() {
+                        tab.viewer.close_note_popover();
                     } else if self.fullscreen {
                         self.fullscreen = false;
                         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
                     } else {
-                        viewer.clear_selection();
+                        tab.viewer.clear_selection();
                     }
                 }
             }
@@ -938,94 +1497,14 @@ impl JpdfApp {
         if wants_keyboard || self.open_menu.is_some() {
             return;
         }
-        let Some(viewer) = self.viewer.as_mut() else {
+        if self.show_library || self.workspace.is_empty() {
+            return;
+        }
+        let Some(tab_id) = self.workspace.active_tab() else {
             return;
         };
-        // egui-winit turns Ctrl+C into `Event::Copy` rather than a key event, so
-        // take that event for the document selection when no text field has focus.
-        let copy_event = ctx.input_mut(|i| {
-            let mut found = false;
-            i.events.retain(|event| {
-                if matches!(event, egui::Event::Copy) {
-                    found = true;
-                    false
-                } else {
-                    true
-                }
-            });
-            found
-        });
-        let copy_shortcut =
-            ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::C)));
-        if copy_event || copy_shortcut {
-            if let Some(text) = viewer.selected_text().map(str::to_string) {
-                ctx.copy_text(text);
-                viewer.set_notice("Text copied to clipboard.");
-            }
-        }
-        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Num0))) {
-            viewer.reset_zoom_100();
-        }
-        // Undo / redo marks.
-        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Z))) {
-            viewer.undo();
-        }
-        if ctx.input_mut(|i| {
-            i.consume_shortcut(&KeyboardShortcut::new(
-                Modifiers {
-                    shift: true,
-                    ..Modifiers::COMMAND
-                },
-                Key::Z,
-            )) || i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Y))
-        }) {
-            viewer.redo();
-        }
-        // Ctrl+= / Ctrl+- (and Ctrl++) zoom in steps, matching the on-screen cluster.
-        if ctx.input_mut(|i| {
-            i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Equals))
-                || i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Plus))
-        }) {
-            viewer.zoom_by(1.2);
-        }
-        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Minus))) {
-            viewer.zoom_by(1.0 / 1.2);
-        }
-        // Tools: V select, N note, P marker.
-        for tool in [Tool::Select, Tool::Note, Tool::Marker] {
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, tool.key())) {
-                viewer.set_tool(tool);
-            }
-        }
-        match viewer.layout {
-            LayoutMode::Paged => {
-                if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight))
-                    || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown))
-                {
-                    viewer.next_page();
-                }
-                if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft))
-                    || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp))
-                {
-                    viewer.previous_page();
-                }
-            }
-            LayoutMode::Scroll => {
-                let step = (viewer.viewport_height() * 0.85).max(60.0);
-                if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown)) {
-                    viewer.scroll_by(step);
-                }
-                if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp)) {
-                    viewer.scroll_by(-step);
-                }
-            }
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home)) {
-            viewer.go_to_page(1);
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End)) {
-            let last = viewer.page_count();
-            viewer.go_to_page(last);
+        if let Some(tab) = self.tabs.get_mut(&tab_id) {
+            viewer_shortcuts(ctx, &mut tab.viewer);
         }
     }
 
@@ -1034,12 +1513,39 @@ impl JpdfApp {
             AppCmd::OpenDialog => self.open_dialog(ctx),
             AppCmd::OpenBook(path) => self.open_path(ctx, &path),
             AppCmd::Home => {
-                self.close_viewer(ctx);
+                // Keep tabs and pop-outs alive; just show the library shell.
+                self.show_library = true;
                 self.home_page = HomePage::Library;
+                self.drawer_open = false;
+                self.open_menu = None;
+                self.page_input = None;
+                self.workspace_dirty = true;
+                self.refresh_books();
+            }
+            AppCmd::ShowWorkspace => {
+                if !self.workspace.is_empty() {
+                    self.show_library = false;
+                    self.open_menu = None;
+                    self.page_input = None;
+                    self.workspace_dirty = true;
+                }
             }
             AppCmd::RemoveBook(id) => {
                 if let Err(error) = self.storage.remove_book(id) {
                     self.set_toast(format!("Couldn't remove the book: {error}"));
+                } else {
+                    // Removing a book from the library also closes any tabs
+                    // showing it (library removal only used to be reachable
+                    // with no viewer open).
+                    let tab_ids: Vec<TabId> = self
+                        .tabs
+                        .iter()
+                        .filter(|(_, tab)| tab.doc.borrow().book_id == id)
+                        .map(|(tab_id, _)| *tab_id)
+                        .collect();
+                    for tab_id in tab_ids {
+                        self.close_tab(tab_id);
+                    }
                 }
                 self.refresh_books();
             }
@@ -1054,66 +1560,77 @@ impl JpdfApp {
     // Viewer chrome: top bar, tool rail, marks drawer, status bar
     // ---------------------------------------------------------------------
 
-    fn topbar_ui(&mut self, ui: &mut Ui, pal: &Palette) -> Option<AppCmd> {
-        let mut cmd: Option<AppCmd> = None;
-        let JpdfApp {
+    fn topbar_ui(ui: &mut Ui, pal: &Palette, params: TopbarParams<'_>) -> Option<AppCmd> {
+        let TopbarParams {
             viewer,
+            page_input,
             open_menu,
             drawer_open,
-            page_input,
             fullscreen,
             logo_dark,
             logo_light,
-            ..
-        } = self;
+            popout,
+            id_salt,
+        } = params;
+        let mut cmd: Option<AppCmd> = None;
         let logo_texture = if pal.dark { logo_dark } else { logo_light };
-        let Some(viewer) = viewer.as_mut() else {
-            *open_menu = None;
-            return None;
-        };
 
         let bar = ui.max_rect();
         let cy = bar.center().y;
         let left_x = bar.min.x + 10.0;
-        let base = Id::unique("jpdf-topbar");
+        let base = Id::unique(("jpdf-topbar", id_salt));
 
-        // ---- Wordmark: returns to the library ----
-        let wm_icon = 20.0;
-        let wm_text_w = text_width(ui, "jpdf", fonts::ui_bold(20.0));
-        let wm_rect = Rect::from_min_size(
-            pos2(left_x, cy - 16.0),
-            vec2(6.0 + wm_icon + 7.0 + wm_text_w + 8.0, 32.0),
-        );
-        let wm = ui.interact(wm_rect, base.with("wordmark"), Sense::click());
-        {
-            let painter = ui.painter().with_clip_rect(ui.clip_rect());
-            if wm.hovered() {
-                painter.rect_filled(wm_rect, CornerRadius::same(4), pal.hover);
-            }
-            paint_wordmark(
-                &painter,
-                logo_texture,
-                wm_rect.min.x + 6.0,
-                cy,
-                wm_icon,
-                20.0,
-                pal.ink,
+        // ---- Wordmark: returns to the library (main window only) ----
+        let mut divider_x: Option<f32> = None;
+        let mut title_x = bar.min.x + 12.0;
+        if !popout {
+            let wm_icon = 20.0;
+            let wm_text_w = text_width(ui, "jpdf", fonts::ui_bold(20.0));
+            let wm_rect = Rect::from_min_size(
+                pos2(left_x, cy - 16.0),
+                vec2(6.0 + wm_icon + 7.0 + wm_text_w + 8.0, 32.0),
             );
-        }
-        if wm.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        let wm = wm.on_hover_text("Back to library");
-        if wm.clicked() {
-            cmd = Some(AppCmd::Home);
+            let wm = ui.interact(wm_rect, base.with("wordmark"), Sense::click());
+            {
+                let painter = ui.painter().with_clip_rect(ui.clip_rect());
+                if wm.hovered() {
+                    painter.rect_filled(wm_rect, CornerRadius::same(4), pal.hover);
+                }
+                paint_wordmark(
+                    &painter,
+                    logo_texture,
+                    wm_rect.min.x + 6.0,
+                    cy,
+                    wm_icon,
+                    20.0,
+                    pal.ink,
+                );
+            }
+            if wm.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let wm = wm.on_hover_text("Back to library");
+            if wm.clicked() {
+                cmd = Some(AppCmd::Home);
+            }
+            let div_x = wm_rect.max.x + 6.0;
+            divider_x = Some(div_x);
+            title_x = div_x + 10.0;
         }
 
         // ---- Right cluster metrics (undo/redo + zoom + Marks when present) ----
         let zoom_w = 108.0_f32;
         let history_w = 30.0 + 2.0 + 30.0;
         let history_gap = 13.0;
-        let marks_count = viewer.annotations.len();
-        let show_marks = marks_count > 0;
+        let (marks_count, title, path) = {
+            let doc = viewer.doc.borrow();
+            (
+                doc.annotations.len(),
+                doc.title.clone(),
+                doc.path.clone(),
+            )
+        };
+        let show_marks = marks_count > 0 && !popout;
         let marks_w = if show_marks {
             toolbar_button_width(ui, "Marks", Some(Icon::Bookmark), Some(marks_count))
         } else {
@@ -1140,21 +1657,22 @@ impl JpdfApp {
         let center_x0 = bar.center().x - center_w * 0.5;
 
         // ---- Divider + book title (truncated before the centre cluster) ----
-        let div_x = wm_rect.max.x + 6.0;
-        let title_x = div_x + 10.0;
-        let title_max = ((center_x0 - 14.0) - title_x).clamp(0.0, 280.0);
+        let title_max =
+            ((center_x0 - 14.0) - title_x).clamp(0.0, if popout { 420.0 } else { 280.0 });
         {
             let painter = ui.painter().with_clip_rect(ui.clip_rect());
-            painter.line_segment(
-                [pos2(div_x, cy - 10.0), pos2(div_x, cy + 10.0)],
-                Stroke::new(1.0, pal.hairline),
-            );
+            if let Some(div_x) = divider_x {
+                painter.line_segment(
+                    [pos2(div_x, cy - 10.0), pos2(div_x, cy + 10.0)],
+                    Stroke::new(1.0, pal.hairline),
+                );
+            }
             if title_max >= 48.0 {
                 paint_truncated(
                     &painter,
                     pos2(title_x, cy - 9.0),
                     title_max,
-                    &viewer.title,
+                    &title,
                     fonts::ui_medium(14.0),
                     pal.ink,
                 );
@@ -1163,7 +1681,7 @@ impl JpdfApp {
         if title_max >= 48.0 {
             let title_rect = Rect::from_min_size(pos2(title_x, cy - 14.0), vec2(title_max, 28.0));
             let title_resp = ui.interact(title_rect, base.with("title"), Sense::hover());
-            let _ = title_resp.on_hover_text(format!("{}\n{}", viewer.title, viewer.path));
+            let _ = title_resp.on_hover_text(format!("{}\n{}", title, path));
         }
 
         // ---- Centre paginator ----
@@ -1488,17 +2006,13 @@ impl JpdfApp {
         cmd
     }
 
-    fn rail_ui(&mut self, ui: &mut Ui, pal: &Palette) {
-        let JpdfApp {
-            viewer,
-            settings,
-            bookmark_drag,
-            ..
-        } = self;
-        let Some(viewer) = viewer.as_mut() else {
-            return;
-        };
-        let multiple = settings.multiple_bookmarks;
+    fn rail_ui(
+        ui: &mut Ui,
+        pal: &Palette,
+        viewer: &mut Viewer,
+        multiple: bool,
+        bookmark_drag: &mut bool,
+    ) {
         let rail = ui.max_rect();
         let cx = rail.center().x;
         let base = Id::unique("jpdf-rail");
@@ -1631,18 +2145,14 @@ impl JpdfApp {
         }
     }
 
-    fn drawer_ui(&mut self, ui: &mut Ui, pal: &Palette) -> Option<AppCmd> {
-        let JpdfApp {
-            viewer,
-            drawer_open,
-            settings,
-            storage,
-            ..
-        } = self;
-        let Some(viewer) = viewer.as_mut() else {
-            return None;
-        };
-
+    fn drawer_ui(
+        ui: &mut Ui,
+        pal: &Palette,
+        viewer: &mut Viewer,
+        settings: &mut Settings,
+        storage: &Storage,
+        drawer_open: &mut bool,
+    ) -> Option<AppCmd> {
         // Header.
         let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
         {
@@ -1691,7 +2201,7 @@ impl JpdfApp {
             }
         }
 
-        if viewer.annotations.is_empty() {
+        if viewer.doc.borrow().annotations.is_empty() {
             ui.add_space(26.0);
             ui.vertical_centered(|ui| {
                 ui.set_max_width((ui.available_width() - 48.0).max(120.0));
@@ -1902,11 +2412,7 @@ impl JpdfApp {
         None
     }
 
-    fn statusbar_ui(&mut self, ui: &mut Ui, pal: &Palette) {
-        let JpdfApp { viewer, .. } = self;
-        let Some(viewer) = viewer.as_mut() else {
-            return;
-        };
+    fn statusbar_ui(ui: &mut Ui, pal: &Palette, viewer: &mut Viewer) {
         let bar = ui.max_rect();
         let cy = bar.center().y;
         let base = Id::unique("jpdf-statusbar");
@@ -2000,6 +2506,7 @@ impl JpdfApp {
         pal: &Palette,
         page: &mut HomePage,
         logo: &TextureHandle,
+        has_workspace: bool,
     ) -> Option<AppCmd> {
         let mut cmd = None;
         let rect = ui.max_rect();
@@ -2019,15 +2526,19 @@ impl JpdfApp {
             cmd = Some(AppCmd::OpenDialog);
         }
 
-        // Navigation.
+        // Navigation. When tabs are open (even while peeking at the library)
+        // a Workspace row returns to them without closing anything.
         let mut y = open_rect.max.y + 22.0;
-        for (target, icon, label) in [
-            (HomePage::Library, Icon::BookOpen, "Library"),
-            (HomePage::Settings, Icon::Gear, "Settings"),
-        ] {
+        let mut nav: Vec<(Option<HomePage>, Icon, &'static str)> = Vec::new();
+        if has_workspace {
+            nav.push((None, Icon::Columns, "Workspace"));
+        }
+        nav.push((Some(HomePage::Library), Icon::BookOpen, "Library"));
+        nav.push((Some(HomePage::Settings), Icon::Gear, "Settings"));
+        for (target, icon, label) in nav {
             let row = Rect::from_min_size(pos2(left, y), vec2(width, 34.0));
             let response = ui.interact(row, ui.scope_id().with(("jpdf-nav", label)), Sense::click());
-            let active = *page == target;
+            let active = target.is_some_and(|target| *page == target);
             let hovered = response.hovered();
             {
                 let painter = ui.painter().with_clip_rect(ui.clip_rect());
@@ -2071,8 +2582,12 @@ impl JpdfApp {
             if hovered {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            if response.clicked() && !active {
-                *page = target;
+            if response.clicked() {
+                match target {
+                    Some(target) if !active => *page = target,
+                    None => cmd = Some(AppCmd::ShowWorkspace),
+                    _ => {}
+                }
             }
             y += 36.0;
         }
@@ -2693,12 +3208,778 @@ impl JpdfApp {
         }
     }
 
+    fn main_topbar_ui(&mut self, ui: &mut Ui, pal: &Palette) -> Option<AppCmd> {
+        let JpdfApp {
+            tabs,
+            workspace,
+            page_input,
+            drawer_open,
+            open_menu,
+            fullscreen,
+            logo_dark,
+            logo_light,
+            ..
+        } = self;
+        let tab_id = workspace.active_tab()?;
+        let tab = tabs.get_mut(&tab_id)?;
+        JpdfApp::topbar_ui(
+            ui,
+            pal,
+            TopbarParams {
+                viewer: &mut tab.viewer,
+                page_input,
+                open_menu,
+                drawer_open,
+                fullscreen,
+                logo_dark,
+                logo_light,
+                popout: false,
+                id_salt: 0,
+            },
+        )
+    }
+
+    fn main_rail_ui(&mut self, ui: &mut Ui, pal: &Palette) {
+        let JpdfApp {
+            tabs,
+            workspace,
+            settings,
+            bookmark_drag,
+            ..
+        } = self;
+        let Some(tab_id) = workspace.active_tab() else {
+            return;
+        };
+        let Some(tab) = tabs.get_mut(&tab_id) else {
+            return;
+        };
+        JpdfApp::rail_ui(
+            ui,
+            pal,
+            &mut tab.viewer,
+            settings.multiple_bookmarks,
+            bookmark_drag,
+        );
+    }
+
+    fn main_drawer_ui(&mut self, ui: &mut Ui, pal: &Palette) -> Option<AppCmd> {
+        let JpdfApp {
+            tabs,
+            workspace,
+            drawer_open,
+            settings,
+            storage,
+            ..
+        } = self;
+        let tab_id = workspace.active_tab()?;
+        let tab = tabs.get_mut(&tab_id)?;
+        JpdfApp::drawer_ui(
+            ui,
+            pal,
+            &mut tab.viewer,
+            settings,
+            storage,
+            drawer_open,
+        )
+    }
+
+    fn main_statusbar_ui(&mut self, ui: &mut Ui, pal: &Palette) {
+        let JpdfApp {
+            tabs, workspace, ..
+        } = self;
+        let Some(tab_id) = workspace.active_tab() else {
+            return;
+        };
+        let Some(tab) = tabs.get_mut(&tab_id) else {
+            return;
+        };
+        JpdfApp::statusbar_ui(ui, pal, &mut tab.viewer);
+    }
+
+    fn tab_entries(&self, ids: &[TabId]) -> Vec<(TabId, String)> {
+        tab_entries_for(&self.tabs, ids)
+    }
+
+    fn after_tab_focus_change(&mut self) {
+        self.open_menu = None;
+        self.page_input = None;
+    }
+
+    fn finish_main_tab_drag(
+        &mut self,
+        ctx: &egui::Context,
+        drag: TabDrag,
+        layout: &WorkspaceLayout,
+        pane_tabs: &[(PaneId, Vec<(TabId, Rect)>)],
+    ) {
+        let Some(target) = drag.target else {
+            return;
+        };
+        match target {
+            DragTarget::Outside => {
+                let outer = ctx.input(|i| i.viewport().outer_rect);
+                let base = outer.map(|r| r.min).unwrap_or_else(|| pos2(80.0, 80.0));
+                let width = outer.map(|r| r.width()).unwrap_or(1100.0).clamp(640.0, 1100.0);
+                let height = outer.map(|r| r.height()).unwrap_or(760.0).clamp(480.0, 820.0);
+                let x = base.x + drag.pointer.x - drag.grab_x;
+                let y = base.y + drag.pointer.y - 14.0;
+                self.popout_tab(drag.tab, x, y, width, height);
+                if self.workspace.is_empty() {
+                    self.show_library = true;
+                    self.home_page = HomePage::Library;
+                    self.drawer_open = false;
+                }
+            }
+            DragTarget::Strip { pane, index } => {
+                // The insertion index was computed against the destination
+                // list including the dragged tab when it already lives there.
+                let from = self.workspace.pane_for_tab(drag.tab);
+                let idx = if from == Some(pane) {
+                    let from_idx = self
+                        .workspace
+                        .pane(pane)
+                        .and_then(|p| p.tabs.iter().position(|&t| t == drag.tab));
+                    match from_idx {
+                        Some(from_idx) if from_idx < index => index.saturating_sub(1),
+                        _ => index,
+                    }
+                } else {
+                    index
+                };
+                if self.workspace.move_tab_to_pane(drag.tab, pane, Some(idx)) {
+                    self.after_tab_focus_change();
+                    self.workspace_dirty = true;
+                }
+            }
+            DragTarget::Zone { pane, zone } => match zone {
+                DropZone::Center => {
+                    if self.workspace.move_tab_to_pane(drag.tab, pane, None) {
+                        self.after_tab_focus_change();
+                        self.workspace_dirty = true;
+                    }
+                }
+                _ => {
+                    let new_pane = self.next_pane_id;
+                    if self
+                        .workspace
+                        .split_with_tab(drag.tab, pane, zone, new_pane)
+                        .is_some()
+                    {
+                        self.next_pane_id += 1;
+                        self.after_tab_focus_change();
+                        self.workspace_dirty = true;
+                    }
+                }
+            },
+            DragTarget::PopoutStrip { .. } => {}
+        }
+        let _ = (pane_tabs, layout);
+    }
+
+    /// The main workspace stage: recursive pane layout, per-pane tab strips,
+    /// viewer stages, draggable dividers and tab drag/drop previews.
+    fn workspace_ui(&mut self, ui: &mut Ui, pal: &Palette, blocked: &[Rect]) -> Option<AppCmd> {
+        let ctx = ui.ctx().clone();
+        let rect = ui.max_rect();
+        let layout = self.workspace.layout(rect, metrics::SPLIT_GAP);
+
+        // Clicking inside a pane focuses it for the shell chrome/shortcuts.
+        if self.tab_drag.is_none() && ui.input(|i| i.pointer.any_pressed()) {
+            if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
+                if layout.divider_at(pos).is_none() {
+                    if let Some(pane) = layout.pane_at(pos) {
+                        if self.workspace.active_pane() != Some(pane) {
+                            self.workspace.set_active_pane(pane);
+                            self.workspace_dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+        let active_pane = self.workspace.active_pane();
+        let mut cmd: Option<AppCmd> = None;
+        let mut pane_tab_rects: Vec<(PaneId, Vec<(TabId, Rect)>)> = Vec::new();
+
+        for pane_layout in &layout.panes {
+            let pane_id = pane_layout.pane;
+            let Some(pane) = self.workspace.pane(pane_id).cloned() else {
+                continue;
+            };
+            let pane_rect = pane_layout.rect;
+            if pane_rect.width() < 2.0 || pane_rect.height() < 2.0 {
+                continue;
+            }
+            let strip_h = metrics::TABSTRIP_HEIGHT.min(pane_rect.height());
+            let strip_rect = Rect::from_min_size(pane_rect.min, vec2(pane_rect.width(), strip_h));
+            let stage_rect = Rect::from_min_max(
+                pos2(pane_rect.min.x, strip_rect.max.y),
+                pane_rect.max,
+            );
+            let is_active_pane = active_pane == Some(pane_id);
+            let entries = self.tab_entries(&pane.tabs);
+            let out = tabstrip_paint(
+                ui,
+                pal,
+                strip_rect,
+                &entries,
+                pane.active,
+                is_active_pane,
+                true,
+                self.tab_drag.as_ref(),
+                false,
+                Id::unique(("jpdf-strip", pane_id)),
+            );
+            pane_tab_rects.push((pane_id, out.tab_rects.clone()));
+
+            if out.open_dialog {
+                cmd = Some(AppCmd::OpenDialog);
+            }
+            if let Some((tab, grab_x)) = out.drag_started
+                && self.tab_drag.is_none()
+            {
+                let pointer = ui
+                    .input(|i| i.pointer.latest_pos())
+                    .unwrap_or_else(|| strip_rect.center());
+                self.tab_drag = Some(TabDrag {
+                    tab,
+                    origin: DragOrigin::Pane(pane_id),
+                    grab_x,
+                    pointer,
+                    target: None,
+                });
+            }
+            if let Some(tab) = out.activate {
+                self.workspace.set_active_tab(pane_id, tab);
+                self.after_tab_focus_change();
+                self.workspace_dirty = true;
+            }
+            if let Some(tab) = out.popout {
+                self.popout_tab_default(&ctx, tab);
+            }
+            if let Some(tab) = out.close {
+                self.close_tab(tab);
+            }
+            if self.workspace.pane(pane_id).is_none() {
+                continue;
+            }
+            let Some(active_tab_id) = self
+                .workspace
+                .pane(pane_id)
+                .and_then(|pane| pane.active)
+            else {
+                continue;
+            };
+            if stage_rect.width() >= 1.0 && stage_rect.height() >= 1.0 {
+                if let Some(tab) = self.tabs.get_mut(&active_tab_id) {
+                    let mut child = ui.new_child(
+                        UiBuilder::new()
+                            .id_salt(("jpdf-stage", pane_id))
+                            .max_rect(stage_rect)
+                            .layout(Layout::top_down(Align::Min)),
+                    );
+                    child.set_clip_rect(stage_rect);
+                    tab.viewer.stage_ui(&mut child, pal, blocked);
+                }
+            }
+        }
+
+        // Draggable dividers in the gaps between split panes.
+        for divider in &layout.dividers {
+            let id = Id::unique(("jpdf-divider", &divider.path));
+            let response = ui.interact(divider.rect, id, Sense::drag());
+            let active = response.hovered() || response.dragged();
+            if active {
+                ctx.set_cursor_icon(match divider.axis {
+                    SplitAxis::Horizontal => CursorIcon::ResizeHorizontal,
+                    SplitAxis::Vertical => CursorIcon::ResizeVertical,
+                });
+            }
+            if response.dragged() {
+                let delta = response.drag_delta();
+                let along = match divider.axis {
+                    SplitAxis::Horizontal => delta.x,
+                    SplitAxis::Vertical => delta.y,
+                };
+                if along != 0.0
+                    && self
+                        .workspace
+                        .set_ratio(&divider.path, divider.ratio + along / divider.span)
+                {
+                    self.workspace_dirty = true;
+                }
+            }
+            let painter = ui.painter().with_clip_rect(rect);
+            let thick = if active { 2.0 } else { 1.0 };
+            let color = if active { pal.accent } else { pal.hairline };
+            match divider.axis {
+                SplitAxis::Horizontal => {
+                    let line = Rect::from_center_size(
+                        divider.rect.center(),
+                        vec2(thick, divider.rect.height()),
+                    );
+                    painter.rect_filled(line, CornerRadius::ZERO, color);
+                }
+                SplitAxis::Vertical => {
+                    let line = Rect::from_center_size(
+                        divider.rect.center(),
+                        vec2(divider.rect.width(), thick),
+                    );
+                    painter.rect_filled(line, CornerRadius::ZERO, color);
+                }
+            }
+        }
+
+        // Update the drag target/preview for a main-window tab drag.
+        if let Some(drag) = self.tab_drag.as_mut() {
+            if matches!(drag.origin, DragOrigin::Pane(_)) {
+                let pointer_now = ui.input(|i| i.pointer.latest_pos());
+                if let Some(pointer) = pointer_now {
+                    drag.pointer = pointer;
+                }
+                let content = ctx.content_rect();
+                let target = if pointer_now.is_none() || !content.contains(drag.pointer) {
+                    Some(DragTarget::Outside)
+                } else {
+                    compute_main_drop_target(&layout, &pane_tab_rects, drag.pointer)
+                };
+                drag.target = target;
+            }
+        }
+        if let Some(drag) = &self.tab_drag {
+            if matches!(drag.origin, DragOrigin::Pane(_)) {
+                if let Some(target) = drag.target {
+                    paint_drop_preview(
+                        ui,
+                        pal,
+                        rect,
+                        &layout,
+                        &pane_tab_rects,
+                        target,
+                    );
+                }
+            }
+        }
+        if !ui.input(|i| i.pointer.primary_down())
+            && self
+                .tab_drag
+                .as_ref()
+                .is_some_and(|d| matches!(d.origin, DragOrigin::Pane(_)))
+        {
+            let drag = self.tab_drag.take().expect("checked");
+            self.finish_main_tab_drag(&ctx, drag, &layout, &pane_tab_rects);
+        }
+        if let Some(drag) = &self.tab_drag {
+            if matches!(drag.origin, DragOrigin::Pane(_)) {
+                if let Some(title) = self
+                    .tabs
+                    .get(&drag.tab)
+                    .map(|tab| tab.doc.borrow().title.clone())
+                {
+                    paint_tab_ghost(&ctx, pal, &title, drag.pointer, drag.grab_x);
+                }
+            }
+        }
+        cmd
+    }
+
+    /// Render every pop-out window through egui immediate viewports. Each
+    /// window has its own tab strip/top bar/rail/status bar and shares the same
+    /// `Document` objects (textures, marks, undo, text cache) with the main
+    /// workspace.
+    fn show_popouts(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let mut ids: Vec<PopoutId> = self.workspace.popouts.iter().map(|p| p.id).collect();
+        ids.sort_unstable();
+        let icon = if pal.dark {
+            self.icon_dark.clone()
+        } else {
+            self.icon_light.clone()
+        };
+        for id in ids {
+            if self.workspace.popout(id).is_none() {
+                continue;
+            }
+            let Some(mut popout) = self.workspace.remove_popout(id) else {
+                continue;
+            };
+            let is_new_window = !self.popout_ui.contains_key(&id);
+            let mut pui = self.popout_ui.remove(&id).unwrap_or_default();
+            let title = popout
+                .active
+                .and_then(|tab| self.tabs.get(&tab))
+                .map(|tab| tab.doc.borrow().title.clone())
+                .unwrap_or_else(|| "jpdf".to_string());
+            let builder = ViewportBuilder::default()
+                .with_title(format!("{title} — jpdf"))
+                .with_position(pos2(popout.x, popout.y))
+                .with_inner_size(vec2(popout.width, popout.height))
+                .with_min_inner_size(vec2(420.0, 280.0))
+                .with_icon(icon.clone());
+            let viewport_id = ViewportId::from_hash_of(("jpdf-popout-window", id));
+            let mut outcome = PopoutOutcome::default();
+            {
+                let popout_ref = &mut popout;
+                ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
+                    self.popout_window_ui(ui, pal, popout_ref, &mut pui, &mut outcome);
+                });
+            }
+            if is_new_window {
+                // New top-level windows need the big (taskbar) icon applied
+                // explicitly; the viewport icon only covers ICON_SMALL.
+                crate::shell::sync_window_icon(pal.dark);
+            }
+            self.popout_ui.insert(id, pui);
+            if outcome.close_requested {
+                self.workspace.add_popout(popout);
+                self.close_popout(id);
+            } else {
+                if outcome
+                    .actions
+                    .iter()
+                    .any(|a| matches!(a, PopoutAction::DockAll))
+                {
+                    self.workspace.add_popout(popout);
+                    self.dock_popout(id);
+                } else {
+                    self.workspace.add_popout(popout);
+                    for action in outcome.actions {
+                        match action {
+                            PopoutAction::CloseTab(tab) => self.close_tab(tab),
+                            PopoutAction::DockTab(tab) => self.dock_popout_tab(tab, None),
+                            PopoutAction::DockAll => {}
+                        }
+                    }
+                }
+                if outcome.changed {
+                    self.workspace_dirty = true;
+                }
+                if self.workspace.popout(id).is_none() {
+                    self.popout_ui.remove(&id);
+                    ctx.send_viewport_cmd_to(viewport_id, ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    fn popout_window_ui(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        popout: &mut Popout,
+        pui: &mut PopoutUi,
+        outcome: &mut PopoutOutcome,
+    ) {
+        let ctx = ui.ctx().clone();
+        let screen_rect = ui.max_rect();
+        let JpdfApp {
+            tabs,
+            settings,
+            logo_dark,
+            logo_light,
+            tab_drag,
+            ..
+        } = self;
+        let multiple_bookmarks = settings.multiple_bookmarks;
+
+        let info = ctx.input(|i| i.viewport().clone());
+        if info.close_requested() {
+            outcome.close_requested = true;
+        }
+        if let Some(inner) = info.inner_rect {
+            let outer = info.outer_rect.unwrap_or(inner);
+            popout.x = outer.min.x;
+            popout.y = outer.min.y;
+            popout.width = inner.width();
+            popout.height = inner.height();
+        }
+        popout.tabs.retain(|tab| tabs.contains_key(tab));
+        popout.normalize();
+        if popout.tabs.is_empty() {
+            outcome.close_requested = true;
+            return;
+        }
+
+        // Tab strip for this window + in-window reorder / dock-back drag.
+        egui::Panel::top(Id::unique(("jpdf-popout-tabs", popout.id)))
+            .exact_size(metrics::TABSTRIP_HEIGHT)
+            .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
+            .show(ui, |ui| {
+                let rect = ui.max_rect();
+                let entries = tab_entries_for(tabs, &popout.tabs);
+                let out = tabstrip_paint(
+                    ui,
+                    pal,
+                    rect,
+                    &entries,
+                    popout.active,
+                    true,
+                    false,
+                    tab_drag.as_ref(),
+                    true,
+                    Id::unique(("jpdf-popout-strip", popout.id)),
+                );
+                let strip_tabs = out.tab_rects.clone();
+                if let Some((tab, grab_x)) = out.drag_started
+                    && tab_drag.is_none()
+                {
+                    let pointer = ui
+                        .input(|i| i.pointer.latest_pos())
+                        .unwrap_or_else(|| rect.center());
+                    *tab_drag = Some(TabDrag {
+                        tab,
+                        origin: DragOrigin::Popout(popout.id),
+                        grab_x,
+                        pointer,
+                        target: None,
+                    });
+                }
+                if let Some(tab) = out.activate {
+                    if popout.active != Some(tab) {
+                        popout.active = Some(tab);
+                        pui.page_input = None;
+                        pui.open_menu = None;
+                        outcome.changed = true;
+                    }
+                }
+                if let Some(tab) = out.close {
+                    outcome.actions.push(PopoutAction::CloseTab(tab));
+                }
+                if let Some(tab) = out.dock {
+                    outcome.actions.push(PopoutAction::DockTab(tab));
+                }
+                if out.dock_all {
+                    outcome.actions.push(PopoutAction::DockAll);
+                }
+                if let Some(drag) = tab_drag.as_mut() {
+                    if drag.origin == DragOrigin::Popout(popout.id) {
+                        let pointer_now = ui.input(|i| i.pointer.latest_pos());
+                        if let Some(pointer) = pointer_now {
+                            drag.pointer = pointer;
+                        }
+                        let target = if pointer_now.is_none()
+                            || !screen_rect.contains(drag.pointer)
+                        {
+                            Some(DragTarget::Outside)
+                        } else if drag.pointer.y <= rect.max.y
+                            && drag.pointer.y >= rect.min.y
+                            && drag.pointer.x >= rect.min.x
+                            && drag.pointer.x <= rect.max.x
+                        {
+                            let index = strip_tabs
+                                .iter()
+                                .filter(|(_, r)| drag.pointer.x > r.center().x)
+                                .count();
+                            Some(DragTarget::PopoutStrip {
+                                popout: popout.id,
+                                index,
+                            })
+                        } else {
+                            None
+                        };
+                        drag.target = target;
+                    }
+                }
+                if let Some(drag) = tab_drag.as_ref() {
+                    if drag.origin == DragOrigin::Popout(popout.id) {
+                        if let Some(DragTarget::PopoutStrip { popout: pid, index }) = drag.target
+                            && pid == popout.id
+                        {
+                            paint_strip_insertion(ui, pal, rect, &strip_tabs, index);
+                        }
+                    }
+                }
+                if !ui.input(|i| i.pointer.primary_down())
+                    && tab_drag
+                        .as_ref()
+                        .is_some_and(|d| d.origin == DragOrigin::Popout(popout.id))
+                {
+                    let drag = tab_drag.take().expect("checked");
+                    match drag.target {
+                        Some(DragTarget::PopoutStrip {
+                            popout: pid,
+                            index,
+                        }) if pid == popout.id => {
+                            if let Some(from_idx) =
+                                popout.tabs.iter().position(|&t| t == drag.tab)
+                            {
+                                let target_idx = if from_idx < index {
+                                    index.saturating_sub(1)
+                                } else {
+                                    index
+                                };
+                                popout.tabs.remove(from_idx);
+                                let insert = target_idx.min(popout.tabs.len());
+                                popout.tabs.insert(insert, drag.tab);
+                                popout.active = Some(drag.tab);
+                                pui.page_input = None;
+                                pui.open_menu = None;
+                                outcome.changed = true;
+                            }
+                        }
+                        Some(DragTarget::Outside) => {
+                            outcome.actions.push(PopoutAction::DockTab(drag.tab));
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(drag) = tab_drag.as_ref() {
+                    if drag.origin == DragOrigin::Popout(popout.id) {
+                        if let Some(title) =
+                            tabs.get(&drag.tab).map(|tab| tab.doc.borrow().title.clone())
+                        {
+                            paint_tab_ghost(&ctx, pal, &title, drag.pointer, drag.grab_x);
+                        }
+                    }
+                }
+            });
+
+        // Keyboard handling for the focused pop-out window.
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            if pui.page_input.is_some() {
+                pui.page_input = None;
+            } else if pui.open_menu.is_some() {
+                pui.open_menu = None;
+            } else if pui.fullscreen {
+                pui.fullscreen = false;
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            } else if let Some(tab) = popout.active.and_then(|id| tabs.get_mut(&id)) {
+                if tab.viewer.has_note_popover() {
+                    tab.viewer.close_note_popover();
+                } else {
+                    tab.viewer.clear_selection();
+                }
+            }
+        }
+        if !ctx.egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(Key::F11)) {
+            pui.fullscreen = !pui.fullscreen;
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(pui.fullscreen));
+        }
+        if pui.page_input.is_none()
+            && pui.open_menu.is_none()
+            && !ctx.egui_wants_keyboard_input()
+        {
+            if let Some(tab) = popout.active.and_then(|id| tabs.get_mut(&id)) {
+                viewer_shortcuts(&ctx, &mut tab.viewer);
+            }
+        }
+
+        let mut toggle_fullscreen = false;
+        let topbar = egui::Panel::top(Id::unique(("jpdf-popout-topbar", popout.id)))
+            .exact_size(metrics::TOPBAR_HEIGHT)
+            .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
+            .show(ui, |ui| {
+                let Some(tab_id) = popout.active else {
+                    return;
+                };
+                let Some(tab) = tabs.get_mut(&tab_id) else {
+                    return;
+                };
+                let mut no_drawer = false;
+                let cmd = JpdfApp::topbar_ui(
+                    ui,
+                    pal,
+                    TopbarParams {
+                        viewer: &mut tab.viewer,
+                        page_input: &mut pui.page_input,
+                        open_menu: &mut pui.open_menu,
+                        drawer_open: &mut no_drawer,
+                        fullscreen: &mut pui.fullscreen,
+                        logo_dark,
+                        logo_light,
+                        popout: true,
+                        id_salt: popout.id,
+                    },
+                );
+                if matches!(cmd, Some(AppCmd::ToggleFullscreen)) {
+                    toggle_fullscreen = true;
+                }
+            });
+        if toggle_fullscreen {
+            pui.fullscreen = !pui.fullscreen;
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(pui.fullscreen));
+        }
+
+        let bottom = egui::Panel::bottom(Id::unique(("jpdf-popout-status", popout.id)))
+            .exact_size(metrics::STATUSBAR_HEIGHT)
+            .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
+            .show(ui, |ui| {
+                if let Some(tab_id) = popout.active
+                    && let Some(tab) = tabs.get_mut(&tab_id)
+                {
+                    JpdfApp::statusbar_ui(ui, pal, &mut tab.viewer);
+                }
+            });
+
+        let rail = egui::Panel::left(Id::unique(("jpdf-popout-rail", popout.id)))
+            .exact_size(metrics::RAIL_WIDTH)
+            .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
+            .show(ui, |ui| {
+                if let Some(tab_id) = popout.active
+                    && let Some(tab) = tabs.get_mut(&tab_id)
+                {
+                    JpdfApp::rail_ui(
+                        ui,
+                        pal,
+                        &mut tab.viewer,
+                        multiple_bookmarks,
+                        &mut pui.bookmark_drag,
+                    );
+                }
+            });
+
+        {
+            let painter = ui.painter().with_clip_rect(screen_rect);
+            painter.hline(
+                topbar.response.rect.x_range(),
+                topbar.response.rect.max.y - 0.5,
+                Stroke::new(1.0, pal.hairline),
+            );
+            painter.hline(
+                bottom.response.rect.x_range(),
+                bottom.response.rect.min.y + 0.5,
+                Stroke::new(1.0, pal.hairline),
+            );
+            painter.vline(
+                rail.response.rect.max.x - 0.5,
+                rail.response.rect.y_range(),
+                Stroke::new(1.0, pal.hairline),
+            );
+        }
+
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(pal.desk).inner_margin(Margin::same(0)))
+            .show(ui, |ui| {
+                if let Some(tab_id) = popout.active
+                    && let Some(tab) = tabs.get_mut(&tab_id)
+                {
+                    tab.viewer.stage_ui(ui, pal, &[]);
+                }
+            });
+
+        if pui.bookmark_drag {
+            if let Some(pos) = ctx.pointer_latest_pos() {
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    Order::Foreground,
+                    Id::unique(("jpdf-popout-bookmark-ghost", popout.id)),
+                ));
+                paint_icon(
+                    &painter,
+                    Rect::from_center_size(pos + vec2(8.0, 10.0), Vec2::splat(18.0)),
+                    Icon::Bookmark,
+                    pal.accent_text,
+                    1.7,
+                );
+                ctx.set_cursor_icon(CursorIcon::Grabbing);
+            }
+        }
+    }
+
     fn toast_ui(&mut self, ctx: &egui::Context, pal: &Palette) {
         let Some((message, _)) = &self.toast else {
             return;
         };
         let screen = ctx.content_rect();
-        let bottom = if self.viewer.is_some() {
+        let reading = !self.show_library && !self.workspace.is_empty();
+        let bottom = if reading {
             metrics::STATUSBAR_HEIGHT + 14.0
         } else {
             18.0
@@ -2735,55 +4016,40 @@ impl eframe::App for JpdfApp {
         // Keep the runtime window/taskbar icon in sync with the theme: the light
         // theme uses the inverted (white-tile) logo variant.
         if self.window_icon_dark != Some(pal.dark) {
-            let variant = if pal.dark { icon::Variant::Dark } else { icon::Variant::Light };
-            ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(
-                icon::app_icon_variant(variant),
-            ))));
+            let icon = if pal.dark {
+                self.icon_dark.clone()
+            } else {
+                self.icon_light.clone()
+            };
+            ctx.send_viewport_cmd(ViewportCommand::Icon(Some(icon)));
+            crate::shell::sync_window_icon(pal.dark);
             self.window_icon_dark = Some(pal.dark);
         }
         let budget = self.settings.cache_budget_mb as usize * 1024 * 1024;
 
-        // Collect finished engine work.
-        for result in self.engine.drain() {
-            if let Some(viewer) = self.viewer.as_mut() {
-                match result {
-                    RenderResult::Page {
-                        generation,
-                        key,
-                        result,
-                    } if generation == viewer.generation => {
-                        // Drop bitmaps for pages the reader already skipped past
-                        // instead of converting/uploading them to the GPU.
-                        if viewer.wants_render(&key) {
-                            viewer.on_page_rendered(&ctx, key, result, budget);
-                        }
-                    }
-                    RenderResult::Text {
-                        generation,
-                        page,
-                        result,
-                    } if generation == viewer.generation => {
-                        viewer.on_text_extracted(page, result);
-                    }
-                    _ => {}
-                }
+        // Collect finished engine work before clearing the desired sets for
+        // this frame; uploads land in the shared per-document texture cache.
+        self.drain_engine_results(&ctx, budget);
+        self.clear_desired_sets();
+
+        if self.drawer_open {
+            let empty = self
+                .workspace
+                .active_tab()
+                .and_then(|id| self.tabs.get(&id))
+                .is_none_or(|tab| tab.doc.borrow().annotations.is_empty());
+            if empty {
+                self.drawer_open = false;
             }
         }
 
-        if self.drawer_open
-            && self
-                .viewer
-                .as_ref()
-                .is_some_and(|viewer| viewer.annotations.is_empty())
-        {
-            self.drawer_open = false;
-        }
+        let workspace_visible = !self.show_library && !self.workspace.is_empty();
         let mut cmd: Option<AppCmd> = None;
-        if self.viewer.is_some() {
+        if workspace_visible {
             let top = egui::Panel::top("jpdf-topbar")
                 .exact_size(metrics::TOPBAR_HEIGHT)
                 .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
-                .show(ui, |ui| self.topbar_ui(ui, &pal));
+                .show(ui, |ui| self.main_topbar_ui(ui, &pal));
             if let Some(c) = top.inner {
                 cmd = Some(c);
             }
@@ -2791,19 +4057,19 @@ impl eframe::App for JpdfApp {
             let bottom = egui::Panel::bottom("jpdf-statusbar")
                 .exact_size(metrics::STATUSBAR_HEIGHT)
                 .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
-                .show(ui, |ui| self.statusbar_ui(ui, &pal));
+                .show(ui, |ui| self.main_statusbar_ui(ui, &pal));
 
             let rail = egui::Panel::left("jpdf-rail")
                 .exact_size(metrics::RAIL_WIDTH)
                 .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
-                .show(ui, |ui| self.rail_ui(ui, &pal));
+                .show(ui, |ui| self.main_rail_ui(ui, &pal));
 
             let mut drawer_rect: Option<Rect> = None;
             if self.drawer_open {
                 let drawer = egui::Panel::right("jpdf-marks")
                     .exact_size(metrics::DRAWER_WIDTH)
                     .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
-                    .show(ui, |ui| self.drawer_ui(ui, &pal));
+                    .show(ui, |ui| self.main_drawer_ui(ui, &pal));
                 drawer_rect = Some(drawer.response.rect);
                 if let Some(c) = drawer.inner {
                     cmd = Some(c);
@@ -2813,7 +4079,11 @@ impl eframe::App for JpdfApp {
             // Hairlines between the flat chrome planes (separation without shadows).
             {
                 let painter = ui.painter();
-                painter.hline(top.response.rect.x_range(), top.response.rect.max.y - 0.5, Stroke::new(1.0, pal.hairline));
+                painter.hline(
+                    top.response.rect.x_range(),
+                    top.response.rect.max.y - 0.5,
+                    Stroke::new(1.0, pal.hairline),
+                );
                 painter.hline(
                     bottom.response.rect.x_range(),
                     bottom.response.rect.min.y + 0.5,
@@ -2835,21 +4105,21 @@ impl eframe::App for JpdfApp {
             if self.update_dialog.is_some() {
                 blocked.push(ctx.content_rect());
             }
-            egui::CentralPanel::default()
+            let central = egui::CentralPanel::default()
                 .frame(Frame::NONE.fill(pal.desk).inner_margin(Margin::same(0)))
-                .show(ui, |ui| {
-                    if let Some(viewer) = self.viewer.as_mut() {
-                        viewer.stage_ui(ui, &pal, &blocked);
-                    }
-                });
-            self.sync_viewer();
-            self.dispatch_requests();
+                .show(ui, |ui| self.workspace_ui(ui, &pal, &blocked));
+            if let Some(c) = central.inner {
+                cmd = Some(c);
+            }
         } else {
             let home_logo = if pal.dark { &self.logo_dark } else { &self.logo_light };
+            let has_workspace = !self.workspace.is_empty();
             let side = egui::Panel::left("jpdf-sidebar")
                 .exact_size(metrics::SIDEBAR_WIDTH)
                 .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
-                .show(ui, |ui| Self::sidebar_ui(ui, &pal, &mut self.home_page, home_logo));
+                .show(ui, |ui| {
+                    Self::sidebar_ui(ui, &pal, &mut self.home_page, home_logo, has_workspace)
+                });
             if let Some(c) = side.inner {
                 cmd = Some(c);
             }
@@ -2872,6 +4142,11 @@ impl eframe::App for JpdfApp {
             }
         }
 
+        // Pop-out windows share the documents and engine generations with the
+        // main workspace and stay alive even while the main window shows the
+        // library.
+        self.show_popouts(&ctx, &pal);
+
         if self.bookmark_drag {
             if let Some(pos) = ctx.pointer_latest_pos() {
                 let painter = ctx.layer_painter(egui::LayerId::new(
@@ -2893,15 +4168,605 @@ impl eframe::App for JpdfApp {
         }
         self.toast_ui(&ctx, &pal);
         self.update_dialog_ui(&ctx, &pal);
+
+        self.dispatch_requests();
+        self.sync_data();
+        self.sync_covers();
+        self.sync_window_title(&ctx);
+        if self.workspace_dirty {
+            self.save_workspace();
+            self.workspace_dirty = false;
+        }
     }
 
     fn on_exit(&mut self) {
-        self.sync_viewer();
+        self.sync_data();
+        self.save_workspace();
     }
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         visuals.panel_fill.to_normalized_gamma_f32()
     }
+}
+
+// -------------------------------------------------------------------------
+// Workspace tabs/panes/pop-outs & viewer shortcuts
+// -------------------------------------------------------------------------
+
+/// Shared viewer shortcuts (also used inside pop-out windows).
+fn viewer_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) {
+    // egui-winit turns Ctrl+C into `Event::Copy` rather than a key event, so
+    // take that event for the document selection when no text field has focus.
+    let copy_event = ctx.input_mut(|i| {
+        let mut found = false;
+        i.events.retain(|event| {
+            if matches!(event, egui::Event::Copy) {
+                found = true;
+                false
+            } else {
+                true
+            }
+        });
+        found
+    });
+    let copy_shortcut =
+        ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::C)));
+    if copy_event || copy_shortcut {
+        if let Some(text) = viewer.selected_text().map(str::to_string) {
+            ctx.copy_text(text);
+            viewer.set_notice("Text copied to clipboard.");
+        }
+    }
+    if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Num0))) {
+        viewer.reset_zoom_100();
+    }
+    // Undo / redo marks (shared per document).
+    if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Z))) {
+        viewer.undo();
+    }
+    if ctx.input_mut(|i| {
+        i.consume_shortcut(&KeyboardShortcut::new(
+            Modifiers {
+                shift: true,
+                ..Modifiers::COMMAND
+            },
+            Key::Z,
+        )) || i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Y))
+    }) {
+        viewer.redo();
+    }
+    // Ctrl+= / Ctrl+- (and Ctrl++) zoom in steps, matching the on-screen cluster.
+    if ctx.input_mut(|i| {
+        i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Equals))
+            || i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Plus))
+    }) {
+        viewer.zoom_by(1.2);
+    }
+    if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Minus))) {
+        viewer.zoom_by(1.0 / 1.2);
+    }
+    // Tools: V select, N note, P marker.
+    for tool in [Tool::Select, Tool::Note, Tool::Marker] {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, tool.key())) {
+            viewer.set_tool(tool);
+        }
+    }
+    match viewer.layout {
+        LayoutMode::Paged => {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight))
+                || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown))
+            {
+                viewer.next_page();
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft))
+                || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp))
+            {
+                viewer.previous_page();
+            }
+        }
+        LayoutMode::Scroll => {
+            let step = (viewer.viewport_height() * 0.85).max(60.0);
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown)) {
+                viewer.scroll_by(step);
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp)) {
+                viewer.scroll_by(-step);
+            }
+        }
+    }
+    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home)) {
+        viewer.go_to_page(1);
+    }
+    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End)) {
+        let last = viewer.page_count();
+        viewer.go_to_page(last);
+    }
+}
+
+fn tab_entries_for(tabs: &HashMap<TabId, Tab>, ids: &[TabId]) -> Vec<(TabId, String)> {
+    ids.iter()
+        .filter_map(|id| {
+            let tab = tabs.get(id)?;
+            Some((*id, tab.doc.borrow().title.clone()))
+        })
+        .collect()
+}
+
+struct StripOutput {
+    activate: Option<TabId>,
+    close: Option<TabId>,
+    open_dialog: bool,
+    drag_started: Option<(TabId, f32)>,
+    popout: Option<TabId>,
+    dock: Option<TabId>,
+    dock_all: bool,
+    tab_rects: Vec<(TabId, Rect)>,
+}
+
+fn tab_widths(ui: &Ui, entries: &[(TabId, String)], available: f32) -> Vec<f32> {
+    let count = entries.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let font = fonts::ui_medium(12.5);
+    let available = available.max(24.0);
+    let natural: Vec<f32> = entries
+        .iter()
+        .map(|(_, title)| {
+            let text = text_width(ui, title, font.clone());
+            (text + 10.0 + 6.0 + metrics::TAB_CLOSE_SIZE + 8.0)
+                .clamp(metrics::TAB_MIN_WIDTH, metrics::TAB_MAX_WIDTH)
+        })
+        .collect();
+    let total: f32 = natural.iter().sum();
+    if total <= available {
+        return natural;
+    }
+    let floor = metrics::TAB_MIN_WIDTH.min(available / count as f32);
+    let extra_natural: f32 = natural.iter().map(|w| (w - floor).max(0.0)).sum();
+    if extra_natural <= 0.01 {
+        return vec![available / count as f32; count];
+    }
+    let room = (available - floor * count as f32).max(0.0);
+    let scale = (room / extra_natural).clamp(0.0, 1.0);
+    natural
+        .iter()
+        .map(|w| floor + (w - floor) * scale)
+        .collect()
+}
+
+fn tabstrip_paint(
+    ui: &mut Ui,
+    pal: &Palette,
+    strip_rect: Rect,
+    entries: &[(TabId, String)],
+    active: Option<TabId>,
+    pane_active: bool,
+    show_plus: bool,
+    drag: Option<&TabDrag>,
+    popout_host: bool,
+    id: Id,
+) -> StripOutput {
+    let mut out = StripOutput {
+        activate: None,
+        close: None,
+        open_dialog: false,
+        drag_started: None,
+        popout: None,
+        dock: None,
+        dock_all: false,
+        tab_rects: Vec::new(),
+    };
+    if strip_rect.width() <= 1.0 || strip_rect.height() <= 1.0 {
+        return out;
+    }
+    let painter = ui.painter().with_clip_rect(strip_rect);
+    painter.rect_filled(strip_rect, 0.0, pal.surface);
+    painter.hline(
+        strip_rect.x_range(),
+        strip_rect.max.y - 0.5,
+        Stroke::new(1.0, pal.hairline),
+    );
+
+    let plus_space = if show_plus { 30.0 } else { 0.0 };
+    let available = (strip_rect.width() - 12.0 - plus_space).max(24.0);
+    let widths = tab_widths(ui, entries, available);
+    let tab_h = (strip_rect.height() - 4.0).max(16.0);
+    let tab_y = strip_rect.center().y - tab_h * 0.5;
+    let close_size = metrics::TAB_CLOSE_SIZE;
+    let mut x = strip_rect.min.x + 4.0;
+
+    enum CtxAction {
+        Popout,
+        Dock,
+        DockAll,
+        Close,
+    }
+
+    for ((tab_id, title), width) in entries.iter().zip(widths.iter()) {
+        let tab_rect = Rect::from_min_size(pos2(x, tab_y), vec2(*width, tab_h));
+        x += *width + 2.0;
+        let is_active = active == Some(*tab_id);
+
+        let tab_resp = ui.interact(tab_rect, id.with(("tab", *tab_id)), Sense::click_and_drag());
+        let close_rect = Rect::from_center_size(
+            pos2(
+                tab_rect.max.x - 6.0 - close_size * 0.5,
+                tab_rect.center().y,
+            ),
+            Vec2::splat(close_size),
+        );
+        let close_resp = ui.interact(close_rect, id.with(("close", *tab_id)), Sense::click());
+        let close_hovered = close_resp.hovered();
+        let tab_hovered = tab_resp.hovered() || close_hovered || tab_resp.dragged();
+        let show_close = is_active || tab_hovered;
+
+        let mut ctx_action: Option<CtxAction> = None;
+        Popup::context_menu(&tab_resp)
+            .frame(popover_frame(pal))
+            .layout(Layout::top_down_justified(Align::Min))
+            .width(188.0)
+            .show(|ui| {
+                ui.set_width(176.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if popout_host {
+                    if menu_item(
+                        ui,
+                        pal,
+                        Some(Icon::Columns),
+                        "Dock to main window",
+                        None,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        ctx_action = Some(CtxAction::Dock);
+                        ui.close();
+                    }
+                    if entries.len() > 1
+                        && menu_item(
+                            ui,
+                            pal,
+                            Some(Icon::Columns),
+                            "Dock all tabs to main window",
+                            None,
+                            None,
+                        )
+                        .clicked()
+                    {
+                        ctx_action = Some(CtxAction::DockAll);
+                        ui.close();
+                    }
+                } else if menu_item(ui, pal, Some(Icon::Columns), "Pop out tab", None, None)
+                    .clicked()
+                {
+                    ctx_action = Some(CtxAction::Popout);
+                    ui.close();
+                }
+                menu_divider(ui, pal);
+                if menu_item(ui, pal, Some(Icon::X), "Close tab", None, None).clicked() {
+                    ctx_action = Some(CtxAction::Close);
+                    ui.close();
+                }
+            });
+        match ctx_action {
+            Some(CtxAction::Popout) => out.popout = Some(*tab_id),
+            Some(CtxAction::Dock) => out.dock = Some(*tab_id),
+            Some(CtxAction::DockAll) => out.dock_all = true,
+            Some(CtxAction::Close) => out.close = Some(*tab_id),
+            None => {
+                if close_resp.clicked() {
+                    out.close = Some(*tab_id);
+                } else if tab_resp.clicked() {
+                    out.activate = Some(*tab_id);
+                }
+                if tab_resp.drag_started() {
+                    let grab_x = tab_resp
+                        .interact_pointer_pos()
+                        .map(|p| p.x - tab_rect.min.x)
+                        .unwrap_or(width * 0.5);
+                    out.drag_started = Some((*tab_id, grab_x));
+                }
+            }
+        }
+
+        // Paint the tab surface/state.
+        let radius = CornerRadius::same(4);
+        let dragged = drag.is_some_and(|d| d.tab == *tab_id);
+        if is_active {
+            if pane_active {
+                painter.rect_filled(tab_rect, radius, pal.accent_soft);
+                painter.rect_stroke(
+                    tab_rect.shrink(0.5),
+                    radius,
+                    Stroke::new(1.0, pal.accent_soft_border),
+                    StrokeKind::Inside,
+                );
+                let bar = Rect::from_min_size(
+                    pos2(tab_rect.min.x + 4.0, tab_rect.max.y - 2.0),
+                    vec2((tab_rect.width() - 8.0).max(2.0), 2.0),
+                );
+                painter.rect_filled(bar, CornerRadius::same(1), pal.accent);
+            } else {
+                painter.rect_filled(tab_rect, radius, pal.surface_alt);
+                painter.rect_stroke(
+                    tab_rect.shrink(0.5),
+                    radius,
+                    Stroke::new(1.0, pal.hairline_soft),
+                    StrokeKind::Inside,
+                );
+            }
+        } else if dragged {
+            painter.rect_filled(tab_rect, radius, pal.pressed);
+        } else if tab_hovered {
+            painter.rect_filled(tab_rect, radius, pal.hover);
+        }
+
+        let text_color = if is_active && pane_active {
+            pal.accent_text
+        } else if is_active || tab_hovered {
+            pal.ink
+        } else {
+            pal.muted
+        };
+        let font = if is_active {
+            fonts::ui_medium(12.5)
+        } else {
+            fonts::ui(12.5)
+        };
+        let text_left = tab_rect.min.x + 10.0;
+        let text_max = (close_rect.min.x - 4.0 - text_left).max(0.0);
+        let mut truncated = false;
+        if text_max > 4.0 {
+            let full_w = text_width(ui, title, font.clone());
+            truncated = full_w > text_max;
+            paint_truncated(
+                &painter,
+                pos2(text_left, tab_rect.center().y - 8.5),
+                text_max,
+                title,
+                font,
+                text_color,
+            );
+        }
+        if show_close {
+            if close_hovered {
+                painter.rect_filled(close_rect, CornerRadius::same(3), pal.hover);
+            }
+            let icon_color = if close_hovered {
+                pal.ink
+            } else if is_active && pane_active {
+                pal.accent_text
+            } else {
+                pal.muted
+            };
+            paint_icon(
+                &painter,
+                Rect::from_center_size(close_rect.center(), Vec2::splat(12.0)),
+                Icon::X,
+                icon_color,
+                1.6,
+            );
+        }
+        if tab_hovered || close_hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let close_resp = close_resp.on_hover_text("Close tab");
+        let _ = close_resp;
+        if truncated && !close_hovered {
+            let _ = tab_resp.on_hover_text(title);
+        }
+        out.tab_rects.push((*tab_id, tab_rect));
+    }
+
+    if show_plus {
+        let plus_rect = Rect::from_center_size(
+            pos2((x + 1.0 + 13.0).min(strip_rect.max.x - 14.0), strip_rect.center().y),
+            Vec2::splat(26.0),
+        );
+        let resp = ui.interact(plus_rect, id.with("plus"), Sense::click());
+        if resp.hovered() {
+            painter.rect_filled(plus_rect, CornerRadius::same(4), pal.hover);
+        }
+        paint_icon(
+            &painter,
+            Rect::from_center_size(plus_rect.center(), Vec2::splat(14.0)),
+            Icon::Plus,
+            if resp.hovered() { pal.ink } else { pal.text },
+            1.7,
+        );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if resp
+            .on_hover_text("Open PDF in a new tab (Ctrl+O)")
+            .clicked()
+        {
+            out.open_dialog = true;
+        }
+    }
+    out
+}
+
+fn paint_strip_insertion(
+    ui: &Ui,
+    pal: &Palette,
+    strip_rect: Rect,
+    tab_rects: &[(TabId, Rect)],
+    index: usize,
+) {
+    let x = if index < tab_rects.len() {
+        tab_rects[index].1.min.x - 1.0
+    } else {
+        tab_rects
+            .last()
+            .map(|(_, r)| r.max.x + 1.0)
+            .unwrap_or(strip_rect.min.x + 8.0)
+    };
+    let line = Rect::from_center_size(
+        pos2(x, strip_rect.center().y),
+        vec2(2.0, (strip_rect.height() - 10.0).max(4.0)),
+    );
+    ui.painter()
+        .with_clip_rect(strip_rect)
+        .rect_filled(line, CornerRadius::same(1), pal.accent);
+}
+
+fn compute_main_drop_target(
+    layout: &WorkspaceLayout,
+    pane_tabs: &[(PaneId, Vec<(TabId, Rect)>)],
+    pointer: Pos2,
+) -> Option<DragTarget> {
+    let pane_layout = layout.panes.iter().find(|pl| pl.rect.contains(pointer))?;
+    let pane = pane_layout.pane;
+    let strip_bottom = pane_layout.rect.min.y + metrics::TABSTRIP_HEIGHT;
+    if pointer.y < strip_bottom {
+        let rects: &[(TabId, Rect)] = pane_tabs
+            .iter()
+            .find(|(p, _)| *p == pane)
+            .map(|(_, r)| r.as_slice())
+            .unwrap_or(&[]);
+        let index = rects
+            .iter()
+            .filter(|(_, r)| pointer.x > r.center().x)
+            .count();
+        Some(DragTarget::Strip { pane, index })
+    } else {
+        let stage_rect = Rect::from_min_max(
+            pos2(pane_layout.rect.min.x, strip_bottom),
+            pane_layout.rect.max,
+        );
+        if stage_rect.contains(pointer) {
+            Some(DragTarget::Zone {
+                pane,
+                zone: crate::workspace::drop_zone(stage_rect, pointer),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+fn paint_drop_preview(
+    ui: &Ui,
+    pal: &Palette,
+    clip: Rect,
+    layout: &WorkspaceLayout,
+    pane_tabs: &[(PaneId, Vec<(TabId, Rect)>)],
+    target: DragTarget,
+) {
+    let painter = ui.painter().with_clip_rect(clip);
+    match target {
+        DragTarget::Strip { pane, index } => {
+            let Some(pane_layout) = layout.panes.iter().find(|pl| pl.pane == pane) else {
+                return;
+            };
+            let strip_rect = Rect::from_min_size(
+                pane_layout.rect.min,
+                vec2(
+                    pane_layout.rect.width(),
+                    metrics::TABSTRIP_HEIGHT.min(pane_layout.rect.height()),
+                ),
+            );
+            let rects: &[(TabId, Rect)] = pane_tabs
+                .iter()
+                .find(|(p, _)| *p == pane)
+                .map(|(_, r)| r.as_slice())
+                .unwrap_or(&[]);
+            let x = if index < rects.len() {
+                rects[index].1.min.x - 1.0
+            } else {
+                rects
+                    .last()
+                    .map(|(_, r)| r.max.x + 1.0)
+                    .unwrap_or(strip_rect.min.x + 8.0)
+            };
+            let line = Rect::from_center_size(
+                pos2(x, strip_rect.center().y),
+                vec2(2.0, (strip_rect.height() - 10.0).max(4.0)),
+            );
+            painter.rect_filled(line, CornerRadius::same(1), pal.accent);
+        }
+        DragTarget::Zone { pane, zone } => {
+            let Some(pane_layout) = layout.panes.iter().find(|pl| pl.pane == pane) else {
+                return;
+            };
+            let strip_h = metrics::TABSTRIP_HEIGHT.min(pane_layout.rect.height());
+            let stage = Rect::from_min_max(
+                pos2(pane_layout.rect.min.x, pane_layout.rect.min.y + strip_h),
+                pane_layout.rect.max,
+            );
+            let preview = match zone {
+                DropZone::Center => stage,
+                DropZone::Left => {
+                    Rect::from_min_max(stage.min, pos2(stage.center().x, stage.max.y))
+                }
+                DropZone::Right => {
+                    Rect::from_min_max(pos2(stage.center().x, stage.min.y), stage.max)
+                }
+                DropZone::Top => {
+                    Rect::from_min_max(stage.min, pos2(stage.max.x, stage.center().y))
+                }
+                DropZone::Bottom => {
+                    Rect::from_min_max(pos2(stage.min.x, stage.center().y), stage.max)
+                }
+            }
+            .shrink(2.0);
+            let fill = if zone == DropZone::Center {
+                with_alpha(pal.accent_soft, 0.38)
+            } else {
+                with_alpha(pal.accent_soft, 0.78)
+            };
+            painter.rect_filled(preview, CornerRadius::same(4), fill);
+            painter.rect_stroke(
+                preview,
+                CornerRadius::same(4),
+                Stroke::new(2.0, pal.accent),
+                StrokeKind::Inside,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn paint_tab_ghost(
+    ctx: &egui::Context,
+    pal: &Palette,
+    title: &str,
+    pointer: Pos2,
+    grab_x: f32,
+) {
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        Order::Foreground,
+        Id::unique("jpdf-tab-drag-ghost"),
+    ));
+    let font = fonts::ui_medium(12.5);
+    let text_w = painter
+        .layout_no_wrap(title.to_string(), font, pal.ink)
+        .size()
+        .x
+        .min(180.0);
+    let w = (text_w + 24.0).clamp(72.0, 204.0);
+    let h = 28.0;
+    let rect = Rect::from_min_size(
+        pos2(pointer.x - grab_x, pointer.y - h * 0.5),
+        vec2(w, h),
+    );
+    painter.rect_filled(rect, CornerRadius::same(4), pal.surface);
+    painter.rect_stroke(
+        rect.shrink(0.5),
+        CornerRadius::same(4),
+        Stroke::new(1.0, pal.hairline),
+        StrokeKind::Inside,
+    );
+    paint_truncated(
+        &painter,
+        pos2(rect.min.x + 10.0, rect.center().y - 8.5),
+        w - 20.0,
+        title,
+        fonts::ui_medium(12.5),
+        pal.ink,
+    );
 }
 
 // -------------------------------------------------------------------------
@@ -3258,14 +5123,14 @@ fn cache_slider(ui: &mut Ui, pal: &Palette, value_mb: &mut u32) -> bool {
 
 /// Status-bar text: errors > saving state > notice > selection hint > quiet.
 fn status_line(viewer: &Viewer, pal: &Palette) -> (String, Color32) {
-    if let SaveStatus::Error(message) = &viewer.save_state {
-        return (message.clone(), pal.danger);
-    }
-    if matches!(viewer.save_state, SaveStatus::Saving) {
-        return ("Saving marks…".to_string(), pal.muted);
-    }
-    if matches!(viewer.save_state, SaveStatus::Saved) {
-        return ("Marks saved".to_string(), pal.muted);
+    {
+        let doc = viewer.doc.borrow();
+        match &doc.save_state {
+            SaveStatus::Error(message) => return (message.clone(), pal.danger),
+            SaveStatus::Saving => return ("Saving marks…".to_string(), pal.muted),
+            SaveStatus::Saved => return ("Marks saved".to_string(), pal.muted),
+            SaveStatus::Idle => {}
+        }
     }
     if let Some((notice, _)) = &viewer.notice {
         return (notice.clone(), pal.text);

@@ -159,20 +159,196 @@ fn worker_pool_renders_pages_and_text() {
 }
 
 #[test]
+fn render_completion_wakes_the_ui_thread() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let bytes = Arc::new(sample_pdf());
+    let info = probe(&bytes).expect("probe");
+    let woke = Arc::new(AtomicUsize::new(0));
+    let counter = woke.clone();
+    let mut engine = RenderManager::new(move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+    });
+    let generation = engine.open_document(bytes);
+    let (scale, px_w, px_h) = render_target(&info.pages[0], 1.0);
+    let key = RenderKey { page: 0, px_w, px_h };
+    assert!(engine.request_render_for(generation, key, scale, 0));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while woke.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        woke.load(Ordering::Relaxed) > 0,
+        "a finished render must request a repaint from the UI thread"
+    );
+    let results = engine.drain();
+    assert!(results.iter().any(|result| matches!(
+        result,
+        RenderResult::Page { generation: g, key: k, result: Ok(_) } if *g == generation && *k == key
+    )));
+}
+
+#[test]
 fn closing_a_document_drops_old_results() {
     let bytes = Arc::new(sample_pdf());
     let info = probe(&bytes).expect("probe");
     let mut engine = RenderManager::new(|| {});
-    engine.open_document(bytes.clone());
+    let generation = engine.open_document(bytes.clone());
+    assert_eq!(generation, 1);
     let (scale, px_w, px_h) = render_target(&info.pages[0], 1.0);
     let key = RenderKey { page: 0, px_w, px_h };
-    engine.request_render(key, scale, 0);
-    let generation = engine.open_document(bytes);
-    assert_eq!(generation, 2);
-    // Results from generation 1 are never delivered.
+    assert!(engine.request_render(key, scale, 0));
+    assert!(engine.request_text(0, 0));
+    engine.close_generation(generation);
+    assert!(!engine.is_generation_open(generation));
+    assert!(!engine.request_render(key, scale, 0));
+    assert!(!engine.request_text(0, 0));
+    // Results from the closed generation are never delivered.
     let deadline = Instant::now() + Duration::from_millis(600);
     while Instant::now() < deadline {
         assert!(engine.drain().is_empty());
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(!engine.has_pending());
+}
+
+#[test]
+fn multiple_documents_render_independently() {
+    let bytes = Arc::new(sample_pdf());
+    let info = probe(&bytes).expect("probe");
+    let mut engine = RenderManager::new(|| {});
+    let first = engine.open_document(bytes.clone());
+    let second = engine.open_document(bytes);
+    assert_eq!((first, second), (1, 2));
+    assert!(engine.is_generation_open(first));
+    assert!(engine.is_generation_open(second));
+
+    let (scale, px_w, px_h) = render_target(&info.pages[0], 2.0);
+    let key = RenderKey { page: 0, px_w, px_h };
+    // Pending dedupe is per document.
+    assert!(engine.request_render_for(first, key, scale, 0));
+    assert!(!engine.request_render_for(first, key, scale, 0));
+    assert!(engine.request_render_for(second, key, scale, 0));
+    assert!(!engine.request_render_for(second, key, scale, 0));
+    assert!(engine.request_text_for(first, 0, 0));
+    assert!(!engine.request_text_for(first, 0, 0));
+    assert!(engine.request_text_for(second, 0, 0));
+    assert!(!engine.request_text_for(second, 0, 0));
+
+    let mut pages = 0;
+    let mut texts = 0;
+    let mut seen_first_page = false;
+    let mut seen_second_page = false;
+    let mut seen_first_text = false;
+    let mut seen_second_text = false;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while (!seen_first_page || !seen_second_page || !seen_first_text || !seen_second_text)
+        && Instant::now() < deadline
+    {
+        for result in engine.drain() {
+            match result {
+                RenderResult::Page { generation, key: k, result } => {
+                    assert_eq!(k, key);
+                    let page = result.expect("render ok");
+                    assert_eq!((page.width, page.height), (px_w, px_h));
+                    assert_eq!(page.rgba.len(), (page.width * page.height * 4) as usize);
+                    match generation {
+                        g if g == first => {
+                            assert!(!seen_first_page, "duplicate first page");
+                            seen_first_page = true;
+                        }
+                        g if g == second => {
+                            assert!(!seen_second_page, "duplicate second page");
+                            seen_second_page = true;
+                        }
+                        other => panic!("unexpected generation {other}"),
+                    }
+                    pages += 1;
+                }
+                RenderResult::Text { generation, page, result } => {
+                    assert_eq!(page, 0);
+                    let text_page = result.expect("text ok");
+                    assert!(text_page.all_text().contains("Hello PDF"));
+                    match generation {
+                        g if g == first => {
+                            assert!(!seen_first_text, "duplicate first text");
+                            seen_first_text = true;
+                        }
+                        g if g == second => {
+                            assert!(!seen_second_text, "duplicate second text");
+                            seen_second_text = true;
+                        }
+                        other => panic!("unexpected generation {other}"),
+                    }
+                    texts += 1;
+                }
+            }
+        }
+        if !(seen_first_page && seen_second_page && seen_first_text && seen_second_text) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert!(
+        seen_first_page && seen_second_page,
+        "page results: first={seen_first_page}, second={seen_second_page}"
+    );
+    assert!(
+        seen_first_text && seen_second_text,
+        "text results: first={seen_first_text}, second={seen_second_text}"
+    );
+    assert_eq!((pages, texts), (2, 2));
+    assert!(!engine.has_pending());
+
+    // Closing one document leaves the other open and working, while the
+    // compatibility wrappers keep targeting the most recent document.
+    let (scale, px_w, px_h) = render_target(&info.pages[0], 1.0);
+    let key = RenderKey { page: 0, px_w, px_h };
+    assert!(engine.request_render_for(first, key, scale, -100));
+    assert!(engine.request_text_for(first, 0, -100));
+    assert!(engine.request_render(key, scale, 0));
+    assert!(engine.request_text(0, 0));
+    engine.close_generation(first);
+    assert!(!engine.is_generation_open(first));
+    assert!(engine.is_generation_open(second));
+    assert!(!engine.request_render_for(first, key, scale, 0));
+    assert!(!engine.request_text_for(first, 0, 0));
+    assert!(engine.is_page_pending(&key));
+    assert!(engine.is_text_pending(0));
+
+    let mut got_page = false;
+    let mut got_text = false;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while (!got_page || !got_text) && Instant::now() < deadline {
+        for result in engine.drain() {
+            match result {
+                RenderResult::Page { generation, key: k, result } => {
+                    assert_eq!(generation, second, "results from closed generation leaked");
+                    assert_eq!(k, key);
+                    result.expect("second render ok");
+                    got_page = true;
+                }
+                RenderResult::Text { generation, page, result } => {
+                    assert_eq!(generation, second, "results from closed generation leaked");
+                    assert_eq!(page, 0);
+                    assert!(result.expect("second text ok").all_text().contains("Hello PDF"));
+                    got_text = true;
+                }
+            }
+        }
+        if !got_page || !got_text {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert!(
+        got_page && got_text,
+        "second document should still render after closing the first"
+    );
+    assert!(!engine.has_pending(), "closed generation's pending work should be cleared");
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(engine.drain().is_empty(), "no late results from the closed generation");
+
+    // Compatibility close closes every remaining document.
+    engine.close_document();
+    assert!(!engine.is_generation_open(second));
+    assert!(!engine.request_render(key, scale, 0));
+    assert!(!engine.has_pending());
 }

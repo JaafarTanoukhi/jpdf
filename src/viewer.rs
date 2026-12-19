@@ -6,23 +6,26 @@
 //! requested from the background workers by exact pixel size, and the previous
 //! bitmap (or nearest cached one) is stretched as a preview while zooming.
 
-use crate::engine::text::{PageRect, TextPage, TextSelection};
-use crate::engine::{DocumentInfo, PageInfo, RenderKey, RenderedPage, render_target};
+use crate::document::Document;
+pub use crate::document::SaveStatus;
+use crate::engine::text::{PageRect, TextSelection};
+use crate::engine::{DocumentInfo, PageInfo, RenderKey, render_target};
 use crate::icons::{Icon, paint_icon};
 use crate::model::{
     Annotation, AnnotationKind, LayoutMode, MarkColor, NormPoint, NormRect, Rotation, ZoomMode,
     clamp_scale, clamp_to_page, new_mark_id, rotate_point, rotate_rect, unrotate_point,
 };
-use crate::storage::{BookRecord, clamp_point, limits, round_norm};
+use crate::storage::{clamp_point, limits, round_norm};
 use crate::theme::{Palette, fonts, popover_shadow, with_alpha};
 use crate::widgets::{ButtonKind, button, icon_button, popover_frame, swatch_dot};
 use eframe::egui::text::LayoutJob;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, FontId, Galley, Id, Key, Layout, Margin, Order,
-    Pos2, Rect, Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, pos2,
-    vec2,
+    Pos2, Rect, Sense, Shape, Stroke, StrokeKind, TextureHandle, Ui, Vec2, pos2, vec2,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -33,9 +36,6 @@ const OVERSCAN_FRACTION: f32 = 0.75;
 const ZOOM_DEBOUNCE: Duration = Duration::from_millis(140);
 const FOCUS_DURATION: f32 = 2.4;
 const TEXT_HIT_RADIUS_PT: f32 = 14.0;
-/// Upper bound for cached text layers so long sessions stay bounded.
-const MAX_CACHED_TEXT_PAGES: usize = 64;
-const MAX_UNDO_STEPS: usize = 100;
 
 // Sticky note cards.
 const NOTE_COLLAPSED_W: f32 = 190.0;
@@ -88,25 +88,15 @@ impl Tool {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum SaveStatus {
-    Idle,
-    Saving,
-    Saved,
-    Error(String),
-}
-
 /// Work the viewer wants the engine to do (drained by the app after painting).
 pub enum EngineRequest {
     Render { key: RenderKey, scale: f32, priority: i64 },
     Text { page: usize, priority: i64 },
 }
 
-/// Parameters for opening a document in a new viewer session.
+/// Per-view parameters when opening a new tab over an existing document.
+#[derive(Clone)]
 pub struct ViewerConfig {
-    pub book: BookRecord,
-    pub info: DocumentInfo,
-    pub annotations: Vec<Annotation>,
     pub zoom: ZoomMode,
     pub layout: LayoutMode,
     pub rotation: Rotation,
@@ -147,12 +137,6 @@ impl PageLayout {
             g.rect.max.y >= stage.min.y - overscan && g.rect.min.y <= stage.max.y + overscan
         })
     }
-}
-
-struct CachedTexture {
-    handle: TextureHandle,
-    bytes: usize,
-    last_used: u64,
 }
 
 struct SelectionState {
@@ -211,14 +195,12 @@ struct FocusState {
 }
 
 pub struct Viewer {
-    pub book_id: i64,
-    pub generation: u64,
-    pub path: String,
-    pub title: String,
-    info: DocumentInfo,
+    /// Shared document object (one per open PDF, shared by all tabs/panes).
+    pub doc: Rc<RefCell<Document>>,
+    info: Arc<DocumentInfo>,
     page_count: usize,
 
-    // View state (restored / persisted through the library record).
+    // View state (restored / persisted per tab).
     /// Current page, 1-based.
     pub page: usize,
     pub layout: LayoutMode,
@@ -232,16 +214,11 @@ pub struct Viewer {
     last_stage: Rect,
     last_layout: Option<PageLayout>,
     pub last_scale: f32,
-    /// Render time of the most recent finished page bitmap (for diagnostics).
-    pub last_render_ms: Option<f32>,
 
     // Marks and tools.
-    pub annotations: Vec<Annotation>,
     pub tool: Tool,
     pub note_color: MarkColor,
     pub pen_color: MarkColor,
-    pub save_state: SaveStatus,
-    save_saved_at: Option<Instant>,
     pub notice: Option<(String, Instant)>,
     focus: Option<FocusState>,
 
@@ -259,25 +236,13 @@ pub struct Viewer {
     note_scroll: HashMap<String, f32>,
     note_drag: Option<NoteDrag>,
 
-    // Mark undo/redo (whole-annotation snapshots).
-    undo_stack: Vec<Vec<Annotation>>,
-    redo_stack: Vec<Vec<Annotation>>,
+    /// Snapshot for a right-click erase gesture in progress (per view).
     erase_history_pending: Option<Vec<Annotation>>,
 
-    // Caches and engine I/O.
-    textures: HashMap<RenderKey, CachedTexture>,
-    texture_clock: u64,
-    texture_bytes: usize,
-    failed_pages: HashMap<RenderKey, String>,
-    text_pages: HashMap<usize, Arc<TextPage>>,
-    /// Insertion order of 	ext_pages for evicting the oldest layers.
-    text_order: VecDeque<usize>,
-    text_requested: HashSet<usize>,
-    text_failed: HashSet<usize>,
+    // Engine I/O for this view.
     requests: Vec<EngineRequest>,
 
-    // Persistence signals for the app.
-    dirty_pages: Vec<usize>,
+    // Persistence signals for the active library record.
     pub progress_dirty: bool,
     pub view_dirty: bool,
 
@@ -288,24 +253,19 @@ pub struct Viewer {
 }
 
 impl Viewer {
-    pub fn new(generation: u64, config: ViewerConfig) -> Self {
+    pub fn new(doc: Rc<RefCell<Document>>, config: ViewerConfig) -> Self {
         let ViewerConfig {
-            book,
-            info,
-            annotations,
             zoom,
             layout,
             rotation,
             initial_page,
         } = config;
+        let info = doc.borrow().info.clone();
         let page_count = info.page_count();
         let page = initial_page.clamp(1, page_count.max(1));
         let scroll_layout = layout == LayoutMode::Scroll;
         Viewer {
-            book_id: book.id,
-            generation,
-            path: book.path,
-            title: book.title,
+            doc,
             info,
             page_count,
             page,
@@ -320,13 +280,9 @@ impl Viewer {
             last_stage: Rect::NOTHING,
             last_layout: None,
             last_scale: 1.0,
-            last_render_ms: None,
-            annotations,
             tool: Tool::Select,
             note_color: MarkColor::Yellow,
             pen_color: MarkColor::Red,
-            save_state: SaveStatus::Idle,
-            save_saved_at: None,
             notice: None,
             focus: None,
             selection: None,
@@ -341,19 +297,8 @@ impl Viewer {
             note_hover_suppressed: None,
             note_scroll: HashMap::new(),
             note_drag: None,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
             erase_history_pending: None,
-            textures: HashMap::new(),
-            texture_clock: 0,
-            texture_bytes: 0,
-            failed_pages: HashMap::new(),
-            text_pages: HashMap::new(),
-            text_order: VecDeque::new(),
-            text_requested: HashSet::new(),
-            text_failed: HashSet::new(),
             requests: Vec::new(),
-            dirty_pages: Vec::new(),
             progress_dirty: false,
             // Persist the applied initial view (matters when the user's default
             // zoom/layout differ from the schema defaults).
@@ -365,6 +310,52 @@ impl Viewer {
 
     pub fn page_count(&self) -> usize {
         self.page_count
+    }
+
+    pub fn title(&self) -> String {
+        self.doc.borrow().title.clone()
+    }
+
+    /// Clear per-view references to marks removed by another view or undo.
+    pub fn prune_stale_refs(&mut self) {
+        let doc = self.doc.borrow();
+        let ids: HashSet<&str> = doc.annotations.iter().map(|a| a.id.as_str()).collect();
+        if self
+            .selected_mark
+            .as_deref()
+            .is_some_and(|id| !ids.contains(id))
+        {
+            self.selected_mark = None;
+            self.mark_edit_mode = false;
+            self.mark_bar_rect = None;
+        }
+        if self.note_pinned.as_deref().is_some_and(|id| !ids.contains(id)) {
+            self.note_pinned = None;
+        }
+        if self
+            .note_hover_suppressed
+            .as_deref()
+            .is_some_and(|id| !ids.contains(id))
+        {
+            self.note_hover_suppressed = None;
+        }
+        if self.note_drag.as_ref().is_some_and(|d| !ids.contains(d.id.as_str())) {
+            self.note_drag = None;
+        }
+        if self
+            .note_draft
+            .as_ref()
+            .and_then(|d| d.id.as_deref())
+            .is_some_and(|id| !ids.contains(id))
+        {
+            self.note_draft = None;
+            self.popover_rect = None;
+        }
+        if self.focus.as_ref().is_some_and(|f| !ids.contains(f.id.as_str())) {
+            self.focus = None;
+        }
+        let ids_owned: HashSet<String> = ids.into_iter().map(str::to_owned).collect();
+        self.note_scroll.retain(|id, _| ids_owned.contains(id));
     }
 
     pub fn viewport_height(&self) -> f32 {
@@ -406,13 +397,11 @@ impl Viewer {
     /// A queued text extraction was cancelled before it ran; allow the page to
     /// request it again when it becomes visible.
     pub fn cancel_text_requests(&mut self, pages: &[usize]) {
-        for page in pages {
-            self.text_requested.remove(page);
-        }
+        self.doc.borrow_mut().cancel_text_requests(pages);
     }
 
     pub fn take_dirty_pages(&mut self) -> Vec<usize> {
-        std::mem::take(&mut self.dirty_pages)
+        self.doc.borrow_mut().take_dirty_pages()
     }
 
     pub fn take_progress_dirty(&mut self) -> bool {
@@ -457,114 +446,39 @@ impl Viewer {
     }
 
     // ---------------------------------------------------------------------
-    // Undo / redo (marks only)
+    // Undo / redo (marks only, shared per document)
     // ---------------------------------------------------------------------
 
     pub fn can_undo(&self) -> bool {
-        !self.undo_stack.is_empty()
+        self.doc.borrow().can_undo()
     }
 
     pub fn can_redo(&self) -> bool {
-        !self.redo_stack.is_empty()
-    }
-
-    fn push_undo(&mut self, previous: Vec<Annotation>) {
-        self.undo_stack.push(previous);
-        if self.undo_stack.len() > MAX_UNDO_STEPS {
-            self.undo_stack.remove(0);
-        }
-        self.redo_stack.clear();
-    }
-
-    fn record_history(&mut self) {
-        let snapshot = self.annotations.clone();
-        self.push_undo(snapshot);
-    }
-
-    fn after_history_change(&mut self, other: &[Annotation]) {
-        let mut pages: HashSet<usize> = self.annotations.iter().map(|a| a.page).collect();
-        pages.extend(other.iter().map(|a| a.page));
-        for page in pages {
-            self.mark_page_dirty(page);
-        }
-        let ids: HashSet<String> = self.annotations.iter().map(|a| a.id.clone()).collect();
-        if self.selected_mark.as_ref().is_some_and(|id| !ids.contains(id)) {
-            self.selected_mark = None;
-        }
-        if self.selected_mark.is_none() {
-            self.mark_edit_mode = false;
-            self.mark_bar_rect = None;
-        }
-        if self.note_pinned.as_ref().is_some_and(|id| !ids.contains(id)) {
-            self.note_pinned = None;
-        }
-        if self
-            .note_hover_suppressed
-            .as_ref()
-            .is_some_and(|id| !ids.contains(id))
-        {
-            self.note_hover_suppressed = None;
-        }
-        if self.note_drag.as_ref().is_some_and(|d| !ids.contains(&d.id)) {
-            self.note_drag = None;
-        }
-        if self
-            .note_draft
-            .as_ref()
-            .and_then(|d| d.id.as_ref())
-            .is_some_and(|id| !ids.contains(id))
-        {
-            self.note_draft = None;
-            self.popover_rect = None;
-        }
-        if self.focus.as_ref().is_some_and(|f| !ids.contains(&f.id)) {
-            self.focus = None;
-        }
-        self.note_scroll.retain(|id, _| ids.contains(id));
-        self.erase_history_pending = None;
+        self.doc.borrow().can_redo()
     }
 
     pub fn undo(&mut self) {
-        let Some(previous) = self.undo_stack.pop() else {
-            return;
-        };
-        let current = std::mem::replace(&mut self.annotations, previous);
-        self.after_history_change(&current);
-        self.redo_stack.push(current);
+        self.doc.borrow_mut().undo();
+        self.erase_history_pending = None;
+        self.prune_stale_refs();
     }
 
     pub fn redo(&mut self) {
-        let Some(next) = self.redo_stack.pop() else {
-            return;
-        };
-        let current = std::mem::replace(&mut self.annotations, next);
-        self.after_history_change(&current);
-        self.undo_stack.push(current);
-        if self.undo_stack.len() > MAX_UNDO_STEPS {
-            self.undo_stack.remove(0);
-        }
+        self.doc.borrow_mut().redo();
+        self.erase_history_pending = None;
+        self.prune_stale_refs();
     }
 
     // ---------------------------------------------------------------------
-    // Bookmarks
+    // Bookmarks (shared per document)
     // ---------------------------------------------------------------------
 
     pub fn bookmarks(&self) -> Vec<usize> {
-        let mut pages: Vec<usize> = self
-            .annotations
-            .iter()
-            .filter(|a| matches!(a.kind, AnnotationKind::Bookmark {}))
-            .map(|a| a.page)
-            .collect();
-        pages.sort_unstable();
-        pages.dedup();
-        pages
+        self.doc.borrow().bookmarks()
     }
 
     pub fn has_bookmark(&self, page: usize) -> bool {
-        self.annotations
-            .iter()
-            .any(|a| a.page == page && matches!(a.kind, AnnotationKind::Bookmark {}))
+        self.doc.borrow().has_bookmark(page)
     }
 
     /// Click behaviour: toggle a bookmark on `page`. Drag-drop behaviour
@@ -572,42 +486,10 @@ impl Viewer {
     /// disabled, only one bookmark is kept per book.
     pub fn bookmark_page(&mut self, page: usize, multiple: bool, toggle: bool) {
         let page = page.clamp(1, self.page_count.max(1));
-        let existing = self
-            .annotations
-            .iter()
-            .find(|a| a.page == page && matches!(a.kind, AnnotationKind::Bookmark {}))
-            .map(|a| a.id.clone());
-        if let Some(id) = existing {
-            if toggle {
-                self.remove_annotation(&id);
-            }
-            return;
-        }
-        let count_on_page = self.annotations.iter().filter(|a| a.page == page).count();
-        if count_on_page >= limits::MAX_ANNOTATIONS_PER_PAGE {
+        if !self.doc.borrow_mut().bookmark_page(page, multiple, toggle) {
             self.set_notice("This page has too many marks to save. Remove a few and try again.");
-            return;
         }
-        let previous: Vec<String> = if multiple {
-            Vec::new()
-        } else {
-            self.annotations
-                .iter()
-                .filter(|a| matches!(a.kind, AnnotationKind::Bookmark {}))
-                .map(|a| a.id.clone())
-                .collect()
-        };
-        self.record_history();
-        for id in &previous {
-            self.remove_annotation_now(id);
-        }
-        self.annotations.push(Annotation {
-            id: new_mark_id(),
-            page,
-            color: MarkColor::Red,
-            kind: AnnotationKind::Bookmark {},
-        });
-        self.mark_page_dirty(page);
+        self.prune_stale_refs();
     }
 
     pub fn bookmark_page_at(&mut self, screen_pos: Pos2, multiple: bool) {
@@ -633,44 +515,58 @@ impl Viewer {
     }
 
     pub fn set_saved(&mut self) {
-        self.save_state = SaveStatus::Saved;
-        self.save_saved_at = Some(Instant::now());
+        self.doc.borrow_mut().set_saved();
     }
 
     pub fn set_save_error(&mut self, message: impl Into<String>) {
-        self.save_state = SaveStatus::Error(message.into());
+        self.doc.borrow_mut().set_save_error(message);
     }
 
-    pub fn annotations_on_page(&self, page: usize) -> impl Iterator<Item = &Annotation> {
-        self.annotations.iter().filter(move |a| a.page == page)
+    pub fn annotations_on_page(&self, page: usize) -> Vec<Annotation> {
+        self.doc
+            .borrow()
+            .annotations
+            .iter()
+            .filter(|a| a.page == page)
+            .cloned()
+            .collect()
     }
 
     /// Marks sorted the way the sidebar lists them (page, then vertical position).
-    pub fn sorted_annotations(&self) -> Vec<&Annotation> {
-        let mut list: Vec<&Annotation> = self.annotations.iter().collect();
-        list.sort_by(|a, b| {
-            a.page
-                .cmp(&b.page)
-                .then(a.page_position().total_cmp(&b.page_position()))
-        });
-        list
+    pub fn sorted_annotations(&self) -> Vec<Annotation> {
+        self.doc
+            .borrow()
+            .sorted_annotations()
+            .into_iter()
+            .cloned()
+            .collect()
     }
 
     pub fn focus_annotation(&mut self, id: &str) {
-        let Some(annotation) = self.annotations.iter().find(|a| a.id == id) else {
+        let Some((page, natural_y, is_note)) = ({
+            let doc = self.doc.borrow();
+            let Some(annotation) = doc.annotations.iter().find(|a| a.id == id) else {
+                return;
+            };
+            let page = annotation.page;
+            let natural_y = match &annotation.kind {
+                AnnotationKind::Note { y, .. } => *y,
+                AnnotationKind::Highlight { rects, .. } => rects
+                    .first()
+                    .map(|r| r.y + r.h * 0.5)
+                    .unwrap_or(0.0),
+                AnnotationKind::Ink { points } => points.first().map(|p| p.y).unwrap_or(0.0),
+                AnnotationKind::Bookmark {} => 0.0,
+            };
+            Some((
+                page,
+                natural_y,
+                matches!(annotation.kind, AnnotationKind::Note { .. }),
+            ))
+        }) else {
             return;
         };
-        let page = annotation.page;
-        let natural_y = match &annotation.kind {
-            AnnotationKind::Note { y, .. } => *y,
-            AnnotationKind::Highlight { rects, .. } => rects
-                .first()
-                .map(|r| r.y + r.h * 0.5)
-                .unwrap_or(0.0),
-            AnnotationKind::Ink { points } => points.first().map(|p| p.y).unwrap_or(0.0),
-            AnnotationKind::Bookmark {} => 0.0,
-        };
-        if matches!(annotation.kind, AnnotationKind::Note { .. }) {
+        if is_note {
             self.note_pinned = Some(id.to_string());
             self.note_hover_suppressed = None;
         }
@@ -841,84 +737,39 @@ impl Viewer {
     }
 
     // ---------------------------------------------------------------------
-    // Mark mutations
+    // Mark mutations (delegated to the shared document)
     // ---------------------------------------------------------------------
 
-    fn mark_page_dirty(&mut self, page: usize) {
-        if !self.dirty_pages.contains(&page) {
-            self.dirty_pages.push(page);
-        }
-        self.save_state = SaveStatus::Saving;
-        self.save_saved_at = None;
-    }
-
     fn add_annotation(&mut self, annotation: Annotation) -> bool {
-        let count = self
-            .annotations
-            .iter()
-            .filter(|a| a.page == annotation.page)
-            .count();
-        if count >= limits::MAX_ANNOTATIONS_PER_PAGE {
+        if self.doc.borrow_mut().add_annotation(annotation) {
+            true
+        } else {
             self.set_notice("This page has too many marks to save. Remove a few and try again.");
-            return false;
+            false
         }
-        self.record_history();
-        let page = annotation.page;
-        self.annotations.push(annotation);
-        self.mark_page_dirty(page);
-        true
-    }
-
-    /// Remove a mark and clean up any transient UI that pointed at it, without
-    /// touching the undo history.
-    fn remove_annotation_now(&mut self, id: &str) {
-        let Some(index) = self.annotations.iter().position(|a| a.id == id) else {
-            return;
-        };
-        let removed = self.annotations.remove(index);
-        self.mark_page_dirty(removed.page);
-        if self.focus.as_ref().is_some_and(|f| f.id == id) {
-            self.focus = None;
-        }
-        if self.note_draft.as_ref().and_then(|d| d.id.as_deref()) == Some(id) {
-            self.note_draft = None;
-            self.popover_rect = None;
-        }
-        if self.selected_mark.as_deref() == Some(id) {
-            self.selected_mark = None;
-            self.mark_edit_mode = false;
-            self.mark_bar_rect = None;
-        }
-        if self.note_pinned.as_deref() == Some(id) {
-            self.note_pinned = None;
-        }
-        if self.note_hover_suppressed.as_deref() == Some(id) {
-            self.note_hover_suppressed = None;
-        }
-        if self.note_drag.as_ref().is_some_and(|d| d.id == id) {
-            self.note_drag = None;
-        }
-        self.note_scroll.remove(id);
     }
 
     pub fn remove_annotation(&mut self, id: &str) {
-        if !self.annotations.iter().any(|a| a.id == id) {
+        if !self.doc.borrow().annotations.iter().any(|a| a.id == id) {
             return;
         }
-        self.record_history();
-        self.remove_annotation_now(id);
+        self.doc.borrow_mut().remove_annotation(id);
+        self.prune_stale_refs();
     }
 
     /// Remove a mark as part of the right-click erase gesture; the whole
     /// gesture is one undo step.
     fn erase_annotation(&mut self, id: &str) {
-        if !self.annotations.iter().any(|a| a.id == id) {
+        let mut doc = self.doc.borrow_mut();
+        if !doc.annotations.iter().any(|a| a.id == id) {
             return;
         }
         if let Some(snapshot) = self.erase_history_pending.take() {
-            self.push_undo(snapshot);
+            doc.push_undo(snapshot);
         }
-        self.remove_annotation_now(id);
+        doc.remove_annotation_now(id);
+        drop(doc);
+        self.prune_stale_refs();
     }
 
     fn open_note(&mut self, annotation: &Annotation) {
@@ -976,113 +827,6 @@ impl Viewer {
             color,
             kind: AnnotationKind::Highlight { rects, text },
         });
-    }
-
-    // ---------------------------------------------------------------------
-    // Engine results
-    // ---------------------------------------------------------------------
-
-    pub fn on_page_rendered(
-        &mut self,
-        ctx: &egui::Context,
-        key: RenderKey,
-        result: Result<RenderedPage, String>,
-        budget_bytes: usize,
-    ) {
-        match result {
-            Ok(page) => {
-                self.failed_pages.remove(&key);
-                // Use the actual pixmap size (should match the requested key).
-                let stored_key = RenderKey {
-                    page: key.page,
-                    px_w: page.width,
-                    px_h: page.height,
-                };
-                let image = egui::ColorImage::from_rgba_premultiplied(
-                    [page.width as usize, page.height as usize],
-                    &page.rgba,
-                );
-                let handle = ctx.load_texture(
-                    format!("jpdf-page-{}-{}x{}", stored_key.page, stored_key.px_w, stored_key.px_h),
-                    image,
-                    TextureOptions::LINEAR,
-                );
-                let bytes = page.rgba.len();
-                self.texture_clock += 1;
-                if let Some(old) = self.textures.insert(
-                    stored_key,
-                    CachedTexture {
-                        handle,
-                        bytes,
-                        last_used: self.texture_clock,
-                    },
-                ) {
-                    self.texture_bytes = self.texture_bytes.saturating_sub(old.bytes);
-                }
-                self.texture_bytes += bytes;
-                self.evict_textures(budget_bytes);
-                self.last_render_ms = Some(page.millis);
-            }
-            Err(message) => {
-                self.failed_pages.insert(key, message);
-            }
-        }
-    }
-
-    pub fn on_text_extracted(&mut self, page: usize, result: Result<TextPage, String>) {
-        self.text_requested.remove(&page);
-        match result {
-            Ok(text_page) => {
-                self.text_failed.remove(&page);
-                if self.text_pages.insert(page, Arc::new(text_page)).is_none() {
-                    self.text_order.push_back(page);
-                }
-                // Bound the cache: reading through a long book with the text
-                // tools active must not grow memory without limit. Evicted pages
-                // are simply re-extracted (a few ms) if they are revisited.
-                while self.text_order.len() > MAX_CACHED_TEXT_PAGES {
-                    if let Some(oldest) = self.text_order.pop_front() {
-                        self.text_pages.remove(&oldest);
-                    }
-                }
-            }
-            Err(_) => {
-                self.text_failed.insert(page);
-            }
-        }
-    }
-
-    fn evict_textures(&mut self, budget_bytes: usize) {
-        let budget = budget_bytes.max(16 * 1024 * 1024);
-        while self.texture_bytes > budget && self.textures.len() > 1 {
-            let Some((&oldest, _)) = self.textures.iter().min_by_key(|(_, t)| t.last_used) else {
-                break;
-            };
-            if let Some(removed) = self.textures.remove(&oldest) {
-                self.texture_bytes = self.texture_bytes.saturating_sub(removed.bytes);
-            }
-        }
-    }
-
-    fn best_preview(&self, page: usize, target_px: u64) -> Option<&CachedTexture> {
-        let mut best: Option<(u64, u64, &CachedTexture)> = None;
-        for (key, texture) in &self.textures {
-            if key.page != page {
-                continue;
-            }
-            let area = key.px_w as u64 * key.px_h as u64;
-            let diff = area.abs_diff(target_px);
-            let better = match best {
-                None => true,
-                Some((best_diff, best_area, _)) => {
-                    diff < best_diff || (diff == best_diff && area > best_area)
-                }
-            };
-            if better {
-                best = Some((diff, area, texture));
-            }
-        }
-        best.map(|(_, _, texture)| texture)
     }
 
     // ---------------------------------------------------------------------
@@ -1249,7 +993,8 @@ impl Viewer {
         let new_x = round_norm(natural.x);
         let new_y = round_norm(natural.y);
         let new_page = geom.page + 1;
-        let ann = self.annotations.iter().find(|a| a.id == id)?;
+        let doc = self.doc.borrow();
+        let ann = doc.annotations.iter().find(|a| a.id == id)?;
         let AnnotationKind::Note { x, y, .. } = &ann.kind else {
             return None;
         };
@@ -1274,7 +1019,8 @@ impl Viewer {
         let text_font = fonts::ui(NOTE_FONT_SIZE);
         let text_color = pal.pin_ink;
         let editing_id = self.note_draft.as_ref().and_then(|d| d.id.as_deref());
-        for ann in &self.annotations {
+        let doc = self.doc.borrow();
+        for ann in &doc.annotations {
             let AnnotationKind::Note { x, y, text } = &ann.kind else {
                 continue;
             };
@@ -1389,7 +1135,9 @@ impl Viewer {
 
     pub fn stage_ui(&mut self, ui: &mut Ui, pal: &Palette, blocked: &[Rect]) {
         let ctx = ui.ctx().clone();
+        let doc_rc = self.doc.clone();
         let now = Instant::now();
+        self.prune_stale_refs();
 
         // Expire timed state.
         if self
@@ -1406,14 +1154,7 @@ impl Viewer {
         {
             self.notice = None;
         }
-        if matches!(self.save_state, SaveStatus::Saved)
-            && self
-                .save_saved_at
-                .is_some_and(|t| t.elapsed() > Duration::from_millis(2200))
-        {
-            self.save_state = SaveStatus::Idle;
-            self.save_saved_at = None;
-        }
+        doc_rc.borrow_mut().expire_saved_state();
         if let Some(until) = self.zoom_settling_until {
             if now >= until {
                 self.zoom_settling_until = None;
@@ -1628,95 +1369,104 @@ impl Viewer {
         self.desired_pages.clear();
         self.desired_text_pages.clear();
 
-        for geom in &visible {
-            let (eff_scale, px_w, px_h) = render_target(&geom.natural, layout.scale * ppp);
-            let key = RenderKey {
-                page: geom.page,
-                px_w,
-                px_h,
-            };
-            let on_screen = geom.rect.intersects(stage);
-            self.desired_pages.insert(key);
-            if on_screen && self.tool == Tool::Select {
-                self.desired_text_pages.insert(geom.page);
-            }
-            page_keys.push((geom.page, key));
-            if !self.textures.contains_key(&key)
-                && !self.failed_pages.contains_key(&key)
-                && !zoom_settling
-                && !requested_pages.iter().any(|(k, _, _)| *k == key)
-            {
-                let center = geom.rect.center();
-                let offscreen = geom.rect.max.y < stage.min.y || geom.rect.min.y > stage.max.y;
-                let priority =
-                    ((center - focus_point).length() + if offscreen { 2500.0 } else { 0.0 }) as i64;
-                requested_pages.push((key, eff_scale, priority));
-            }
-            let page = geom.page;
-            if on_screen
-                && self.tool == Tool::Select
-                && !self.text_pages.contains_key(&page)
-                && !self.text_requested.contains(&page)
-                && !self.text_failed.contains(&page)
-                && !text_requests.iter().any(|(p, _)| *p == page)
-            {
-                let dist = (geom.rect.center() - focus_point).length();
-                // Text layers are only needed for selection; always let page
-                // renders (including overscan prefetch) finish first.
-                text_requests.push((page, (dist + 3000.0) as i64));
+        {
+            let doc = doc_rc.borrow();
+            for geom in &visible {
+                let (eff_scale, px_w, px_h) = render_target(&geom.natural, layout.scale * ppp);
+                let key = RenderKey {
+                    page: geom.page,
+                    px_w,
+                    px_h,
+                };
+                let on_screen = geom.rect.intersects(stage);
+                self.desired_pages.insert(key);
+                if on_screen && self.tool == Tool::Select {
+                    self.desired_text_pages.insert(geom.page);
+                }
+                page_keys.push((geom.page, key));
+                if !doc.has_texture(&key)
+                    && !doc.has_failed_page(&key)
+                    && !zoom_settling
+                    && !requested_pages.iter().any(|(k, _, _)| *k == key)
+                {
+                    let center = geom.rect.center();
+                    let offscreen = geom.rect.max.y < stage.min.y || geom.rect.min.y > stage.max.y;
+                    let priority = ((center - focus_point).length()
+                        + if offscreen { 2500.0 } else { 0.0 }) as i64;
+                    requested_pages.push((key, eff_scale, priority));
+                }
+                let page = geom.page;
+                if on_screen
+                    && self.tool == Tool::Select
+                    && !doc.has_text_page(page)
+                    && !doc.text_is_requested(page)
+                    && !doc.text_failed(page)
+                    && !text_requests.iter().any(|(p, _)| *p == page)
+                {
+                    let dist = (geom.rect.center() - focus_point).length();
+                    // Text layers are only needed for selection; always let page
+                    // renders (including overscan prefetch) finish first.
+                    text_requests.push((page, (dist + 3000.0) as i64));
+                }
             }
         }
         for (key, scale, priority) in requested_pages {
             self.requests.push(EngineRequest::Render { key, scale, priority });
         }
-        for (page, priority) in text_requests {
-            self.text_requested.insert(page);
-            self.requests.push(EngineRequest::Text { page, priority });
+        if !text_requests.is_empty() {
+            let mut doc = doc_rc.borrow_mut();
+            for (page, priority) in text_requests {
+                doc.mark_text_requested(page);
+                self.requests.push(EngineRequest::Text { page, priority });
+            }
+        }
+        {
+            let mut doc = doc_rc.borrow_mut();
+            doc.desired_render.extend(self.desired_pages.iter().copied());
+            doc.desired_text_pages
+                .extend(self.desired_text_pages.iter().copied());
         }
 
         // Paint pages.
-        for geom in &visible {
-            paint_page_sheet(&painter, pal, geom);
-            let key = page_keys
-                .iter()
-                .find(|(page, _)| *page == geom.page)
-                .map(|(_, key)| *key);
-            if let Some(key) = key {
-                if let Some(texture) = self.textures.get(&key) {
-                    draw_page_texture(&painter, geom.rect, &texture.handle, geom.rot);
-                } else if let Some(preview) = self.best_preview(geom.page, key.px_w as u64 * key.px_h as u64) {
-                    draw_page_texture(&painter, geom.rect, &preview.handle, geom.rot);
-                } else if let Some(message) = self.failed_pages.get(&key) {
-                    painter.text(
-                        geom.rect.center(),
-                        Align2::CENTER_CENTER,
-                        message,
-                        FontId::proportional(13.0),
-                        pal.danger,
-                    );
+        {
+            let doc = doc_rc.borrow();
+            for geom in &visible {
+                paint_page_sheet(&painter, pal, geom);
+                let key = page_keys
+                    .iter()
+                    .find(|(page, _)| *page == geom.page)
+                    .map(|(_, key)| *key);
+                if let Some(key) = key {
+                    if let Some(texture) = doc.page_texture(&key) {
+                        draw_page_texture(&painter, geom.rect, texture, geom.rot);
+                    } else if let Some(preview) =
+                        doc.best_preview(geom.page, key.px_w as u64 * key.px_h as u64)
+                    {
+                        draw_page_texture(&painter, geom.rect, preview, geom.rot);
+                    } else if let Some(message) = doc.failed_page_message(&key) {
+                        painter.text(
+                            geom.rect.center(),
+                            Align2::CENTER_CENTER,
+                            message,
+                            FontId::proportional(13.0),
+                            pal.danger,
+                        );
+                    }
                 }
             }
         }
         // Touch the textures we just painted (LRU bookkeeping).
-        self.texture_clock += 1;
-        let clock = self.texture_clock;
-        for (page, key) in &page_keys {
-            let target_px = key.px_w as u64 * key.px_h as u64;
-            let exact = self.textures.contains_key(key);
-            let used_key = if exact {
-                Some(*key)
-            } else {
-                self.textures
-                    .iter()
-                    .filter(|(k, _)| k.page == *page)
-                    .min_by_key(|(k, _)| {
-                        (k.px_w as u64 * k.px_h as u64).abs_diff(target_px)
-                    })
-                    .map(|(k, _)| *k)
-            };
-            if let Some(used) = used_key {
-                if let Some(texture) = self.textures.get_mut(&used) {
-                    texture.last_used = clock;
+        {
+            let mut doc = doc_rc.borrow_mut();
+            for (page, key) in &page_keys {
+                let target_px = key.px_w as u64 * key.px_h as u64;
+                let used_key = if doc.has_texture(key) {
+                    Some(*key)
+                } else {
+                    doc.nearest_cached_key(*page, target_px)
+                };
+                if let Some(used) = used_key {
+                    doc.touch_texture(&used);
                 }
             }
         }
@@ -1737,6 +1487,7 @@ impl Viewer {
                 && !blocked.iter().any(|r| r.contains(p))
         });
         let erase_active = secondary_down && press_on_page;
+        let annotations = doc_rc.borrow().annotations.clone();
 
         // Primary press.
         if primary_pressed {
@@ -1761,7 +1512,7 @@ impl Viewer {
                     });
                 let page_mark_hit = geom_here
                     .as_ref()
-                    .and_then(|geom| hit_page_mark(&self.annotations, geom, pos));
+                    .and_then(|geom| hit_page_mark(&annotations, geom, pos));
 
                 if let Some((id, origin, action)) = card_hit {
                     self.selected_mark = None;
@@ -1777,9 +1528,7 @@ impl Viewer {
                             self.note_drag = None;
                         }
                         Some(NoteAction::Edit) => {
-                            if let Some(ann) =
-                                self.annotations.iter().find(|a| a.id == id).cloned()
-                            {
+                            if let Some(ann) = annotations.iter().find(|a| a.id == id).cloned() {
                                 self.open_note(&ann);
                             }
                             self.note_drag = None;
@@ -1832,7 +1581,8 @@ impl Viewer {
                         }
                         Tool::Select => {
                             if let Some(geom) = &geom_here {
-                                let started = if let Some(text_page) = self.text_pages.get(&geom.page) {
+                                let text_page = doc_rc.borrow().text_page(geom.page).cloned();
+                                let started = if let Some(text_page) = text_page {
                                     let natural = screen_to_natural_pt(geom, pos);
                                     if let Some(idx) = text_page.nearest_glyph(
                                         natural.x,
@@ -1879,11 +1629,12 @@ impl Viewer {
                         if let Some((old_page, new_page, nx, ny)) =
                             self.note_drag_target(&id, &layout, pos, grab)
                         {
+                            let mut doc = doc_rc.borrow_mut();
                             if !recorded {
-                                self.record_history();
+                                doc.record_history();
                                 self.note_hover_suppressed = None;
                             }
-                            if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == id) {
+                            if let Some(ann) = doc.annotations.iter_mut().find(|a| a.id == id) {
                                 ann.page = new_page;
                                 if let AnnotationKind::Note { x, y, .. } = &mut ann.kind {
                                     *x = nx;
@@ -1891,9 +1642,10 @@ impl Viewer {
                                 }
                             }
                             if old_page != new_page {
-                                self.mark_page_dirty(old_page);
+                                doc.mark_page_dirty(old_page);
                             }
-                            self.mark_page_dirty(new_page);
+                            doc.mark_page_dirty(new_page);
+                            drop(doc);
                             if let Some(drag) = self.note_drag.as_mut() {
                                 drag.moved = true;
                                 drag.history_recorded = true;
@@ -1911,7 +1663,7 @@ impl Viewer {
 
         // Right-click hold acts as an eraser; the whole gesture is one undo step.
         if secondary_pressed && press_on_page {
-            self.erase_history_pending = Some(self.annotations.clone());
+            self.erase_history_pending = Some(doc_rc.borrow().annotations.clone());
             self.selected_mark = None;
             self.mark_edit_mode = false;
             self.mark_bar_rect = None;
@@ -1930,7 +1682,7 @@ impl Viewer {
                             .pages
                             .iter()
                             .find(|g| g.rect.contains(pos))
-                            .and_then(|geom| hit_page_mark(&self.annotations, geom, pos))
+                            .and_then(|geom| hit_page_mark(&annotations, geom, pos))
                     });
                 if let Some(id) = target {
                     self.erase_annotation(&id);
@@ -1945,10 +1697,11 @@ impl Viewer {
         if let Some(sel) = &mut self.selection {
             if sel.dragging {
                 if primary_down {
+                    let text_page = doc_rc.borrow().text_page(sel.page).cloned();
                     if let (Some(pos), Some(geom), Some(text_page)) = (
                         pointer_raw,
                         layout.geom(sel.page),
-                        self.text_pages.get(&sel.page),
+                        text_page,
                     ) {
                         let natural = screen_to_natural_pt(geom, pos);
                         if let Some(idx) = text_page.nearest_glyph(natural.x, natural.y, 1.0e6) {
@@ -2003,6 +1756,7 @@ impl Viewer {
 
         // ---- Marks, selection and live strokes ----
         let cards = self.layout_note_cards(&painter, &layout, stage, pal, pointer_in_stage);
+        let annotations = doc_rc.borrow().annotations.clone();
         let stage_pointer = pointer_in_stage.filter(|p| !in_scroll_zone(*p) && !popover_block);
         let mark_under = |pos: Pos2| -> Option<String> {
             cards
@@ -2015,7 +1769,7 @@ impl Viewer {
                         .pages
                         .iter()
                         .find(|g| g.rect.contains(pos))
-                        .and_then(|geom| hit_page_mark(&self.annotations, geom, pos))
+                        .and_then(|geom| hit_page_mark(&annotations, geom, pos))
                 })
         };
         let hover_target: Option<String> = stage_pointer.and_then(&mark_under);
@@ -2037,7 +1791,7 @@ impl Viewer {
 
         for geom in &visible {
             let page = geom.page + 1;
-            let marks: Vec<&Annotation> = self.annotations.iter().filter(|a| a.page == page).collect();
+            let marks: Vec<&Annotation> = annotations.iter().filter(|a| a.page == page).collect();
 
             // Highlights.
             for ann in &marks {
@@ -2161,7 +1915,7 @@ impl Viewer {
 
         // Sticky note cards.
         for card in &cards {
-            let Some(ann) = self.annotations.iter().find(|a| a.id == card.id) else {
+            let Some(ann) = annotations.iter().find(|a| a.id == card.id) else {
                 continue;
             };
             let focused = pulse.and_then(|(id, a)| (id == card.id.as_str()).then_some(a));
@@ -2497,16 +2251,18 @@ impl Viewer {
                     .collect();
                 if !text.is_empty() {
                     if let Some(id) = draft.id.clone() {
-                        if self.annotations.iter().any(|a| a.id == id) {
-                            self.record_history();
-                            if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == id) {
+                        let mut doc = self.doc.borrow_mut();
+                        if doc.annotations.iter().any(|a| a.id == id) {
+                            doc.record_history();
+                            if let Some(ann) = doc.annotations.iter_mut().find(|a| a.id == id) {
                                 ann.color = draft.color;
                                 if let AnnotationKind::Note { text: body, .. } = &mut ann.kind {
                                     *body = text;
                                 }
                             }
-                            self.mark_page_dirty(draft.page);
+                            doc.mark_page_dirty(draft.page);
                         }
+                        drop(doc);
                         self.note_draft = None;
                         self.popover_rect = None;
                     } else {
@@ -2559,7 +2315,7 @@ impl Viewer {
             self.mark_bar_rect = None;
             return;
         };
-        let Some(ann) = self.annotations.iter().find(|a| a.id == id) else {
+        let Some(ann) = self.doc.borrow().annotations.iter().find(|a| a.id == id).cloned() else {
             self.selected_mark = None;
             self.mark_bar_rect = None;
             return;
@@ -2683,17 +2439,16 @@ impl Viewer {
         if delete_clicked {
             self.remove_annotation(&id);
         } else if let Some(color) = picked {
-            let changed = self
-                .annotations
-                .iter()
-                .any(|a| a.id == id && a.color != color);
+            let mut doc = self.doc.borrow_mut();
+            let changed = doc.annotations.iter().any(|a| a.id == id && a.color != color);
             if changed {
-                self.record_history();
-                if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == id) {
+                doc.record_history();
+                if let Some(ann) = doc.annotations.iter_mut().find(|a| a.id == id) {
                     ann.color = color;
                 }
-                self.mark_page_dirty(page);
+                doc.mark_page_dirty(page);
             }
+            drop(doc);
             self.mark_edit_mode = false;
         } else if edit_clicked {
             self.mark_edit_mode = true;
@@ -3144,6 +2899,10 @@ fn polyline_distance(points: &[Pos2], p: Pos2) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::document::MAX_CACHED_TEXT_PAGES;
+    use crate::engine::RenderedPage;
+    use crate::engine::text::TextPage;
+    use crate::storage::BookRecord;
 
     fn geom(rot: Rotation) -> PageGeom {
         PageGeom {
@@ -3232,12 +2991,10 @@ mod tests {
                 page_count
             ],
         };
+        let doc = Rc::new(RefCell::new(Document::new(1, &book, info, Vec::new())));
         Viewer::new(
-            1,
+            doc,
             ViewerConfig {
-                book,
-                info,
-                annotations: Vec::new(),
                 zoom: ZoomMode::Width,
                 layout: LayoutMode::Scroll,
                 rotation: Rotation::ZERO,
@@ -3283,17 +3040,59 @@ mod tests {
             },
         });
         assert!(added);
-        assert!(viewer.annotations.iter().any(|a| a.id == "n1"));
+        assert!(viewer.doc.borrow().annotations.iter().any(|a| a.id == "n1"));
         viewer.undo();
-        assert!(!viewer.annotations.iter().any(|a| a.id == "n1"));
+        assert!(!viewer.doc.borrow().annotations.iter().any(|a| a.id == "n1"));
         viewer.redo();
-        assert!(viewer.annotations.iter().any(|a| a.id == "n1"));
+        assert!(viewer.doc.borrow().annotations.iter().any(|a| a.id == "n1"));
+    }
+
+    #[test]
+    fn tabs_over_the_same_document_share_marks_undo_and_text() {
+        let mut a = test_viewer(3);
+        let doc = a.doc.clone();
+        let mut b = Viewer::new(
+            doc.clone(),
+            ViewerConfig {
+                zoom: ZoomMode::Height,
+                layout: LayoutMode::Paged,
+                rotation: Rotation::ZERO,
+                initial_page: 2,
+            },
+        );
+        assert!(Rc::ptr_eq(&a.doc, &b.doc));
+        assert!(a.add_annotation(Annotation {
+            id: "shared".into(),
+            page: 1,
+            color: MarkColor::Yellow,
+            kind: AnnotationKind::Note {
+                x: 0.2,
+                y: 0.3,
+                text: "Shared mark".into(),
+            },
+        }));
+        assert!(b
+            .doc
+            .borrow()
+            .annotations
+            .iter()
+            .any(|ann| ann.id == "shared"));
+        // Undo from the other tab removes the mark in both views and can be
+        // redone from the first.
+        b.undo();
+        assert!(!a.doc.borrow().annotations.iter().any(|ann| ann.id == "shared"));
+        a.redo();
+        assert!(b.doc.borrow().annotations.iter().any(|ann| ann.id == "shared"));
+        // Text layers are cached once in the document and visible to both.
+        doc.borrow_mut().on_text_extracted(0, Ok(TextPage::default()));
+        assert!(a.doc.borrow().text_page(0).is_some());
+        assert!(b.doc.borrow().text_page(0).is_some());
     }
 
     #[test]
     fn sticky_note_drag_moves_to_another_page() {
-        let mut viewer = test_viewer(3);
-        viewer.annotations.push(Annotation {
+        let viewer = test_viewer(3);
+        viewer.doc.borrow_mut().annotations.push(Annotation {
             id: "n1".into(),
             page: 1,
             color: MarkColor::Yellow,
@@ -3324,7 +3123,7 @@ mod tests {
         let stage = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 760.0));
         let pal = crate::theme::palette(false);
         let mut viewer = test_viewer(1);
-        viewer.annotations.push(Annotation {
+        viewer.doc.borrow_mut().annotations.push(Annotation {
             id: "n1".into(),
             page: 1,
             color: MarkColor::Yellow,
@@ -3395,7 +3194,9 @@ mod tests {
     #[test]
     fn texture_cache_stays_within_budget_and_keeps_recent_pages() {
         let ctx = egui::Context::default();
-        let mut viewer = test_viewer(16);
+        let viewer = test_viewer(16);
+        let doc_rc = viewer.doc.clone();
+        let mut doc = doc_rc.borrow_mut();
         // The cache enforces a 16 MB floor (the UI slider minimum is 64 MB), so
         // use 4 MB textures (1024x1024 RGBA): exactly four fit into the budget.
         let budget = 16 * 1024 * 1024;
@@ -3411,14 +3212,14 @@ mod tests {
                 px_w: 1024,
                 px_h: 1024,
             };
-            viewer.on_page_rendered(&ctx, key, Ok(texture()), budget);
+            doc.on_page_rendered(&ctx, key, Ok(texture()), budget);
             assert!(
-                viewer.texture_bytes <= budget,
+                doc.texture_bytes() <= budget,
                 "cache exceeded its budget after page {page}: {} > {budget}",
-                viewer.texture_bytes
+                doc.texture_bytes()
             );
         }
-        assert_eq!(viewer.textures.len(), 4);
+        assert_eq!(doc.texture_count(), 4);
         let newest = RenderKey {
             page: 7,
             px_w: 1024,
@@ -3429,8 +3230,8 @@ mod tests {
             px_w: 1024,
             px_h: 1024,
         };
-        assert!(viewer.textures.contains_key(&newest), "newest page must survive eviction");
-        assert!(!viewer.textures.contains_key(&evicted), "oldest page should have been evicted");
+        assert!(doc.has_texture(&newest), "newest page must survive eviction");
+        assert!(!doc.has_texture(&evicted), "oldest page should have been evicted");
 
         // Failed pages are remembered separately and never consume cache budget.
         let failed = RenderKey {
@@ -3438,14 +3239,14 @@ mod tests {
             px_w: 900,
             px_h: 900,
         };
-        let bytes_before = viewer.texture_bytes;
-        viewer.on_page_rendered(&ctx, failed, Err("boom".into()), budget);
-        assert_eq!(viewer.texture_bytes, bytes_before);
-        assert!(viewer.failed_pages.contains_key(&failed));
+        let bytes_before = doc.texture_bytes();
+        doc.on_page_rendered(&ctx, failed, Err("boom".into()), budget);
+        assert_eq!(doc.texture_bytes(), bytes_before);
+        assert!(doc.has_failed_page(&failed));
 
         // Preview lookup picks the cached bitmap with the nearest pixel area.
         for px in [256_u32, 1024] {
-            viewer.on_page_rendered(
+            doc.on_page_rendered(
                 &ctx,
                 RenderKey {
                     page: 10,
@@ -3462,34 +3263,42 @@ mod tests {
             );
         }
         assert_eq!(
-            viewer.best_preview(10, 1024 * 1024).expect("exact preview").bytes,
-            1024 * 1024 * 4
+            doc.nearest_cached_key(10, 1024 * 1024),
+            Some(RenderKey {
+                page: 10,
+                px_w: 1024,
+                px_h: 1024,
+            })
         );
         assert_eq!(
-            viewer.best_preview(10, 256 * 256 + 10).expect("small preview").bytes,
-            256 * 256 * 4
+            doc.nearest_cached_key(10, 256 * 256 + 10),
+            Some(RenderKey {
+                page: 10,
+                px_w: 256,
+                px_h: 256,
+            })
         );
-        assert!(viewer.best_preview(11, 512 * 512).is_none());
+        assert!(doc.best_preview(11, 512 * 512).is_none());
     }
 
     #[test]
     fn text_layer_cache_is_bounded() {
-        let mut viewer = test_viewer(300);
+        let viewer = test_viewer(300);
+        let mut doc = viewer.doc.borrow_mut();
         for page in 0..200 {
-            viewer.on_text_extracted(page, Ok(TextPage::default()));
+            doc.on_text_extracted(page, Ok(TextPage::default()));
         }
-        assert_eq!(viewer.text_pages.len(), MAX_CACHED_TEXT_PAGES);
-        assert_eq!(viewer.text_order.len(), MAX_CACHED_TEXT_PAGES);
+        assert_eq!(doc.text_count(), MAX_CACHED_TEXT_PAGES);
         // The newest pages stay cached; the oldest were evicted.
-        assert!(viewer.text_pages.contains_key(&(200 - 1)));
-        assert!(viewer.text_pages.contains_key(&(200 - MAX_CACHED_TEXT_PAGES)));
-        assert!(!viewer.text_pages.contains_key(&0));
-        assert!(!viewer.text_pages.contains_key(&(200 - MAX_CACHED_TEXT_PAGES - 1)));
+        assert!(doc.has_text_page(200 - 1));
+        assert!(doc.has_text_page(200 - MAX_CACHED_TEXT_PAGES));
+        assert!(!doc.has_text_page(0));
+        assert!(!doc.has_text_page(200 - MAX_CACHED_TEXT_PAGES - 1));
 
         // Extraction failures don't take up a cache slot and are remembered.
-        let before = viewer.text_pages.len();
-        viewer.on_text_extracted(250, Err("no text".into()));
-        assert_eq!(viewer.text_pages.len(), before);
-        assert!(viewer.text_failed.contains(&250));
+        let before = doc.text_count();
+        doc.on_text_extracted(250, Err("no text".into()));
+        assert_eq!(doc.text_count(), before);
+        assert!(doc.text_failed(250));
     }
 }

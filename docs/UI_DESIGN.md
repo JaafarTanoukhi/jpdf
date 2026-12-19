@@ -291,9 +291,9 @@ all-caps); concrete numerals for page counts.
 ┌────────────────────────────────────────────────────────────────────────────┐
 │ Top bar 48  [icon jpdf] Title   ↶ ↷  ‹ 4 / 586 ›   − 100% + │ ♭ Marks 3   │
 ├──────┬───────────────────────────────────────────────────────┬─────────────┤
-│ Rail │                                                       │  Marks      │
-│ 48   │                desk (pages centred)                    │  drawer 296 │
-│ tools│                                                       │  By mark |  │
+│ Rail │ Tab strip 32  [4 pages.pdf ×] [+]                     │  Marks      │
+│ 48   ├───────────────────────────────────────────────────────┤  drawer 296 │
+│ tools│                desk (pages centred)                    │  By mark |  │
 │ ─    │                                                       │  By page    │
 │ book │                                                       │             │
 │ ─    │                                                       │             │
@@ -376,12 +376,71 @@ all-caps); concrete numerals for page counts.
   green `#63D68F`, blue `#6EABF4`, pink `#F28AB8`, orange `#FBAB60`; marker red
   `#EF5B5B`, blue `#6EABF4`, black `#27344B`, green `#63D68F`.
 
+**Workspace: tabs, splits and pop-outs**
+
+- The central stage is a recursive `LayoutNode` tree (`src/workspace.rs`): leaf
+  panes sit side by side (`SplitAxis::Horizontal`) or stacked top/bottom
+  (`Vertical`) with a 6 px `SPLIT_GAP` between them; the gap shows the desk with
+  a 1 px `hairline` divider from `Workspace::layout`. Hovering or dragging a
+  divider thickens it to 2 px `accent` and shows `ResizeHorizontal` /
+  `ResizeVertical`; ratio is clamped 12–88%.
+- **Per-pane tab strip** (32 px `TABSTRIP_HEIGHT`, `surface` fill, bottom
+  `hairline`): tabs are 4 px-radius controls between `TAB_MIN_WIDTH 64` and
+  `TAB_MAX_WIDTH 208` (natural width = title width at `ui_medium` 12.5 + close
+  area; all tabs shrink together when crowded). Title truncated; a 20 px
+  `TAB_CLOSE_SIZE` hit target is registered every frame (painted on the active
+  tab and hover/focus; tooltip "Close tab"). A trailing 26 px `+` icon button
+  ("Open PDF in a new tab (Ctrl+O)") sits after the tabs.
+  - Active pane's active tab: `accent_soft` fill, 1 px `accent_soft_border`,
+    `accent_text` `ui_medium` 12.5 title, 2 px `accent` bottom bar.
+  - Inactive pane's selected tab: `surface_alt` fill, 1 px `hairline_soft`,
+    `ink` `ui_medium` title — keeps the active pane distinguishable without a
+    second accent.
+  - Inactive tab: transparent, `muted` `ui` 12.5 title; hover wash `hover` +
+    `ink`; dragged tab gets `pressed` wash. A floating `surface` ghost chip with
+    a hairline and the title follows the pointer while dragging.
+- **Tab drag & drop:** drag a tab within its strip to reorder, drop it in another
+  pane's strip to move/insert, drop in the centre of a pane stage to move it
+  there (source pane collapses when it becomes empty), or drop on a stage edge
+  band (outer 25%, `DROP_EDGE_FRACTION`) to split that pane on that side. While
+  dragging, the drop preview is painted over the panes: a 2 px `accent`
+  insertion line in strips; a 2 px `accent` border + translucent `accent_soft`
+  fill over the target stage half for edges, or over the whole stage for centre;
+  dropping outside the window creates a new OS pop-out window with the tab.
+  Right-click a tab opens a `popover_frame` context menu ("Pop out tab", "Close
+  tab"; in a pop-out: "Dock to main window", "Dock all tabs to main window" when
+  multiple, "Close tab").
+- **Pop-out windows:** in-process `ViewportBuilder` immediate OS viewports
+  sharing the same `Document`s/caches. Each has its own 32 px tab strip (no `+`),
+  top bar (`TOPBAR_HEIGHT`, no wordmark or Marks drawer toggle; title, page
+  navigator, undo/redo, zoom cluster/menu, full screen), left rail, status bar
+  and stage. Their tab strips support reordering and dock-back via context menu
+  or dragging outside the window; bounds are persisted and restored.
+- **Shell focus:** the active pane of the main workspace drives the single top
+  bar, left rail, marks drawer, status bar and keyboard shortcuts. Clicking any
+  pane stage or tab focuses that pane (and activates the clicked tab). The
+  remaining panes still render with their own view state; marks/undo/notes are
+  shared live through the document. Closing the last tab in the main workspace
+  returns to the library; pop-out windows keep running until closed/docked.
+- **Shared `Document`:** one in-memory `Document` per normalized PDF path
+  (`src/document.rs`) owns book info, marks, 100-step undo/redo, dirty/save
+  state, LRU page texture cache, 64-page text cache and failed sets. Every tab,
+  pane and pop-out view shares it via `Rc<RefCell<Document>>`; opening the same
+  PDF again reuses it without re-reading, probing, re-parsing or duplicating
+  caches. Views only keep per-tab camera/tool/transient UI state.
+- Workspace state (split tree/ratios, panes/tabs/active tabs, active pane, pop-out
+  windows/bounds and each tab's path/page/zoom/layout/rotation) persists to
+  `workspace.json` in the data folder and restores on launch; missing/failed
+  files are dropped with a toast.
+
 **Library**
 
 - Left sidebar 204 px (surface): app icon tile (24 px) + `jpdf` wordmark in
   `ui_bold` 22 px, primary **Open PDF…** button (accent, radius 4) with its
-  `Ctrl O` hint, nav items **Library** and **Settings** (active = accent-soft +
-  2 px accent bar + accent icon/text).
+  `Ctrl O` hint, nav items **Workspace** (only while tabs are open;
+  `Icon::Columns`; returns to the workspace without opening a tab), **Library**
+  and **Settings** (active = accent-soft + 2 px accent bar + accent icon/text).
+  The viewer top-bar wordmark returns to the library without closing open tabs.
 - Top padding 22 px. Books are shown as covers in a left-aligned grid (min card
   168 px, max 5 columns, cards never wider than 214 px; fewer books → larger cards):
   3:4 paper cards, tight 3-step shadow that deepens on hover, hairline in
@@ -459,8 +518,11 @@ all-caps); concrete numerals for page counts.
   dark (charcoal #181818 tile, white baseline) and light (inverted: white tile with a
   #C9C9C9 hairline ring, charcoal baseline; J stays red). The in-app wordmark
   (sidebar, top bar, empty state) uses the variant matching the active theme, the
-  runtime window/taskbar icon is updated via `ViewportCommand::Icon` when the theme
-  changes, and the multi-size `assets/jpdf.ico` (dark variant) is embedded into
+  runtime window/taskbar icon is updated via `ViewportCommand::Icon` (ICON_SMALL)
+  and, on Windows, `shell::sync_window_icon` sends `WM_SETICON` for both
+  `ICON_BIG` and `ICON_SMALL` on every jpdf top-level window (main + pop-outs)
+  whenever the theme changes or a pop-out window is created, so the taskbar
+  icon follows live; and the multi-size `assets/jpdf.ico` (dark variant) is embedded into
   `jpdf.exe` and used by the Inno Setup installer, the `.pdf` file-type `DefaultIcon`,
   and Windows Settings → Default apps. No gradient, no sparkle, no generic book
   pictogram.

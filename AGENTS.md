@@ -80,7 +80,7 @@ checkout.
 
 ```sh
 cargo check --all-targets          # must finish with 0 warnings
-cargo test                         # 62 tests: 48 lib + 5 engine + 6 perf + 3 real books
+cargo test                         # 82 tests: 66 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 5 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -114,6 +114,8 @@ Drawings — or By page; jump + focus pulse + delete; button hidden until a mark
 exists), settings (resume, remember view, default zoom, default layout, group
 marks by, multiple bookmarks, Light/Dark/System, page-cache budget), drag & drop,
 keyboard shortcuts.
+
+**Workspace:** VS Code-style tabs and recursive splits. Opening a PDF (library card, `Ctrl`+`O`, file drop, sidebar Open PDF) adds a tab to the active pane; the wordmark returns to the library without closing tabs and a **Workspace** sidebar row returns to them. Each pane has its own tab strip above the viewer stage; tabs can be clicked, closed (X), reordered by dragging, moved to another pane (drop in the centre), or docked as a recursive side-by-side/top-bottom split (drop on a pane edge). Splits resize by dragging the gap divider. Tabs can be popped out into OS windows (context menu "Pop out tab", or drag a tab outside the window) rendered in-process with the same shared documents/caches; pop-out tabs can be docked back (context menu "Dock to main window" / "Dock all tabs to main window", or drag outside the window). Every tab has independent page, scroll, zoom, layout, rotation and tool state; marks/notes/bookmarks/undo history are shared live across every view of the same PDF. Open tabs, splits, ratios, active pane/tab, per-tab view state and pop-out windows restore on launch (`workspace.json`). One in-memory `Document` per open PDF holds the marks, undo/redo stacks, page texture LRU, text-layer cache and failed-page sets shared by all tabs/panes/pop-out windows showing it; opening the same PDF again reuses it without re-reading or re-parsing.
 
 Marks are stored in normalized natural-page coordinates; rendering rotation is applied
 at paint time only. The Analysis Book's text layer is garbled because of the PDF's own
@@ -216,14 +218,16 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/theme.rs` | `Palette` tokens, `metrics::*`, `fonts::*` (bundled Source Sans 3 + Consolas hints), `install_fonts`, egui `Visuals` + style, WCAG helpers and design-system tests. |
 | `src/widgets.rs` | Standard components: `button`, `icon_button`, `rail_button`, `toolbar_button`, `segmented`, `switch`, `swatch_dot`, `menu_item`, `popover_frame`, `paint_truncated`, `paint_clamped`, width helpers. |
 | `src/icons.rs` | 24-unit vector icons painted with egui shapes. Add new icons here (update `Icon::COUNT`). |
-| `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates); viewer top bar/menus, rail, marks drawer, status bar + reading ribbon; update modal and check/download state machine; shortcuts; persistence glue; toast. |
-| `src/viewer.rs` | Stage painting, layout/anchor math, scroll engine, texture/text caches, selection, markup tools, note popover, selection bar, scrollbars. |
+| `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon); open-document registry and workspace persistence; update modal and check/download state machine; shortcuts; persistence glue; toast. |
+| `src/viewer.rs` | One view: stage painting, layout/anchor math, scroll engine, preview lookup, selection, markup tools, note popover, selection bar, scrollbars, per-view requests. |
+| `src/document.rs` | Shared per-PDF `Document` (`Rc<RefCell<Document>>`): book info, normalized marks, shared undo/redo history, shared page texture LRU, text-layer cache, failed-page sets, save state and dirty pages; unions desired render/text sets across views. |
+| `src/workspace.rs` | UI-independent workspace model: recursive split tree (`LayoutNode`), panes/tab strips, active pane/tab, drop-zone hit testing, divider layout and ratio clamping, pop-out descriptors, pane rect layout, serde round-trip and tests. |
 | `src/covers.rs` | One background worker that renders first-page cover bitmaps for the library. |
 | `src/icon.rs` | Procedural app icon (rounded tile + red geometric J + baseline) in two colour variants: dark (charcoal tile, white baseline) and light (inverted: white tile, hairline ring, charcoal baseline; same red J). Feeds the theme-matched in-app wordmark textures, the runtime window/taskbar icon (follows the theme), `assets/jpdf.ico` (dark variant), the exe resource and the installer. |
 | `src/shell.rs` | Windows shell hand-off: opens `ms-settings:defaultapps?registeredAppUser=jpdf` via `ShellExecuteW` (no window, no console flash). `REGISTERED_APP_NAME` must match the installer's `RegisteredApplications` value name. |
 | `src/update.rs` | Update rules: GitHub release parsing, strict `vMAJOR.MINOR.PATCH` comparison, bundled release notes, `updates.json` state, verified download + staging, PowerShell updater script + hidden launch. |
 | `src/http.rs` + `src/sha256.rs` | WinHTTP FFI client (TLS, system proxy, redirects, 64 KiB streaming) and a dependency-free SHA-256 for asset digest checks. Other OSes get a clear error. |
-| `src/engine/` | Worker pool, generation-aware job queue, hayro wrapper, compact text layer. |
+| `src/engine/` | Worker pool, generation-aware multi-document job queue (`open_document`/`close_generation`/`request_render_for`/`request_text_for`/`retain_desired_multi`), hayro wrapper, compact text layer. |
 | `src/model.rs`, `src/storage.rs` | Marks, rotations, zoom/layout types, SQLite schema/API. |
 | `build.rs` + `assets/jpdf.ico` + `examples/gen_icon.rs` | Build-time Windows resources (icon + version info via build-only `winresource`); `cargo run --release --example gen_icon` regenerates the multi-size `.ico` from `src/icon.rs`. |
 | `assets/fonts/` | Bundled Source Sans 3 Regular / SemiBold / Bold (OFL, licence in `OFL.txt`) embedded into `jpdf.exe` by `theme::install_fonts`. |
@@ -235,7 +239,9 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 ### Layout metrics (`theme::metrics`)
 
 `TOPBAR_HEIGHT 48`, `STATUSBAR_HEIGHT 32`, `RAIL_WIDTH 48`, `DRAWER_WIDTH 296`,
-`SIDEBAR_WIDTH 204`. Stage: `PAGE_PAD 20`, `PAGE_GAP 12`, `SCROLLBAR_GUTTER 14`
+`SIDEBAR_WIDTH 204`, `TABSTRIP_HEIGHT 32` (per-pane tab strip above every stage),
+`SPLIT_GAP 6` (gap between split panes / divider hit target), `TAB_MIN_WIDTH 64`,
+`TAB_MAX_WIDTH 208`, `TAB_CLOSE_SIZE 20`. Stage: `PAGE_PAD 20`, `PAGE_GAP 12`, `SCROLLBAR_GUTTER 14`
 (viewer). Library grid: side margin `clamp((avail-980)/2, 28, 160)`, min card 168,
 max 5 columns, cards grow to 214 px when there are fewer books, 3:4 paper cards with
 aspect-fit rendered covers; settings column max 680 px, row height 60 px.
@@ -251,7 +257,50 @@ aspect-fit rendered covers; settings column max 680 px, row height 60 px.
   state) + lowercase `jpdf` in `fonts::ui_bold` (22 / 20 px), painted by
   `paint_wordmark` in `app.rs`. The tile is the dark variant in dark mode and the
   inverted light variant (white tile, charcoal baseline, red J) in light mode; the
-  runtime window/taskbar icon follows the theme too.
+  runtime window/taskbar icon follows the theme too. In the top bar the wordmark
+  returns to the library without closing tabs; the library sidebar shows a
+  **Workspace** nav row (`Icon::Columns`) whenever tabs are open so the reader can
+  return to them without opening another tab.
+- **Workspace tabs, splits and pop-outs:** the main stage is a recursive tree of
+  panes laid out with `SPLIT_GAP` between leaves (desk shows through the gap, with a
+  1 px `hairline` divider from `Workspace::layout`; hovered/dragged dividers thicken
+  to 2 px `accent` and resize the ratio clamped 12–88%). Every pane has a 32 px
+  `surface` tab strip with a bottom hairline, 4 px-radius tabs fitted from
+  `TAB_MIN_WIDTH` to `TAB_MAX_WIDTH` and shrunk together when crowded, a close X
+  registered every frame (`TAB_CLOSE_SIZE`; painted on the active tab and
+  hover/focus) and a trailing 26 px `+` icon button ("Open PDF in a new tab
+  (Ctrl+O)"). Active pane's active tab = `accent_soft` fill, `accent_soft_border`
+  hairline, `accent_text` `ui_medium` 12.5 title and a 2 px accent bottom bar;
+  an inactive pane's selected tab = `surface_alt` + `hairline_soft` + `ink` (so
+  the active pane is still distinguished); inactive tabs are muted with `hover`
+  wash; dragged tabs get a `pressed` wash + floating `surface` ghost chip
+  (`paint_tab_ghost`). Tab drags: drop in a strip to reorder/move, drop centre of a
+  pane stage to move, drop on a stage edge (25% band, accent-soft preview with 2 px
+  accent border) to split left/right/top/bottom, drop outside the window to pop out.
+  Right-click a tab for a `popover_frame` context menu: "Pop out tab" or "Close
+  tab" (in a pop-out: "Dock to main window", "Dock all tabs to main window" when
+  multiple, "Close tab"). Pop-out windows are `show_viewport_immediate` OS windows
+  with the same 32 px tab strip, top bar (title, page navigator, undo/redo, zoom
+  cluster/menu, full screen — no wordmark or Marks toggle), tool rail, status bar
+  and stage; they share the in-memory `Document` caches/marks with the main window.
+  The active pane of the main workspace drives its top bar, rail, drawer, status
+  bar and shortcuts; clicking a pane (stage or tab) focuses it. Splits/tabs empty
+  collapse automatically; closing the last main tab returns to the library (tabs
+  in pop-outs keep those windows alive). Workspace state is saved to
+  `workspace.json` in the data folder (debounced by dirty flags, always on exit)
+  and restored on launch: panes/tree/ratios, tab order, active pane/tab, per-tab
+  path/page/zoom/layout/rotation and pop-out windows/bounds. Missing files or
+  failed restores are dropped with one toast ("Couldn't reopen N saved tabs.").
+- **Shared document model:** every open PDF has one `Document` (in
+  `src/document.rs`, held in `Rc<RefCell<Document>>`) keyed by normalized path.
+  Tabs and pop-out windows are views over it (`Viewer` holds only its own camera,
+  scroll, layout, rotation, tool, in-progress gesture/popover state). Opening the
+  same PDF again adds a tab over the existing `Document` (no file read/probe/engine
+  generation/cache copy). Marks, bookmarks, undo/redo (100 steps), dirty/save
+  state, page texture LRU, text-layer cache (64 pages) and failed sets are shared
+  live; any view's edit/undo/deletion appears in all views (stale per-view UI refs
+  are pruned). Each engine generation belongs to one `Document`; it closes only
+  when the PDF's last tab/pop-out view closes.
 - **Top bar:** custom-painted absolute layout so the wordmark/title, centred page
   navigator and right cluster (Undo / Redo · `− 100% +` · Marks when the book has
   marks) stay aligned at 840 px width. Book title is `ui_medium` 14 px, truncated.
@@ -340,29 +389,38 @@ Previous memory work is load-bearing; keep it intact:
   bundled via `include_bytes!` from `assets/fonts/`; Consolas for shortcut hints is
   loaded from `%WINDIR%\Fonts` when present. Bundled egui fonts remain the fallback.
   Release profile: LTO, strip, panic=abort.
-- `engine::RenderManager`: generation-aware `JobQueue` (`set_generation` clears stale
-  jobs); `open_document`/`close_document` bump the generation; workers drop the parsed
-  `Pdf` and hayro caches on close/switch. Never hold parsed documents beyond the
-  active book. The viewer reports its desired visible render keys and text pages
-  every frame; `retain_desired` drops queued (not in-flight) render/text jobs outside
-  those sets so rapid page skipping can't build a stale render backlog (cancelled
-  text pages are removed from `text_requested` so they re-request when revisited).
-  Render results for pages no longer desired are dropped before GPU upload. Text
-  extraction is requested only for on-screen pages while the Select tool is active
-  and always queues behind page renders. Idle workers that already parsed the
+- `engine::RenderManager`: generation-aware multi-document `JobQueue`
+  (`open_document` allocates a new monotonic generation while other documents stay
+  open; `close_generation` drops one document's bytes/queued/active/pending state and
+  wakes workers to release caches; `close_document` closes all). Workers keep parsed
+  `Pdf`/hayro caches per generation and drop them on close; warm workers prefer their
+  own generation's queue, cold workers parse another generation when needed. Never
+  hold parsed documents beyond open tabs. Every visible view reports its desired
+  render keys and text pages; the app unions them per `Document` and calls
+  `retain_desired_multi` with `(generation, key/page)` pairs, dropping queued (not
+  in-flight) jobs outside the union so rapid page skipping can't build a stale
+  backlog (cancelled text pages are removed from `text_requested` so they re-request
+  when revisited). Results for pages no longer desired by any view of that document
+  are dropped before GPU upload; stale results for closed generations are skipped.
+  Text extraction is requested only for on-screen pages while the Select tool is
+  active and always queues behind page renders. Idle workers that already parsed the
   document are preferred over cold workers (which would have to re-parse the PDF).
 - `TextPage` stores packed text + fixed 32-byte `TextGlyph`s; `MAX_CACHED_TEXT_PAGES
-  = 64` in the viewer; a 5,700-glyph page ≈ 184 KB. Keep `memory_bytes()` tiny.
-- Viewer texture cache is LRU and must respect the configured page-cache budget
-  (minimum 16 MB, default 256 MB, 64 MB–2 GB in Settings); `best_preview` picks the
-  nearest cached bitmap while zooming; layout cost for a 2,000-page book must stay
-  within its test budget.
+  = 64` in `src/document.rs`; a 5,700-glyph page ≈ 184 KB. Keep `memory_bytes()` tiny.
+- Shared `Document` texture cache is LRU and must respect the configured page-cache
+  budget per open document (minimum 16 MB, default 256 MB, 64 MB–2 GB in Settings);
+  `best_preview` picks the nearest cached bitmap while zooming; layout cost for a
+  2,000-page book must stay within its test budget. Views showing the same PDF read
+  the same GPU `TextureHandle`s, so a page already cached for one tab/panes/window is
+  painted instantly in the others and only rendered once.
 - `covers.rs` renders 320 px-wide first-page bitmaps on one dedicated background
   thread with a fresh `RenderCache` per book (dropped after the page renders); failed
   or missing books are never retried in a loop. Covers stay in `cover_textures` until
-  the book is removed from the library. The cover worker pauses while a document is
-  open (and new covers are only queued when no viewer is active) so background cover
-  reads never compete with page rendering.
+  the book is removed from the library. The cover worker pauses while any viewer is
+  showing pages (main workspace visible with tabs, or any pop-out window) and new
+  covers are only queued while no viewer is showing, so background cover reads never
+  compete with page rendering; going to the library with tabs still open resumes
+  cover rendering because no stage is visible.
 - Release binary budget: keep `jpdf.exe` around 17.1 MB (16.4 MB + ~0.7 MB for the
   three bundled Source Sans 3 faces), `jpdf-cli` around 6.2 MB. Do not add runtime
   dependencies, eframe/egui features, fonts or colours without a measured reason.
@@ -417,7 +475,12 @@ The installer is part of the product; keep it in sync with the app.
   (writes `assets/jpdf.ico`: DIB entries 16–128 px + PNG 256 px), commit the `.ico`,
   rebuild release (build.rs embeds icon + version fields) and rebuild the installer
   (`SetupIconFile` + exe `DefaultIcon`). All consumers share the one black-tile /
-  red-J geometry.
+  red-J geometry. At runtime the app keeps the theme-matched window/taskbar icon
+  live: `ViewportCommand::Icon` updates `ICON_SMALL`, and `shell::sync_window_icon`
+  sends `WM_SETICON` for `ICON_BIG` + `ICON_SMALL` to every visible jpdf top-level
+  window (main + pop-outs) on theme changes and new pop-outs. Do not remove the
+  `ICON_BIG` update — winit's `set_window_icon` alone leaves the taskbar on the exe
+  resource.
 - **Verification when touched:** `.\installer\build.ps1`; silent install
   (`jpdf-setup-*.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`); check
   `%LOCALAPPDATA%\Programs\jpdf\jpdf.exe` version info + embedded icon, Start Menu

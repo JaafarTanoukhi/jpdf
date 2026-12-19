@@ -12,7 +12,7 @@ use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{render, PixmapSettings, RenderCache, RenderSettings};
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -203,17 +203,49 @@ impl Ord for QueueEntry {
 }
 
 struct QueueInner {
-    heap: BinaryHeap<QueueEntry>,
+    /// One priority heap per open generation, so a worker holding parsed caches
+    /// for one document drains that document first.
+    heaps: HashMap<u64, BinaryHeap<QueueEntry>>,
+    /// Generations that are currently open in the UI.
+    active: HashSet<u64>,
     closed: bool,
-    /// Generation of the document currently open in the UI. Workers keep their
-    /// parsed document and hayro caches only while this matches the generation
-    /// they are serving; when it moves on they release everything.
-    generation: u64,
-    /// Workers with parsed per-document caches for `warm_generation`.
-    warm_generation: u64,
-    warm_active: usize,
-    /// Warm workers blocked waiting for the next job.
-    warm_waiting: usize,
+    /// Workers holding parsed per-document caches for each generation (busy or
+    /// waiting for work).
+    warm_active: HashMap<u64, usize>,
+    /// Warm workers blocked waiting for the next job, per generation.
+    warm_waiting: HashMap<u64, usize>,
+    /// Cold workers blocked waiting for any job.
+    cold_waiting: usize,
+}
+
+impl QueueInner {
+    /// Pop the most urgent job across all generations, optionally skipping one.
+    fn pop_any(&mut self, exclude: Option<u64>) -> Option<Job> {
+        let mut best: Option<(u64, i64, u64)> = None;
+        for (&generation, heap) in &self.heaps {
+            if Some(generation) == exclude {
+                continue;
+            }
+            let Some(top) = heap.peek() else {
+                continue;
+            };
+            let better = match best {
+                None => true,
+                Some((_, priority, seq)) => {
+                    top.priority < priority || (top.priority == priority && top.seq < seq)
+                }
+            };
+            if better {
+                best = Some((generation, top.priority, top.seq));
+            }
+        }
+        let (generation, _, _) = best?;
+        let entry = self.heaps.get_mut(&generation)?.pop()?;
+        if self.heaps.get(&generation).map_or(false, |heap| heap.is_empty()) {
+            self.heaps.remove(&generation);
+        }
+        Some(entry.job)
+    }
 }
 
 struct JobQueue {
@@ -229,12 +261,12 @@ impl JobQueue {
     fn new() -> Self {
         JobQueue {
             inner: Mutex::new(QueueInner {
-                heap: BinaryHeap::new(),
+                heaps: HashMap::new(),
+                active: HashSet::new(),
                 closed: false,
-                generation: 0,
-                warm_generation: 0,
-                warm_active: 0,
-                warm_waiting: 0,
+                warm_active: HashMap::new(),
+                warm_waiting: HashMap::new(),
+                cold_waiting: 0,
             }),
             ready: Condvar::new(),
             warm_ready: Condvar::new(),
@@ -242,70 +274,90 @@ impl JobQueue {
         }
     }
 
+    /// Register a newly opened document generation.
+    fn open_generation(&self, generation: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return;
+        }
+        inner.active.insert(generation);
+        inner.heaps.entry(generation).or_default();
+    }
+
+    /// Close one document generation: drop its queued jobs and stats and wake
+    /// workers so idle ones release their parsed document and caches.
+    fn close_generation(&self, generation: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.active.remove(&generation);
+        inner.heaps.remove(&generation);
+        inner.warm_active.remove(&generation);
+        inner.warm_waiting.remove(&generation);
+        drop(inner);
+        self.ready.notify_all();
+        self.warm_ready.notify_all();
+    }
+
+    fn is_active(&self, generation: u64) -> bool {
+        self.inner.lock().unwrap().active.contains(&generation)
+    }
+
     fn push(&self, job: Job) {
         let seq = self.next_seq.fetch_add(1, AtomicOrdering::Relaxed);
+        let generation = job.generation;
         let entry = QueueEntry {
             priority: job.priority,
             seq,
             job,
         };
         let mut inner = self.inner.lock().unwrap();
-        if inner.closed || entry.job.generation != inner.generation {
+        if inner.closed || !inner.active.contains(&generation) {
             return;
         }
-        inner.heap.push(entry);
+        let heap_len = {
+            let heap = inner.heaps.entry(generation).or_default();
+            heap.push(entry);
+            heap.len()
+        };
         // Prefer an idle worker that already parsed this document. Only wake a
         // cold worker (which must parse the whole PDF first) on the initial
-        // burst or when the queued work clearly exceeds the warm workers.
-        let wake_warm = inner.warm_waiting > 0;
+        // burst for a generation or when the queued work exceeds its warm
+        // workers.
+        let idle_warm = inner.warm_waiting.values().any(|&count| count > 0);
+        let warm_active = inner.warm_active.get(&generation).copied().unwrap_or(0);
+        let wake_warm = idle_warm;
         let wake_cold = !wake_warm
-            && (inner.warm_active == 0 || inner.heap.len() > inner.warm_active);
+            && inner.cold_waiting > 0
+            && (warm_active == 0 || heap_len > warm_active);
         drop(inner);
         if wake_warm {
-            self.warm_ready.notify_one();
+            self.warm_ready.notify_all();
         }
         if wake_cold {
             self.ready.notify_one();
         }
     }
 
-    /// Switch to a new document generation: queued work for the previous
-    /// document is dropped immediately, and workers idle on the old document
-    /// wake up and release their parsed document and caches.
-    fn set_generation(&self, generation: u64) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.generation = generation;
-        inner.warm_generation = generation;
-        inner.warm_active = 0;
-        inner.warm_waiting = 0;
-        inner.heap.clear();
-        drop(inner);
-        self.ready.notify_all();
-        self.warm_ready.notify_all();
-    }
-
-    fn current_generation(&self) -> u64 {
-        self.inner.lock().unwrap().generation
-    }
-
     /// Register a worker that now holds parsed caches for `generation`.
-    fn warm_enter(&self, generation: u64) {
+    /// Returns `false` if that generation is no longer open.
+    fn warm_enter(&self, generation: u64) -> bool {
         let mut inner = self.inner.lock().unwrap();
-        if inner.generation != generation {
-            return;
+        if !inner.active.contains(&generation) {
+            return false;
         }
-        if inner.warm_generation != generation {
-            inner.warm_generation = generation;
-            inner.warm_active = 0;
-            inner.warm_waiting = 0;
-        }
-        inner.warm_active += 1;
+        *inner.warm_active.entry(generation).or_insert(0) += 1;
+        true
     }
 
     fn warm_exit(&self, generation: u64) {
         let mut inner = self.inner.lock().unwrap();
-        if inner.warm_generation == generation {
-            inner.warm_active = inner.warm_active.saturating_sub(1);
+        let remove = if let Some(count) = inner.warm_active.get_mut(&generation) {
+            *count = count.saturating_sub(1);
+            *count == 0
+        } else {
+            false
+        };
+        if remove {
+            inner.warm_active.remove(&generation);
         }
     }
 
@@ -314,34 +366,59 @@ impl JobQueue {
     fn pop(&self) -> Option<Job> {
         let mut inner = self.inner.lock().unwrap();
         loop {
-            if let Some(entry) = inner.heap.pop() {
-                return Some(entry.job);
+            if let Some(job) = inner.pop_any(None) {
+                return Some(job);
             }
             if inner.closed {
                 return None;
             }
+            inner.cold_waiting += 1;
             inner = self.ready.wait(inner).unwrap();
+            inner.cold_waiting = inner.cold_waiting.saturating_sub(1);
         }
     }
 
-    /// Pop the next job of `generation`, blocking while that document stays
-    /// current. Returns `None` when the document is closed or replaced (or the
-    /// queue shuts down) so the caller drops its per-document caches.
+    /// Pop the next job for `generation`: prefer queued work of that document,
+    /// otherwise hand back a job from another generation so the caller can drop
+    /// its caches and re-parse. Blocks while warm and idle, and returns `None`
+    /// when the document closes or the queue shuts down.
     fn pop_for_generation(&self, generation: u64) -> Option<Job> {
         let mut inner = self.inner.lock().unwrap();
         loop {
-            if inner.generation != generation {
+            if !inner.active.contains(&generation) {
                 return None;
             }
-            if let Some(entry) = inner.heap.pop() {
+            let popped = inner
+                .heaps
+                .get_mut(&generation)
+                .and_then(|heap| heap.pop());
+            if let Some(entry) = popped {
+                if inner
+                    .heaps
+                    .get(&generation)
+                    .map_or(false, |heap| heap.is_empty())
+                {
+                    inner.heaps.remove(&generation);
+                }
                 return Some(entry.job);
+            }
+            if let Some(job) = inner.pop_any(Some(generation)) {
+                return Some(job);
             }
             if inner.closed {
                 return None;
             }
-            inner.warm_waiting += 1;
+            *inner.warm_waiting.entry(generation).or_insert(0) += 1;
             inner = self.warm_ready.wait(inner).unwrap();
-            inner.warm_waiting = inner.warm_waiting.saturating_sub(1);
+            let remove = if let Some(count) = inner.warm_waiting.get_mut(&generation) {
+                *count = count.saturating_sub(1);
+                *count == 0
+            } else {
+                false
+            };
+            if remove {
+                inner.warm_waiting.remove(&generation);
+            }
         }
     }
 
@@ -357,10 +434,12 @@ impl JobQueue {
     /// rejects, returning them. In-flight jobs are unaffected.
     fn retain_queued(&self, generation: u64, keep: impl Fn(&Job) -> bool) -> Vec<Job> {
         let mut inner = self.inner.lock().unwrap();
-        if inner.generation != generation {
+        if !inner.active.contains(&generation) {
             return Vec::new();
         }
-        let heap = std::mem::take(&mut inner.heap);
+        let Some(heap) = inner.heaps.remove(&generation) else {
+            return Vec::new();
+        };
         let mut kept = Vec::with_capacity(heap.len());
         let mut dropped = Vec::new();
         for entry in heap.into_vec() {
@@ -370,7 +449,9 @@ impl JobQueue {
                 dropped.push(entry.job);
             }
         }
-        inner.heap = BinaryHeap::from(kept);
+        if !kept.is_empty() {
+            inner.heaps.insert(generation, BinaryHeap::from(kept));
+        }
         dropped
     }
 }
@@ -380,37 +461,46 @@ impl JobQueue {
 // ---------------------------------------------------------------------------
 
 fn worker_main(queue: Arc<JobQueue>, tx: Sender<RenderResult>, wake: Arc<dyn Fn() + Send + Sync>) {
-    loop {
-        let Some(first) = queue.pop() else {
-            break;
-        };
-        // Safety net: work for a document that has since been closed/replaced.
-        if first.generation != queue.current_generation() {
+    let mut next = queue.pop();
+    while let Some(first) = next {
+        // Safety net: work for a document that has since been closed.
+        if !queue.is_active(first.generation) {
+            next = queue.pop();
             continue;
         }
-        run_document(&queue, &tx, &wake, first);
+        next = match run_document(&queue, &tx, &wake, first) {
+            // Work for another document: `run_document` has already dropped
+            // its parsed document and caches, so loop to parse the new one.
+            Some(job) => Some(job),
+            None => queue.pop(),
+        };
     }
 }
 
 /// Work through jobs for one document while keeping hayro's caches alive.
-/// Returns as soon as the document is closed or another one is opened, which
-/// drops the parsed document and its caches (fonts, outlines, decoded images).
+/// Returns a job for another document (if one is queued) after dropping the
+/// parsed document and its caches, or `None` when the document was closed or
+/// the queue shut down.
 fn run_document(
     queue: &Arc<JobQueue>,
     tx: &Sender<RenderResult>,
     wake: &Arc<dyn Fn() + Send + Sync>,
     first: Job,
-) {
+) -> Option<Job> {
     let generation = first.generation;
     let pdf = match Pdf::new(first.bytes.clone()) {
         Ok(pdf) => pdf,
         Err(err) => {
             let message = format!("This PDF couldn't be opened ({err}).");
-            send_failure(tx, wake, &first, &message);
-            while let Some(next) = queue.pop_for_generation(generation) {
-                send_failure(tx, wake, &next, &message);
+            let mut current = first;
+            loop {
+                send_failure(tx, wake, &current, &message);
+                match queue.pop_for_generation(generation) {
+                    Some(next) if next.generation == generation => current = next,
+                    Some(other) => return Some(other),
+                    None => return None,
+                }
             }
-            return;
         }
     };
 
@@ -419,9 +509,11 @@ fn run_document(
     let interpreter_settings = InterpreterSettings::default();
     let render_settings = RenderSettings::default();
 
-    queue.warm_enter(generation);
-    let mut job = Some(first);
-    while let Some(current) = job.take() {
+    if !queue.warm_enter(generation) {
+        return None;
+    }
+    let mut current = first;
+    loop {
         process_job(
             &pdf,
             &interpreter_cache,
@@ -429,11 +521,21 @@ fn run_document(
             &interpreter_settings,
             &render_settings,
             tx,
+            wake,
             &current,
         );
-        job = queue.pop_for_generation(generation);
+        match queue.pop_for_generation(generation) {
+            Some(next) if next.generation == generation => current = next,
+            Some(other) => {
+                queue.warm_exit(generation);
+                return Some(other);
+            }
+            None => {
+                queue.warm_exit(generation);
+                return None;
+            }
+        }
     }
-    queue.warm_exit(generation);
 }
 
 fn send_failure(
@@ -465,6 +567,7 @@ fn process_job<'a>(
     interpreter_settings: &InterpreterSettings,
     render_settings: &RenderSettings,
     tx: &Sender<RenderResult>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
     job: &Job,
 ) {
     let _ = interpreter_cache;
@@ -498,6 +601,7 @@ fn process_job<'a>(
                 key: *key,
                 result,
             });
+            wake();
         }
         JobKind::Text => {
             let result = text::extract_text(pdf, job.page)
@@ -507,6 +611,7 @@ fn process_job<'a>(
                 page: job.page,
                 result,
             });
+            wake();
         }
     }
 }
@@ -521,9 +626,10 @@ pub struct RenderManager {
     results: Receiver<RenderResult>,
     workers: Vec<JoinHandle<()>>,
     generation: u64,
-    bytes: Option<Arc<Vec<u8>>>,
-    pending_pages: HashSet<RenderKey>,
-    pending_text: HashSet<usize>,
+    documents: HashMap<u64, Arc<Vec<u8>>>,
+    last_generation: Option<u64>,
+    pending_pages: HashSet<(u64, RenderKey)>,
+    pending_text: HashSet<(u64, usize)>,
 }
 
 impl RenderManager {
@@ -552,7 +658,8 @@ impl RenderManager {
             results,
             workers,
             generation: 0,
-            bytes: None,
+            documents: HashMap::new(),
+            last_generation: None,
             pending_pages: HashSet::new(),
             pending_text: HashSet::new(),
         }
@@ -562,75 +669,151 @@ impl RenderManager {
         self.workers.len()
     }
 
-    /// Start a new document generation; queued jobs of older documents are ignored
-    /// by workers and dropped when their results come back.
+    /// Open a new document with a unique monotonically increasing generation
+    /// id. Other open documents stay open.
     pub fn open_document(&mut self, bytes: Arc<Vec<u8>>) -> u64 {
         self.generation += 1;
-        self.bytes = Some(bytes);
-        self.pending_pages.clear();
-        self.pending_text.clear();
-        // Drops queued jobs of the previous document and makes idle workers
-        // release their parsed document and caches right away.
-        self.queue.set_generation(self.generation);
-        self.generation
+        let generation = self.generation;
+        self.documents.insert(generation, bytes);
+        self.last_generation = Some(generation);
+        self.queue.open_generation(generation);
+        generation
     }
 
-    /// Close the current document: queued and in-flight work is discarded and
-    /// workers free their parsed document and caches.
+    /// Close every open document: queued and in-flight work is discarded and
+    /// workers free their parsed documents and caches.
     pub fn close_document(&mut self) {
-        self.generation += 1;
-        self.bytes = None;
+        let generations: Vec<u64> = self.documents.keys().copied().collect();
+        for generation in generations {
+            self.close_generation(generation);
+        }
+        self.documents.clear();
         self.pending_pages.clear();
         self.pending_text.clear();
-        self.queue.set_generation(self.generation);
+        self.last_generation = None;
     }
 
-    /// Queue a page render. Lower `priority` values render first.
-    /// Returns `false` if the same bitmap is already queued or no document is open.
-    pub fn request_render(&mut self, key: RenderKey, scale: f32, priority: i64) -> bool {
-        let Some(bytes) = &self.bytes else {
+    /// Close one document: its queued and in-flight results are discarded and
+    /// workers release its parsed document and caches. Other documents stay open.
+    pub fn close_generation(&mut self, generation: u64) {
+        if self.documents.remove(&generation).is_none() {
+            return;
+        }
+        self.queue.close_generation(generation);
+        self.pending_pages.retain(|(g, _)| *g != generation);
+        self.pending_text.retain(|(g, _)| *g != generation);
+        if self.last_generation == Some(generation) {
+            self.last_generation = self.documents.keys().copied().max();
+        }
+    }
+
+    pub fn is_generation_open(&self, generation: u64) -> bool {
+        self.documents.contains_key(&generation)
+    }
+
+    /// Queue a page render for a specific open document. Lower `priority`
+    /// values render first. Returns `false` if the same bitmap is already
+    /// queued or the document is not open.
+    pub fn request_render_for(
+        &mut self,
+        generation: u64,
+        key: RenderKey,
+        scale: f32,
+        priority: i64,
+    ) -> bool {
+        let Some(bytes) = self.documents.get(&generation).cloned() else {
             return false;
         };
-        if !self.pending_pages.insert(key) {
+        if !self.pending_pages.insert((generation, key)) {
             return false;
         }
         self.queue.push(Job {
-            generation: self.generation,
+            generation,
             page: key.page,
-            bytes: bytes.clone(),
+            bytes,
             priority,
             kind: JobKind::Render { scale, key },
         });
         true
     }
 
-    /// Queue text extraction for a page.
-    pub fn request_text(&mut self, page: usize, priority: i64) -> bool {
-        let Some(bytes) = &self.bytes else {
+    /// Queue text extraction for a specific open document.
+    pub fn request_text_for(&mut self, generation: u64, page: usize, priority: i64) -> bool {
+        let Some(bytes) = self.documents.get(&generation).cloned() else {
             return false;
         };
-        if !self.pending_text.insert(page) {
+        if !self.pending_text.insert((generation, page)) {
             return false;
         }
         self.queue.push(Job {
-            generation: self.generation,
+            generation,
             page,
-            bytes: bytes.clone(),
+            bytes,
             priority,
             kind: JobKind::Text,
         });
         true
     }
 
-    /// Drop queued (not yet started) render/text jobs outside the currently
-    /// desired sets, so skipping pages can't leave a backlog of stale work.
-    /// Returns text pages whose queued extraction was cancelled.
+    /// Compatibility wrapper: queue a page render for the most recently opened
+    /// still-open document.
+    pub fn request_render(&mut self, key: RenderKey, scale: f32, priority: i64) -> bool {
+        let Some(generation) = self.last_generation else {
+            return false;
+        };
+        self.request_render_for(generation, key, scale, priority)
+    }
+
+    /// Compatibility wrapper: queue text extraction for the most recently
+    /// opened still-open document.
+    pub fn request_text(&mut self, page: usize, priority: i64) -> bool {
+        let Some(generation) = self.last_generation else {
+            return false;
+        };
+        self.request_text_for(generation, page, priority)
+    }
+
+    /// Drop queued (not yet started) render/text jobs outside the desired sets
+    /// across all open documents, so skipping pages can't leave a backlog of
+    /// stale work. Returns cancelled text `(generation, page)` pairs.
+    pub fn retain_desired_multi(
+        &mut self,
+        pages: &HashSet<(u64, RenderKey)>,
+        text_pages: &HashSet<(u64, usize)>,
+    ) -> Vec<(u64, usize)> {
+        let generations: Vec<u64> = self.documents.keys().copied().collect();
+        let mut dropped_text = Vec::new();
+        for generation in generations {
+            let dropped = self.queue.retain_queued(generation, |job| match &job.kind {
+                JobKind::Render { key, .. } => pages.contains(&(job.generation, *key)),
+                JobKind::Text => text_pages.contains(&(job.generation, job.page)),
+            });
+            for job in dropped {
+                match &job.kind {
+                    JobKind::Render { key, .. } => {
+                        self.pending_pages.remove(&(job.generation, *key));
+                    }
+                    JobKind::Text => {
+                        self.pending_text.remove(&(job.generation, job.page));
+                        dropped_text.push((job.generation, job.page));
+                    }
+                }
+            }
+        }
+        dropped_text
+    }
+
+    /// Compatibility wrapper: drop stale queued jobs for the most recently
+    /// opened still-open document. Returns cancelled text pages.
     pub fn retain_desired(
         &mut self,
         pages: &HashSet<RenderKey>,
         text_pages: &HashSet<usize>,
     ) -> Vec<usize> {
-        let dropped = self.queue.retain_queued(self.generation, |job| match &job.kind {
+        let Some(generation) = self.last_generation else {
+            return Vec::new();
+        };
+        let dropped = self.queue.retain_queued(generation, |job| match &job.kind {
             JobKind::Render { key, .. } => pages.contains(key),
             JobKind::Text => text_pages.contains(&job.page),
         });
@@ -638,10 +821,10 @@ impl RenderManager {
         for job in dropped {
             match &job.kind {
                 JobKind::Render { key, .. } => {
-                    self.pending_pages.remove(key);
+                    self.pending_pages.remove(&(job.generation, *key));
                 }
                 JobKind::Text => {
-                    self.pending_text.remove(&job.page);
+                    self.pending_text.remove(&(job.generation, job.page));
                     dropped_text.push(job.page);
                 }
             }
@@ -649,34 +832,38 @@ impl RenderManager {
         dropped_text
     }
 
+    /// Compatibility check against the most recently opened document.
     pub fn is_page_pending(&self, key: &RenderKey) -> bool {
-        self.pending_pages.contains(key)
+        self.last_generation
+            .map_or(false, |generation| self.pending_pages.contains(&(generation, *key)))
     }
 
+    /// Compatibility check against the most recently opened document.
     pub fn is_text_pending(&self, page: usize) -> bool {
-        self.pending_text.contains(&page)
+        self.last_generation
+            .map_or(false, |generation| self.pending_text.contains(&(generation, page)))
     }
 
     pub fn has_pending(&self) -> bool {
         !self.pending_pages.is_empty() || !self.pending_text.is_empty()
     }
 
-    /// Collect all finished results for the current document.
+    /// Collect all finished results for currently open documents.
     pub fn drain(&mut self) -> Vec<RenderResult> {
         let mut out = Vec::new();
         while let Ok(result) = self.results.try_recv() {
             match &result {
                 RenderResult::Page { generation, key, .. } => {
-                    if *generation != self.generation {
+                    if !self.documents.contains_key(generation) {
                         continue;
                     }
-                    self.pending_pages.remove(key);
+                    self.pending_pages.remove(&(*generation, *key));
                 }
                 RenderResult::Text { generation, page, .. } => {
-                    if *generation != self.generation {
+                    if !self.documents.contains_key(generation) {
                         continue;
                     }
-                    self.pending_text.remove(page);
+                    self.pending_text.remove(&(*generation, *page));
                 }
             }
             out.push(result);
@@ -745,7 +932,7 @@ mod tests {
     #[test]
     fn queue_drops_stale_queued_jobs() {
         let queue = JobQueue::new();
-        queue.set_generation(7);
+        queue.open_generation(7);
         let bytes = Arc::new(Vec::new());
         let key = |page: usize| RenderKey {
             page,
@@ -792,5 +979,43 @@ mod tests {
         assert_eq!(kept_pages, vec![2, 4]);
         queue.close();
         assert!(queue.pop_for_generation(7).is_none());
+    }
+
+    #[test]
+    fn queue_isolates_generations_and_closes_one() {
+        let queue = JobQueue::new();
+        queue.open_generation(1);
+        queue.open_generation(2);
+        let bytes = Arc::new(Vec::new());
+        let job = |generation: u64, page: usize, priority: i64| Job {
+            generation,
+            page,
+            bytes: bytes.clone(),
+            priority,
+            kind: JobKind::Text,
+        };
+        queue.push(job(1, 10, 50));
+        queue.push(job(2, 20, 0));
+        queue.push(job(2, 21, 1));
+
+        // A worker warm on generation 1 prefers generation 1, even when
+        // generation 2 has a more urgent job.
+        let own = queue.pop_for_generation(1).expect("own generation job");
+        assert_eq!((own.generation, own.page), (1, 10));
+        // With generation 1 empty, it is handed generation 2's most urgent job.
+        let other = queue.pop_for_generation(1).expect("other generation job");
+        assert_eq!((other.generation, other.page), (2, 20));
+
+        // Work for an inactive generation is ignored.
+        queue.push(job(3, 30, 0));
+        queue.close_generation(2);
+        assert!(!queue.is_active(2));
+        assert!(queue.pop_for_generation(2).is_none());
+        queue.push(job(2, 22, 0));
+        assert!(queue.pop_for_generation(2).is_none());
+
+        // Generation 1 is still unaffected.
+        queue.close();
+        assert!(queue.pop_for_generation(1).is_none());
     }
 }

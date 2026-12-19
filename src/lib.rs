@@ -6,6 +6,7 @@
 
 pub mod app;
 pub mod covers;
+pub mod document;
 pub mod engine;
 pub mod http;
 pub mod icon;
@@ -18,3 +19,4 @@ pub mod theme;
 pub mod update;
 pub mod viewer;
 pub mod widgets;
+pub mod workspace;
