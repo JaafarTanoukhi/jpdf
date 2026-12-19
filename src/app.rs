@@ -1264,15 +1264,19 @@ impl JpdfApp {
                 if response.hovered() {
                     painter.rect_filled(body_rect, CornerRadius::same(4), pal.hover);
                 }
+                // Center the page/total pair inside the label (and between the
+                // chevrons), even when the minimum hit width is wider than the text.
+                let content_w = page_w + of_w;
+                let text_x = body_rect.center().x - content_w * 0.5;
                 painter.text(
-                    pos2(body_rect.min.x + 8.0, cy),
+                    pos2(text_x, cy),
                     Align2::LEFT_CENTER,
                     &page_text,
                     page_font.clone(),
                     pal.ink,
                 );
                 painter.text(
-                    pos2(body_rect.min.x + 8.0 + page_w, cy),
+                    pos2(text_x + page_w, cy),
                     Align2::LEFT_CENTER,
                     &of_text,
                     of_font.clone(),
