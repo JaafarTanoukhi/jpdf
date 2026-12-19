@@ -424,6 +424,11 @@ impl JpdfApp {
         let Some(viewer) = self.viewer.as_mut() else {
             return;
         };
+        let dropped_text = self.engine.retain_desired(
+            viewer.desired_render_keys(),
+            viewer.desired_text_pages(),
+        );
+        viewer.cancel_text_requests(&dropped_text);
         for request in viewer.take_requests() {
             match request {
                 EngineRequest::Render { key, scale, priority } => {

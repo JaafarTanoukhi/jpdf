@@ -301,6 +301,27 @@ impl JobQueue {
         drop(inner);
         self.ready.notify_all();
     }
+
+    /// Remove queued (not yet started) jobs of `generation` that `keep`
+    /// rejects, returning them. In-flight jobs are unaffected.
+    fn retain_queued(&self, generation: u64, keep: impl Fn(&Job) -> bool) -> Vec<Job> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.generation != generation {
+            return Vec::new();
+        }
+        let heap = std::mem::take(&mut inner.heap);
+        let mut kept = Vec::with_capacity(heap.len());
+        let mut dropped = Vec::new();
+        for entry in heap.into_vec() {
+            if keep(&entry.job) {
+                kept.push(entry);
+            } else {
+                dropped.push(entry.job);
+            }
+        }
+        inner.heap = BinaryHeap::from(kept);
+        dropped
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -548,6 +569,33 @@ impl RenderManager {
         true
     }
 
+    /// Drop queued (not yet started) render/text jobs outside the currently
+    /// desired sets, so skipping pages can't leave a backlog of stale work.
+    /// Returns text pages whose queued extraction was cancelled.
+    pub fn retain_desired(
+        &mut self,
+        pages: &HashSet<RenderKey>,
+        text_pages: &HashSet<usize>,
+    ) -> Vec<usize> {
+        let dropped = self.queue.retain_queued(self.generation, |job| match &job.kind {
+            JobKind::Render { key, .. } => pages.contains(key),
+            JobKind::Text => text_pages.contains(&job.page),
+        });
+        let mut dropped_text = Vec::new();
+        for job in dropped {
+            match &job.kind {
+                JobKind::Render { key, .. } => {
+                    self.pending_pages.remove(key);
+                }
+                JobKind::Text => {
+                    self.pending_text.remove(&job.page);
+                    dropped_text.push(job.page);
+                }
+            }
+        }
+        dropped_text
+    }
+
     pub fn is_page_pending(&self, key: &RenderKey) -> bool {
         self.pending_pages.contains(key)
     }
@@ -639,5 +687,57 @@ mod tests {
         assert_eq!(quantize_scale(f32::NAN), 1.0);
         assert_eq!(quantize_scale(-3.0), 1.0);
         assert!(quantize_scale(0.0001) >= 0.02);
+    }
+
+    #[test]
+    fn queue_drops_stale_queued_jobs() {
+        let queue = JobQueue::new();
+        queue.set_generation(7);
+        let bytes = Arc::new(Vec::new());
+        let key = |page: usize| RenderKey {
+            page,
+            px_w: 10,
+            px_h: 10,
+        };
+        let render_job = |page: usize| Job {
+            generation: 7,
+            page,
+            bytes: bytes.clone(),
+            priority: page as i64,
+            kind: JobKind::Render {
+                scale: 1.0,
+                key: key(page),
+            },
+        };
+        let text_job = |page: usize| Job {
+            generation: 7,
+            page,
+            bytes: bytes.clone(),
+            priority: page as i64,
+            kind: JobKind::Text,
+        };
+        queue.push(render_job(1));
+        queue.push(render_job(2));
+        queue.push(text_job(3));
+        queue.push(text_job(4));
+
+        let dropped = queue.retain_queued(7, |job| match &job.kind {
+            JobKind::Render { key, .. } => key.page == 2,
+            JobKind::Text => job.page == 4,
+        });
+        let mut dropped_pages: Vec<usize> = dropped.iter().map(|job| job.page).collect();
+        dropped_pages.sort();
+        assert_eq!(dropped_pages, vec![1, 3]);
+
+        // A stale generation can't prune the live queue.
+        assert!(queue.retain_queued(8, |_| false).is_empty());
+
+        let first = queue.pop_for_generation(7).expect("kept render job");
+        let second = queue.pop_for_generation(7).expect("kept text job");
+        let mut kept_pages = vec![first.page, second.page];
+        kept_pages.sort();
+        assert_eq!(kept_pages, vec![2, 4]);
+        queue.close();
+        assert!(queue.pop_for_generation(7).is_none());
     }
 }

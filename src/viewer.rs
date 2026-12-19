@@ -282,6 +282,11 @@ pub struct Viewer {
     dirty_pages: Vec<usize>,
     pub progress_dirty: bool,
     pub view_dirty: bool,
+
+    /// Pages/text extraction the current frame still wants; older queued work
+    /// is dropped so rapid page skipping can't build a render backlog.
+    desired_pages: HashSet<RenderKey>,
+    desired_text_pages: HashSet<usize>,
 }
 
 impl Viewer {
@@ -357,6 +362,8 @@ impl Viewer {
             // Persist the applied initial view (matters when the user's default
             // zoom/layout differ from the schema defaults).
             view_dirty: true,
+            desired_pages: HashSet::new(),
+            desired_text_pages: HashSet::new(),
         }
     }
 
@@ -386,6 +393,22 @@ impl Viewer {
 
     pub fn take_requests(&mut self) -> Vec<EngineRequest> {
         std::mem::take(&mut self.requests)
+    }
+
+    pub fn desired_render_keys(&self) -> &HashSet<RenderKey> {
+        &self.desired_pages
+    }
+
+    pub fn desired_text_pages(&self) -> &HashSet<usize> {
+        &self.desired_text_pages
+    }
+
+    /// A queued text extraction was cancelled before it ran; allow the page to
+    /// request it again when it becomes visible.
+    pub fn cancel_text_requests(&mut self, pages: &[usize]) {
+        for page in pages {
+            self.text_requested.remove(page);
+        }
     }
 
     pub fn take_dirty_pages(&mut self) -> Vec<usize> {
@@ -1443,6 +1466,8 @@ impl Viewer {
         self.last_stage = stage;
         painter.rect_filled(stage, 0.0, pal.desk);
         if stage.width() < 40.0 || stage.height() < 40.0 {
+            self.desired_pages.clear();
+            self.desired_text_pages.clear();
             return;
         }
         let ppp = ctx.pixels_per_point();
@@ -1605,6 +1630,8 @@ impl Viewer {
         let mut requested_pages: Vec<(RenderKey, f32, i64)> = Vec::new();
         let mut text_requests: Vec<(usize, i64)> = Vec::new();
         let mut page_keys: Vec<(usize, RenderKey)> = Vec::with_capacity(visible.len());
+        self.desired_pages.clear();
+        self.desired_text_pages.clear();
 
         for geom in &visible {
             let (eff_scale, px_w, px_h) = render_target(&geom.natural, layout.scale * ppp);
@@ -1613,6 +1640,8 @@ impl Viewer {
                 px_w,
                 px_h,
             };
+            self.desired_pages.insert(key);
+            self.desired_text_pages.insert(geom.page);
             page_keys.push((geom.page, key));
             if !self.textures.contains_key(&key)
                 && !self.failed_pages.contains_key(&key)

@@ -342,7 +342,10 @@ Previous memory work is load-bearing; keep it intact:
 - `engine::RenderManager`: generation-aware `JobQueue` (`set_generation` clears stale
   jobs); `open_document`/`close_document` bump the generation; workers drop the parsed
   `Pdf` and hayro caches on close/switch. Never hold parsed documents beyond the
-  active book.
+  active book. The viewer reports its desired visible render keys and text pages
+  every frame; `retain_desired` drops queued (not in-flight) render/text jobs outside
+  those sets so rapid page skipping can't build a stale render backlog (cancelled
+  text pages are removed from `text_requested` so they re-request when revisited).
 - `TextPage` stores packed text + fixed 32-byte `TextGlyph`s; `MAX_CACHED_TEXT_PAGES
   = 64` in the viewer; a 5,700-glyph page ≈ 184 KB. Keep `memory_bytes()` tiny.
 - Viewer texture cache is LRU and must respect the configured page-cache budget
