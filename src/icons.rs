@@ -445,8 +445,12 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
             seg(12.0, 10.9, 12.0, 16.9);
         }
         Icon::Refresh => {
-            line(arc(12.0, 12.0, 7.2, -60.0, 300.0));
-            line(vec![p(15.2, 3.6), p(17.0, 8.1), p(12.2, 8.6)]);
+            let end = 240.0_f32.to_radians();
+            let pts = arc(12.0, 12.0, 7.2, -60.0, 300.0);
+            if let Some(&tip) = pts.last() {
+                arrow_head(tip, vec2(-end.sin(), end.cos()), 3.3);
+            }
+            line(pts);
         }
         Icon::Clock => {
             circle(12.0, 12.0, 7.6);
