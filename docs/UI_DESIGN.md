@@ -483,15 +483,16 @@ all-caps); concrete numerals for page counts.
   shortcuts in the root. Manual Explorer edits appear automatically (rescanned
   about every 800 ms while the Library is visible) and via Refresh in the
   right-click menu.
-- **Minimal header:** constant 92 px height across Folders / All books (no grid
+- **Minimal header:** constant 102 px height across Folders / All books (no grid
   jump when toggling): a 24 px `Library` title row (clickable to return to the
   root when inside a folder or in All books; hover `accent_text`), then a canvas
-  row aligned to the grid's visual bounds (`library_grid_metrics` slot padding).
-  Breadcrumbs start at the first folder column; the quiet count ("Empty
-  folder"/"N items" in folders, "N books" in All books) sits 12 px after the
-  breadcrumb (or at the canvas start when no crumbs are shown); the `Folders` /
-  `All books` segmented control ends the canvas row. No back button,
-  top-right action buttons or Refresh icon.
+  row 10 px lower than before (16 px below the title bottom) aligned to the
+  grid's visual bounds (`library_grid_metrics` slot padding).
+  Breadcrumbs start at the first folder column; the quiet count ("0 items"/
+  "1 item"/"N items" in folders, "0 books"/"1 book"/"N books" in All books) sits
+  12 px after the breadcrumb (or at the canvas start when no crumbs are shown);
+  the `Folders` / `All books` segmented control ends the canvas row. No back
+  button, top-right action buttons or Refresh icon.
 - **Breadcrumbs:** shown only inside a folder in Folders view (`nav.len() > 1`,
   hidden at the root and in All books), on the canvas row starting at the first
   folder column (`library_breadcrumbs_ui`) — no `Library` crumb: `New folder`,
@@ -583,8 +584,8 @@ all-caps); concrete numerals for page counts.
   active book's Library folder.
 - Empty states: quiet centred block — 44 px app icon / icon, `ui_medium` 21 px
   title, muted hint "Right-click to import a PDF or create a folder." (Recents:
-  "No recent files yet"; All books: "No books yet"). Header count reads "Empty
-  folder" / "1 item" / "N items" (or "N books").
+  "No recent files yet"; All books: "No books yet"). Header count reads "0
+  items" / "1 item" / "N items" (or "0 books" / "1 book" / "N books").
 - Clicking a Library folder enters it; clicking a PDF card opens its workspace
   (restoring the book's remembered layout and replacing the current workspace).
 - **Settings is a page, not a modal window**: same sidebar (Settings active),

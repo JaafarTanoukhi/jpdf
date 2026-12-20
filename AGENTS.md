@@ -124,7 +124,7 @@ unsupported files ignored). External Explorer changes are picked up
 automatically (~800 ms while the Library page is visible) and via Refresh.
 Existing database books are migrated once into shortcuts in the root
 (`library_fs_v1` meta flag). Minimal header: title row with clickable `Library`
-title (returns to the root), then a 92 px canvas row aligned to the grid's
+title (returns to the root), then a 102 px header canvas row aligned to the grid's
 visual bounds: breadcrumbs start at the first card column, the quiet count sits
 right after the breadcrumb (or at the canvas start at the root / in All books),
 and the **Folders / All books** segmented toggle ends the canvas row; header
@@ -482,11 +482,12 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
 - **Note popover:** 6 px surface frame, 12 px padding, header + close, 4 note colour
   dots, focused multiline text area, Delete (left) + Save primary (right).
 - **Library page:** shared `library_browser_ui` (also embedded in the tab `+`
-  popup): always-92 px header: title row with clickable 24 px `Library` title
-  (goes root; hover `accent_text`), then a canvas row aligned to the grid's
+  popup): always-102 px header: title row with clickable 24 px `Library` title
+  (goes root; hover `accent_text`), then a canvas row placed 16 px below the
+  title bottom and aligned to the grid's
   visual bounds (`library_grid_metrics` slot padding): breadcrumbs start at the
-  first folder column (`library_breadcrumbs_ui`), quiet count ("Empty folder"/
-  "1 item"/"N items" or "N books") sits 12 px after the breadcrumb (or at the
+  first folder column (`library_breadcrumbs_ui`), quiet count ("0 items"/
+  "1 item"/"N items" or "0 books"/"1 book"/"N books") sits 12 px after the breadcrumb (or at the
   canvas start when no crumbs are shown), and `Folders` / `All books` segmented
   control sits at the canvas end; no back button, top-right action buttons or
   refresh icon, and the constant header height keeps the grid from jumping when

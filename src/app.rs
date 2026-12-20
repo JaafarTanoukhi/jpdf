@@ -6483,11 +6483,11 @@ fn library_browser_ui(
             // ---- Header: clickable Library title, then the canvas row with
             // breadcrumbs/count on the left and the view toggle on the right ----
             let show_crumbs = view == LibraryView::Folders && nav.len() > 1;
-            let header_h = 92.0;
+            let header_h = 102.0;
             let (header, _) = ui.allocate_exact_size(vec2(avail_w, header_h), Sense::hover());
             let left = header.min.x + margin;
             let right = header.max.x - margin;
-            let row_cy = header.min.y + 66.0;
+            let row_cy = header.min.y + 76.0;
             let count_items = if view == LibraryView::AllBooks {
                 all_books.len()
             } else {
@@ -6524,13 +6524,13 @@ fn library_browser_ui(
             }
             let count = if view == LibraryView::AllBooks {
                 match all_books.len() {
-                    0 => "No books".to_string(),
+                    0 => "0 books".to_string(),
                     1 => "1 book".to_string(),
                     n => format!("{n} books"),
                 }
             } else {
                 match entries.len() {
-                    0 => "Empty folder".to_string(),
+                    0 => "0 items".to_string(),
                     1 => "1 item".to_string(),
                     n => format!("{n} items"),
                 }
