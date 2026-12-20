@@ -132,6 +132,21 @@ struct LibraryBrowserState {
     /// leaves the breadcrumb row (or the drag ends), preventing reflow cascades.
     drag_nav_latched: bool,
     inline_edit: Option<InlineFolderEdit>,
+    /// Selected item paths in the current view (entry paths, not targets).
+    selected: HashSet<PathBuf>,
+    /// Anchor for Shift+click range selection in the current view order.
+    selection_anchor: Option<PathBuf>,
+    /// Windows-style selection rectangle drag on empty grid space.
+    marquee: Option<LibraryMarquee>,
+}
+
+/// Active background selection rectangle.
+struct LibraryMarquee {
+    start: Pos2,
+    current: Pos2,
+    /// Selection kept while Ctrl/Shift-dragging a new rectangle.
+    base: HashSet<PathBuf>,
+    moved: bool,
 }
 
 /// Result of clicking or drag-hovering an ancestor breadcrumb.
@@ -143,11 +158,51 @@ struct BreadcrumbHit {
 
 /// A card (PDF or reorderable folder) being dragged inside the Library grid.
 #[derive(Clone, Debug)]
-struct LibraryDrag {
+struct LibraryDragItem {
     path: PathBuf,
     name: String,
-    pointer: Pos2,
     is_dir: bool,
+}
+
+#[derive(Clone, Debug)]
+struct LibraryDrag {
+    items: Vec<LibraryDragItem>,
+    label: String,
+    pointer: Pos2,
+}
+
+/// Painted geometry metadata of one visible card, shared by drop targets and
+/// marquee hit testing.
+#[derive(Clone, Debug)]
+struct LibraryCardGeom {
+    path: PathBuf,
+    cell: Rect,
+    is_dir: bool,
+    folder_target: PathBuf,
+    managed: bool,
+    missing: bool,
+}
+
+/// A selected item summary used by shared context menus and Delete.
+#[derive(Clone, Debug)]
+struct LibrarySelectionItem {
+    path: PathBuf,
+    name: String,
+    target: PathBuf,
+    is_dir: bool,
+    shortcut: bool,
+    missing: bool,
+    managed: bool,
+    book_key: String,
+    nav: Option<Vec<LibrarySegment>>,
+}
+
+/// One item in a multi-delete confirmation.
+#[derive(Clone, Debug)]
+struct LibraryDeleteItem {
+    path: PathBuf,
+    name: String,
+    shortcut: bool,
 }
 
 /// State of the Mac-style open panel shown by the tab strip "+" button.
@@ -170,8 +225,8 @@ struct LibraryUiActions {
     new_folder: bool,
     show_in_explorer: Option<PathBuf>,
     dialog: Option<LibraryDialog>,
-    move_entry: Option<(PathBuf, PathBuf)>,
-    group_pdfs: Option<(PathBuf, PathBuf)>,
+    move_entries: Option<(Vec<PathBuf>, PathBuf)>,
+    group_items: Option<Vec<PathBuf>>,
     reorder_folders: Option<(PathBuf, Vec<String>)>,
     rename_inline: Option<InlineRename>,
 }
@@ -194,9 +249,15 @@ enum LibraryDialog {
         name: String,
         shortcut: bool,
     },
+    ConfirmDeleteSelection {
+        items: Vec<LibraryDeleteItem>,
+    },
     ConfirmResetProgress {
         path: String,
         name: String,
+    },
+    ConfirmResetProgressSelection {
+        books: Vec<(String, String)>,
     },
 }
 
@@ -883,58 +944,91 @@ impl JpdfApp {
     }
 
     fn delete_library_path(&mut self, path: &Path) {
-        if path == self.library_current_dir() {
-            return;
-        }
-        if library::is_recents_dir(path) {
-            self.set_toast("Recents is managed automatically.");
-            return;
-        }
-        match library::delete_entry(path) {
-            Ok(()) => {
-                if let (Some(parent), Some(file_name)) = (
-                    path.parent(),
-                    path.file_name().map(|name| name.to_string_lossy().to_string()),
-                ) {
-                    library::remove_from_folder_order(parent, &file_name);
-                }
-                self.invalidate_library_previews();
-                self.refresh_all_library_browsers();
-                self.set_toast("Removed from Library.");
+        self.delete_library_paths(&[path.to_path_buf()]);
+    }
+
+    fn delete_library_paths(&mut self, paths: &[PathBuf]) {
+        let current_dir = self.library_current_dir().to_path_buf();
+        let mut removed = 0usize;
+        let mut first_error: Option<String> = None;
+        for path in paths {
+            if path == &current_dir {
+                continue;
             }
-            Err(error) => self.set_toast(error),
+            if library::is_recents_dir(path) {
+                self.set_toast("Recents is managed automatically.");
+                return;
+            }
+            match library::delete_entry(path) {
+                Ok(()) => {
+                    if let (Some(parent), Some(file_name)) = (
+                        path.parent(),
+                        path.file_name().map(|name| name.to_string_lossy().to_string()),
+                    ) {
+                        library::remove_from_folder_order(parent, &file_name);
+                    }
+                    removed += 1;
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        if removed > 0 {
+            self.invalidate_library_previews();
+            self.refresh_all_library_browsers();
+        }
+        if let Some(error) = first_error {
+            self.set_toast(error);
+        } else if removed == 1 {
+            self.set_toast("Removed from Library.");
+        } else if removed > 1 {
+            self.set_toast(format!("Removed {removed} items from Library."));
         }
     }
 
-    fn move_library_entry(&mut self, src: &Path, dest_dir: &Path) {
+    fn move_library_entries(&mut self, srcs: &[PathBuf], dest_dir: &Path) {
         if library::is_recents_dir(dest_dir) {
             self.set_toast("Recents only contains shortcuts to recently opened PDFs.");
             return;
         }
-        let moved = !library::is_same_parent(src, dest_dir);
-        match library::move_entry_into(src, dest_dir) {
-            Ok(_) => {
-                if moved
-                    && let Some(parent) = src.parent()
-                    && let Some(file_name) = src.file_name()
-                {
-                    library::remove_from_folder_order(parent, &file_name.to_string_lossy());
+        let mut moved_count = 0usize;
+        let mut first_error: Option<String> = None;
+        for src in srcs {
+            let moved = !library::is_same_parent(src, dest_dir);
+            match library::move_entry_into(src, dest_dir) {
+                Ok(_) => {
+                    if moved {
+                        if let (Some(parent), Some(file_name)) = (src.parent(), src.file_name()) {
+                            library::remove_from_folder_order(parent, &file_name.to_string_lossy());
+                        }
+                        moved_count += 1;
+                    }
                 }
-                self.invalidate_library_previews();
-                self.refresh_all_library_browsers();
-                self.set_toast("Moved.");
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
             }
-            Err(error) => self.set_toast(error),
+        }
+        if moved_count > 0 {
+            self.invalidate_library_previews();
+            self.refresh_all_library_browsers();
+        }
+        if let Some(error) = first_error {
+            self.set_toast(error);
+        } else if moved_count == 1 {
+            self.set_toast("Moved.");
+        } else if moved_count > 1 {
+            self.set_toast(format!("Moved {moved_count} items."));
         }
     }
 
-    fn group_library_pdfs_in(
-        &mut self,
-        parent: &Path,
-        first: &Path,
-        second: &Path,
-    ) -> Option<PathBuf> {
-        match library::group_files_into_new_folder(parent, first, second) {
+    fn group_library_items_in(&mut self, parent: &Path, items: &[PathBuf]) -> Option<PathBuf> {
+        match library::group_entries_into_new_folder(parent, items) {
             Ok(folder) => {
                 self.invalidate_library_previews();
                 self.refresh_all_library_browsers();
@@ -3782,6 +3876,7 @@ impl JpdfApp {
 
     fn library_ui(&mut self, ui: &mut Ui, pal: &Palette) -> Option<AppCmd> {
         let logo = self.logo(pal.dark).clone();
+        let allow_shortcuts = self.library_dialog.is_none() && self.update_dialog.is_none();
         let actions = library_browser_ui(
             ui,
             pal,
@@ -3789,6 +3884,7 @@ impl JpdfApp {
             &self.storage,
             &self.cover_textures,
             &logo,
+            allow_shortcuts,
         );
         let LibraryUiActions {
             open_book,
@@ -3802,8 +3898,8 @@ impl JpdfApp {
             new_folder,
             show_in_explorer,
             dialog,
-            move_entry,
-            group_pdfs,
+            move_entries,
+            group_items,
             reorder_folders,
             rename_inline,
         } = actions;
@@ -3812,6 +3908,7 @@ impl JpdfApp {
             self.library.view = LibraryView::Folders;
             self.library.nav.truncate(1);
             self.library.drag = None;
+            clear_library_selection(&mut self.library);
             self.refresh_library();
         }
         if let Some(view) = switch_view
@@ -3819,17 +3916,21 @@ impl JpdfApp {
         {
             self.library.view = view;
             self.library.drag = None;
+            clear_library_selection(&mut self.library);
             self.refresh_library();
         }
         if let Some(nav) = navigate {
             self.library.view = LibraryView::Folders;
             self.library.nav = nav;
+            self.library.drag_nav_latched = false;
+            clear_library_selection(&mut self.library);
             // Keep an in-progress PDF drag alive when hovering a breadcrumb.
             self.refresh_library();
         }
         if let Some(segment) = enter_folder {
             self.library.nav.push(segment);
             self.library.drag = None;
+            clear_library_selection(&mut self.library);
             self.refresh_library();
         }
         if refresh {
@@ -3854,15 +3955,15 @@ impl JpdfApp {
                 });
             }
         }
-        if let Some((src, dest)) = move_entry {
-            self.move_library_entry(&src, &dest);
+        if let Some((srcs, dest)) = move_entries {
+            self.move_library_entries(&srcs, &dest);
         }
         if let Some((dir, names)) = reorder_folders {
             self.apply_folder_order(&dir, &names);
         }
-        if let Some((first, second)) = group_pdfs {
+        if let Some(items) = group_items {
             let parent = self.library_current_dir().to_path_buf();
-            if let Some(folder) = self.group_library_pdfs_in(&parent, &first, &second) {
+            if let Some(folder) = self.group_library_items_in(&parent, &items) {
                 let name = folder
                     .file_name()
                     .map(|name| name.to_string_lossy().to_string())
@@ -3951,6 +4052,7 @@ impl JpdfApp {
                             storage,
                             cover_textures,
                             &logo,
+                            !dialog_on_top,
                         ));
                     },
                 );
@@ -4016,6 +4118,7 @@ impl JpdfApp {
             picker.browser.view = LibraryView::Folders;
             picker.browser.nav.truncate(1);
             picker.browser.drag = None;
+            clear_library_selection(&mut picker.browser);
             nav_changed = true;
         }
         if let Some(view) = actions.switch_view
@@ -4023,17 +4126,21 @@ impl JpdfApp {
         {
             picker.browser.view = view;
             picker.browser.drag = None;
+            clear_library_selection(&mut picker.browser);
             nav_changed = true;
         }
         if let Some(nav) = actions.navigate.take() {
             picker.browser.view = LibraryView::Folders;
             picker.browser.nav = nav;
+            picker.browser.drag_nav_latched = false;
+            clear_library_selection(&mut picker.browser);
             // Keep an in-progress PDF drag alive when hovering a breadcrumb.
             nav_changed = true;
         }
         if let Some(segment) = actions.enter_folder.take() {
             picker.browser.nav.push(segment);
             picker.browser.drag = None;
+            clear_library_selection(&mut picker.browser);
             nav_changed = true;
         }
         if actions.refresh {
@@ -4089,20 +4196,20 @@ impl JpdfApp {
                 }
             }
         }
-        if let Some((src, dest)) = actions.move_entry {
-            self.move_library_entry(&src, &dest);
+        if let Some((srcs, dest)) = actions.move_entries {
+            self.move_library_entries(&srcs, &dest);
         }
         if let Some((dir, names)) = actions.reorder_folders {
             self.apply_folder_order(&dir, &names);
         }
-        if let Some((first, second)) = actions.group_pdfs {
+        if let Some(items) = actions.group_items {
             let parent = self
                 .tab_picker
                 .as_ref()
                 .and_then(|picker| picker.browser.nav.last())
                 .map(|segment| segment.path.clone())
                 .unwrap_or_else(|| current_dir.clone());
-            if let Some(folder) = self.group_library_pdfs_in(&parent, &first, &second) {
+            if let Some(folder) = self.group_library_items_in(&parent, &items) {
                 let name = folder
                     .file_name()
                     .map(|name| name.to_string_lossy().to_string())
@@ -4326,6 +4433,63 @@ impl JpdfApp {
                             }
                         });
                     }
+                    LibraryDialog::ConfirmDeleteSelection { items } => {
+                        let count = items.len();
+                        let all_shortcuts = items.iter().all(|item| item.shortcut);
+                        let title = if all_shortcuts {
+                            format!("Remove {count} shortcuts?")
+                        } else {
+                            format!("Delete {count} items?")
+                        };
+                        ui.label(
+                            RichText::new(title)
+                                .font(fonts::ui_medium(20.0))
+                                .color(pal.ink),
+                        );
+                        ui.add_space(6.0);
+                        let caption = if all_shortcuts {
+                            format!(
+                                "Remove {count} shortcuts from the Library folder? The originals stay on this PC."
+                            )
+                        } else {
+                            format!(
+                                "This removes {count} items from the Library folder. Folders are deleted with everything inside them."
+                            )
+                        };
+                        ui.label(
+                            RichText::new(caption)
+                                .font(fonts::ui(12.5))
+                                .color(pal.muted),
+                        );
+                        ui.add_space(8.0);
+                        let names = items
+                            .iter()
+                            .map(|item| format!("“{}”", item.name))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(names)
+                                    .font(fonts::ui(11.5))
+                                    .color(pal.muted),
+                            )
+                            .truncate(),
+                        );
+                        ui.add_space(20.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if button(ui, pal, "Delete", None, ButtonKind::Danger, true, 0.0)
+                                .clicked()
+                            {
+                                confirm_delete = true;
+                            }
+                            ui.add_space(8.0);
+                            if button(ui, pal, "Cancel", None, ButtonKind::Ghost, true, 0.0)
+                                .clicked()
+                            {
+                                cancel = true;
+                            }
+                        });
+                    }
                     LibraryDialog::ConfirmResetProgress { name, .. } => {
                         ui.label(
                             RichText::new("Reset reading progress?")
@@ -4339,6 +4503,50 @@ impl JpdfApp {
                             ))
                             .font(fonts::ui(12.5))
                             .color(pal.muted),
+                        );
+                        ui.add_space(20.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if button(ui, pal, "Reset", None, ButtonKind::Primary, true, 0.0)
+                                .clicked()
+                            {
+                                confirm_delete = true;
+                            }
+                            ui.add_space(8.0);
+                            if button(ui, pal, "Cancel", None, ButtonKind::Ghost, true, 0.0)
+                                .clicked()
+                            {
+                                cancel = true;
+                            }
+                        });
+                    }
+                    LibraryDialog::ConfirmResetProgressSelection { books } => {
+                        let count = books.len();
+                        ui.label(
+                            RichText::new("Reset reading progress?")
+                                .font(fonts::ui_medium(20.0))
+                                .color(pal.ink),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Return {count} books to page 1 next time they open. Highlights, notes and bookmarks stay saved."
+                            ))
+                            .font(fonts::ui(12.5))
+                            .color(pal.muted),
+                        );
+                        ui.add_space(8.0);
+                        let names = books
+                            .iter()
+                            .map(|(_, name)| format!("“{name}”"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(names)
+                                    .font(fonts::ui(11.5))
+                                    .color(pal.muted),
+                            )
+                            .truncate(),
                         );
                         ui.add_space(20.0);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4412,11 +4620,31 @@ impl JpdfApp {
                     });
                 }
             }
+            LibraryDialog::ConfirmDeleteSelection { items } => {
+                if confirm_delete {
+                    let paths: Vec<PathBuf> = items.iter().map(|item| item.path.clone()).collect();
+                    self.delete_library_paths(&paths);
+                } else {
+                    self.library_dialog = Some(LibraryDialog::ConfirmDeleteSelection { items });
+                }
+            }
             LibraryDialog::ConfirmResetProgress { path, name } => {
                 if confirm_delete {
                     self.reset_book_progress(&path);
                 } else {
                     self.library_dialog = Some(LibraryDialog::ConfirmResetProgress { path, name });
+                }
+            }
+            LibraryDialog::ConfirmResetProgressSelection { books } => {
+                if confirm_delete {
+                    for (key, _) in &books {
+                        self.reset_book_progress(key);
+                    }
+                    if books.len() > 1 {
+                        self.set_toast(format!("Reading progress reset for {} books.", books.len()));
+                    }
+                } else {
+                    self.library_dialog = Some(LibraryDialog::ConfirmResetProgressSelection { books });
                 }
             }
         }
@@ -6910,6 +7138,12 @@ fn library_scanned_entries(nav: &[LibrarySegment], recents_enabled: bool) -> Vec
     entries
 }
 
+fn clear_library_selection(browser: &mut LibraryBrowserState) {
+    browser.selected.clear();
+    browser.selection_anchor = None;
+    browser.marquee = None;
+}
+
 fn refresh_library_browser(browser: &mut LibraryBrowserState, recents_enabled: bool) {
     let entries = library_scanned_entries(&browser.nav, recents_enabled);
     let folder_paths: HashSet<PathBuf> = entries
@@ -6930,6 +7164,27 @@ fn refresh_library_browser(browser: &mut LibraryBrowserState, recents_enabled: b
     if browser.view == LibraryView::AllBooks {
         browser.all_books = build_all_books_list(recents_enabled);
     }
+    let valid: HashSet<PathBuf> = if browser.view == LibraryView::AllBooks {
+        browser
+            .all_books
+            .iter()
+            .map(|book| book.entry.path.clone())
+            .collect()
+    } else {
+        browser
+            .entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect()
+    };
+    browser.selected.retain(|path| valid.contains(path));
+    if browser
+        .selection_anchor
+        .as_ref()
+        .is_some_and(|anchor| !valid.contains(anchor))
+    {
+        browser.selection_anchor = None;
+    }
 }
 
 /// Painted geometry of one folder card, used for drag-drop hit testing,
@@ -6937,15 +7192,9 @@ fn refresh_library_browser(browser: &mut LibraryBrowserState, recents_enabled: b
 #[derive(Clone, Debug)]
 struct FolderGeom {
     path: PathBuf,
-    target: PathBuf,
     cell: Rect,
     visual: Rect,
-    band: Rect,
     managed: bool,
-}
-
-fn folder_drop_band(cell: Rect, visual: Rect) -> Rect {
-    Rect::from_min_max(pos2(visual.min.x, visual.min.y), pos2(visual.max.x, cell.max.y))
 }
 
 fn entry_file_name(path: &Path) -> String {
@@ -7228,9 +7477,354 @@ fn build_all_books_list(recents_enabled: bool) -> Vec<LibraryBookItem> {
     books
 }
 
+fn library_entry_can_drag(entry: &LibraryEntry, in_recents: bool) -> bool {
+    !in_recents && !entry.missing && !(entry.is_dir && library::is_recents_dir(&entry.path))
+}
+
+fn library_entry_segment(entry: &LibraryEntry) -> LibrarySegment {
+    LibrarySegment {
+        name: entry.name.clone(),
+        path: if entry.shortcut {
+            entry.target.clone()
+        } else {
+            entry.path.clone()
+        },
+    }
+}
+
+fn selected_library_items(
+    view: LibraryView,
+    entries: &[LibraryEntry],
+    all_books: &[LibraryBookItem],
+    selected: &HashSet<PathBuf>,
+) -> Vec<LibrarySelectionItem> {
+    if view == LibraryView::AllBooks {
+        all_books
+            .iter()
+            .filter(|book| selected.contains(&book.entry.path))
+            .map(|book| LibrarySelectionItem {
+                path: book.entry.path.clone(),
+                name: book.entry.name.clone(),
+                target: book.entry.target.clone(),
+                is_dir: false,
+                shortcut: book.entry.shortcut,
+                missing: book.entry.missing,
+                managed: false,
+                book_key: book.key.clone(),
+                nav: Some(book.nav.clone()),
+            })
+            .collect()
+    } else {
+        entries
+            .iter()
+            .filter(|entry| selected.contains(&entry.path))
+            .map(|entry| {
+                let managed = entry.is_dir && library::is_recents_dir(&entry.path);
+                LibrarySelectionItem {
+                    path: entry.path.clone(),
+                    name: entry.name.clone(),
+                    target: entry.target.clone(),
+                    is_dir: entry.is_dir,
+                    shortcut: entry.shortcut,
+                    missing: entry.missing,
+                    managed,
+                    book_key: if entry.is_dir {
+                        String::new()
+                    } else {
+                        crate::storage::normalize_path(&entry.target)
+                    },
+                    nav: None,
+                }
+            })
+            .collect()
+    }
+}
+
+fn library_apply_click_selection(
+    selected: &mut HashSet<PathBuf>,
+    anchor: &mut Option<PathBuf>,
+    order: &[PathBuf],
+    clicked: &Path,
+    ctrl: bool,
+    shift: bool,
+) {
+    if shift {
+        let anchor_path = anchor
+            .clone()
+            .filter(|path| order.iter().any(|candidate| candidate == path))
+            .unwrap_or_else(|| clicked.to_path_buf());
+        let start = order
+            .iter()
+            .position(|path| path == &anchor_path)
+            .unwrap_or(0);
+        let end = order
+            .iter()
+            .position(|path| path == clicked)
+            .unwrap_or(start);
+        let (lo, hi) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        if !ctrl {
+            selected.clear();
+        }
+        for path in &order[lo..=hi] {
+            selected.insert(path.clone());
+        }
+        if anchor
+            .as_ref()
+            .is_none_or(|path| !order.iter().any(|candidate| candidate == path))
+        {
+            *anchor = Some(anchor_path);
+        }
+    } else if ctrl {
+        if !selected.remove(clicked) {
+            selected.insert(clicked.to_path_buf());
+        }
+        *anchor = Some(clicked.to_path_buf());
+    } else {
+        selected.clear();
+        selected.insert(clicked.to_path_buf());
+        *anchor = Some(clicked.to_path_buf());
+    }
+}
+
+fn library_marquee_selection(
+    base: &HashSet<PathBuf>,
+    rect: Rect,
+    cards: &[LibraryCardGeom],
+) -> HashSet<PathBuf> {
+    let mut selected = base.clone();
+    for card in cards {
+        if card.cell.intersects(rect) {
+            selected.insert(card.path.clone());
+        }
+    }
+    selected
+}
+
+fn library_context_menu_available(selected: &HashSet<PathBuf>) -> bool {
+    if selected.is_empty() {
+        return false;
+    }
+    if selected.len() == 1 {
+        return true;
+    }
+    // A multi-selection that includes the managed Recents folder has no
+    // eligible shared action (no delete, no reset progress, no single-item rows).
+    !selected.iter().any(|path| library::is_recents_dir(path))
+}
+
+fn library_delete_dialog_for_items(items: &[LibrarySelectionItem]) -> Option<LibraryDialog> {
+    if items.is_empty() || items.iter().any(|item| item.managed) {
+        return None;
+    }
+    if items.len() == 1 {
+        let item = &items[0];
+        return Some(if item.is_dir {
+            LibraryDialog::ConfirmDeleteFolder {
+                path: item.path.clone(),
+                name: item.name.clone(),
+                shortcut: item.shortcut,
+            }
+        } else {
+            LibraryDialog::ConfirmDeleteBook {
+                path: item.path.clone(),
+                name: item.name.clone(),
+                shortcut: item.shortcut,
+            }
+        });
+    }
+    Some(LibraryDialog::ConfirmDeleteSelection {
+        items: items
+            .iter()
+            .map(|item| LibraryDeleteItem {
+                path: item.path.clone(),
+                name: item.name.clone(),
+                shortcut: item.shortcut,
+            })
+            .collect(),
+    })
+}
+
+/// Shared right-click menu for the current selection (single or multi).
+fn library_context_menu(
+    ui: &mut Ui,
+    pal: &Palette,
+    view: LibraryView,
+    items: &[LibrarySelectionItem],
+    actions: &mut LibraryUiActions,
+    pending_edit: &mut Option<InlineFolderEdit>,
+) {
+    if items.is_empty() {
+        return;
+    }
+    ui.set_width(208.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let single = items.len() == 1;
+
+    // Open is always the first entry for a single folder or file.
+    if single && !items[0].missing {
+        let item = &items[0];
+        let icon = if item.is_dir {
+            Icon::FolderOpen
+        } else {
+            Icon::BookOpen
+        };
+        if menu_item(ui, pal, Some(icon), "Open", None, None).clicked() {
+            if item.is_dir {
+                actions.enter_folder = Some(LibrarySegment {
+                    name: item.name.clone(),
+                    path: if item.shortcut {
+                        item.target.clone()
+                    } else {
+                        item.path.clone()
+                    },
+                });
+            } else {
+                actions.open_book = Some(item.target.clone());
+            }
+            ui.close();
+        }
+    }
+    if view == LibraryView::AllBooks
+        && single
+        && let Some(nav) = items[0].nav.clone()
+        && menu_item(ui, pal, Some(Icon::Folder), "Show in folder view", None, None).clicked()
+    {
+        actions.navigate = Some(nav);
+        ui.close();
+    }
+    if single
+        && menu_item(
+            ui,
+            pal,
+            Some(Icon::FolderOpen),
+            "Show in File Explorer",
+            None,
+            None,
+        )
+        .clicked()
+    {
+        actions.show_in_explorer = Some(items[0].path.clone());
+        ui.close();
+    }
+    if single
+        && items[0].is_dir
+        && !items[0].managed
+        && menu_item(ui, pal, Some(Icon::PenLine), "Rename folder", None, None).clicked()
+    {
+        *pending_edit = Some(InlineFolderEdit {
+            path: items[0].path.clone(),
+            name: items[0].name.clone(),
+            shortcut: items[0].shortcut,
+            focus: true,
+        });
+        ui.close();
+    }
+
+    let all_files = !items.is_empty() && items.iter().all(|item| !item.is_dir);
+    let mut has_above_delete = false;
+    if all_files {
+        if menu_item(
+            ui,
+            pal,
+            Some(Icon::Undo),
+            "Reset book progress",
+            None,
+            None,
+        )
+        .clicked()
+        {
+            actions.dialog = Some(if single {
+                LibraryDialog::ConfirmResetProgress {
+                    path: items[0].book_key.clone(),
+                    name: items[0].name.clone(),
+                }
+            } else {
+                LibraryDialog::ConfirmResetProgressSelection {
+                    books: items
+                        .iter()
+                        .map(|item| (item.book_key.clone(), item.name.clone()))
+                        .collect(),
+                }
+            });
+            ui.close();
+        }
+        has_above_delete = true;
+    }
+
+    if let Some(dialog) = library_delete_dialog_for_items(items) {
+        if has_above_delete || (single && items[0].is_dir && !items[0].managed) {
+            menu_divider(ui, pal);
+        }
+        let label = if single && items[0].is_dir {
+            if items[0].shortcut {
+                "Remove shortcut"
+            } else {
+                "Delete folder"
+            }
+        } else {
+            "Delete"
+        };
+        if menu_item(ui, pal, Some(Icon::Trash), label, None, None).clicked() {
+            actions.dialog = Some(dialog);
+            ui.close();
+        }
+    }
+}
+
 /// Shared Library browser used by the main Library page and by the tab "+"
 /// open-panel popup: header with clickable Library title and Folders / All
 /// books toggle, folder illustration/cover grid, drag/drop and context menus.
+fn centered_clamped_height(
+    painter: &egui::Painter,
+    max_width: f32,
+    max_rows: usize,
+    text: &str,
+    font: eframe::egui::FontId,
+) -> f32 {
+    let mut job = LayoutJob::simple(text.to_owned(), font, Color32::WHITE, max_width);
+    job.halign = Align::Center;
+    job.wrap.max_rows = max_rows;
+    job.wrap.overflow_character = Some('.');
+    painter.layout_job(job).size().y
+}
+
+/// Uniform selection tile around a card's visual, title and meta line, so the
+/// item sits centered in the highlight instead of hugging the cell's empty
+/// bottom text band.
+fn library_card_selection_rect(
+    painter: &egui::Painter,
+    cell: Rect,
+    visual: Rect,
+    card_w: f32,
+    title: &str,
+    editing: bool,
+    has_progress: bool,
+) -> Rect {
+    let title_h = if editing {
+        26.0
+    } else {
+        centered_clamped_height(painter, card_w, 2, title, fonts::ui_medium(14.0))
+    };
+    let meta_h = painter
+        .layout_no_wrap("PDF".to_string(), fonts::ui(11.5), Color32::WHITE)
+        .size()
+        .y;
+    let meta_y = visual.max.y + 10.0 + title_h + 1.0;
+    let mut content_bottom = meta_y + meta_h;
+    if has_progress {
+        content_bottom = content_bottom.max(meta_y + 22.0);
+    }
+    let pad = 8.0;
+    Rect::from_min_max(
+        pos2(cell.min.x, visual.min.y - pad),
+        pos2(cell.max.x, (content_bottom + pad).min(cell.max.y - 4.0)),
+    )
+}
+
 fn library_browser_ui(
     ui: &mut Ui,
     pal: &Palette,
@@ -7238,10 +7832,12 @@ fn library_browser_ui(
     storage: &Storage,
     cover_textures: &HashMap<String, (TextureHandle, f32)>,
     logo: &TextureHandle,
+    allow_shortcuts: bool,
 ) -> LibraryUiActions {
     let mut actions = LibraryUiActions::default();
     let ctx = ui.ctx().clone();
     let browser_area = ui.max_rect();
+    let base_layer = ui.layer_id();
     let bg_response = ui.interact(
         browser_area,
         ui.scope_id().with("jpdf-library-bg"),
@@ -7253,6 +7849,36 @@ fn library_browser_ui(
     let view = browser.view;
     let all_books = browser.all_books.clone();
     let folder_previews = browser.folder_previews.clone();
+    let mut selected = std::mem::take(&mut browser.selected);
+    let mut selection_anchor = browser.selection_anchor.take();
+    let mut marquee = browser.marquee.take();
+    let (modifier_ctrl, modifier_shift) = ctx.input(|input| {
+        let mut ctrl = input.modifiers.ctrl || input.modifiers.command;
+        let mut shift = input.modifiers.shift;
+        // Use the modifier state carried by the primary button event itself:
+        // release and key-up can arrive in the same frame (egui would then only
+        // expose the already-cleared `input.modifiers` when `clicked()` fires).
+        for event in &input.events {
+            if let egui::Event::PointerButton {
+                button: egui::PointerButton::Primary,
+                modifiers,
+                ..
+            } = event
+            {
+                ctrl = modifiers.ctrl || modifiers.command;
+                shift = modifiers.shift;
+            }
+        }
+        (ctrl, shift)
+    });
+    let visible_order: Vec<PathBuf> = if view == LibraryView::AllBooks {
+        all_books
+            .iter()
+            .map(|book| book.entry.path.clone())
+            .collect()
+    } else {
+        entries.iter().map(|entry| entry.path.clone()).collect()
+    };
     let in_recents = nav
         .last()
         .is_some_and(|segment| library::is_recents_dir(&segment.path));
@@ -7266,6 +7892,10 @@ fn library_browser_ui(
         .as_ref()
         .map(|drag| drag.pointer)
         .filter(|_| ctx.input(|input| input.pointer.primary_down()));
+    let drag_paths: HashSet<PathBuf> = drag_previous
+        .as_ref()
+        .map(|drag| drag.items.iter().map(|item| item.path.clone()).collect())
+        .unwrap_or_default();
     let mut drag_nav_latched = browser.drag_nav_latched
         && drag_pointer.is_some()
         && view == LibraryView::Folders
@@ -7276,7 +7906,8 @@ fn library_browser_ui(
     let mut pending_edit: Option<InlineFolderEdit> = None;
     let mut inline_commit = false;
     let mut inline_cancel = false;
-    let mut card_rects: Vec<(PathBuf, Rect, bool, PathBuf)> = Vec::new();
+    let mut card_geoms: Vec<LibraryCardGeom> = Vec::new();
+    let mut body_rect: Option<Rect> = None;
     let mut folder_geoms: Vec<FolderGeom> = Vec::new();
     let mut folder_grid_rect: Option<Rect> = None;
     let mut records: HashMap<String, BookRecord> = HashMap::new();
@@ -7422,6 +8053,14 @@ fn library_browser_ui(
                 );
             }
             ui.add_space(8.0);
+            let viewport_clip = ui.clip_rect().intersect(browser_area);
+            let body = Rect::from_min_max(
+                pos2(viewport_clip.min.x, (header.max.y + 4.0).max(viewport_clip.min.y)),
+                viewport_clip.max,
+            );
+            if body.is_positive() {
+                body_rect = Some(body);
+            }
 
             if view == LibraryView::Folders {
                 if entries.is_empty() {
@@ -7557,11 +8196,6 @@ fn library_browser_ui(
                         pos2(cell.center().x - visual_w * 0.5, shelf_bottom - visual_h),
                         vec2(visual_w, visual_h),
                     );
-                    let band = if is_folder {
-                        folder_drop_band(cell, visual)
-                    } else {
-                        cell
-                    };
                     let folder_target = if is_folder {
                         if shortcut {
                             entry.target.clone()
@@ -7574,19 +8208,15 @@ fn library_browser_ui(
                     if is_folder {
                         folder_geoms.push(FolderGeom {
                             path: entry.path.clone(),
-                            target: folder_target.clone(),
                             cell,
                             visual,
-                            band,
                             managed,
                         });
                     }
                     if !cell.intersects(clip) {
                         continue;
                     }
-                    let can_drag = !in_recents
-                        && !missing
-                        && if is_folder { !managed } else { true };
+                    let can_drag = library_entry_can_drag(entry, in_recents);
                     let key = crate::storage::normalize_path(&entry.target);
                     let record = if is_folder { None } else { records.get(&key) };
                     let sense = if can_drag {
@@ -7599,16 +8229,85 @@ fn library_browser_ui(
                     let editing_this = inline_edit
                         .as_ref()
                         .is_some_and(|edit| edit.path == entry.path);
-                    card_rects.push((entry.path.clone(), cell, is_folder, folder_target));
+                    card_geoms.push(LibraryCardGeom {
+                        path: entry.path.clone(),
+                        cell,
+                        is_dir: is_folder,
+                        folder_target: folder_target.clone(),
+                        managed,
+                        missing,
+                    });
                     if can_drag && !had_inline_edit && response.drag_started() {
-                        drag_start = Some(LibraryDrag {
-                            path: entry.path.clone(),
-                            name: entry.name.clone(),
-                            pointer: ctx.pointer_latest_pos().unwrap_or(cell.center()),
-                            is_dir: is_folder,
-                        });
+                        if !selected.contains(&entry.path) {
+                            selected.clear();
+                            selected.insert(entry.path.clone());
+                            selection_anchor = Some(entry.path.clone());
+                        }
+                        let items: Vec<LibraryDragItem> = entries
+                            .iter()
+                            .filter(|candidate| {
+                                selected.contains(&candidate.path)
+                                    && library_entry_can_drag(candidate, in_recents)
+                            })
+                            .map(|candidate| LibraryDragItem {
+                                path: candidate.path.clone(),
+                                name: candidate.name.clone(),
+                                is_dir: candidate.is_dir,
+                            })
+                            .collect();
+                        if !items.is_empty() {
+                            let label = if items.len() == 1 {
+                                items[0].name.clone()
+                            } else {
+                                format!("{} items", items.len())
+                            };
+                            drag_start = Some(LibraryDrag {
+                                items,
+                                label,
+                                pointer: ctx.pointer_latest_pos().unwrap_or(cell.center()),
+                            });
+                        }
                     }
+                    if !had_inline_edit && response.clicked() {
+                        library_apply_click_selection(
+                            &mut selected,
+                            &mut selection_anchor,
+                            &visible_order,
+                            &entry.path,
+                            modifier_ctrl,
+                            modifier_shift,
+                        );
+                    }
+                    if !had_inline_edit && response.secondary_clicked() {
+                        if !selected.contains(&entry.path) {
+                            selected.clear();
+                            selected.insert(entry.path.clone());
+                            selection_anchor = Some(entry.path.clone());
+                        }
+                    }
+                    let is_selected = selected.contains(&entry.path);
                     let hovered = response.hovered() || response.dragged();
+                    if is_selected {
+                        let has_progress = !missing
+                            && !is_folder
+                            && record.is_some_and(|book| book.last_page > 1);
+                        let selection = library_card_selection_rect(
+                            &painter,
+                            cell,
+                            visual,
+                            card_w,
+                            &entry.name,
+                            editing_this,
+                            has_progress,
+                        );
+                        painter.rect_filled(selection, CornerRadius::same(4), pal.accent_soft);
+                        painter.rect_stroke(
+                            selection.shrink(0.5),
+                            CornerRadius::same(4),
+                            Stroke::new(1.0, pal.accent_soft_border),
+                            StrokeKind::Inside,
+                        );
+                    }
                     if is_folder {
                         let previews = folder_previews
                             .get(&entry.path)
@@ -7643,22 +8342,20 @@ fn library_browser_ui(
                             hovered,
                         );
                     }
-                    if drag_previous.as_ref().is_some_and(|drag| {
-                        !in_recents
+                    if let Some(drag) = drag_previous.as_ref() {
+                        let target_ok = !in_recents
                             && !managed
-                            && drag.path != entry.path
-                            && if drag.is_dir {
-                                is_folder && band.contains(drag.pointer)
-                            } else {
-                                cell.contains(drag.pointer)
-                            }
-                    }) {
-                        painter.rect_stroke(
-                            visual.expand(2.0),
-                            CornerRadius::same(5),
-                            Stroke::new(2.0, pal.accent),
-                            StrokeKind::Inside,
-                        );
+                            && !missing
+                            && !drag_paths.contains(&entry.path)
+                            && cell.contains(drag.pointer);
+                        if target_ok {
+                            painter.rect_stroke(
+                                visual.expand(2.0),
+                                CornerRadius::same(5),
+                                Stroke::new(2.0, pal.accent),
+                                StrokeKind::Inside,
+                            );
+                        }
                     }
 
                     let meta_y = if editing_this {
@@ -7794,119 +8491,31 @@ fn library_browser_ui(
                         }
                     }
 
-                    if !had_inline_edit {
-                    Popup::context_menu(&response)
-                        .frame(popover_frame(pal))
-                        .layout(Layout::top_down_justified(Align::Min))
-                        .width(220.0)
-                        .show(|ui| {
-                            ui.set_width(208.0);
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            if is_folder {
-                                if menu_item(
+                    if !had_inline_edit && library_context_menu_available(&selected) {
+                        Popup::context_menu(&response)
+                            .frame(popover_frame(pal))
+                            .layout(Layout::top_down_justified(Align::Min))
+                            .width(220.0)
+                            .show(|ui| {
+                                let items = selected_library_items(
+                                    view,
+                                    &entries,
+                                    &all_books,
+                                    &selected,
+                                );
+                                library_context_menu(
                                     ui,
                                     pal,
-                                    Some(Icon::FolderOpen),
-                                    "Show in File Explorer",
-                                    None,
-                                    None,
-                                )
-                                .clicked()
-                                {
-                                    actions.show_in_explorer = Some(entry.path.clone());
-                                    ui.close();
-                                }
-                                if !managed {
-                                    if menu_item(
-                                        ui,
-                                        pal,
-                                        Some(Icon::PenLine),
-                                        "Rename folder",
-                                        None,
-                                        None,
-                                    )
-                                    .clicked()
-                                    {
-                                        pending_edit = Some(InlineFolderEdit {
-                                            path: entry.path.clone(),
-                                            name: entry.name.clone(),
-                                            shortcut,
-                                            focus: true,
-                                        });
-                                        ui.close();
-                                    }
-                                    menu_divider(ui, pal);
-                                    let label = if shortcut {
-                                        "Remove shortcut"
-                                    } else {
-                                        "Delete folder"
-                                    };
-                                    if menu_item(ui, pal, Some(Icon::Trash), label, None, None)
-                                        .clicked()
-                                    {
-                                        actions.dialog = Some(LibraryDialog::ConfirmDeleteFolder {
-                                            path: entry.path.clone(),
-                                            name: entry.name.clone(),
-                                            shortcut,
-                                        });
-                                        ui.close();
-                                    }
-                                }
-                            } else {
-                                if menu_item(
-                                    ui,
-                                    pal,
-                                    Some(Icon::FolderOpen),
-                                    "Show in File Explorer",
-                                    None,
-                                    None,
-                                )
-                                .clicked()
-                                {
-                                    actions.show_in_explorer = Some(entry.path.clone());
-                                    ui.close();
-                                }
-                                if menu_item(
-                                    ui,
-                                    pal,
-                                    Some(Icon::Undo),
-                                    "Reset book progress",
-                                    None,
-                                    None,
-                                )
-                                .clicked()
-                                {
-                                    actions.dialog =
-                                        Some(LibraryDialog::ConfirmResetProgress {
-                                            path: key.clone(),
-                                            name: entry.name.clone(),
-                                        });
-                                    ui.close();
-                                }
-                                menu_divider(ui, pal);
-                                if menu_item(ui, pal, Some(Icon::Trash), "Delete", None, None)
-                                    .clicked()
-                                {
-                                    actions.dialog = Some(LibraryDialog::ConfirmDeleteBook {
-                                        path: entry.path.clone(),
-                                        name: entry.name.clone(),
-                                        shortcut,
-                                    });
-                                    ui.close();
-                                }
-                            }
-                        });
-                    }
-                    if !had_inline_edit && response.clicked() && !missing {
-                        if is_folder {
-                            actions.enter_folder = Some(LibrarySegment {
-                                name: entry.name.clone(),
-                                path: if shortcut {
-                                    entry.target.clone()
-                                } else {
-                                    entry.path.clone()
-                                },
+                                    view,
+                                    &items,
+                                    &mut actions,
+                                    &mut pending_edit,
+                                );
                             });
+                    }
+                    if !had_inline_edit && response.double_clicked() && !missing {
+                        if is_folder {
+                            actions.enter_folder = Some(library_entry_segment(entry));
                         } else {
                             actions.open_book = Some(entry.target.clone());
                         }
@@ -7915,24 +8524,26 @@ fn library_browser_ui(
                         ctx.set_cursor_icon(CursorIcon::PointingHand);
                     }
                 }
-                if let Some(drag) = drag_previous.as_ref().filter(|drag| drag.is_dir)
+                if let Some(drag) = drag_previous.as_ref().filter(|drag| {
+                    !drag.items.is_empty() && drag.items.iter().all(|item| item.is_dir)
+                })
                     && view == LibraryView::Folders
                     && !in_recents
                     && let Some(current_dir) = nav.last().map(|segment| segment.path.as_path())
-                    && library::is_same_parent(&drag.path, current_dir)
+                    && drag
+                        .items
+                        .iter()
+                        .all(|item| library::is_same_parent(&item.path, current_dir))
                 {
-                    let over_fixed_card = folder_geoms.iter().any(|card| {
-                        (card.path == drag.path || card.managed) && card.cell.contains(drag.pointer)
-                    });
-                    let over_folder_target = folder_geoms.iter().any(|card| {
-                        !card.managed
-                            && card.path != drag.path
-                            && card.band.contains(drag.pointer)
-                    });
-                    if !over_fixed_card && !over_folder_target && grid.contains(drag.pointer) {
+                    let over_card = card_geoms
+                        .iter()
+                        .any(|card| card.cell.contains(drag.pointer));
+                    if !over_card && grid.contains(drag.pointer) {
                         let remaining: Vec<&FolderGeom> = folder_geoms
                             .iter()
-                            .filter(|card| !card.managed && card.path != drag.path)
+                            .filter(|card| {
+                                !card.managed && !drag_paths.contains(&card.path)
+                            })
                             .collect();
                         if !remaining.is_empty() {
                             let index = folder_insertion_index(&remaining, drag.pointer);
@@ -8029,7 +8640,53 @@ fn library_browser_ui(
                     let record = records.get(&book.key);
                     let response =
                         ui.interact(cell, ui.scope_id().with(("jpdf-book", index)), Sense::click());
+                    card_geoms.push(LibraryCardGeom {
+                        path: entry.path.clone(),
+                        cell,
+                        is_dir: false,
+                        folder_target: PathBuf::new(),
+                        managed: false,
+                        missing,
+                    });
+                    if !had_inline_edit && response.clicked() {
+                        library_apply_click_selection(
+                            &mut selected,
+                            &mut selection_anchor,
+                            &visible_order,
+                            &entry.path,
+                            modifier_ctrl,
+                            modifier_shift,
+                        );
+                    }
+                    if !had_inline_edit && response.secondary_clicked() {
+                        if !selected.contains(&entry.path) {
+                            selected.clear();
+                            selected.insert(entry.path.clone());
+                            selection_anchor = Some(entry.path.clone());
+                        }
+                    }
+                    let is_selected = selected.contains(&entry.path);
                     let hovered = response.hovered();
+                    if is_selected {
+                        let has_progress =
+                            !missing && record.is_some_and(|book| book.last_page > 1);
+                        let selection = library_card_selection_rect(
+                            &painter,
+                            cell,
+                            cover,
+                            card_w,
+                            &entry.name,
+                            false,
+                            has_progress,
+                        );
+                        painter.rect_filled(selection, CornerRadius::same(4), pal.accent_soft);
+                        painter.rect_stroke(
+                            selection.shrink(0.5),
+                            CornerRadius::same(4),
+                            Stroke::new(1.0, pal.accent_soft_border),
+                            StrokeKind::Inside,
+                        );
+                    }
                     paint_pdf_cover(
                         &painter,
                         pal,
@@ -8101,71 +8758,32 @@ fn library_browser_ui(
                         }
                     }
 
-                    Popup::context_menu(&response)
-                        .frame(popover_frame(pal))
-                        .layout(Layout::top_down_justified(Align::Min))
-                        .width(220.0)
-                        .show(|ui| {
-                            ui.set_width(208.0);
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            if menu_item(
-                                ui,
-                                pal,
-                                Some(Icon::Folder),
-                                "Show in folder view",
-                                None,
-                                None,
-                            )
-                            .clicked()
-                            {
-                                actions.navigate = Some(book.nav.clone());
-                                ui.close();
-                            }
-                            if menu_item(
-                                ui,
-                                pal,
-                                Some(Icon::FolderOpen),
-                                "Show in File Explorer",
-                                None,
-                                None,
-                            )
-                            .clicked()
-                            {
-                                actions.show_in_explorer = Some(entry.path.clone());
-                                ui.close();
-                            }
-                            if menu_item(
-                                ui,
-                                pal,
-                                Some(Icon::Undo),
-                                "Reset book progress",
-                                None,
-                                None,
-                            )
-                            .clicked()
-                            {
-                                actions.dialog = Some(LibraryDialog::ConfirmResetProgress {
-                                    path: book.key.clone(),
-                                    name: entry.name.clone(),
-                                });
-                                ui.close();
-                            }
-                            menu_divider(ui, pal);
-                            if menu_item(ui, pal, Some(Icon::Trash), "Delete", None, None)
-                                .clicked()
-                            {
-                                actions.dialog = Some(LibraryDialog::ConfirmDeleteBook {
-                                    path: entry.path.clone(),
-                                    name: entry.name.clone(),
-                                    shortcut,
-                                });
-                                ui.close();
-                            }
-                        });
-                    if response.clicked() && !missing {
+                    if !had_inline_edit && library_context_menu_available(&selected) {
+                        Popup::context_menu(&response)
+                            .frame(popover_frame(pal))
+                            .layout(Layout::top_down_justified(Align::Min))
+                            .width(220.0)
+                            .show(|ui| {
+                                let items = selected_library_items(
+                                    view,
+                                    &entries,
+                                    &all_books,
+                                    &selected,
+                                );
+                                library_context_menu(
+                                    ui,
+                                    pal,
+                                    view,
+                                    &items,
+                                    &mut actions,
+                                    &mut pending_edit,
+                                );
+                            });
+                    }
+                    if !had_inline_edit && response.double_clicked() && !missing {
                         actions.open_book = Some(entry.target.clone());
                     }
-                    if hovered {
+                    if hovered && !had_inline_edit {
                         ctx.set_cursor_icon(CursorIcon::PointingHand);
                     }
                 }
@@ -8192,8 +8810,10 @@ fn library_browser_ui(
     }
     browser.inline_edit = inline_edit;
 
-    // Finish/update drag (folder view): PDF onto PDF groups them; PDF onto a
-    // folder moves it inside.
+    // Finish/update drag (folder view): dropping onto a folder moves the
+    // selection inside; dropping onto a file groups the selection with it;
+    // dropping sibling folders in gaps reorders them; releasing elsewhere in
+    // folder view moves the selection into the open folder.
     let pointer_down = ctx.input(|input| input.pointer.primary_down());
     if let Some(start) = drag_start {
         browser.drag = Some(start);
@@ -8207,74 +8827,102 @@ fn library_browser_ui(
         && let Some(drag) = browser.drag.take()
     {
         browser.drag_nav_latched = false;
+        let drag_paths: HashSet<PathBuf> = drag
+            .items
+            .iter()
+            .map(|item| item.path.clone())
+            .collect();
         let mut dropped = false;
-        if drag.is_dir {
-            // Folder drag: dropping onto another folder's card moves it inside;
-            // dropping anywhere else in the grid reorders sibling folders.
-            let over_fixed_card = folder_geoms.iter().any(|card| {
-                (card.path == drag.path || card.managed) && card.cell.contains(drag.pointer)
-            });
-            if over_fixed_card {
-                dropped = true;
-            } else if let Some(card) = folder_geoms.iter().find(|card| {
-                !card.managed && card.path != drag.path && card.band.contains(drag.pointer)
-            }) {
-                dropped = true;
-                if card.target.is_dir() && !library::is_same_parent(&drag.path, &card.target) {
-                    actions.move_entry = Some((drag.path.clone(), card.target.clone()));
+        if let Some(card) = card_geoms
+            .iter()
+            .rev()
+            .find(|card| card.cell.contains(drag.pointer))
+        {
+            dropped = true;
+            if !drag_paths.contains(&card.path) && !card.managed && !card.missing {
+                if card.is_dir {
+                    if card.folder_target.is_dir()
+                        && !library::is_recents_dir(&card.folder_target)
+                    {
+                        let items: Vec<PathBuf> = drag
+                            .items
+                            .iter()
+                            .map(|item| item.path.clone())
+                            .filter(|path| !library::is_same_parent(path, &card.folder_target))
+                            .collect();
+                        if !items.is_empty() {
+                            actions.move_entries = Some((items, card.folder_target.clone()));
+                        }
+                    }
+                } else {
+                    let mut items: Vec<PathBuf> = drag
+                        .items
+                        .iter()
+                        .map(|item| item.path.clone())
+                        .collect();
+                    items.push(card.path.clone());
+                    actions.group_items = Some(items);
                 }
-            } else if view == LibraryView::Folders
-                && !in_recents
+            }
+        }
+        if !dropped && view == LibraryView::Folders && !in_recents {
+            let current_dir = nav.last().map(|segment| segment.path.clone());
+            let all_dirs = drag.items.iter().all(|item| item.is_dir);
+            let same_parent = current_dir.as_ref().is_some_and(|dir| {
+                drag.items
+                    .iter()
+                    .all(|item| library::is_same_parent(&item.path, dir))
+            });
+            if all_dirs
+                && same_parent
                 && folder_grid_rect.is_some_and(|rect| rect.contains(drag.pointer))
-                && let Some(current_dir) = nav.last().map(|segment| segment.path.clone())
-                && library::is_same_parent(&drag.path, &current_dir)
+                && let Some(current_dir) = current_dir.clone()
             {
                 let folders: Vec<&FolderGeom> =
                     folder_geoms.iter().filter(|card| !card.managed).collect();
-                let dragged_name = entry_file_name(&drag.path);
                 let original: Vec<String> = folders
                     .iter()
                     .map(|card| entry_file_name(&card.path))
                     .collect();
+                let dragged_names: Vec<String> = drag
+                    .items
+                    .iter()
+                    .map(|item| entry_file_name(&item.path))
+                    .collect();
                 let remaining: Vec<&FolderGeom> = folders
                     .iter()
                     .copied()
-                    .filter(|card| card.path != drag.path)
+                    .filter(|card| !drag_paths.contains(&card.path))
                     .collect();
                 let index = folder_insertion_index(&remaining, drag.pointer);
-                let new_order =
-                    library::reordered_folder_names(&original, &dragged_name, index);
+                let new_order = library::reordered_folder_names_many(
+                    &original,
+                    &dragged_names,
+                    index,
+                );
                 dropped = true;
                 if new_order != original {
                     actions.reorder_folders = Some((current_dir, new_order));
                 }
             }
-        } else if let Some((target_path, _, is_dir, folder_target)) = card_rects
-            .iter()
-            .find(|(path, rect, ..)| *path != drag.path && rect.contains(drag.pointer))
-        {
-            dropped = true;
-            if *is_dir {
-                if folder_target.is_dir()
-                    && !library::is_recents_dir(folder_target)
-                    && !library::is_same_parent(&drag.path, folder_target)
-                {
-                    actions.move_entry = Some((drag.path.clone(), folder_target.clone()));
-                }
-            } else {
-                actions.group_pdfs = Some((drag.path.clone(), target_path.clone()));
-            }
         }
-        // Releasing anywhere else in folder view drops the dragged item into
+        // Releasing anywhere else in folder view drops the selection into
         // the open folder (e.g. after hover-navigating to an ancestor crumb).
         if !dropped
             && browser_area.contains(drag.pointer)
             && view == LibraryView::Folders
             && !in_recents
             && let Some(current_dir) = nav.last().map(|segment| segment.path.clone())
-            && !library::is_same_parent(&drag.path, &current_dir)
         {
-            actions.move_entry = Some((drag.path, current_dir));
+            let items: Vec<PathBuf> = drag
+                .items
+                .iter()
+                .map(|item| item.path.clone())
+                .filter(|path| !library::is_same_parent(path, &current_dir))
+                .collect();
+            if !items.is_empty() {
+                actions.move_entries = Some((items, current_dir));
+            }
         }
     }
     if let Some(drag) = &browser.drag {
@@ -8295,10 +8943,112 @@ fn library_browser_ui(
             &painter,
             pos2(rect.min.x + 10.0, rect.center().y - 8.5),
             rect.width() - 20.0,
-            &drag.name,
+            &drag.label,
             fonts::ui_medium(12.5),
             pal.ink,
         );
+    }
+
+    // Windows-style marquee selection on empty grid space.
+    let primary_pressed = ctx.input(|input| input.pointer.primary_pressed());
+    if let Some(body) = body_rect {
+        let pointer = ctx.pointer_latest_pos();
+        let layer_ok = pointer.is_none_or(|pos| {
+            ctx.layer_id_at(pos)
+                .is_none_or(|layer| layer == base_layer)
+        });
+        if marquee.is_none()
+            && !had_inline_edit
+            && primary_pressed
+            && let Some(pos) = pointer
+            && layer_ok
+            && body.contains(pos)
+            && !card_geoms.iter().any(|card| card.cell.contains(pos))
+        {
+            if !modifier_ctrl && !modifier_shift {
+                selected.clear();
+                selection_anchor = None;
+            }
+            marquee = Some(LibraryMarquee {
+                start: pos,
+                current: pos,
+                base: if modifier_ctrl || modifier_shift {
+                    selected.clone()
+                } else {
+                    HashSet::new()
+                },
+                moved: false,
+            });
+        }
+        if let Some(m) = marquee.as_mut() {
+            if let Some(pos) = pointer {
+                m.current = pos2(
+                    pos.x.clamp(body.min.x, body.max.x),
+                    pos.y.clamp(body.min.y, body.max.y),
+                );
+                if m.moved || (m.current - m.start).length() > 3.0 {
+                    m.moved = true;
+                    let rect = Rect::from_two_pos(m.start, m.current);
+                    selected = library_marquee_selection(&m.base, rect, &card_geoms);
+                    selection_anchor = None;
+                }
+            }
+            if !pointer_down {
+                marquee = None;
+            }
+        }
+        if let Some(m) = &marquee
+            && m.moved
+        {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                Order::Foreground,
+                Id::unique("jpdf-library-marquee"),
+            ));
+            let painter = painter.with_clip_rect(body);
+            let rect = Rect::from_two_pos(m.start, m.current);
+            painter.rect_filled(rect, 0.0, with_alpha(pal.accent, 0.12));
+            painter.rect_stroke(
+                rect,
+                0.0,
+                Stroke::new(1.0, pal.accent),
+                StrokeKind::Inside,
+            );
+        }
+    }
+
+    if !had_inline_edit
+        && bg_response.clicked()
+        && !modifier_ctrl
+        && !modifier_shift
+        && !ctx
+            .pointer_latest_pos()
+            .is_some_and(|pos| card_geoms.iter().any(|card| card.cell.contains(pos)))
+    {
+        selected.clear();
+        selection_anchor = None;
+    }
+
+    if allow_shortcuts
+        && !had_inline_edit
+        && !ctx.any_popup_open()
+        && !ctx.egui_wants_keyboard_input()
+        && ctx.input(|input| input.key_pressed(Key::Delete))
+    {
+        let items = selected_library_items(view, &entries, &all_books, &selected);
+        if let Some(dialog) = library_delete_dialog_for_items(&items) {
+            actions.dialog = Some(dialog);
+        }
+    }
+
+    if !had_inline_edit
+        && bg_response.secondary_clicked()
+        && !ctx
+            .pointer_latest_pos()
+            .is_some_and(|pos| card_geoms.iter().any(|card| card.cell.contains(pos)))
+    {
+        selected.clear();
+        selection_anchor = None;
+        marquee = None;
     }
 
     // Empty-space context menu.
@@ -8354,6 +9104,9 @@ fn library_browser_ui(
             });
     }
 
+    browser.selected = selected;
+    browser.selection_anchor = selection_anchor;
+    browser.marquee = marquee;
     actions
 }
 
@@ -10334,10 +11087,8 @@ mod tests {
             let visual = Rect::from_min_size(pos2(x + 18.0, y + 20.0), vec2(132.0, 108.0));
             FolderGeom {
                 path: PathBuf::from(format!("folder-{x}-{y}")),
-                target: PathBuf::new(),
                 cell,
                 visual,
-                band: folder_drop_band(cell, visual),
                 managed: false,
             }
         };
@@ -10466,5 +11217,169 @@ mod tests {
         assert_eq!(popout.id, 9);
         assert_eq!(popout.tabs, vec![101]);
         assert_eq!((popout.x, popout.y, popout.width, popout.height), (40.0, 50.0, 640.0, 480.0));
+    }
+
+    #[test]
+    fn library_click_selection_matches_explorer_modifiers() {
+        let order: Vec<PathBuf> = ["A", "B", "C", "D"].iter().map(PathBuf::from).collect();
+        let mut selected = HashSet::new();
+        let mut anchor = None;
+
+        library_apply_click_selection(&mut selected, &mut anchor, &order, &order[0], false, false);
+        assert_eq!(selected, HashSet::from([order[0].clone()]));
+        assert_eq!(anchor, Some(order[0].clone()));
+
+        // Shift+click selects the inclusive range from the anchor.
+        library_apply_click_selection(&mut selected, &mut anchor, &order, &order[2], false, true);
+        assert_eq!(
+            selected,
+            HashSet::from([order[0].clone(), order[1].clone(), order[2].clone()])
+        );
+        assert_eq!(anchor, Some(order[0].clone()));
+
+        // Plain click collapses the selection and moves the anchor.
+        library_apply_click_selection(&mut selected, &mut anchor, &order, &order[3], false, false);
+        assert_eq!(selected, HashSet::from([order[3].clone()]));
+        assert_eq!(anchor, Some(order[3].clone()));
+
+        // Shift+click backwards selects the range above the anchor.
+        library_apply_click_selection(&mut selected, &mut anchor, &order, &order[1], false, true);
+        assert_eq!(
+            selected,
+            HashSet::from([order[1].clone(), order[2].clone(), order[3].clone()])
+        );
+
+        // Ctrl+click toggles single items and moves the anchor; Ctrl+Shift adds
+        // a range to the existing selection without clearing it.
+        library_apply_click_selection(&mut selected, &mut anchor, &order, &order[0], true, false);
+        assert_eq!(
+            selected,
+            HashSet::from([
+                order[0].clone(),
+                order[1].clone(),
+                order[2].clone(),
+                order[3].clone()
+            ])
+        );
+        library_apply_click_selection(&mut selected, &mut anchor, &order, &order[3], true, false);
+        assert_eq!(selected, HashSet::from([order[0].clone(), order[1].clone(), order[2].clone()]));
+        assert_eq!(anchor, Some(order[3].clone()));
+        library_apply_click_selection(&mut selected, &mut anchor, &order, &order[3], true, false);
+        assert_eq!(anchor, Some(order[3].clone()));
+        assert_eq!(selected.len(), 4);
+
+        selected.clear();
+        anchor = None;
+        library_apply_click_selection(&mut selected, &mut anchor, &order, &order[0], false, false);
+        library_apply_click_selection(&mut selected, &mut anchor, &order, &order[2], true, false);
+        assert_eq!(selected, HashSet::from([order[0].clone(), order[2].clone()]));
+        library_apply_click_selection(&mut selected, &mut anchor, &order, &order[3], true, true);
+        assert_eq!(
+            selected,
+            HashSet::from([order[0].clone(), order[2].clone(), order[3].clone()])
+        );
+    }
+
+    #[test]
+    fn library_marquee_selects_intersecting_cards_and_keeps_base() {
+        let card = |name: &str, min: Pos2, max: Pos2| LibraryCardGeom {
+            path: PathBuf::from(name),
+            cell: Rect::from_min_max(min, max),
+            is_dir: false,
+            folder_target: PathBuf::new(),
+            managed: false,
+            missing: false,
+        };
+        let cards = vec![
+            card("A", pos2(0.0, 0.0), pos2(100.0, 100.0)),
+            card("B", pos2(120.0, 0.0), pos2(220.0, 100.0)),
+            card("C", pos2(300.0, 0.0), pos2(400.0, 100.0)),
+        ];
+        let base = HashSet::from([PathBuf::from("Z")]);
+        let selected = library_marquee_selection(
+            &base,
+            Rect::from_min_max(pos2(50.0, 50.0), pos2(150.0, 150.0)),
+            &cards,
+        );
+        assert_eq!(
+            selected,
+            HashSet::from([PathBuf::from("Z"), PathBuf::from("A"), PathBuf::from("B")])
+        );
+        let none = library_marquee_selection(
+            &HashSet::new(),
+            Rect::from_min_max(pos2(230.0, 200.0), pos2(290.0, 260.0)),
+            &cards,
+        );
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn library_selection_actions_respect_item_eligibility() {
+        let item = |name: &str, is_dir: bool, managed: bool, shortcut: bool| LibrarySelectionItem {
+            path: PathBuf::from(name),
+            name: name.to_string(),
+            target: PathBuf::from(name),
+            is_dir,
+            shortcut,
+            missing: false,
+            managed,
+            book_key: crate::storage::normalize_path(Path::new(name)),
+            nav: None,
+        };
+        let folder = item("Alpha", true, false, false);
+        let book = item("Book.pdf", false, false, false);
+        let recents = item("Recents", true, true, false);
+
+        assert!(library_delete_dialog_for_items(&[]).is_none());
+        assert!(library_delete_dialog_for_items(&[recents.clone()]).is_none());
+        assert!(library_delete_dialog_for_items(&[book.clone(), recents.clone()]).is_none());
+        assert!(matches!(
+            library_delete_dialog_for_items(&[folder.clone()]),
+            Some(LibraryDialog::ConfirmDeleteFolder { .. })
+        ));
+        assert!(matches!(
+            library_delete_dialog_for_items(&[book.clone()]),
+            Some(LibraryDialog::ConfirmDeleteBook { .. })
+        ));
+        match library_delete_dialog_for_items(&[folder.clone(), book.clone()]) {
+            Some(LibraryDialog::ConfirmDeleteSelection { items }) => assert_eq!(items.len(), 2),
+            _ => panic!("expected multi-selection delete dialog"),
+        }
+
+        let recents_path = library::recents_dir();
+        assert!(!library_context_menu_available(&HashSet::new()));
+        assert!(library_context_menu_available(&HashSet::from([
+            recents_path.clone()
+        ])));
+        assert!(!library_context_menu_available(&HashSet::from([
+            PathBuf::from("Book.pdf"),
+            recents_path.clone(),
+        ])));
+        assert!(library_context_menu_available(&HashSet::from([
+            PathBuf::from("Book.pdf"),
+            PathBuf::from("Alpha"),
+        ])));
+
+        let entry = |name: &str, is_dir: bool, missing: bool| LibraryEntry {
+            name: name.to_string(),
+            path: PathBuf::from(name),
+            target: PathBuf::from(name),
+            is_dir,
+            shortcut: false,
+            missing,
+        };
+        assert!(library_entry_can_drag(&entry("Book.pdf", false, false), false));
+        assert!(!library_entry_can_drag(&entry("Book.pdf", false, false), true));
+        assert!(!library_entry_can_drag(&entry("Book.pdf", false, true), false));
+        assert!(library_entry_can_drag(&entry("Alpha", true, false), false));
+        let recents_entry = LibraryEntry {
+            name: "Recents".to_string(),
+            path: recents_path.clone(),
+            target: recents_path,
+            is_dir: true,
+            shortcut: false,
+            missing: false,
+        };
+        assert!(!library_entry_can_drag(&recents_entry, false));
     }
 }

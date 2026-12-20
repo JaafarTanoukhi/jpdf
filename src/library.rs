@@ -39,17 +39,37 @@ pub fn write_folder_order(dir: &Path, names: &[String]) -> Result<(), String> {
         .map_err(|error| format!("Couldn't save folder order: {error}"))
 }
 
+/// Return the full folder order after removing `dragged` folders and inserting
+/// them as a block at `insert_at` (an index in the remaining list, clamped).
+/// Dragged folders keep their relative order from `folders`.
+pub fn reordered_folder_names_many(
+    folders: &[String],
+    dragged: &[String],
+    insert_at: usize,
+) -> Vec<String> {
+    let is_dragged = |name: &str| dragged.iter().any(|d| name.eq_ignore_ascii_case(d));
+    let mut names: Vec<String> = folders
+        .iter()
+        .filter(|name| !is_dragged(name))
+        .cloned()
+        .collect();
+    let block: Vec<String> = folders
+        .iter()
+        .filter(|name| is_dragged(name))
+        .cloned()
+        .collect();
+    let mut at = insert_at.min(names.len());
+    for name in block {
+        names.insert(at, name);
+        at += 1;
+    }
+    names
+}
+
 /// Return the full folder order after removing `dragged` and inserting it at
 /// `insert_at` (an index in the remaining list, clamped).
 pub fn reordered_folder_names(folders: &[String], dragged: &str, insert_at: usize) -> Vec<String> {
-    let mut names: Vec<String> = folders
-        .iter()
-        .filter(|name| !name.eq_ignore_ascii_case(dragged))
-        .cloned()
-        .collect();
-    let at = insert_at.min(names.len());
-    names.insert(at, dragged.to_string());
-    names
+    reordered_folder_names_many(folders, &[dragged.to_string()], insert_at)
 }
 
 /// Keep a ranked folder's slot when it is renamed inside the app.
@@ -530,6 +550,32 @@ pub fn move_entry_into(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
+/// Drag one or more entries onto another: create a new "New folder" in
+/// `parent`, move every item inside, and return the new folder path (the
+/// caller prompts to rename). Rolls back moved items if any move fails.
+pub fn group_entries_into_new_folder(parent: &Path, items: &[PathBuf]) -> Result<PathBuf, String> {
+    if items.is_empty() {
+        return Err("Nothing to group.".to_string());
+    }
+    let folder = unique_child(parent, "New folder", true);
+    std::fs::create_dir(&folder)
+        .map_err(|error| format!("Couldn't create folder: {error}"))?;
+    let mut moved: Vec<PathBuf> = Vec::new();
+    for item in items {
+        match move_entry_into(item, &folder) {
+            Ok(dest) => moved.push(dest),
+            Err(error) => {
+                for placed in moved.into_iter().rev() {
+                    let _ = move_entry_into(&placed, parent);
+                }
+                let _ = std::fs::remove_dir(&folder);
+                return Err(error);
+            }
+        }
+    }
+    Ok(folder)
+}
+
 /// Drag one PDF onto another: create a new "New folder" in `parent`, move both
 /// files inside, and return the new folder path (the caller prompts to rename).
 pub fn group_files_into_new_folder(
@@ -537,16 +583,7 @@ pub fn group_files_into_new_folder(
     first: &Path,
     second: &Path,
 ) -> Result<PathBuf, String> {
-    let folder = unique_child(parent, "New folder", true);
-    std::fs::create_dir(&folder)
-        .map_err(|error| format!("Couldn't create folder: {error}"))?;
-    let moved = move_entry_into(first, &folder)?;
-    if let Err(error) = move_entry_into(second, &folder) {
-        let _ = move_entry_into(&moved, parent);
-        let _ = std::fs::remove_dir(&folder);
-        return Err(error);
-    }
-    Ok(folder)
+    group_entries_into_new_folder(parent, &[first.to_path_buf(), second.to_path_buf()])
 }
 
 /// Pick a non-colliding name in `parent` (Windows-style "Name (2).ext").
@@ -1032,6 +1069,14 @@ mod tests {
             reordered_folder_names(&folders, "Beta", 1),
             vec!["Alpha", "Beta", "Gamma"]
         );
+        assert_eq!(
+            reordered_folder_names_many(&folders, &["Alpha".into(), "Gamma".into()], 1),
+            vec!["Beta", "Alpha", "Gamma"]
+        );
+        assert_eq!(
+            reordered_folder_names_many(&folders, &["Beta".into(), "Gamma".into()], 0),
+            vec!["Beta", "Gamma", "Alpha"]
+        );
 
         let dir = temp_dir("order-maintenance");
         std::fs::create_dir_all(dir.join("Alpha")).unwrap();
@@ -1134,6 +1179,17 @@ mod tests {
         assert_eq!(grouped.file_name().unwrap().to_string_lossy(), "New folder");
         assert!(grouped.join("A.pdf").exists() && grouped.join("B.pdf").exists());
         assert!(!a.exists() && !b.exists());
+
+        let c = dir.join("C.pdf");
+        let d = dir.join("D.pdf");
+        std::fs::write(&c, b"c").unwrap();
+        std::fs::write(&d, b"d").unwrap();
+        let grouped_many = group_entries_into_new_folder(&dir, &[c.clone(), d.clone()]).unwrap();
+        assert_eq!(
+            grouped_many.file_name().unwrap().to_string_lossy(),
+            "New folder (2)"
+        );
+        assert!(grouped_many.join("C.pdf").exists() && grouped_many.join("D.pdf").exists());
 
         // Moving a file into its own folder is a no-op (no "file (2)" rename).
         let same = temp_dir("move-same-parent");

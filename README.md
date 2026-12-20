@@ -27,8 +27,14 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   Subfolder` — no `Library` crumb; earlier segments clickable, current folder
   emphasized, small chevrons; hidden at the root and in All books, also inside
   the tab popup; drag-hovering an ancestor crumb opens it immediately with the
-  dragged item still in hand). Releasing a dragged PDF anywhere else in folder
-  view (empty canvas, header, crumb row) moves it into that open folder. Right-click empty space for Refresh, New folder (directly under
+  dragged selection still in hand). Releasing a dragged selection anywhere else
+  in folder view (empty canvas, header, crumb row) moves it into that open
+  folder. Single click selects a card; double-click enters a folder or opens a
+  PDF; Ctrl+click toggles items, Shift+click selects a range, and dragging from
+  empty grid space draws a Windows-style marquee selection box (Ctrl/Shift adds
+  to the existing selection). Selected cards paint a soft red tile centered
+  around the visual, title and meta line (including the progress bar). Right-click
+  empty space for Refresh, New folder (directly under
   Refresh, with an inline Windows-style naming field: type, Enter or click
   outside to confirm, Esc cancels — no modal), Import file and Import folder
   (inside Recents only Refresh); in All books it offers Switch to folder view.
@@ -37,11 +43,16 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   non-empty; PDF paper covers are 3:4 at that same visual width, and every
   title/meta line is centered directly beneath its folder or cover (hover
   outlines and shadow match for both). Manual Explorer
-  changes appear automatically. Right-click a book for Show in File Explorer,
-  Reset book progress (plus Show in folder view in All books) and Delete — reset
-  and delete ask for confirmation. Unsupported files are ignored. Drag a PDF
-  onto a folder to move it, or onto another PDF to group both into a new folder
-  and rename it inline immediately. Folder cards can be dragged to reorder them:
+  changes appear automatically. Right-click a folder or book to get Open first,
+  then Show in File Explorer, Rename folder or Reset book progress (plus Show in
+  folder view in All books for books), and Delete — reset and delete ask for
+  confirmation. Right-clicking a selected card keeps a multi-selection and shows
+  the shared eligible actions (Reset book progress when all selected items are
+  books, Delete unless Recents is included); Del opens the same delete
+  confirmation for the selection. Unsupported files are ignored. Drag a
+  selection onto a folder to move it inside, or onto a non-selected PDF to group
+  everything into a new folder and rename it inline immediately. Folder cards
+  can be dragged to reorder them (a multi-folder selection moves as one block):
   a 2 px red insertion bar marks the slot and the custom order is saved in a
   hidden `.jpdf-order` file in that folder; the managed **Recents** folder is
   always pinned first and never reordered. Dragging a folder onto another folder
@@ -93,10 +104,11 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   position/view and library progress. Side tabs are closable.
 - The trailing `+` opens an **Open PDF in new tab** popup that embeds the full
   Library screen (same folder illustrations/cover grid, Folders / All books
-  toggle, right-click menus and dialogs, compact Quick open / Cancel footer).
-  Single click a book to add it to the active pane as a new tab. It starts in
-  the last folder used by the picker this session, or the active book's Library
-  folder.
+  toggle, multi-select marquee, right-click menus and dialogs, compact Quick
+  open / Cancel footer). Double-click a book to add it to the active pane as a
+  new tab (single click selects; double-click a folder to enter it). It starts
+  in the last folder used by the picker this session, or the active book's
+  Library folder.
 - **Remember tabs and splits for each book** (default on) remembers each PDF's
   tabs, splits, pop-outs and per-tab pages; opening that book from the Library
   restores its exact layout and replaces the current workspace. Turning it off

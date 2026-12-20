@@ -80,7 +80,7 @@ checkout.
 
 ```sh
 cargo check --all-targets          # must finish with 0 warnings
-cargo test                         # 108 tests: 92 lib + 7 engine + 6 perf + 3 real books
+cargo test                         # 111 tests: 95 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 5 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -140,14 +140,25 @@ quiet breadcrumb trail starts directly at the first folder inside the Library
 (`Folder › Subfolder`, no `Library` segment; 12 px; earlier segments muted and
 clickable with hover `accent_text`, current segment `ui_medium` ink, small
 `ChevronRight` separators; overlong paths keep trailing folders with a leading
-`…`; hidden at the root and in All books). Dragging a PDF over an ancestor crumb
-opens that folder immediately while the drag stays alive (ghost and dragged item
-remain in hand); releasing anywhere else in folder view (empty canvas, header or
-crumb row) moves the PDF into the open folder (same-parent drops are no-ops).
+`…`; hidden at the root and in All books). Single click selects a card
+(plain replaces, Ctrl toggles, Shift selects the inclusive range from the
+anchor, Ctrl+Shift adds a range); double-click enters a folder or opens a PDF.
+Dragging from empty grid space draws a Windows-style selection rectangle
+(1 px `accent` border + translucent fill) and selects intersecting cards
+(Ctrl/Shift keeps the base). Selected cards paint an `accent_soft` +
+`accent_soft_border` tile centered around the visual, title and meta line
+(including the progress bar). Dragging a selection over an ancestor crumb
+opens that folder immediately while the drag stays alive (ghost label `N items`
+and dragged items remain in hand); releasing anywhere else in folder view (empty
+canvas, header or crumb row) moves the selection into the open folder
+(same-parent drops are no-ops).
 Right-click empty
 space in folder view opens a context menu (Refresh, then New folder directly
 under it, divider, Import file, Import folder; inside Recents only Refresh; no
-trailing ellipses) and in All books view shows Switch to folder view. Folder
+trailing ellipses) and in All books view shows Switch to folder view. Right-click
+on an unselected card selects only it; right-click on a selected card keeps the
+selection for a shared eligibility-aware menu; right-click empty space clears
+the selection. Folder
 cards are open-folder illustrations (hollow interior when empty; up to three
 real covers peeking out behind the front flap when non-empty) sized like the
 old landscape folder; books show paper covers at the same visual width (3:4) so
@@ -155,30 +166,39 @@ files don't dwarf folders. Titles and meta lines are centered directly beneath
 each folder/cover (on a shared shelf baseline per row), and both folders and
 paper covers share the same hover treatment (1 px `muted` outline + deeper
 3-step shadow). Both cover views support right-click
-menus with icons: books → Show in File Explorer, Reset book progress, Delete
-(plus Show in folder view in All books); folders → Show in File Explorer, Rename
-folder, Delete folder/Remove shortcut (delete hidden for Recents). New folder and
+menus with icons: single folder/file → Open first (FolderOpen/BookOpen; hidden
+for missing), then Show in File Explorer, Rename folder (folders) or Reset book
+progress (books), divider, Delete folder/Remove shortcut (folders; hidden for
+Recents) or Delete (books), plus Show in folder view in All books. A
+multi-selection shows one shared menu with only eligible actions: Reset book
+progress when every item is a book, Delete unless the managed Recents folder is
+selected (no menu opens when nothing is eligible). Del opens the same delete
+confirmation for the selection. New folder and
 grouping/rename use an inline Windows-style name field on the folder card (text
 selected on focus; Enter or clicking outside commits, Esc cancels, no rename
 modal) — `LibraryBrowserState.inline_edit`. All deletes and reset progress open
-confirmation dialogs (Reset/Delete + Cancel). All books lists every PDF
+confirmation dialogs (Reset/Delete + Cancel); multi-delete reads "Delete N
+items?" / "Remove N shortcuts?" and lists names, multi-reset returns N books to
+page 1. All books lists every PDF
 recursively, deduplicated by target and sorted by name.
 Imports still go through Settings → Library → When importing Ask/Shortcut/Copy;
-folders can be copied or shortcutted. Drag a PDF onto a folder to move it, or
-onto another PDF to create a `New folder` containing both and immediately prompt
-to rename it. Folders are reorderable by dragging: dropping between/around cards
+folders can be copied or shortcutted. Drag a selection onto a folder to move
+every item inside, or onto a non-selected PDF to create a `New folder`
+containing the whole selection + target and immediately prompt to rename it.
+Folders are reorderable by dragging (a multi-folder selection moves as one block
+in visible order): dropping between/around cards
 shows a 2 px accent insertion bar and saves the folder order in a hidden
 `.jpdf-order` file inside that folder (one on-disk folder entry name per line;
 Recents is never stored and always sorts first in Folders view; unranked/new
 folders follow ranked ones alphabetically; PDFs stay alphabetical after folders;
 in-app rename/delete/move keep the order file in sync and copied folders carry
 their own `.jpdf-order`). Dragging a folder onto another folder card moves it
-inside; dragging a folder away from its folder (e.g. after crumb hover) moves it
+inside; dragging a selection away from its folder (e.g. after crumb hover) moves it
 into the open folder. The managed `Recents` folder holds shortcuts to PDFs opened via
 Quick open / `Ctrl`+`O` / drop / double-click; nothing can be imported, created
 or dragged into it, and Settings → Library → Recents folder can hide/disable it
-(folder stays intact, existing shortcuts preserved). Clicking a Library card
-opens that book's workspace (per-book layout restore) replacing the current
+(folder stays intact, existing shortcuts preserved). Double-clicking a Library
+card opens that folder or book's workspace (per-book layout restore) replacing the current
 workspace; `+`/Quick open/`Ctrl`+`O`/drop add tabs to the active pane. Multiple
 instances are allowed (launch the exe again).
 
@@ -195,8 +215,9 @@ active pane. The tab-strip `+` opens the **Open PDF in new tab** popup, which
 embeds the exact same Library browser (full-size folder illustrations/cover
 grid, Folders / All books toggle, clickable title, right-click menus and
 dialogs) inside a responsive modal (~1040 px content max) with a compact heading
-and Quick open / Cancel footer; a single click on a book opens it in a new tab
-in the active pane, folder clicks navigate, imports/New folder stay in the
+and Quick open / Cancel footer; double-click a book to open it in a new tab
+in the active pane, double-click a folder to navigate (single click, Ctrl/Shift,
+marquee, right-click menus and Del follow the Library page), imports/New folder stay in the
 popup (Import file opens the imported PDF in the new tab). It starts in the
 last picker folder of this session, or the active main tab book's Library
 folder; Quick open picks any PDF natively, adds a Recents shortcut and opens it.
@@ -416,8 +437,10 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   segmented, folder illustrations, paper cover cards, drag/drop, context menus
   and dialogs at full main-screen card sizes), then a footer with Quick open
   (Secondary, FolderOpen; no ellipsis) on the left and Cancel (Ghost) on the
-  right. Single click a PDF opens it in a new tab and closes the popup; folder
-  clicks navigate; Import file/Import folder/New folder/Refresh and book/folder
+  right. Double-click a PDF to open it in a new tab and close the popup;
+  double-click a folder to navigate (single click, Ctrl/Shift, marquee,
+  right-click menus and Del match the Library page); Import file/Import
+  folder/New folder/Refresh and book/folder
   context actions work in the popup (dialogs stack above it; Import file opens
   the imported PDF in the tab). Esc/Cancel closes. Starts at last picker folder
   this session else the active book's Library folder.
@@ -579,11 +602,11 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   when dragged over), small `ChevronRight` separators, current folder `ui_medium`
   `ink`, middle segments collapsing to `…` when too long; hidden at the root and
   in All books (the row also works in the tab popup). Drag-hovering an ancestor
-  crumb opens that folder immediately while preserving the in-progress PDF drag
+  crumb opens that folder immediately while preserving the in-progress drag
   (ghost and item stay in hand); the hover latch stays held until the pointer
   leaves the crumb row so a reflowed truncated trail can't cascade upward.
-  Releasing a dragged PDF anywhere in folder view outside a card (empty canvas,
-  header, crumb row) moves it into the open folder (same-parent no-op). Body scrolls a grid of column slots (min 168, max 5 cols, cap 214);
+  Releasing a dragged selection anywhere in folder view outside a card (empty
+  canvas, header, crumb row) moves it into the open folder (same-parent no-op). Body scrolls a grid of column slots (min 168, max 5 cols, cap 214);
   visual items use 78% of the slot width: folders are custom landscape
   open-folder illustrations (`paint_library_folder`) at the old size — `surface`
   tabbed back + `desk` hollow opening + front flap, empty folders show the
@@ -596,33 +619,47 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   (`paint_centered_truncated`) are centered directly 10 px under each item.
   Folders and paper covers both hover to a 1 px `muted` outline with the same
   deeper 3-step shadow (`paint_library_card_shadow`); shortcuts get the 22 px
-  `surface` ArrowUpRight badge. No hover delete buttons. Context
+  `surface` ArrowUpRight badge. No hover delete buttons. Selection: single click
+  selects (plain replaces, Ctrl toggles, Shift selects the range from the anchor,
+  Ctrl+Shift adds a range); double-click enters a folder or opens a book; empty
+  grid drag paints a 1 px `accent` border + translucent fill marquee selecting
+  intersecting cards (Ctrl/Shift adds); selected cards paint an `accent_soft` +
+  `accent_soft_border` 4 px tile centered around visual + title + meta/progress
+  (`library_card_selection_rect`). Right-click on an unselected card selects only
+  it; on a selected card keeps the selection; empty space clears it. Del opens
+  the selection's delete confirmation. Context
   menus (`Popup::context_menu`, 220 px): empty space in folder view → Refresh,
   New folder (FolderPlus), divider, Import file (BookOpen), Import folder
   (FolderOpen); hidden import/new folder in Recents. Empty space in All books →
-  Switch to folder view (Folder). Folder cards → Show in File Explorer
-  (FolderOpen), Rename folder (PenLine), divider, Delete folder/Remove shortcut
-  (Trash; hidden for Recents). Book cards → Show in File Explorer, Reset book
-  progress (Undo), divider, Delete (Trash); in All books also Show in folder
-  view (Folder). Labels have no trailing ellipses. New folder creates `New
+  Switch to folder view (Folder). Single folder/book cards → Open first
+  (FolderOpen/BookOpen, hidden when missing), Show in File Explorer, then Rename
+  folder (PenLine) or Reset book progress (Undo), divider, Delete folder/Remove
+  shortcut (Trash; hidden for Recents) or Delete (Trash), plus Show in folder
+  view (Folder) in All books after Open. Multi-selection → shared menu with only
+  eligible actions: Reset book progress when all selected are books, Delete
+  unless Recents is included (no menu when nothing is eligible). Labels have no
+  trailing ellipses. New folder creates `New
   folder` (or `New folder (2)`) immediately on disk and opens the inline name
   field on that card; drag grouping does the same for `New folder`; Rename
   folder starts the inline field prefilled; Enter/outside click calls
   `rename_library_folder_entry` (validates, supports `.lnk`), Esc restores the
   original; invalid names toast and keep the editor focused with text selected.
-  Drag PDF onto folder moves it; PDF onto PDF groups into `New folder` + inline
-  rename. Folder cards (except Recents and missing folders) are draggable too:
-  dragging over the grid shows a 2 px accent insertion bar (`pal.accent`,
-  clamped to the folder visual height) at the nearest folder slot; dropping in
-  a gap/empty area writes the reordered on-disk folder names (excluding Recents)
-  to `.jpdf-order` in the current folder, with Recents always pinned first;
-  dropping on another folder's card band moves the folder inside. Renaming keeps
-  a ranked folder's slot, deleting/moving removes its entry from the source
-  folder's order file. Empty states: centered app logo/icon + title + "Right-click to import
+  Drag a selection onto a folder card moves every item inside; onto a
+  non-selected file card groups the selection + target into `New folder` +
+  inline rename; ghost chip reads `N items` for multi-selection. Folder cards
+  (except Recents and missing folders) are draggable too, including multi-folder
+  blocks: hovering over the grid outside any card shows a 2 px accent insertion
+  bar (`pal.accent`, clamped to the folder visual height) at the nearest folder
+  slot; dropping in a gap/empty area writes the reordered on-disk folder names
+  (excluding Recents) to `.jpdf-order` in the current folder, with Recents always
+  pinned first; dropping on another folder card moves the folder(s) inside.
+  Renaming keeps a ranked folder's slot, deleting/moving removes its entry from
+  the source folder's order file. Empty states: centered app logo/icon + title + "Right-click to import
   a PDF or create a folder." (Recents: "No recent files yet"; All books: "No
   books yet"). Dialogs (`egui::Modal`, 430 px): Add PDF / Add folder, Delete
-  folder/Remove shortcut, Delete book, Reset reading progress (accent Reset +
-  Cancel). "Show in File Explorer" uses `shell::show_in_explorer`
+  folder/Remove shortcut, Delete book, Delete selection (`Delete N items?` /
+  `Remove N shortcuts?` with names), Reset reading progress (single or
+  `Return N books to page 1...`; accent Reset + Cancel). "Show in File Explorer" uses `shell::show_in_explorer`
   (`explorer.exe /select,"path"`).
 - **Library cards:** paper covers are 3:4 at the shared visual width (78% of the
   slot, `pal.paper`), 4 px radius, hairline, tight 3-step shadow
