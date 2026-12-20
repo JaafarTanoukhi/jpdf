@@ -80,7 +80,7 @@ checkout.
 
 ```sh
 cargo check --all-targets          # must finish with 0 warnings
-cargo test                         # 100 tests: 84 lib + 7 engine + 6 perf + 3 real books
+cargo test                         # 103 tests: 87 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 5 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -177,8 +177,9 @@ workspace; `+`/Quick open/`Ctrl`+`O`/drop add tabs to the active pane. Multiple
 instances are allowed (launch the exe again).
 
 **Workspace:** VS Code-style tabs and recursive splits. The first tab opened for
-each PDF is its **main tab** (no close X and no pin icon, cannot be closed via
-menu; closing a pop-out docks main tabs back); it alone defines saved reading
+each PDF is its **main tab** (crown icon always shown in the close slot with
+hover tooltip "Main Tab", no close X, cannot be closed via menu; closing a
+pop-out docks main tabs back); it alone defines saved reading
 progress/view and the library card progress/meta, while side tabs keep their
 own pages without overwriting book records. Opening a book from the Library with
 "Remember tabs and splits" on restores that PDF's remembered tabs, splits,
@@ -208,24 +209,49 @@ across every view of the same PDF. View focus (`zoom_focus`): clicking a tab or
 canvas focuses that pane's active tab; clicking empty tab-strip space focuses
 the active tab in that strip; clicking empty chrome outside the tab strips (top
 bar, tool rail, status bar) clears it while control clicks keep it. With a
-focused tab only it changes; with no focused tab every per-view control applies
-to every open tab where eligible: zoom (same relative step/Fit mode), layout
-Scroll/Pages (same mode), rotate left/right (same rotation step per tab),
-reading-ribbon slider and ticks (same percentage on each tab), page prev/next,
-typed page jumps and Home/End, and rail tool/colour buttons. Each window scopes commands to its
+focused tab only it changes; with no focused tab zoom (same relative step/Fit
+mode), layout Scroll/Pages (same mode), rotate left/right (same rotation step
+per tab), and rail tool/colour buttons apply to every open tab. Navigation
+commands (page prev/next, typed page jumps, Home/End, PageUp/PageDown,
+reading-ribbon slider/ticks and bookmark jumps) when no tab is focused follow
+the document of the displayed main tab: every open tab showing that document
+(main tab, side tabs, splits and pop-outs) navigates together, while tabs of
+other documents are skipped unless explicitly focused. When unfocused, the
+top-bar page navigator and zoom % plus the status-bar reading ribbon/page
+values come from the active document's main tab viewer; when focused they come
+from the focused/active tab. Each window scopes commands to its
 own tabs when focus lives in another window. Selecting a mark row in the Marks
 drawer focuses that mark: with a focused tab only that tab jumps to and pulses
 it; with no focused tab every open tab showing the mark's document (main
 workspace and pop-outs) jumps to and pulses it, while tabs on other documents
-are skipped. Other document/shared actions (undo/redo, adding bookmarks/marks,
-drawer toggle, fullscreen) still act on the active tab/document. Open
+are skipped.
+
+Undo/redo is one chronological app-wide history (`src/history.rs`,
+`HistoryEntry`): shared mark edits (routed from `Document`), scoped view
+snapshots (`ViewSnapshot`: page, zoom, scroll/anchor, layout, rotation, focus
+mark) for the exact tabs an action affected, and tab/workspace selection
+changes (active pane/tab + `zoom_focus`, always recorded so scoped sequences
+replay in order). Undo/redo in the active tab/window walks this stack; an
+all-tab action is undone on the same set of tabs, a single-tab action on that
+tab; changing tabs is itself undoable (e.g. all-tab zoom → all-tab navigate →
+click tab → focused zoom undoes as: focused zoom, tab selection, all-tab
+navigation, all-tab zoom). Continuous wheel/pinch zoom (and ribbon scrubbing)
+coalesces lazily without a timer: consecutive zoom changes on the same tab set
+merge into one step until another action, selection, click, non-zoom scroll,
+key press or undo/redo closes the gesture. Simple scrolling is not recorded;
+explicit page navigation/mark jumps/zoom/layout/rotation/mark edits are. The
+Settings "Undo/Redo applies on" multi-pick (Marks, Zoom, Navigation, Layout,
+Rotation; all on by default) gates both recording and pruning/undo of those
+categories; tab selection stays always recorded. Other document/shared actions
+(adding bookmarks/marks, drawer toggle, fullscreen) still act on the active
+tab/document. Open
 tabs/splits/active pane/pop-outs restore on launch from `workspace.json` when
 "Remember tabs and splits" is on; with it off the app starts at the Library,
 fresh opens are single tabs, and stored layouts are discarded/not updated.
-One in-memory `Document` per open PDF holds the marks, undo/redo stacks, page
-texture LRU, text-layer cache and failed-page sets shared by all
-tabs/panes/pop-out windows showing it; opening the same PDF again reuses it
-without re-reading or re-parsing.
+One in-memory `Document` per open PDF holds the marks, mark-history routing
+into the app timeline, page texture LRU, text-layer cache and failed-page sets
+shared by all tabs/panes/pop-out windows showing it; opening the same PDF again
+reuses it without re-reading or re-parsing.
 
 Marks are stored in normalized natural-page coordinates; rendering rotation is applied
 at paint time only. The Analysis Book's text layer is garbled because of the PDF's own
@@ -326,11 +352,12 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | File | Responsibility |
 | --- | --- |
 | `src/theme.rs` | `Palette` tokens, `metrics::*`, `fonts::*` (bundled Source Sans 3 + Consolas hints), `install_fonts`, egui `Visuals` + style, WCAG helpers and design-system tests. |
-| `src/widgets.rs` | Standard components: `button`, `icon_button`, `rail_button`, `toolbar_button`, `segmented`, `switch`, `swatch_dot`, `menu_item`, `popover_frame`, `paint_truncated`, `paint_clamped`, width helpers. |
-| `src/icons.rs` | 24-unit vector icons painted with egui shapes. Add new icons here (update `Icon::COUNT`). |
-| `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon); open-document registry and workspace persistence; update modal and check/download state machine; shortcuts; persistence glue; toast. |
+| `src/widgets.rs` | Standard components: `button`, `icon_button`, `rail_button`, `toolbar_button`, `segmented`, `switch`, `swatch_dot`, `menu_item`, `check_item`, `popover_frame`, `paint_truncated`, `paint_clamped`, width helpers. |
+| `src/icons.rs` | 24-unit vector icons painted with egui shapes (includes `Crown` for main tabs). Add new icons here (update `Icon::COUNT`). |
+| `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon); open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
+| `src/history.rs` | Unified app undo/redo timeline: `HistoryEntry` (shared mark edits, scoped `ViewChange`s with `ViewSnapshot`s, `SelectionSnapshot` for active pane/tab/pop-out + `zoom_focus`), lazy coalescing (`close_pending`), `UndoCategories` ("Undo/Redo applies on") and pruning. |
 | `src/viewer.rs` | One view: stage painting, layout/anchor math, scroll engine, preview lookup, selection, markup tools, note popover, selection bar, scrollbars, per-view requests. |
-| `src/document.rs` | Shared per-PDF `Document` (`Rc<RefCell<Document>>`): book info, normalized marks, shared undo/redo history, shared page texture LRU, text-layer cache, failed-page sets, save state and dirty pages; unions desired render/text sets across views. |
+| `src/document.rs` | Shared per-PDF `Document` (`Rc<RefCell<Document>>`): book info, normalized marks, shared mark history routed into the app timeline via `attach_history` (fallback document-local undo stacks for tests), shared page texture LRU, text-layer cache, failed-page sets, save state and dirty pages; unions desired render/text sets across views. |
 | `src/workspace.rs` | UI-independent workspace model: recursive split tree (`LayoutNode`), panes/tab strips, active pane/tab, drop-zone hit testing, divider layout and ratio clamping, pop-out descriptors, pane rect layout, serde round-trip and tests. |
 | `src/library.rs` | Folder-backed Library: `Documents\jpdf\Library` root (`JPDF_DATA_DIR\Library` when set), scan folders/PDFs/`.lnk` shortcuts (unsupported ignored; Recents always first; `.jpdf-order` custom folder order), Shell Link COM shortcut create/resolve (no extra crates), copy/group/move/delete helpers, Recents shortcut creation. |
 | `src/covers.rs` | One background worker that renders first-page cover bitmaps for the library (keyed by normalized PDF path). |
@@ -392,10 +419,14 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   1 px `hairline` divider from `Workspace::layout`; hovered/dragged dividers thicken
   to 2 px `accent` and resize the ratio clamped 12–88%). Every pane has a 32 px
   `surface` tab strip with a bottom hairline, 4 px-radius tabs fitted from
-  `TAB_MIN_WIDTH` to `TAB_MAX_WIDTH` and shrunk together when crowded, no
-  close X and no icon on each PDF's main tab (never closable), a close X
-  registered every frame on side tabs (`TAB_CLOSE_SIZE`; painted on the active
-  tab and hover/focus) and a trailing 26 px `+` icon button that opens the
+  `TAB_MIN_WIDTH` to `TAB_MAX_WIDTH` (all tabs reserve the 44 px trailing
+  control slot) and shrunk together when crowded. Each PDF's main tab
+  (never closable) paints a 13 px `Crown` icon in the close slot (`accent_text`
+  on the active pane tab, `muted` otherwise) with a hover-only `Sense::hover`
+  response and tooltip "Main Tab"; it has no hover wash or pointing-hand cursor
+  so it doesn't read as clickable. Side tabs register a close X
+  (`TAB_CLOSE_SIZE`; painted on the active tab and hover/focus, tooltip "Close
+  tab") and a trailing 26 px `+` icon button that opens the
   Library tab popup (not the native file dialog). Active
   pane's active tab = `accent_soft` fill, `accent_soft_border`
   hairline, `accent_text` `ui_medium` 12.5 title and a 2 px accent bottom bar;
@@ -416,20 +447,35 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   bar and shortcuts; clicking a pane (stage or tab) focuses it. Clicking a tab
   focuses that tab's view target (accent-soft active tab style); per-view
   controls apply only to the focused tab, or to every open tab when no tab is
-  focused (`ViewerAction`): zoom in/out (Ctrl+wheel/pinch, Ctrl+`+`/`-`/`0`,
-  zoom cluster, zoom menu, Fit width/height, Actual size) by the same relative
-  step/mode; layout Scroll/Pages (same mode on all); rotate left/right (same
-  rotation step per tab); reading ribbon slider/ticks (same percentage on each tab);
-  page prev/next, typed page jumps and Home/End (relative per tab); rail tool and note/pen colour
-  buttons. A pop-out window scopes these commands to its own tabs when focus is
-  in another window. Clicking the document stage or a page focuses that pane's active tab;
+  focused (`ViewerAction`): with no focused tab zoom in/out (Ctrl+wheel/pinch,
+  Ctrl+`+`/`-`/`0`, zoom cluster, zoom menu, Fit width/height, Actual size) by
+  the same relative step/mode, layout Scroll/Pages (same mode on all) and
+  rotate left/right (same rotation step per tab) apply to every open tab;
+  navigation (reading-ribbon slider/ticks and bookmark jumps, page prev/next,
+  typed page jumps, Home/End, PageUp/PageDown) applies only to every open tab
+  of the displayed main tab's document; rail tool and note/pen colour buttons
+  apply to every open tab. When unfocused, the top-bar page navigator/zoom %
+  and status-bar ribbon/page values come from the active document's main tab
+  viewer (`display_tab_id`), otherwise from the focused/active tab. Tabs of
+  other documents stay put unless explicitly focused. A pop-out window scopes
+  these commands to its own tabs when focus is in another window. Clicking the
+  document stage or a page focuses that pane's active tab;
   clicking empty tab-strip space focuses the active tab in that strip; clicking
   empty chrome outside the strips (top bar, tool rail or status bar) clears view
   focus from all tabs (all selected tabs render neutral) while control clicks
-  keep it. Undo/redo, adding/removing marks, drawer toggle and fullscreen remain
-  document/global actions on the active tab/window; selecting a mark row in the
-  drawer jumps every tab of that mark's document when no tab is focused (see the
-  marks drawer recipe). Bookmarked pages show an accent bookmark badge
+  keep it. Selecting a mark row in the drawer jumps every tab of that mark's
+  document when no tab is focused (see the marks drawer recipe). Undo/redo uses
+  the unified app history (`src/history.rs`): a clickable selection step
+  records active pane/tab + `zoom_focus`, view actions record before/after
+  `ViewSnapshot`s for their exact affected tabs, and shared mark edits are
+  routed from `Document::record_history` through `attach_history`. Undoing an
+  all-tab action restores all of those tabs; undo after clicking a tab first
+  restores that tab's zoom, then the tab selection, then the earlier all-tab
+  actions. Continuous wheel/pinch zoom and ribbon scrubbing merge lazily for
+  the same tab set until another action, selection, click, non-zoom scroll, key
+  press or undo/redo closes the gesture. Adding/removing marks, drawer toggle
+  and fullscreen remain document/global actions on the active tab/window.
+  Bookmarked pages show an accent bookmark badge
   (24 px, radius 4, white bookmark icon) pinned 10 px from the page's displayed
   top-right corner in every view, in addition to the ribbon tick. Splits/tabs empty
   collapse automatically; closing the last main tab returns to the library (tabs
@@ -450,7 +496,11 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   when the PDF's last tab/pop-out view closes.
 - **Top bar:** custom-painted absolute layout so the wordmark/title, centred page
   navigator and right cluster (Undo / Redo · `− 100% +` · Marks when the book has
-  marks) stay aligned at 840 px width. Book title is `ui_medium` 14 px, truncated.
+  marks) stay aligned at 840 px width. Undo/Redo buttons are enabled from the
+  app-wide history stack (not per-document mark stacks) and tooltips stay
+  "Undo (Ctrl+Z)" / "Redo (Ctrl+Y)". When no tab is focused, the page
+  navigator and zoom % read the active document's main tab viewer; navigation
+  actions then target every open tab of that document. Book title is `ui_medium` 14 px, truncated.
   Page number is an inline `TextEdit` that selects the current number on open;
   Enter or blur commits, Esc cancels. There is no View menu; the zoom menu is an
   `egui::Popup` (`popover_frame`, `menu_item`, `menu_divider`) containing Fit
@@ -562,9 +612,11 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   clickable. No hover delete button; book actions are in the right-click menu.
 - **Settings page:** flat panels (radius 4, hairline, no shadow), 60 px rows
   with title + caption and a right-aligned control (`switch`, `segmented`,
-  `cache_slider`). Group labels are sentence-case muted ui_medium, not all-caps.
+  `cache_slider`, `undo_categories_picker`). Group labels are sentence-case
+  muted ui_medium, not all-caps.
   Groups: Reading (Reopen where I left off, Remember view for each book,
-  Remember tabs and splits for each book, Default zoom, Default layout), Library
+  Remember tabs and splits for each book, Undo/Redo applies on, Default zoom,
+  Default layout), Library
   (When importing: Ask every time default / Shortcut / Copy; Recents folder
   switch default on), Marks (Group marks by: By mark default / By page;
   Multiple bookmarks switch default off), Appearance (Theme), Memory (Page
@@ -573,6 +625,16 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   secondary button "Check for updates", switching to a disabled "Checking" while
   a check is in flight). Update UI lives in Settings only — do not add another
   check button to the library or sidebar.
+  "Undo/Redo applies on" uses a 220×30 secondary-style button (surface, 1 px
+  hairline, 4 px radius, hover wash, `ui_medium` 12.5 summarized selection —
+  "All actions" / "None" / comma-separated labels, truncated; 13 px
+  `ChevronDown` right) opening a 224 px `popover_frame` menu of 28 px
+  `check_item` rows (Marks, Zoom, Navigation, Layout, Rotation) with a 14 px
+  4 px-radius checkbox on the right (accent fill + white `Check` when on,
+  `surface_alt` + hairline when off). Rows toggle in place without closing the
+  popover (outside click/Esc closes); all five are on by default. Disabling a
+  category prunes its undo/redo entries and stops recording it; tab selection
+  stays always recorded.
 - **Update modal:** `egui::Modal` (backdrop `pal.scrim`), surface frame with 1 px
   hairline, 6 px radius, 24 px margin, popover shadow, 560 px wide. `ui_medium`
   22 px title + 30 px close X (all states except Downloading, which is not

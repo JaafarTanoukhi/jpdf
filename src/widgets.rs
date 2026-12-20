@@ -415,6 +415,48 @@ pub fn menu_item(
     response
 }
 
+/// Checkable row for a multi-pick popover list (settings "Undo/Redo applies
+/// on"). Shows a 14 px checkbox square on the right; returns the clickable
+/// response.
+pub fn check_item(ui: &mut Ui, pal: &Palette, label: &str, checked: bool) -> Response {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
+    let painter = ui.painter().with_clip_rect(ui.clip_rect());
+    let hovered = response.hovered();
+    if hovered {
+        painter.rect_filled(rect, CornerRadius::same(4), pal.hover);
+    }
+    let fg = if hovered { pal.ink } else { pal.text };
+    painter.text(
+        pos2(rect.min.x + 8.0, rect.center().y),
+        eframe::egui::Align2::LEFT_CENTER,
+        label,
+        fonts::ui(13.0),
+        fg,
+    );
+    let box_rect = Rect::from_center_size(pos2(rect.max.x - 16.0, rect.center().y), Vec2::splat(14.0));
+    if checked {
+        painter.rect_filled(box_rect, CornerRadius::same(4), pal.accent);
+        paint_icon(
+            &painter,
+            box_rect.shrink(1.5),
+            Icon::Check,
+            pal.on_accent,
+            1.75,
+        );
+    } else {
+        painter.rect_filled(box_rect, CornerRadius::same(4), pal.surface_alt);
+        painter.rect_stroke(
+            box_rect.shrink(0.5),
+            CornerRadius::same(4),
+            Stroke::new(1.0, pal.hairline),
+            StrokeKind::Inside,
+        );
+    }
+    hover_cursor(ui, &response);
+    response
+}
+
 /// A thin horizontal rule inside a popover menu.
 pub fn menu_divider(ui: &mut Ui, pal: &Palette) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());

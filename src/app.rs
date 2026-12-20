@@ -8,6 +8,10 @@
 use crate::covers::CoverLoader;
 use crate::document::Document;
 use crate::engine::{self, RenderManager, RenderResult};
+use crate::history::{
+    History, HistoryEntry, HistoryHandle, SelectionSnapshot, UndoCategories, UndoCategory,
+    ViewChange,
+};
 use crate::icon;
 use crate::icons::{Icon, paint_icon};
 use crate::library::{self, LibraryEntry};
@@ -18,11 +22,12 @@ use crate::storage::{
 };
 use crate::theme::{self, Palette, fonts, metrics, popover_shadow, with_alpha};
 use crate::update::{self, DownloadProgress, LatestRelease, UpdateState};
-use crate::viewer::{EngineRequest, SaveStatus, Tool, Viewer, ViewerConfig};
+use crate::viewer::{EngineRequest, SaveStatus, Tool, ViewSnapshot, Viewer, ViewerConfig};
 use crate::widgets::{
-    ButtonKind, button, button_width, icon_button, menu_divider, menu_item, paint_centered_clamped,
-    paint_centered_truncated, paint_clamped, paint_truncated, popover_frame, rail_button, segmented,
-    segmented_width, swatch_dot, switch, text_width, toolbar_button, toolbar_button_width,
+    ButtonKind, button, button_width, check_item, icon_button, menu_divider, menu_item,
+    paint_centered_clamped, paint_centered_truncated, paint_clamped, paint_truncated,
+    popover_frame, rail_button, segmented, segmented_width, swatch_dot, switch, text_width,
+    toolbar_button, toolbar_button_width,
 };
 use crate::workspace::{
     DropZone, LayoutNode, Pane, PaneId, Popout, PopoutId, SplitAxis, TabId, Workspace,
@@ -285,6 +290,8 @@ struct TopbarResult {
     cmd: Option<AppCmd>,
     action: Option<ViewerAction>,
     unfocus: bool,
+    undo: bool,
+    redo: bool,
 }
 
 #[derive(Default)]
@@ -309,6 +316,9 @@ struct TopbarParams<'a> {
     logo_light: &'a TextureHandle,
     /// Pop-out windows omit the wordmark and Marks drawer toggle.
     popout: bool,
+    /// App-wide history availability (undo/redo buttons).
+    can_undo: bool,
+    can_redo: bool,
     /// Unique per-window UI id salt (0 for the main window, popout id otherwise).
     id_salt: u64,
 }
@@ -438,6 +448,10 @@ pub struct JpdfApp {
     /// Clicking empty space / the document clears this; with no focused tab,
     /// zoom actions apply to every open tab.
     zoom_focus: Option<TabId>,
+    /// Unified app undo/redo timeline (marks, scoped view actions, selection).
+    history: HistoryHandle,
+    /// Whether the Settings "Undo/Redo applies on" popover is open.
+    settings_undo_open: bool,
     popout_ui: HashMap<PopoutId, PopoutUi>,
     /// Folder-backed Library browser state (main Library page).
     library: LibraryBrowserState,
@@ -532,6 +546,7 @@ impl JpdfApp {
         let mut app = JpdfApp {
             storage,
             applied_theme: Some(settings.theme),
+            history: Rc::new(RefCell::new(History::new(settings.undo_categories))),
             settings,
             engine,
             documents: HashMap::new(),
@@ -547,6 +562,7 @@ impl JpdfApp {
             window_title: "jpdf".to_string(),
             tab_drag: None,
             zoom_focus: None,
+            settings_undo_open: false,
             popout_ui: HashMap::new(),
             library: LibraryBrowserState::default(),
             library_dialog: None,
@@ -926,6 +942,32 @@ impl JpdfApp {
 
     fn set_toast(&mut self, message: impl Into<String>) {
         self.toast = Some((message.into(), Instant::now()));
+    }
+
+    /// Close an open coalescing zoom/ribbon gesture when any non-zoom input
+    /// (click, plain scroll, key press) starts. No idle timer is needed.
+    fn close_pending_history(&self, ctx: &egui::Context) {
+        let close = ctx.input(|i| {
+            let zooming = (i.zoom_delta() - 1.0).abs() > 0.0005;
+            let wheel_zoom = i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::MouseWheel { modifiers, .. }
+                        if modifiers.command || modifiers.ctrl
+                )
+            });
+            let pointer_press = i.pointer.any_pressed() || i.pointer.any_released();
+            let non_zoom_scroll =
+                !zooming && !wheel_zoom && i.smooth_scroll_delta != Vec2::ZERO;
+            let key_press = i
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Key { pressed: true, .. }));
+            pointer_press || non_zoom_scroll || key_press
+        });
+        if close {
+            self.history.borrow_mut().close_pending();
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -1385,6 +1427,8 @@ impl JpdfApp {
             info,
             annotations,
         )));
+        doc.borrow_mut()
+            .attach_history(self.history.clone(), Rc::downgrade(&doc));
         self.documents.insert(normalized, doc.clone());
         let viewer = Viewer::new(doc.clone(), config);
         Ok(Tab { doc, viewer })
@@ -2552,27 +2596,73 @@ impl JpdfApp {
         let Some(tab_id) = self.workspace.active_tab() else {
             return;
         };
-        let action = if let Some(tab) = self.tabs.get_mut(&tab_id) {
+        let shortcuts = if let Some(tab) = self.tabs.get_mut(&tab_id) {
             viewer_shortcuts(ctx, &mut tab.viewer)
         } else {
-            Vec::new()
+            ViewerShortcutResult::default()
         };
-        if !action.is_empty() {
+        if shortcuts.undo {
+            self.undo_history_action();
+        }
+        if shortcuts.redo {
+            self.redo_history_action();
+        }
+        if !shortcuts.actions.is_empty() {
             let focus = main_action_focus(&self.workspace, self.zoom_focus);
-            for action in action {
-                apply_viewer_action_to_tabs(&mut self.tabs, focus, action);
+            let nav_doc = tab_doc(&self.tabs, tab_id);
+            let history = self.history.clone();
+            for action in shortcuts.actions {
+                apply_viewer_action_to_tabs_scoped(
+                    &mut self.tabs,
+                    focus,
+                    action,
+                    nav_doc.as_ref(),
+                    Some(&history),
+                );
             }
         }
     }
 
     fn apply_zoom_action(&mut self, action: ZoomAction) {
         let focus = main_action_focus(&self.workspace, self.zoom_focus);
-        apply_zoom_action_to_tabs(&mut self.tabs, focus, action);
+        let history = self.history.clone();
+        apply_zoom_action_to_tabs_recorded(&mut self.tabs, focus, action, &history);
     }
 
     fn apply_zoom_factor(&mut self, factor: f32) {
         let focus = main_action_focus(&self.workspace, self.zoom_focus);
-        apply_zoom_factor_to_tabs(&mut self.tabs, focus, factor);
+        let history = self.history.clone();
+        apply_zoom_factor_to_tabs_scoped(&mut self.tabs, focus, factor, Some(&history));
+    }
+
+    fn undo_history_action(&mut self) {
+        let history = self.history.clone();
+        let changed = undo_history(
+            &history,
+            &mut self.tabs,
+            &mut self.workspace,
+            &mut self.zoom_focus,
+            None,
+        );
+        if changed {
+            self.workspace_dirty = true;
+            self.open_menu = None;
+        }
+    }
+
+    fn redo_history_action(&mut self) {
+        let history = self.history.clone();
+        let changed = redo_history(
+            &history,
+            &mut self.tabs,
+            &mut self.workspace,
+            &mut self.zoom_focus,
+            None,
+        );
+        if changed {
+            self.workspace_dirty = true;
+            self.open_menu = None;
+        }
     }
 
     fn handle_cmd(&mut self, ctx: &egui::Context, cmd: AppCmd) {
@@ -2612,6 +2702,8 @@ impl JpdfApp {
             logo_dark,
             logo_light,
             popout,
+            can_undo,
+            can_redo,
             id_salt,
         } = params;
         let mut result = TopbarResult::default();
@@ -2892,11 +2984,11 @@ impl JpdfApp {
                 Icon::Undo,
                 "Undo (Ctrl+Z)",
                 false,
-                viewer.can_undo(),
+                can_undo,
             )
             .clicked()
             {
-                viewer.undo();
+                result.undo = true;
             }
             child.add_space(2.0);
             if icon_button(
@@ -2905,11 +2997,11 @@ impl JpdfApp {
                 Icon::Redo,
                 "Redo (Ctrl+Y)",
                 false,
-                viewer.can_redo(),
+                can_redo,
             )
             .clicked()
             {
-                viewer.redo();
+                result.redo = true;
             }
         }
         let zoom_rect = Rect::from_min_size(
@@ -4299,10 +4391,12 @@ impl JpdfApp {
 
     fn settings_ui(&mut self, ctx: &egui::Context, ui: &mut Ui, pal: &Palette) {
         let before = self.settings.clone();
+        let history = self.history.clone();
         let db_display = self.storage.path().display().to_string();
         let mut reset = false;
         let mut check_updates = false;
         let update_busy = self.update_busy;
+        let undo_open = &mut self.settings_undo_open;
         let settings = &mut self.settings;
 
         ScrollArea::vertical()
@@ -4342,6 +4436,7 @@ impl JpdfApp {
                         let resume = &mut settings.resume_last_position;
                         let remember = &mut settings.remember_view;
                         let remember_tabs = &mut settings.remember_tabs;
+                        let undo_categories = &mut settings.undo_categories;
                         let default_zoom = &mut settings.default_zoom;
                         let default_layout = &mut settings.default_layout;
                         settings_panel(ui, pal, |ui| {
@@ -4371,6 +4466,15 @@ impl JpdfApp {
                                 false,
                                 56.0,
                                 |ui| switch(ui, pal, remember_tabs, ""),
+                            );
+                            setting_row(
+                                ui,
+                                pal,
+                                "Undo/Redo applies on",
+                                "Choose which actions undo and redo restore.",
+                                false,
+                                220.0,
+                                |ui| undo_categories_picker(ui, pal, undo_categories, undo_open),
                             );
                             let picked_zoom = setting_row(
                                 ui,
@@ -4659,6 +4763,11 @@ impl JpdfApp {
                 theme::apply(ctx, self.settings.theme);
                 self.applied_theme = Some(self.settings.theme);
             }
+            if self.settings.undo_categories != before.undo_categories {
+                history
+                    .borrow_mut()
+                    .set_categories(self.settings.undo_categories);
+            }
             if self.settings.remember_tabs != before.remember_tabs {
                 if !self.settings.remember_tabs {
                     self.book_layouts.clear();
@@ -4688,6 +4797,7 @@ impl JpdfApp {
         let JpdfApp {
             tabs,
             workspace,
+            workspace_dirty,
             page_input,
             drawer_open,
             open_menu,
@@ -4695,11 +4805,18 @@ impl JpdfApp {
             logo_dark,
             logo_light,
             zoom_focus,
+            history,
             ..
         } = self;
         let tab_id = workspace.active_tab()?;
+        let display_id = display_tab_id(tabs, tab_id, *zoom_focus);
+        let nav_doc = tab_doc(tabs, tab_id);
+        let (can_undo, can_redo) = {
+            let hist = history.borrow();
+            (hist.can_undo(), hist.can_redo())
+        };
         let result = {
-            let tab = tabs.get_mut(&tab_id)?;
+            let tab = tabs.get_mut(&display_id)?;
             JpdfApp::topbar_ui(
                 ui,
                 pal,
@@ -4712,16 +4829,39 @@ impl JpdfApp {
                     logo_dark,
                     logo_light,
                     popout: false,
+                    can_undo,
+                    can_redo,
                     id_salt: 0,
                 },
             )
         };
         let focus = main_action_focus(workspace, *zoom_focus);
-        if let Some(action) = result.action {
-            apply_viewer_action_to_tabs(tabs, focus, action);
-        }
         if result.unfocus {
+            let before = SelectionSnapshot::capture(workspace, *zoom_focus, None);
             *zoom_focus = None;
+            let after = SelectionSnapshot::capture(workspace, *zoom_focus, None);
+            history.borrow_mut().record_selection(before, after);
+        }
+        if let Some(action) = result.action {
+            apply_viewer_action_to_tabs_scoped(
+                tabs,
+                focus,
+                action,
+                nav_doc.as_ref(),
+                Some(history),
+            );
+        }
+        let history_handle = history.clone();
+        if result.undo {
+            if undo_history(&history_handle, tabs, workspace, zoom_focus, None) {
+                *workspace_dirty = true;
+                *open_menu = None;
+            }
+        } else if result.redo
+            && redo_history(&history_handle, tabs, workspace, zoom_focus, None)
+        {
+            *workspace_dirty = true;
+            *open_menu = None;
         }
         result.cmd
     }
@@ -4733,11 +4873,13 @@ impl JpdfApp {
             settings,
             bookmark_drag,
             zoom_focus,
+            history,
             ..
         } = self;
         let Some(tab_id) = workspace.active_tab() else {
             return;
         };
+        let nav_doc = tab_doc(tabs, tab_id);
         let result = {
             let Some(tab) = tabs.get_mut(&tab_id) else {
                 return;
@@ -4751,11 +4893,20 @@ impl JpdfApp {
             )
         };
         if result.unfocus {
+            let before = SelectionSnapshot::capture(workspace, *zoom_focus, None);
             *zoom_focus = None;
+            let after = SelectionSnapshot::capture(workspace, *zoom_focus, None);
+            history.borrow_mut().record_selection(before, after);
         }
         if let Some(action) = result.action {
             let focus = main_action_focus(workspace, *zoom_focus);
-            apply_viewer_action_to_tabs(tabs, focus, action);
+            apply_viewer_action_to_tabs_scoped(
+                tabs,
+                focus,
+                action,
+                nav_doc.as_ref(),
+                Some(history),
+            );
         }
     }
 
@@ -4767,6 +4918,7 @@ impl JpdfApp {
             settings,
             storage,
             zoom_focus,
+            history,
             ..
         } = self;
         let tab_id = workspace.active_tab()?;
@@ -4784,7 +4936,7 @@ impl JpdfApp {
         };
         if let Some(id) = selected {
             let focus = main_action_focus(workspace, *zoom_focus);
-            apply_focus_annotation_to_tabs(tabs, &doc, focus, &id);
+            apply_focus_annotation_to_tabs(tabs, &doc, focus, &id, Some(history));
         }
         None
     }
@@ -4794,23 +4946,35 @@ impl JpdfApp {
             tabs,
             workspace,
             zoom_focus,
+            history,
             ..
         } = self;
         let Some(tab_id) = workspace.active_tab() else {
             return;
         };
+        let display_id = display_tab_id(tabs, tab_id, *zoom_focus);
+        let nav_doc = tab_doc(tabs, tab_id);
         let result = {
-            let Some(tab) = tabs.get(&tab_id) else {
+            let Some(tab) = tabs.get(&display_id) else {
                 return;
             };
             JpdfApp::statusbar_ui(ui, pal, &tab.viewer)
         };
+        let focus = main_action_focus(workspace, *zoom_focus);
         if result.unfocus {
+            let before = SelectionSnapshot::capture(workspace, *zoom_focus, None);
             *zoom_focus = None;
+            let after = SelectionSnapshot::capture(workspace, *zoom_focus, None);
+            history.borrow_mut().record_selection(before, after);
         }
         if let Some(action) = result.action {
-            let focus = main_action_focus(workspace, *zoom_focus);
-            apply_viewer_action_to_tabs(tabs, focus, action);
+            apply_viewer_action_to_tabs_scoped(
+                tabs,
+                focus,
+                action,
+                nav_doc.as_ref(),
+                Some(history),
+            );
         }
     }
 
@@ -4904,6 +5068,13 @@ impl JpdfApp {
         let ctx = ui.ctx().clone();
         let rect = ui.max_rect();
         let layout = self.workspace.layout(rect, metrics::SPLIT_GAP);
+        let zoom_input = ui.input(|i| i.zoom_delta());
+        let history = self.history.clone();
+        let selection_before =
+            SelectionSnapshot::capture(&self.workspace, self.zoom_focus, None);
+        let mut selection_interaction = false;
+        let mut structural_change = false;
+        let mut clicked_strip_pane: Option<PaneId> = None;
 
         // Clicking inside a pane focuses it for the shell chrome/shortcuts.
         // Clicking the stage focuses that pane's active tab for per-view commands.
@@ -4911,6 +5082,7 @@ impl JpdfApp {
             if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
                 if !blocked.iter().any(|r| r.contains(pos)) && layout.divider_at(pos).is_none() {
                     if let Some(pane_layout) = layout.panes.iter().find(|pl| pl.rect.contains(pos)) {
+                        let before_click = (self.workspace.active_pane(), self.zoom_focus);
                         let pane = pane_layout.pane;
                         if self.workspace.active_pane() != Some(pane) {
                             self.workspace.set_active_pane(pane);
@@ -4918,11 +5090,19 @@ impl JpdfApp {
                         }
                         let strip_bottom = pane_layout.rect.min.y
                             + metrics::TABSTRIP_HEIGHT.min(pane_layout.rect.height());
+                        let changed = (self.workspace.active_pane(), self.zoom_focus) != before_click;
                         if pos.y >= strip_bottom {
                             self.zoom_focus = self
                                 .workspace
                                 .pane(pane)
                                 .and_then(|pane| pane.active);
+                            if (self.workspace.active_pane(), self.zoom_focus) != before_click {
+                                selection_interaction = true;
+                            }
+                        } else if changed && self.zoom_focus == before_click.1 {
+                            // Wait for the tab-strip click itself (activate/empty)
+                            // so one click records one combined selection entry.
+                            clicked_strip_pane = Some(pane);
                         }
                     }
                 }
@@ -4966,15 +5146,20 @@ impl JpdfApp {
             pane_tab_rects.push((pane_id, out.tab_rects.clone()));
 
             if out.empty_clicked {
+                let before = self.zoom_focus;
                 self.zoom_focus = self
                     .workspace
                     .pane(pane_id)
                     .and_then(|pane| pane.active)
                     .or(self.zoom_focus);
+                if self.zoom_focus != before || clicked_strip_pane == Some(pane_id) {
+                    selection_interaction = true;
+                }
             }
             if out.open_dialog {
                 self.workspace.set_active_pane(pane_id);
                 self.tab_drag = None;
+                structural_change = true;
                 cmd = Some(AppCmd::OpenTabPicker);
             }
             if let Some((tab, grab_x)) = out.drag_started
@@ -4984,6 +5169,7 @@ impl JpdfApp {
                     .input(|i| i.pointer.latest_pos())
                     .unwrap_or_else(|| strip_rect.center());
                 self.zoom_focus = Some(tab);
+                structural_change = true;
                 self.tab_drag = Some(TabDrag {
                     tab,
                     origin: DragOrigin::Pane(pane_id),
@@ -4997,11 +5183,15 @@ impl JpdfApp {
                 self.zoom_focus = Some(tab);
                 self.after_tab_focus_change();
                 self.workspace_dirty = true;
+                selection_interaction = true;
+                clicked_strip_pane = None;
             }
             if let Some(tab) = out.popout {
+                structural_change = true;
                 self.popout_tab_default(&ctx, tab);
             }
             if let Some(tab) = out.close {
+                structural_change = true;
                 if !self.is_main_tab_id(tab) {
                     self.close_tab(tab);
                 }
@@ -5017,9 +5207,19 @@ impl JpdfApp {
                 continue;
             };
             let allow_local_zoom = self.zoom_focus == Some(active_tab_id);
+            if selection_interaction && !structural_change {
+                let after = SelectionSnapshot::capture(&self.workspace, self.zoom_focus, None);
+                history
+                    .borrow_mut()
+                    .record_selection(selection_before.clone(), after);
+                selection_interaction = false;
+            }
             if stage_rect.width() >= 1.0 && stage_rect.height() >= 1.0 {
                 let mut zoom_handled = false;
                 if let Some(tab) = self.tabs.get_mut(&active_tab_id) {
+                    let before_zoom = tab.viewer.zoom;
+                    let before_view = (allow_local_zoom && (zoom_input - 1.0).abs() > 0.0005)
+                        .then(|| tab.viewer.view_snapshot());
                     let mut child = ui.new_child(
                         UiBuilder::new()
                             .id_salt(("jpdf-stage", pane_id))
@@ -5030,6 +5230,21 @@ impl JpdfApp {
                     zoom_handled =
                         tab.viewer
                             .stage_ui(&mut child, pal, blocked, allow_local_zoom);
+                    if allow_local_zoom
+                        && let Some(before_view) = before_view
+                        && tab.viewer.zoom != before_zoom
+                    {
+                        let after_view = tab.viewer.view_snapshot();
+                        history.borrow_mut().record_view(
+                            UndoCategory::Zoom,
+                            vec![ViewChange {
+                                tab: active_tab_id,
+                                before: before_view,
+                                after: after_view,
+                            }],
+                            true,
+                        );
+                    }
                 }
                 if allow_local_zoom && zoom_handled {
                     focused_stage_drawn = true;
@@ -5040,9 +5255,8 @@ impl JpdfApp {
         // Ctrl+wheel / pinch with no focused tab (or a focused tab whose
         // stage didn't handle the gesture) zooms every targeted tab by the
         // same relative factor.
-        let zoom_delta = ui.input(|i| i.zoom_delta());
-        if (zoom_delta - 1.0).abs() > 0.0005 && !focused_stage_drawn {
-            self.apply_zoom_factor(zoom_delta);
+        if (zoom_input - 1.0).abs() > 0.0005 && !focused_stage_drawn {
+            self.apply_zoom_factor(zoom_input);
         }
 
         // Draggable dividers in the gaps between split panes.
@@ -5128,6 +5342,7 @@ impl JpdfApp {
                 .is_some_and(|d| matches!(d.origin, DragOrigin::Pane(_)))
         {
             let drag = self.tab_drag.take().expect("checked");
+            structural_change = true;
             self.finish_main_tab_drag(&ctx, drag, &layout, &pane_tab_rects);
         }
         if let Some(drag) = &self.tab_drag {
@@ -5140,6 +5355,10 @@ impl JpdfApp {
                     paint_tab_ghost(&ctx, pal, &title, drag.pointer, drag.grab_x);
                 }
             }
+        }
+        if selection_interaction && !structural_change {
+            let after = SelectionSnapshot::capture(&self.workspace, self.zoom_focus, None);
+            history.borrow_mut().record_selection(selection_before, after);
         }
         cmd
     }
@@ -5235,16 +5454,20 @@ impl JpdfApp {
         outcome: &mut PopoutOutcome,
     ) {
         let ctx = ui.ctx().clone();
+        self.close_pending_history(&ctx);
         let screen_rect = ui.max_rect();
         let JpdfApp {
             tabs,
+            workspace,
             settings,
             logo_dark,
             logo_light,
             tab_drag,
             zoom_focus,
+            history,
             ..
         } = self;
+        let history = history.clone();
         let multiple_bookmarks = settings.multiple_bookmarks;
 
         let info = ctx.input(|i| i.viewport().clone());
@@ -5264,6 +5487,13 @@ impl JpdfApp {
             outcome.close_requested = true;
             return;
         }
+        let selection_before = SelectionSnapshot::capture(
+            workspace,
+            *zoom_focus,
+            Some((popout.id, popout.active)),
+        );
+        let mut selection_interaction = false;
+        let mut structural_change = false;
 
         // Tab strip for this window + in-window reorder / dock-back drag.
         egui::Panel::top(Id::unique(("jpdf-popout-tabs", popout.id)))
@@ -5287,7 +5517,11 @@ impl JpdfApp {
                 );
                 let strip_tabs = out.tab_rects.clone();
                 if out.empty_clicked {
+                    let before = *zoom_focus;
                     *zoom_focus = popout.active.or(*zoom_focus);
+                    if *zoom_focus != before {
+                        selection_interaction = true;
+                    }
                 }
                 if let Some((tab, grab_x)) = out.drag_started
                     && tab_drag.is_none()
@@ -5296,6 +5530,7 @@ impl JpdfApp {
                         .input(|i| i.pointer.latest_pos())
                         .unwrap_or_else(|| rect.center());
                     *zoom_focus = Some(tab);
+                    structural_change = true;
                     *tab_drag = Some(TabDrag {
                         tab,
                         origin: DragOrigin::Popout(popout.id),
@@ -5312,14 +5547,18 @@ impl JpdfApp {
                         pui.open_menu = None;
                         outcome.changed = true;
                     }
+                    selection_interaction = true;
                 }
                 if let Some(tab) = out.close {
+                    structural_change = true;
                     outcome.actions.push(PopoutAction::CloseTab(tab));
                 }
                 if let Some(tab) = out.dock {
+                    structural_change = true;
                     outcome.actions.push(PopoutAction::DockTab(tab));
                 }
                 if out.dock_all {
+                    structural_change = true;
                     outcome.actions.push(PopoutAction::DockAll);
                 }
                 if let Some(drag) = tab_drag.as_mut() {
@@ -5386,10 +5625,12 @@ impl JpdfApp {
                                 *zoom_focus = Some(drag.tab);
                                 pui.page_input = None;
                                 pui.open_menu = None;
+                                structural_change = true;
                                 outcome.changed = true;
                             }
                         }
                         Some(DragTarget::Outside) => {
+                            structural_change = true;
                             outcome.actions.push(PopoutAction::DockTab(drag.tab));
                         }
                         _ => {}
@@ -5433,17 +5674,52 @@ impl JpdfApp {
         {
             if let Some(action) = consume_zoom_shortcuts(&ctx) {
                 let focus = popout_action_focus(popout, *zoom_focus);
-                apply_zoom_action_to_tabs(tabs, focus, action);
+                apply_zoom_action_to_tabs_recorded(tabs, focus, action, &history);
             }
-            let actions = if let Some(tab) = popout.active.and_then(|id| tabs.get_mut(&id)) {
-                viewer_shortcuts(&ctx, &mut tab.viewer)
-            } else {
-                Vec::new()
-            };
-            if !actions.is_empty() {
+            let active_id = popout.active;
+            let shortcuts =
+                if let Some(tab) = active_id.and_then(|id| tabs.get_mut(&id)) {
+                    viewer_shortcuts(&ctx, &mut tab.viewer)
+                } else {
+                    ViewerShortcutResult::default()
+                };
+            if shortcuts.undo
+                && undo_history(
+                    &history,
+                    tabs,
+                    workspace,
+                    zoom_focus,
+                    Some(&mut *popout),
+                )
+            {
+                outcome.changed = true;
+                pui.page_input = None;
+                pui.open_menu = None;
+            }
+            if shortcuts.redo
+                && redo_history(
+                    &history,
+                    tabs,
+                    workspace,
+                    zoom_focus,
+                    Some(&mut *popout),
+                )
+            {
+                outcome.changed = true;
+                pui.page_input = None;
+                pui.open_menu = None;
+            }
+            if !shortcuts.actions.is_empty() {
                 let focus = popout_action_focus(popout, *zoom_focus);
-                for action in actions {
-                    apply_viewer_action_to_tabs(tabs, focus, action);
+                let nav_doc = active_id.and_then(|id| tab_doc(tabs, id));
+                for action in shortcuts.actions {
+                    apply_viewer_action_to_tabs_scoped(
+                        tabs,
+                        focus,
+                        action,
+                        nav_doc.as_ref(),
+                        Some(&history),
+                    );
                 }
             }
         }
@@ -5451,11 +5727,20 @@ impl JpdfApp {
         let mut toggle_fullscreen = false;
         let mut topbar_action: Option<ViewerAction> = None;
         let mut topbar_unfocus = false;
+        let mut topbar_undo = false;
+        let mut topbar_redo = false;
+        let topbar_active = popout.active;
+        let topbar_display = topbar_active.map(|id| display_tab_id(tabs, id, *zoom_focus));
+        let topbar_nav_doc = topbar_active.and_then(|id| tab_doc(tabs, id));
+        let (can_undo, can_redo) = {
+            let hist = history.borrow();
+            (hist.can_undo(), hist.can_redo())
+        };
         let topbar = egui::Panel::top(Id::unique(("jpdf-popout-topbar", popout.id)))
             .exact_size(metrics::TOPBAR_HEIGHT)
             .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
-                let Some(tab_id) = popout.active else {
+                let Some(tab_id) = topbar_display else {
                     return;
                 };
                 let Some(tab) = tabs.get_mut(&tab_id) else {
@@ -5474,6 +5759,8 @@ impl JpdfApp {
                         logo_dark,
                         logo_light,
                         popout: true,
+                        can_undo,
+                        can_redo,
                         id_salt: popout.id,
                     },
                 );
@@ -5486,26 +5773,66 @@ impl JpdfApp {
                 if result.unfocus {
                     topbar_unfocus = true;
                 }
+                topbar_undo = result.undo;
+                topbar_redo = result.redo;
             });
         if toggle_fullscreen {
             pui.fullscreen = !pui.fullscreen;
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(pui.fullscreen));
         }
+        if topbar_unfocus {
+            let before = *zoom_focus;
+            *zoom_focus = None;
+            if *zoom_focus != before {
+                selection_interaction = true;
+            }
+        }
         if let Some(action) = topbar_action {
             let focus = popout_action_focus(popout, *zoom_focus);
-            apply_viewer_action_to_tabs(tabs, focus, action);
+            apply_viewer_action_to_tabs_scoped(
+                tabs,
+                focus,
+                action,
+                topbar_nav_doc.as_ref(),
+                Some(&history),
+            );
         }
-        if topbar_unfocus {
-            *zoom_focus = None;
+        if topbar_undo
+            && undo_history(
+                &history,
+                tabs,
+                workspace,
+                zoom_focus,
+                Some(&mut *popout),
+            )
+        {
+            outcome.changed = true;
+            pui.page_input = None;
+            pui.open_menu = None;
+        } else if topbar_redo
+            && redo_history(
+                &history,
+                tabs,
+                workspace,
+                zoom_focus,
+                Some(&mut *popout),
+            )
+        {
+            outcome.changed = true;
+            pui.page_input = None;
+            pui.open_menu = None;
         }
 
         let mut status_action: Option<ViewerAction> = None;
         let mut status_unfocus = false;
+        let status_active = popout.active;
+        let status_display = status_active.map(|id| display_tab_id(tabs, id, *zoom_focus));
+        let status_nav_doc = status_active.and_then(|id| tab_doc(tabs, id));
         let bottom = egui::Panel::bottom(Id::unique(("jpdf-popout-status", popout.id)))
             .exact_size(metrics::STATUSBAR_HEIGHT)
             .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
-                if let Some(tab_id) = popout.active
+                if let Some(tab_id) = status_display
                     && let Some(tab) = tabs.get(&tab_id)
                 {
                     let result = JpdfApp::statusbar_ui(ui, pal, &tab.viewer);
@@ -5514,11 +5841,21 @@ impl JpdfApp {
                 }
             });
         if status_unfocus {
+            let before = *zoom_focus;
             *zoom_focus = None;
+            if *zoom_focus != before {
+                selection_interaction = true;
+            }
         }
         if let Some(action) = status_action {
             let focus = popout_action_focus(popout, *zoom_focus);
-            apply_viewer_action_to_tabs(tabs, focus, action);
+            apply_viewer_action_to_tabs_scoped(
+                tabs,
+                focus,
+                action,
+                status_nav_doc.as_ref(),
+                Some(&history),
+            );
         }
 
         let mut rail_result: Option<RailResult> = None;
@@ -5540,11 +5877,22 @@ impl JpdfApp {
             });
         if let Some(result) = rail_result {
             if result.unfocus {
+                let before = *zoom_focus;
                 *zoom_focus = None;
+                if *zoom_focus != before {
+                    selection_interaction = true;
+                }
             }
             if let Some(action) = result.action {
                 let focus = popout_action_focus(popout, *zoom_focus);
-                apply_viewer_action_to_tabs(tabs, focus, action);
+                let nav_doc = popout.active.and_then(|id| tab_doc(tabs, id));
+                apply_viewer_action_to_tabs_scoped(
+                    tabs,
+                    focus,
+                    action,
+                    nav_doc.as_ref(),
+                    Some(&history),
+                );
             }
         }
 
@@ -5568,6 +5916,7 @@ impl JpdfApp {
         }
 
         let mut focused_stage_drawn = false;
+        let zoom_input = ctx.input(|i| i.zoom_delta());
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(pal.desk).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
@@ -5577,22 +5926,64 @@ impl JpdfApp {
                         .input(|i| i.pointer.latest_pos())
                         .is_some_and(|pos| stage_rect.contains(pos))
                 {
+                    let before = *zoom_focus;
                     *zoom_focus = popout.active;
+                    if *zoom_focus != before {
+                        selection_interaction = true;
+                    }
                 }
                 if let Some(tab_id) = popout.active
                     && let Some(tab) = tabs.get_mut(&tab_id)
                 {
+                    if selection_interaction && !structural_change {
+                        let after = SelectionSnapshot::capture(
+                            workspace,
+                            *zoom_focus,
+                            Some((popout.id, popout.active)),
+                        );
+                        history
+                            .borrow_mut()
+                            .record_selection(selection_before.clone(), after);
+                        selection_interaction = false;
+                    }
                     let allow = *zoom_focus == Some(tab_id);
+                    let before_zoom = tab.viewer.zoom;
+                    let before_view = (allow && (zoom_input - 1.0).abs() > 0.0005)
+                        .then(|| tab.viewer.view_snapshot());
                     let handled = tab.viewer.stage_ui(ui, pal, &[], allow);
+                    if allow
+                        && let Some(before_view) = before_view
+                        && tab.viewer.zoom != before_zoom
+                    {
+                        let after_view = tab.viewer.view_snapshot();
+                        history.borrow_mut().record_view(
+                            UndoCategory::Zoom,
+                            vec![ViewChange {
+                                tab: tab_id,
+                                before: before_view,
+                                after: after_view,
+                            }],
+                            true,
+                        );
+                    }
                     if allow && handled {
                         focused_stage_drawn = true;
                     }
+                } else if selection_interaction && !structural_change {
+                    let after = SelectionSnapshot::capture(
+                        workspace,
+                        *zoom_focus,
+                        Some((popout.id, popout.active)),
+                    );
+                    history
+                        .borrow_mut()
+                        .record_selection(selection_before.clone(), after);
+                    selection_interaction = false;
                 }
             });
-        let zoom_delta = ctx.input(|i| i.zoom_delta());
-        if (zoom_delta - 1.0).abs() > 0.0005 && !focused_stage_drawn {
+        if (zoom_input - 1.0).abs() > 0.0005 && !focused_stage_drawn {
             let focus = popout_action_focus(popout, *zoom_focus);
-            apply_zoom_factor_to_tabs(tabs, focus, zoom_delta);
+            apply_zoom_factor_to_tabs_scoped(tabs, focus, zoom_input, Some(&history));
         }
 
         if pui.bookmark_drag {
@@ -5649,6 +6040,10 @@ impl JpdfApp {
 impl eframe::App for JpdfApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.home_page != HomePage::Settings || !self.show_library {
+            self.settings_undo_open = false;
+        }
+        self.close_pending_history(&ctx);
         self.tick(&ctx);
         self.handle_shortcuts(&ctx);
 
@@ -5880,6 +6275,27 @@ fn apply_viewer_action_to_viewer(viewer: &mut Viewer, action: ViewerAction) {
     }
 }
 
+/// Tab whose viewer supplies top-bar/status-bar page, zoom and progress values
+/// for a window. When no tab is focused these follow the document's main tab;
+/// with a focused tab they follow the window's active tab.
+fn display_tab_id(
+    tabs: &HashMap<TabId, Tab>,
+    active_tab: TabId,
+    zoom_focus: Option<TabId>,
+) -> TabId {
+    if zoom_focus.is_some() {
+        return active_tab;
+    }
+    tabs.get(&active_tab)
+        .and_then(|tab| tab.doc.borrow().main_tab)
+        .filter(|id| tabs.contains_key(id))
+        .unwrap_or(active_tab)
+}
+
+fn tab_doc(tabs: &HashMap<TabId, Tab>, tab_id: TabId) -> Option<Rc<RefCell<Document>>> {
+    tabs.get(&tab_id).map(|tab| tab.doc.clone())
+}
+
 /// Main window target: a focused tab inside the main workspace is targeted
 /// alone; no focus applies the action to every open tab; a focus that belongs
 /// to a pop-out window falls back to this window's active tab.
@@ -5900,20 +6316,213 @@ fn popout_action_focus(popout: &Popout, zoom_focus: Option<TabId>) -> Option<Tab
     }
 }
 
-/// View-command dispatch: with a focused tab only that tab changes; with no
-/// focused tab every open tab applies the same command where eligible (same
-/// zoom step, layout, rotation step, percentage, tool/colour; relative page
-/// moves).
-fn apply_viewer_action_to_tabs(
+/// Apply one undo entry. Returns the matching redo entry, or `None` when the
+/// entry no longer has live targets (e.g. its document/tab was closed).
+fn undo_history_entry(
+    entry: HistoryEntry,
+    tabs: &mut HashMap<TabId, Tab>,
+    workspace: &mut Workspace,
+    zoom_focus: &mut Option<TabId>,
+    mut current_popout: Option<&mut Popout>,
+) -> Option<HistoryEntry> {
+    match entry {
+        HistoryEntry::Marks { doc, before, .. } => {
+            let doc_rc = doc.upgrade()?;
+            let current = doc_rc
+                .borrow_mut()
+                .replace_annotations_for_history(before.clone());
+            for tab in tabs.values_mut() {
+                if Rc::ptr_eq(&tab.doc, &doc_rc) {
+                    tab.viewer.prune_stale_refs();
+                }
+            }
+            Some(HistoryEntry::Marks {
+                doc,
+                before,
+                after: Some(current),
+            })
+        }
+        HistoryEntry::View {
+            category, changes, ..
+        } => {
+            let mut applied = false;
+            for change in &changes {
+                if let Some(tab) = tabs.get_mut(&change.tab) {
+                    tab.viewer.restore_view_snapshot(&change.before);
+                    applied = true;
+                }
+            }
+            applied.then_some(HistoryEntry::View {
+                category,
+                changes,
+                coalescable: false,
+            })
+        }
+        HistoryEntry::Selection { before, after } => before
+            .restore(workspace, zoom_focus, current_popout.as_deref_mut())
+            .then_some(HistoryEntry::Selection { before, after }),
+    }
+}
+
+fn redo_history_entry(
+    entry: HistoryEntry,
+    tabs: &mut HashMap<TabId, Tab>,
+    workspace: &mut Workspace,
+    zoom_focus: &mut Option<TabId>,
+    mut current_popout: Option<&mut Popout>,
+) -> Option<HistoryEntry> {
+    match entry {
+        HistoryEntry::Marks { doc, after, .. } => {
+            let doc_rc = doc.upgrade()?;
+            let target = after?;
+            let current = doc_rc.borrow_mut().replace_annotations_for_history(target);
+            for tab in tabs.values_mut() {
+                if Rc::ptr_eq(&tab.doc, &doc_rc) {
+                    tab.viewer.prune_stale_refs();
+                }
+            }
+            Some(HistoryEntry::Marks {
+                doc,
+                before: current,
+                after: None,
+            })
+        }
+        HistoryEntry::View {
+            category, changes, ..
+        } => {
+            let mut applied = false;
+            for change in &changes {
+                if let Some(tab) = tabs.get_mut(&change.tab) {
+                    tab.viewer.restore_view_snapshot(&change.after);
+                    applied = true;
+                }
+            }
+            applied.then_some(HistoryEntry::View {
+                category,
+                changes,
+                coalescable: false,
+            })
+        }
+        HistoryEntry::Selection { before, after } => after
+            .restore(workspace, zoom_focus, current_popout.as_deref_mut())
+            .then_some(HistoryEntry::Selection { before, after }),
+    }
+}
+
+fn undo_history(
+    history: &HistoryHandle,
+    tabs: &mut HashMap<TabId, Tab>,
+    workspace: &mut Workspace,
+    zoom_focus: &mut Option<TabId>,
+    mut current_popout: Option<&mut Popout>,
+) -> bool {
+    let mut history = history.borrow_mut();
+    while let Some(entry) = history.pop_undo() {
+        if let Some(redo_entry) = undo_history_entry(
+            entry,
+            tabs,
+            workspace,
+            zoom_focus,
+            current_popout.as_deref_mut(),
+        ) {
+            history.push_redo(redo_entry);
+            return true;
+        }
+    }
+    false
+}
+
+fn redo_history(
+    history: &HistoryHandle,
+    tabs: &mut HashMap<TabId, Tab>,
+    workspace: &mut Workspace,
+    zoom_focus: &mut Option<TabId>,
+    mut current_popout: Option<&mut Popout>,
+) -> bool {
+    let mut history = history.borrow_mut();
+    while let Some(entry) = history.pop_redo() {
+        if let Some(undo_entry) = redo_history_entry(
+            entry,
+            tabs,
+            workspace,
+            zoom_focus,
+            current_popout.as_deref_mut(),
+        ) {
+            history.push_undo_from_redo(undo_entry);
+            return true;
+        }
+    }
+    false
+}
+
+fn viewer_action_history(action: ViewerAction) -> Option<(UndoCategory, bool)> {
+    match action {
+        ViewerAction::Zoom(_) => Some((UndoCategory::Zoom, false)),
+        ViewerAction::Rotate(_) => Some((UndoCategory::Rotation, false)),
+        ViewerAction::Layout(_) => Some((UndoCategory::Layout, false)),
+        ViewerAction::NextPage
+        | ViewerAction::PreviousPage
+        | ViewerAction::GoToPage(_) => Some((UndoCategory::Navigation, false)),
+        ViewerAction::GoToProgress(_) => Some((UndoCategory::Navigation, true)),
+        ViewerAction::ScrollStep(_)
+        | ViewerAction::Tool(_)
+        | ViewerAction::NoteColor(_)
+        | ViewerAction::PenColor(_) => None,
+    }
+}
+
+fn viewer_action_uses_navigation_scope(action: ViewerAction) -> bool {
+    matches!(
+        action,
+        ViewerAction::NextPage
+            | ViewerAction::PreviousPage
+            | ViewerAction::GoToPage(_)
+            | ViewerAction::GoToProgress(_)
+            | ViewerAction::ScrollStep(_)
+    )
+}
+
+fn capture_view_snapshots(
+    tabs: &HashMap<TabId, Tab>,
+    ids: &[TabId],
+) -> Vec<(TabId, ViewSnapshot)> {
+    ids.iter()
+        .filter_map(|id| tabs.get(id).map(|tab| (*id, tab.viewer.view_snapshot())))
+        .collect()
+}
+
+fn record_view_change(
+    history: &HistoryHandle,
+    tabs: &HashMap<TabId, Tab>,
+    before: Vec<(TabId, ViewSnapshot)>,
+    category: UndoCategory,
+    coalescable: bool,
+) {
+    let changes: Vec<ViewChange> = before
+        .into_iter()
+        .filter_map(|(tab, before)| {
+            let after = tabs.get(&tab)?.viewer.view_snapshot();
+            (before != after).then_some(ViewChange { tab, before, after })
+        })
+        .collect();
+    history.borrow_mut().record_view(category, changes, coalescable);
+}
+
+/// View-command dispatch with history. With a focused tab only that tab
+/// changes; with no focused tab zoom/layout/rotation/tools apply to every open
+/// tab, while navigation applies to every open tab of the displayed main tab's
+/// document (`navigation_doc`).
+fn apply_viewer_action_to_tabs_scoped(
     tabs: &mut HashMap<TabId, Tab>,
     focused: Option<TabId>,
     action: ViewerAction,
+    navigation_doc: Option<&Rc<RefCell<Document>>>,
+    history: Option<&HistoryHandle>,
 ) {
-    if let Some(tab) = focused.and_then(|id| tabs.get_mut(&id)) {
-        apply_viewer_action_to_viewer(&mut tab.viewer, action);
-        return;
-    }
-    if let ViewerAction::Tool(tool) = action {
+    let focused_tab = focused.filter(|id| tabs.contains_key(id));
+    if focused_tab.is_none()
+        && let ViewerAction::Tool(tool) = action
+    {
         // Clicking the shared active tool toggles every tab back to Select;
         // otherwise all tabs switch to the clicked tool (no mixed toggling).
         let all_match = tabs.values().all(|tab| tab.viewer.tool == tool);
@@ -5929,9 +6538,48 @@ fn apply_viewer_action_to_tabs(
         }
         return;
     }
-    for tab in tabs.values_mut() {
-        apply_viewer_action_to_viewer(&mut tab.viewer, action);
+    let targets: Vec<TabId> = if let Some(id) = focused_tab {
+        vec![id]
+    } else {
+        let doc_filter = viewer_action_uses_navigation_scope(action)
+            .then_some(navigation_doc)
+            .flatten();
+        let mut ids: Vec<TabId> = tabs
+            .iter()
+            .filter_map(|(&id, tab)| {
+                doc_filter
+                    .is_none_or(|doc| Rc::ptr_eq(&tab.doc, doc))
+                    .then_some(id)
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    let record = history.zip(viewer_action_history(action));
+    let before = if record.is_some() {
+        capture_view_snapshots(tabs, &targets)
+    } else {
+        Vec::new()
+    };
+    for id in &targets {
+        if let Some(tab) = tabs.get_mut(id) {
+            apply_viewer_action_to_viewer(&mut tab.viewer, action);
+        }
     }
+    if let (Some(history), Some((category, coalescable))) =
+        (history, viewer_action_history(action))
+    {
+        record_view_change(history, tabs, before, category, coalescable);
+    }
+}
+
+#[cfg(test)]
+fn apply_viewer_action_to_tabs(
+    tabs: &mut HashMap<TabId, Tab>,
+    focused: Option<TabId>,
+    action: ViewerAction,
+) {
+    apply_viewer_action_to_tabs_scoped(tabs, focused, action, None, None);
 }
 
 /// Mark selection: with a focused tab only that tab jumps to and pulses the
@@ -5942,42 +6590,104 @@ fn apply_focus_annotation_to_tabs(
     doc: &Rc<RefCell<Document>>,
     focused: Option<TabId>,
     mark_id: &str,
+    history: Option<&HistoryHandle>,
 ) {
-    if let Some(tab) = focused.and_then(|id| tabs.get_mut(&id)) {
-        if Rc::ptr_eq(&tab.doc, doc) {
+    let targets: Vec<TabId> = if let Some(id) = focused {
+        tabs.get(&id)
+            .filter(|tab| Rc::ptr_eq(&tab.doc, doc))
+            .map(|_| vec![id])
+            .unwrap_or_default()
+    } else {
+        let mut ids: Vec<TabId> = tabs
+            .iter()
+            .filter_map(|(&id, tab)| Rc::ptr_eq(&tab.doc, doc).then_some(id))
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    let before = if history.is_some() {
+        capture_view_snapshots(tabs, &targets)
+    } else {
+        Vec::new()
+    };
+    for id in &targets {
+        if let Some(tab) = tabs.get_mut(id) {
             tab.viewer.focus_annotation(mark_id);
         }
-        return;
     }
-    for tab in tabs.values_mut() {
-        if Rc::ptr_eq(&tab.doc, doc) {
-            tab.viewer.focus_annotation(mark_id);
-        }
+    if let Some(history) = history {
+        record_view_change(
+            history,
+            tabs,
+            before,
+            UndoCategory::Navigation,
+            false,
+        );
     }
 }
 
 /// Zoom dispatch: with a focused tab only that tab zooms; with no focused
 /// tab every open tab zooms by the same command (same relative step).
+#[cfg(test)]
 fn apply_zoom_action_to_tabs(
     tabs: &mut HashMap<TabId, Tab>,
     focused: Option<TabId>,
     action: ZoomAction,
 ) {
-    apply_viewer_action_to_tabs(tabs, focused, ViewerAction::Zoom(action));
+    apply_viewer_action_to_tabs_scoped(tabs, focused, ViewerAction::Zoom(action), None, None);
 }
 
+fn apply_zoom_action_to_tabs_recorded(
+    tabs: &mut HashMap<TabId, Tab>,
+    focused: Option<TabId>,
+    action: ZoomAction,
+    history: &HistoryHandle,
+) {
+    apply_viewer_action_to_tabs_scoped(
+        tabs,
+        focused,
+        ViewerAction::Zoom(action),
+        None,
+        Some(history),
+    );
+}
+
+fn apply_zoom_factor_to_tabs_scoped(
+    tabs: &mut HashMap<TabId, Tab>,
+    focused: Option<TabId>,
+    factor: f32,
+    history: Option<&HistoryHandle>,
+) {
+    let focused_tab = focused.filter(|id| tabs.contains_key(id));
+    let targets: Vec<TabId> = if let Some(id) = focused_tab {
+        vec![id]
+    } else {
+        let mut ids: Vec<TabId> = tabs.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    };
+    let before = if history.is_some() {
+        capture_view_snapshots(tabs, &targets)
+    } else {
+        Vec::new()
+    };
+    for id in &targets {
+        if let Some(tab) = tabs.get_mut(id) {
+            tab.viewer.zoom_by(factor);
+        }
+    }
+    if let Some(history) = history {
+        record_view_change(history, tabs, before, UndoCategory::Zoom, true);
+    }
+}
+
+#[cfg(test)]
 fn apply_zoom_factor_to_tabs(
     tabs: &mut HashMap<TabId, Tab>,
     focused: Option<TabId>,
     factor: f32,
 ) {
-    if let Some(tab) = focused.and_then(|id| tabs.get_mut(&id)) {
-        tab.viewer.zoom_by(factor);
-        return;
-    }
-    for tab in tabs.values_mut() {
-        tab.viewer.zoom_by(factor);
-    }
+    apply_zoom_factor_to_tabs_scoped(tabs, focused, factor, None);
 }
 
 /// Keyboard zoom shortcuts (`Ctrl+0`, `Ctrl+=`/`+`, `Ctrl+-`), consumed once
@@ -5998,10 +6708,17 @@ fn consume_zoom_shortcuts(ctx: &egui::Context) -> Option<ZoomAction> {
     None
 }
 
-/// Shared viewer shortcuts (also used inside pop-out windows). Document-level
-/// actions (copy, undo/redo) run on the active view directly; per-view actions
-/// are returned so the caller can apply them with the focused/all-tab rule.
-fn viewer_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) -> Vec<ViewerAction> {
+#[derive(Default)]
+struct ViewerShortcutResult {
+    actions: Vec<ViewerAction>,
+    undo: bool,
+    redo: bool,
+}
+
+/// Shared viewer shortcuts (also used inside pop-out windows). Copy runs on the
+/// active view directly; undo/redo are returned as flags for the app-wide
+/// history dispatcher, and per-view actions are returned for scoped dispatch.
+fn viewer_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) -> ViewerShortcutResult {
     // egui-winit turns Ctrl+C into `Event::Copy` rather than a key event, so
     // take that event for the document selection when no text field has focus.
     let copy_event = ctx.input_mut(|i| {
@@ -6024,9 +6741,9 @@ fn viewer_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) -> Vec<ViewerActio
             viewer.set_notice("Text copied to clipboard.");
         }
     }
-    // Undo / redo marks (shared per document).
+    let mut result = ViewerShortcutResult::default();
     if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Z))) {
-        viewer.undo();
+        result.undo = true;
     }
     if ctx.input_mut(|i| {
         i.consume_shortcut(&KeyboardShortcut::new(
@@ -6037,7 +6754,7 @@ fn viewer_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) -> Vec<ViewerActio
             Key::Z,
         )) || i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Y))
     }) {
-        viewer.redo();
+        result.redo = true;
     }
     let mut actions = Vec::new();
     // Tools: V select, N note, P marker.
@@ -6066,7 +6783,8 @@ fn viewer_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) -> Vec<ViewerActio
     if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End)) {
         actions.push(ViewerAction::GoToPage(usize::MAX));
     }
-    actions
+    result.actions = actions;
+    result
 }
 
 fn collect_cover_requests(
@@ -7930,9 +8648,9 @@ fn tab_widths(ui: &Ui, entries: &[(TabId, String, bool)], available: f32) -> Vec
     let available = available.max(24.0);
     let natural: Vec<f32> = entries
         .iter()
-        .map(|(_, title, is_main)| {
+        .map(|(_, title, _is_main)| {
             let text = text_width(ui, title, font.clone());
-            let overhead = if *is_main { 20.0 } else { 44.0 };
+            let overhead = 44.0;
             (text + overhead).clamp(metrics::TAB_MIN_WIDTH, metrics::TAB_MAX_WIDTH)
         })
         .collect();
@@ -8018,8 +8736,18 @@ fn tabstrip_paint(
                 Sense::click(),
             ))
         };
+        let crown_resp = if *is_main {
+            Some(ui.interact(
+                close_rect,
+                id.with(("crown", *tab_id)),
+                Sense::hover(),
+            ))
+        } else {
+            None
+        };
         let close_hovered = close_resp.as_ref().is_some_and(|resp| resp.hovered());
-        let tab_hovered = tab_resp.hovered() || close_hovered || tab_resp.dragged();
+        let crown_hovered = crown_resp.as_ref().is_some_and(|resp| resp.hovered());
+        let tab_hovered = tab_resp.hovered() || close_hovered || crown_hovered || tab_resp.dragged();
         let show_close = !*is_main && (is_active || tab_hovered);
 
         if close_resp.as_ref().is_some_and(|resp| resp.clicked()) {
@@ -8080,11 +8808,7 @@ fn tabstrip_paint(
             fonts::ui(12.5)
         };
         let text_left = tab_rect.min.x + 10.0;
-        let text_max = if *is_main {
-            (tab_rect.max.x - 10.0 - text_left).max(0.0)
-        } else {
-            (close_rect.min.x - 4.0 - text_left).max(0.0)
-        };
+        let text_max = (close_rect.min.x - 4.0 - text_left).max(0.0);
         let mut truncated = false;
         if text_max > 4.0 {
             let full_w = text_width(ui, title, font.clone());
@@ -8098,7 +8822,19 @@ fn tabstrip_paint(
                 text_color,
             );
         }
-        if show_close {
+        if *is_main {
+            paint_icon(
+                &painter,
+                Rect::from_center_size(close_rect.center(), Vec2::splat(13.0)),
+                Icon::Crown,
+                if is_active && pane_active {
+                    pal.accent_text
+                } else {
+                    pal.muted
+                },
+                1.55,
+            );
+        } else if show_close {
             if close_hovered {
                 painter.rect_filled(close_rect, CornerRadius::same(3), pal.hover);
             }
@@ -8117,15 +8853,18 @@ fn tabstrip_paint(
                 1.6,
             );
         }
-        if tab_hovered || close_hovered {
+        if crown_hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::Default);
+        } else if tab_hovered || close_hovered {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         if let Some(close_resp) = close_resp {
             let _ = close_resp.on_hover_text("Close tab");
         }
-        if *is_main {
-            let _ = tab_resp.on_hover_text(format!("Main tab · {title}"));
-        } else if truncated && !close_hovered {
+        if let Some(crown_resp) = crown_resp {
+            let _ = crown_resp.on_hover_text("Main Tab");
+        }
+        if truncated && !close_hovered && !crown_hovered {
             let _ = tab_resp.on_hover_text(title);
         }
         out.tab_rects.push((*tab_id, tab_rect));
@@ -8618,6 +9357,74 @@ fn setting_row<R>(
     add_control(&mut child)
 }
 
+/// Multi-select settings control for "Undo/Redo applies on": a secondary-style
+/// button showing the selected summary, opening a popover of checkbox rows.
+fn undo_categories_picker(
+    ui: &mut Ui,
+    pal: &Palette,
+    categories: &mut UndoCategories,
+    open: &mut bool,
+) -> bool {
+    let width = 220.0_f32;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
+    let painter = ui.painter().with_clip_rect(ui.clip_rect());
+    let hovered = response.hovered();
+    let radius = CornerRadius::same(4);
+    painter.rect_filled(rect, radius, if hovered { pal.hover } else { pal.surface });
+    painter.rect_stroke(
+        rect.shrink(0.5),
+        radius,
+        Stroke::new(1.0, pal.hairline),
+        StrokeKind::Inside,
+    );
+    let summary = categories.summary();
+    paint_truncated(
+        &painter,
+        pos2(rect.min.x + 10.0, rect.center().y - 8.5),
+        (rect.width() - 20.0 - 18.0 - 4.0).max(0.0),
+        &summary,
+        fonts::ui_medium(12.5),
+        pal.ink,
+    );
+    paint_icon(
+        &painter,
+        Rect::from_center_size(pos2(rect.max.x - 14.0, rect.center().y), Vec2::splat(13.0)),
+        Icon::ChevronDown,
+        pal.muted,
+        1.6,
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if response.clicked() {
+        *open = !*open;
+    }
+    let mut is_open = *open;
+    let mut changed = false;
+    Popup::from_response(&response)
+        .open_bool(&mut is_open)
+        .kind(PopupKind::Menu)
+        .layout(Layout::top_down_justified(Align::Min))
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+        .align(RectAlign::BOTTOM_END)
+        .gap(6.0)
+        .width(224.0)
+        .frame(popover_frame(pal))
+        .show(|ui| {
+            ui.set_width(212.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for category in UndoCategory::ALL {
+                let checked = categories.enabled(category);
+                if check_item(ui, pal, category.label(), checked).clicked() {
+                    categories.set(category, !checked);
+                    changed = true;
+                }
+            }
+        });
+    *open = is_open;
+    changed
+}
+
 /// Logarithmic 64 MB .. 2048 MB slider with a value box.
 /// Returns true when the value changed.
 fn cache_slider(ui: &mut Ui, pal: &Palette, value_mb: &mut u32) -> bool {
@@ -8982,7 +9789,7 @@ mod tests {
         tabs.insert(1, first);
         tabs.insert(2, second);
         tabs.insert(3, other);
-        apply_focus_annotation_to_tabs(&mut tabs, &shared_doc, Some(1), &mark_id);
+        apply_focus_annotation_to_tabs(&mut tabs, &shared_doc, Some(1), &mark_id, None);
         assert_eq!(tabs[&1].viewer.page, 3);
         assert_eq!(tabs[&1].viewer.focused_id(), Some(mark_id.as_str()));
         assert_eq!(tabs[&2].viewer.page, 1);
@@ -9013,13 +9820,329 @@ mod tests {
         tabs.insert(1, first);
         tabs.insert(2, second);
         tabs.insert(3, other);
-        apply_focus_annotation_to_tabs(&mut tabs, &shared_doc, None, &mark_id);
+        apply_focus_annotation_to_tabs(&mut tabs, &shared_doc, None, &mark_id, None);
         assert_eq!(tabs[&1].viewer.page, 3);
         assert_eq!(tabs[&2].viewer.page, 3);
         assert_eq!(tabs[&1].viewer.focused_id(), Some(mark_id.as_str()));
         assert_eq!(tabs[&2].viewer.focused_id(), Some(mark_id.as_str()));
         assert_eq!(tabs[&3].viewer.page, 1);
         assert_eq!(tabs[&3].viewer.focused_id(), None);
+    }
+
+    #[test]
+    fn history_undoes_scoped_all_tab_actions_and_tab_selection_in_order() {
+        let first = make_tab_with_pages(ZoomMode::Width, 1.0, 5);
+        first.doc.borrow_mut().main_tab = Some(1);
+        let doc = first.doc.clone();
+        let second = Tab {
+            doc: doc.clone(),
+            viewer: Viewer::new(
+                doc.clone(),
+                ViewerConfig {
+                    zoom: ZoomMode::Width,
+                    layout: LayoutMode::Scroll,
+                    rotation: Rotation::ZERO,
+                    initial_page: 1,
+                },
+            ),
+        };
+        let mut tabs = HashMap::new();
+        tabs.insert(1, first);
+        tabs.insert(2, second);
+        let history = Rc::new(RefCell::new(History::new(UndoCategories::default())));
+
+        // Two continuous all-tab wheel zoom frames merge into one undo step.
+        apply_zoom_factor_to_tabs_scoped(&mut tabs, None, 1.2, Some(&history));
+        apply_zoom_factor_to_tabs_scoped(&mut tabs, None, 1.2, Some(&history));
+        let all_zoomed = custom_scale(&tabs[&1]).unwrap();
+        assert!((all_zoomed - 1.44).abs() < 1e-4);
+        assert!((custom_scale(&tabs[&2]).unwrap() - all_zoomed).abs() < 1e-4);
+
+        // All-tab navigation on the displayed main tab's document.
+        apply_viewer_action_to_tabs_scoped(
+            &mut tabs,
+            None,
+            ViewerAction::NextPage,
+            Some(&doc),
+            Some(&history),
+        );
+        assert_eq!(tabs[&1].viewer.page, 2);
+        assert_eq!(tabs[&2].viewer.page, 2);
+
+        // Clicking a tab is recorded as a selection step.
+        let mut workspace = Workspace::new();
+        workspace.set_root_pane(1, 1);
+        workspace.add_tab(1, 2, None);
+        workspace.set_active_tab(1, 1);
+        workspace.set_active_pane(1);
+        let mut zoom_focus = None;
+        let before = SelectionSnapshot::capture(&workspace, zoom_focus, None);
+        workspace.set_active_tab(1, 2);
+        zoom_focus = Some(2);
+        let after = SelectionSnapshot::capture(&workspace, zoom_focus, None);
+        history.borrow_mut().record_selection(before, after);
+
+        // Focused zoom only changes tab 2.
+        apply_viewer_action_to_tabs_scoped(
+            &mut tabs,
+            Some(2),
+            ViewerAction::Zoom(ZoomAction::ZoomIn),
+            Some(&doc),
+            Some(&history),
+        );
+        let tab2_zoomed = custom_scale(&tabs[&2]).unwrap();
+        assert!(tab2_zoomed > all_zoomed + 0.01);
+        assert!((custom_scale(&tabs[&1]).unwrap() - all_zoomed).abs() < 1e-4);
+
+        // Undo: single-tab zoom → selection → all-tab navigation → all-tab zoom.
+        assert!(undo_history(
+            &history,
+            &mut tabs,
+            &mut workspace,
+            &mut zoom_focus,
+            None
+        ));
+        assert!((custom_scale(&tabs[&2]).unwrap() - all_zoomed).abs() < 1e-4);
+        assert_eq!(zoom_focus, Some(2));
+        assert_eq!(workspace.active_tab(), Some(2));
+
+        assert!(undo_history(
+            &history,
+            &mut tabs,
+            &mut workspace,
+            &mut zoom_focus,
+            None
+        ));
+        assert_eq!(zoom_focus, None);
+        assert_eq!(workspace.active_tab(), Some(1));
+
+        assert!(undo_history(
+            &history,
+            &mut tabs,
+            &mut workspace,
+            &mut zoom_focus,
+            None
+        ));
+        assert_eq!(tabs[&1].viewer.page, 1);
+        assert_eq!(tabs[&2].viewer.page, 1);
+
+        assert!(undo_history(
+            &history,
+            &mut tabs,
+            &mut workspace,
+            &mut zoom_focus,
+            None
+        ));
+        assert_eq!(tabs[&1].viewer.zoom, ZoomMode::Width);
+        assert_eq!(tabs[&2].viewer.zoom, ZoomMode::Width);
+        assert!(!history.borrow().can_undo());
+
+        // Redo replays the same sequence in order.
+        assert!(redo_history(
+            &history,
+            &mut tabs,
+            &mut workspace,
+            &mut zoom_focus,
+            None
+        ));
+        assert!((custom_scale(&tabs[&1]).unwrap() - all_zoomed).abs() < 1e-4);
+        assert!((custom_scale(&tabs[&2]).unwrap() - all_zoomed).abs() < 1e-4);
+        assert!(redo_history(
+            &history,
+            &mut tabs,
+            &mut workspace,
+            &mut zoom_focus,
+            None
+        ));
+        assert_eq!(tabs[&1].viewer.page, 2);
+        assert_eq!(tabs[&2].viewer.page, 2);
+        assert!(redo_history(
+            &history,
+            &mut tabs,
+            &mut workspace,
+            &mut zoom_focus,
+            None
+        ));
+        assert_eq!(zoom_focus, Some(2));
+        assert_eq!(workspace.active_tab(), Some(2));
+        assert!(redo_history(
+            &history,
+            &mut tabs,
+            &mut workspace,
+            &mut zoom_focus,
+            None
+        ));
+        assert!((custom_scale(&tabs[&2]).unwrap() - tab2_zoomed).abs() < 1e-4);
+        assert!((custom_scale(&tabs[&1]).unwrap() - all_zoomed).abs() < 1e-4);
+        assert!(!history.borrow().can_redo());
+    }
+
+    #[test]
+    fn navigation_when_unfocused_only_targets_the_displayed_main_tab_document() {
+        let a1 = make_tab_with_pages(ZoomMode::Width, 1.0, 5);
+        a1.doc.borrow_mut().main_tab = Some(1);
+        let a_doc = a1.doc.clone();
+        let a2 = Tab {
+            doc: a_doc.clone(),
+            viewer: Viewer::new(
+                a_doc.clone(),
+                ViewerConfig {
+                    zoom: ZoomMode::Width,
+                    layout: LayoutMode::Scroll,
+                    rotation: Rotation::ZERO,
+                    initial_page: 1,
+                },
+            ),
+        };
+        let b1 = make_tab_with_pages(ZoomMode::Width, 1.0, 5);
+        b1.doc.borrow_mut().main_tab = Some(3);
+        let mut tabs = HashMap::new();
+        tabs.insert(1, a1);
+        tabs.insert(2, a2);
+        tabs.insert(3, b1);
+        assert_eq!(display_tab_id(&tabs, 2, None), 1);
+        assert_eq!(display_tab_id(&tabs, 2, Some(2)), 2);
+
+        // Unfocused navigation moves every tab of doc A (main + side) only.
+        apply_viewer_action_to_tabs_scoped(
+            &mut tabs,
+            None,
+            ViewerAction::GoToPage(4),
+            Some(&a_doc),
+            None,
+        );
+        assert_eq!(tabs[&1].viewer.page, 4);
+        assert_eq!(tabs[&2].viewer.page, 4);
+        assert_eq!(tabs[&3].viewer.page, 1);
+        apply_viewer_action_to_tabs_scoped(
+            &mut tabs,
+            None,
+            ViewerAction::NextPage,
+            Some(&a_doc),
+            None,
+        );
+        assert_eq!(tabs[&1].viewer.page, 5);
+        assert_eq!(tabs[&2].viewer.page, 5);
+        assert_eq!(tabs[&3].viewer.page, 1);
+
+        // Explicitly focusing another document's tab navigates only that tab.
+        apply_viewer_action_to_tabs_scoped(&mut tabs, Some(3), ViewerAction::NextPage, Some(&a_doc), None);
+        assert_eq!(tabs[&3].viewer.page, 2);
+        assert_eq!(tabs[&1].viewer.page, 5);
+        assert_eq!(tabs[&2].viewer.page, 5);
+    }
+
+    #[test]
+    fn pending_zoom_gesture_closes_and_categories_gate_recording() {
+        use crate::model::AnnotationKind;
+
+        let first = make_tab_with_pages(ZoomMode::Width, 1.0, 5);
+        first.doc.borrow_mut().main_tab = Some(1);
+        let doc = first.doc.clone();
+        let history = Rc::new(RefCell::new(History::new(UndoCategories::default())));
+        doc.borrow_mut()
+            .attach_history(history.clone(), Rc::downgrade(&doc));
+        let mut tabs = HashMap::new();
+        tabs.insert(1, first);
+        let mut workspace = Workspace::new();
+        workspace.set_root_pane(1, 1);
+        workspace.set_active_pane(1);
+        let mut zoom_focus = None;
+
+        // Closing the pending gesture splits two wheel bursts into two steps.
+        apply_zoom_factor_to_tabs_scoped(&mut tabs, Some(1), 1.2, Some(&history));
+        apply_zoom_factor_to_tabs_scoped(&mut tabs, Some(1), 1.2, Some(&history));
+        history.borrow_mut().close_pending();
+        apply_zoom_factor_to_tabs_scoped(&mut tabs, Some(1), 1.2, Some(&history));
+        assert!(undo_history(
+            &history,
+            &mut tabs,
+            &mut workspace,
+            &mut zoom_focus,
+            None
+        ));
+        assert!((custom_scale(&tabs[&1]).unwrap() - 1.44).abs() < 1e-4);
+        assert!(undo_history(
+            &history,
+            &mut tabs,
+            &mut workspace,
+            &mut zoom_focus,
+            None
+        ));
+        assert_eq!(tabs[&1].viewer.zoom, ZoomMode::Width);
+
+        // Shared mark edits record and undo through the same history.
+        let added = tabs[&1].doc.borrow_mut().add_annotation(Annotation {
+            id: "m1".into(),
+            page: 2,
+            color: MarkColor::Yellow,
+            kind: AnnotationKind::Note {
+                x: 0.2,
+                y: 0.2,
+                text: "Note".into(),
+            },
+        });
+        assert!(added);
+        assert!(undo_history(
+            &history,
+            &mut tabs,
+            &mut workspace,
+            &mut zoom_focus,
+            None
+        ));
+        assert!(!tabs[&1]
+            .doc
+            .borrow()
+            .annotations
+            .iter()
+            .any(|ann| ann.id == "m1"));
+        assert!(redo_history(
+            &history,
+            &mut tabs,
+            &mut workspace,
+            &mut zoom_focus,
+            None
+        ));
+        assert!(tabs[&1]
+            .doc
+            .borrow()
+            .annotations
+            .iter()
+            .any(|ann| ann.id == "m1"));
+
+        // Disabling categories stops recording them and prunes existing ones.
+        let mut categories = UndoCategories::default();
+        categories.set(UndoCategory::Zoom, false);
+        categories.set(UndoCategory::Marks, false);
+        let gated = Rc::new(RefCell::new(History::new(categories)));
+        let tab = make_tab_with_pages(ZoomMode::Width, 1.0, 5);
+        tab.doc.borrow_mut().attach_history(gated.clone(), Rc::downgrade(&tab.doc));
+        let mut tabs = HashMap::new();
+        tabs.insert(1, tab);
+        apply_zoom_factor_to_tabs_scoped(&mut tabs, Some(1), 1.2, Some(&gated));
+        assert!(!gated.borrow().can_undo());
+        tabs[&1].doc.borrow_mut().bookmark_page(2, true, false);
+        assert!(!gated.borrow().can_undo());
+        apply_viewer_action_to_tabs_scoped(&mut tabs, Some(1), ViewerAction::NextPage, None, Some(&gated));
+        assert!(gated.borrow().can_undo());
+        let before = SelectionSnapshot::capture(&workspace, zoom_focus, None);
+        let after = SelectionSnapshot::capture(&workspace, Some(1), None);
+        gated.borrow_mut().record_selection(before, after);
+        zoom_focus = Some(1);
+        assert!(gated.borrow().can_undo());
+        let mut no_nav = categories;
+        no_nav.set(UndoCategory::Navigation, false);
+        gated.borrow_mut().set_categories(no_nav);
+        // Only the selection entry remains.
+        assert!(undo_history(
+            &gated,
+            &mut tabs,
+            &mut workspace,
+            &mut zoom_focus,
+            None
+        ));
+        assert_eq!(zoom_focus, None);
+        assert!(!gated.borrow().can_undo());
     }
 
     #[test]

@@ -103,10 +103,26 @@ pub struct ViewerConfig {
     pub initial_page: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Anchor {
     Proportional { rx: f32, ry: f32 },
     Page { page: usize, nx: f32, ny: f32, local: Vec2 },
+}
+
+/// Complete per-view state captured before/after an undoable view action.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewSnapshot {
+    page: usize,
+    layout: LayoutMode,
+    zoom: ZoomMode,
+    rotation: Rotation,
+    scroll: Vec2,
+    pending_anchor: Option<Anchor>,
+    pending_jump: Option<usize>,
+    pending_reveal: Option<(usize, f32)>,
+    last_scale: f32,
+    focus_mark: Option<String>,
+    note_pinned: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -450,6 +466,53 @@ impl Viewer {
         self.clear_selection();
         self.note_draft = None;
         self.popover_rect = None;
+    }
+
+    // ---------------------------------------------------------------------
+    // View snapshots (app undo/redo history)
+    // ---------------------------------------------------------------------
+
+    pub fn view_snapshot(&self) -> ViewSnapshot {
+        ViewSnapshot {
+            page: self.page,
+            layout: self.layout,
+            zoom: self.zoom,
+            rotation: self.rotation,
+            scroll: self.scroll,
+            pending_anchor: self.pending_anchor,
+            pending_jump: self.pending_jump,
+            pending_reveal: self.pending_reveal,
+            last_scale: self.last_scale,
+            focus_mark: self.focus.as_ref().map(|f| f.id.clone()),
+            note_pinned: self.note_pinned.clone(),
+        }
+    }
+
+    pub fn restore_view_snapshot(&mut self, snapshot: &ViewSnapshot) {
+        self.page = snapshot.page.clamp(1, self.page_count.max(1));
+        self.layout = snapshot.layout;
+        self.zoom = snapshot.zoom;
+        self.rotation = snapshot.rotation;
+        self.scroll = snapshot.scroll;
+        self.pending_anchor = snapshot.pending_anchor;
+        self.pending_jump = snapshot.pending_jump;
+        self.pending_reveal = snapshot.pending_reveal;
+        self.last_scale = snapshot.last_scale;
+        self.zoom_settling_until = None;
+        self.note_pinned = snapshot.note_pinned.clone();
+        self.focus = snapshot.focus_mark.as_ref().and_then(|id| {
+            self.doc
+                .borrow()
+                .annotations
+                .iter()
+                .any(|ann| ann.id == *id)
+                .then(|| FocusState {
+                    id: id.clone(),
+                    started: Instant::now(),
+                })
+        });
+        self.progress_dirty = true;
+        self.view_dirty = true;
     }
 
     // ---------------------------------------------------------------------

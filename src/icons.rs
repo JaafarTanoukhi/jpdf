@@ -46,6 +46,7 @@ pub enum Icon {
     Redo,
     Columns,
     Pin,
+    Crown,
     Folder,
     FolderPlus,
     Refresh,
@@ -54,7 +55,7 @@ pub enum Icon {
 
 impl Icon {
     /// Total number of icons (keeps exhaustive matches honest in tests).
-    pub const COUNT: usize = 42;
+    pub const COUNT: usize = 43;
 }
 
 /// Paint a wider bookmark outline with a numeric count centered inside it
@@ -395,6 +396,19 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
                 p(13.6, 4.5),
             ]);
             seg(12.0, 13.4, 12.0, 20.0);
+        }
+        Icon::Crown => {
+            line(vec![
+                p(4.2, 16.8),
+                p(4.8, 7.4),
+                p(9.2, 11.8),
+                p(12.0, 5.2),
+                p(14.8, 11.8),
+                p(19.2, 7.4),
+                p(19.8, 16.8),
+                p(4.2, 16.8),
+            ]);
+            seg(5.4, 20.0, 18.6, 20.0);
         }
         Icon::Folder => {
             line(vec![

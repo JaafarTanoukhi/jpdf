@@ -62,7 +62,9 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   multiple bookmarks off by default), Appearance (System / Light / Dark theme —
   light and dark "Charcoal"), Memory (page cache slider), **Updates** (check for
   updates), and on Windows a **Windows** group with *Default PDF app → Set as
-  default* (opens Windows Default apps for jpdf)
+  default* (opens Windows Default apps for jpdf). Reading also has
+  **Undo/Redo applies on** — a multi-pick of Marks, Zoom, Navigation, Layout and
+  Rotation (all on by default) shown as a compact dropdown of checkbox rows.
 - Drop a PDF anywhere or use `Ctrl`+`O` (quick open adds a new tab in the active
   pane; files opened this way or via Windows double-click land in Recents).
   Context menus and buttons use plain labels without trailing ellipses.
@@ -77,11 +79,15 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   the page or canvas focuses that pane's active tab, and clicking empty tab-strip
   space focuses the active tab in that strip. Clicking empty chrome outside the
   tab strips (top bar, tool rail, status bar) clears tab focus; then zoom, layout
-  (Scroll/Pages), rotation (same step per tab), the reading-ribbon slider (same
-  percentage per tab), page navigation, and tool/colour buttons all apply to
-  every open tab where eligible; a pop-out window scopes commands to its own
-  tabs when focus is in another window.
-- **Main tab per PDF:** the first tab of each PDF has no close button and
+  (Scroll/Pages), rotation (same step per tab), and tool/colour buttons apply to
+  every open tab, while navigation (page prev/next, typed jumps, Home/End,
+  progress-bar slider/ticks and bookmark jumps) applies to every open tab of the
+  displayed main tab's document — when unfocused, the page field and progress
+  ribbon show the main tab's page/% so other documents' tabs stay put until
+  explicitly focused. A pop-out window scopes commands to its own tabs when
+  focus is in another window.
+- **Main tab per PDF:** the first tab of each PDF shows a crown icon in its
+  close slot (hover tooltip "Main Tab", non-clickable), has no close button and
   cannot be popped away permanently; it alone defines the book's saved reading
   position/view and library progress. Side tabs are closable.
 - The trailing `+` opens an **Open PDF in new tab** popup that embeds the full
@@ -125,7 +131,11 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 - Full screen (`F11`, also in the zoom menu)
 - Text selection with a floating bar: **Copy** or turn the selection into a
   highlight in one click; `Ctrl`+`C` also copies
-- Mark undo/redo buttons in the top bar (`Ctrl`+`Z`, `Ctrl`+`Y` / `Ctrl`+`Shift`+`Z`)
+- **Undo/redo** buttons in the top bar (`Ctrl`+`Z`, `Ctrl`+`Y` / `Ctrl`+`Shift`+`Z`)
+  cover marks, zoom (mouse-wheel/pinch zoom groups into one step without a
+  timer), explicit page navigation and mark/bookmark jumps, layout, rotation and
+  tab selection — all-tab actions undo on the same tabs, and tab clicks undo in
+  order. Plain scrolling isn't recorded.
 - **Reopens every book exactly where you left off** (page, zoom, layout, rotation)
 
 **Marks** (Select, Note and Marker on a slim left rail, plus the Bookmark button)
@@ -158,8 +168,8 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 | --- | --- |
 | `Ctrl`+`O` | Open a PDF in a new tab |
 | `V` / `N` / `P` | Select / Note / Marker tool |
-| `Ctrl`+`Z` | Undo mark change |
-| `Ctrl`+`Y` / `Ctrl`+`Shift`+`Z` | Redo mark change |
+| `Ctrl`+`Z` | Undo mark, zoom, navigation, layout, rotation or tab selection |
+| `Ctrl`+`Y` / `Ctrl`+`Shift`+`Z` | Redo |
 | `Ctrl`+wheel / pinch | Zoom at the pointer |
 | `Ctrl`+`+` / `Ctrl`+`-` | Zoom in / out |
 | `Ctrl`+`0` | Reset zoom to 100% |
@@ -460,6 +470,8 @@ src/
   workspace.rs       recursive pane tree, drop zones, divider layout, pop-outs, serde
   viewer.rs          one tab's view: page layout, preview lookup, zoom/scroll, selection,
                      selection bar, markup tools, note popover, scrollbars
+  history.rs         unified app undo/redo timeline: scoped view snapshots, shared
+                     mark edits, tab selection, lazy zoom coalescing, categories
   library.rs         folder-backed Library: scanning folders, PDFs and .lnk
                      shortcuts, .jpdf-order custom folder order, Recents shortcuts,
                      copy/group/move operations

@@ -1,6 +1,7 @@
 //! Local persistence: SQLite database in the user's app-data folder holding
 //! the library (recent books + reading positions), marks and settings.
 
+use crate::history::UndoCategories;
 use crate::model::{
     Annotation, AnnotationKind, LayoutMode, MarkColor, NormPoint, NormRect, Rotation, ZoomMode,
 };
@@ -85,6 +86,8 @@ pub struct Settings {
     pub multiple_bookmarks: bool,
     /// Default grouping of the Marks drawer (also toggled from the drawer).
     pub group_marks_by: MarkGrouping,
+    /// Which action categories participate in app undo/redo ("Undo/Redo applies on").
+    pub undo_categories: UndoCategories,
 }
 
 impl Default for Settings {
@@ -101,6 +104,7 @@ impl Default for Settings {
             cache_budget_mb: DEFAULT_CACHE_MB,
             multiple_bookmarks: false,
             group_marks_by: MarkGrouping::ByMark,
+            undo_categories: UndoCategories::default(),
         }
     }
 }
@@ -666,6 +670,7 @@ mod tests {
         assert!(s.settings().remember_tabs);
         assert!(s.settings().recents_enabled);
         assert_eq!(s.settings().import_preference, ImportPreference::Ask);
+        assert_eq!(s.settings().undo_categories, UndoCategories::default());
         let mut custom = Settings::default();
         custom.resume_last_position = false;
         custom.default_zoom = DefaultZoom::Actual;
@@ -676,6 +681,8 @@ mod tests {
         custom.remember_tabs = false;
         custom.recents_enabled = false;
         custom.import_preference = ImportPreference::Copy;
+        custom.undo_categories.zoom = false;
+        custom.undo_categories.navigation = false;
         s.save_settings(&custom).unwrap();
         let loaded = s.settings();
         assert!(!loaded.resume_last_position);
@@ -687,6 +694,14 @@ mod tests {
         assert!(!loaded.remember_tabs);
         assert!(!loaded.recents_enabled);
         assert_eq!(loaded.import_preference, ImportPreference::Copy);
+        assert!(!loaded.undo_categories.zoom);
+        assert!(!loaded.undo_categories.navigation);
+        assert!(loaded.undo_categories.marks);
+        assert!(loaded.undo_categories.layout);
+        assert!(loaded.undo_categories.rotation);
+        // Older settings JSON without undo_categories defaults every category on.
+        let legacy: Settings = serde_json::from_str("{\"theme\":\"dark\"}").unwrap();
+        assert_eq!(legacy.undo_categories, UndoCategories::default());
     }
 
     #[test]

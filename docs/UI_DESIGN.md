@@ -311,7 +311,8 @@ all-caps); concrete numerals for page counts.
   (input bg, 1 px accent border, 4 px radius) that selects the current number so
   typing replaces it; Enter or blur commits and clamps, Esc cancels. Right cluster:
   Undo / Redo 30 px icon buttons (disabled = faint; tooltips include
-  `Ctrl+Z` / `Ctrl+Y`), hairline divider, zoom group `− 100% +` in one 30 px
+  `Ctrl+Z` / `Ctrl+Y`; enabled from the unified app history stack), hairline
+  divider, zoom group `− 100% +` in one 30 px
   inset control (surface_alt, radius 4), and — only once the book has at least one
   mark — a hairline divider + Marks toggle (wider bookmark icon with the count
   inside it, followed by the `Marks` label; active =
@@ -330,11 +331,14 @@ all-caps); concrete numerals for page counts.
   centre (track in hairline, accent fill, 24 px paper knob with 2 px accent ring
   showing the reading percentage inside, 15 px accent halo on hover/drag, small
   bookmark-logo markers on the track that jump to their page when clicked,
-  tooltip "Page N of M · drag to jump"); status text right. With no focused tab
-  the rotate buttons, Scroll/Pages switch and ribbon slider/ticks apply to every
-  open tab (same layout, each rotated by the same step, slider/ticks the same
-  reading percentage per tab). See the interaction rules below for the exact
-  status order.
+  tooltip "Page N of M · drag to jump"); status text right. When no tab is
+  focused, the page/ribbon values come from the active document's main tab
+  viewer; rotate buttons, Scroll/Pages and zoom still apply to every open tab
+  (same layout, each rotated by the same step), while navigation
+  (slider/ticks/bookmark jumps, page prev/next, typed jumps, Home/End,
+  PageUp/PageDown) applies to every open tab of the displayed main tab's
+  document only — tabs of other documents must be focused explicitly. See the
+  interaction rules below for the exact status order.
 - **Marks drawer**: header "Marks" (`ui_medium` 19 px) + close (no subtitle);
   By mark / By page segmented toggle (Bound to Settings → Marks → Group marks
   by, default By mark). By page groups marks under `Page N` with a trailing
@@ -375,7 +379,9 @@ all-caps); concrete numerals for page counts.
   buttons; Edit swaps them for the mark's colour dots (5 highlight, 4 marker) so
   it can be recoloured. Holding right-click acts as an eraser over marks under the
   pointer (red `danger_page` halo preview while held; one undo step per gesture).
-  Undo/redo covers mark edits only (add, move, recolour, edit, delete, bookmarks).
+  Undo/redo is the unified app history: mark edits (add, move, recolour, edit,
+  delete, bookmarks) plus zoom, explicit navigation/mark jumps, layout, rotation
+  and tab selection (see the interaction rules below).
 - **Selection bar** (Select tool): once a drag selection is released, a compact
   `popover_frame` (6 px radius) floats centred above the selection (below it when there is no
   room): 5 highlighter colour dots + hairline divider + Copy. Choosing a dot commits
@@ -400,12 +406,15 @@ all-caps); concrete numerals for page counts.
   `ResizeVertical`; ratio is clamped 12–88%.
 - **Per-pane tab strip** (32 px `TABSTRIP_HEIGHT`, `surface` fill, bottom
   `hairline`): tabs are 4 px-radius controls between `TAB_MIN_WIDTH 64` and
-  `TAB_MAX_WIDTH 208` (natural width = title width at `ui_medium` 12.5 + close
-  area; main-tab variant has no close area and no icon; all tabs shrink
-  together when crowded). Title truncated; the first tab of each PDF is its
-  **main tab** (plain title, no X and no pin icon, cannot be closed or popped
-  away permanently; it alone writes the book's saved reading page/view and
-  library progress). Side tabs register a 20 px `TAB_CLOSE_SIZE` close hit
+  `TAB_MAX_WIDTH 208` (natural width = title width at `ui_medium` 12.5 + 44 px
+  trailing control slot; all tabs reserve the slot and shrink together when
+  crowded). Title truncated; the first tab of each PDF is its
+  **main tab** (plain title; a 13 px `Crown` icon always sits in the close slot
+  — `accent_text` on the active pane tab, `muted` otherwise — with a hover-only
+  response and tooltip "Main Tab", no hover wash or pointing-hand cursor so it
+  doesn't read as clickable; it cannot be closed or popped away permanently and
+  alone writes the book's saved reading page/view and library progress). Side
+  tabs register a 20 px `TAB_CLOSE_SIZE` close hit
   target every frame (painted on the active tab and hover/focus; tooltip "Close
   tab"). A trailing 26 px `+` icon button opens the **Open PDF in new tab**
   popup, which embeds the full Library browser (see Library).
@@ -418,18 +427,33 @@ all-caps); concrete numerals for page counts.
     focuses that pane's active tab; clicking empty tab-strip space focuses the
     active tab in that strip; clicking empty chrome outside the tab strips — top
     bar, tool rail or status bar — clears focus from all tabs. With no focused
-    tab every eligible per-view control applies to every open tab: zoom
-    (wheel/pinch/shortcuts/zoom cluster/menu/Fit modes, same relative step),
-    layout Scroll/Pages, rotate left/right (same rotation step), reading-ribbon slider/ticks (same
-    percentage), page prev/next, typed page jumps and Home/End, and rail tool/colour buttons. A
+    tab zoom (wheel/pinch/shortcuts/zoom cluster/menu/Fit modes, same relative
+    step), layout Scroll/Pages, rotate left/right (same rotation step) and rail
+    tool/colour buttons apply to every open tab. Navigation (reading-ribbon
+    slider/ticks/bookmark jumps, page prev/next, typed page jumps, Home/End,
+    PageUp/PageDown) applies to every open tab of the displayed main tab's
+    document only; tabs of other documents stay put unless focused explicitly.
+    When unfocused, the top bar page navigator/zoom % and status bar ribbon/page
+    values show that document's main tab viewer; focused/active tab otherwise. A
     pop-out window scopes commands to its own tabs if focus is in another window.
     Selecting a mark row in the Marks drawer follows the same focus rule: with
     a focused tab only that tab jumps to and pulses the mark; with no focused tab
     every open tab showing that mark's document (main + pop-outs) jumps to and
     pulses it, skipping tabs on other documents.
-    Undo/redo, adding/removing marks, drawer toggle and fullscreen stay
-    document/global actions on the active tab/window. Clicking controls/settings
-    keeps focus.
+    Undo/redo is one chronological app-wide history (`src/history.rs`): shared
+    mark edits, scoped view snapshots (the exact tabs an action changed; all-tab
+    actions undo on all those tabs), and tab/workspace selection changes
+    (active pane/tab, pop-out active tab and `zoom_focus`; always recorded).
+    Selecting a tab is undoable, so all-tab zoom → all-tab navigate → click a tab
+    → focused zoom undoes as focused zoom, tab selection, all-tab navigation,
+    all-tab zoom. Continuous wheel/pinch zoom and ribbon scrubbing coalesce
+    lazily without a timer (same tab set merges until another action, selection,
+    click, non-zoom scroll, key press or undo/redo closes the gesture). Simple
+    scrolling is not recorded. "Undo/Redo applies on" gates Marks, Zoom,
+    Navigation, Layout and Rotation (unchecked categories are not recorded and
+    their entries are pruned); adding/removing marks, drawer toggle and
+    fullscreen stay document/global actions on the active tab/window. Clicking
+    controls/settings keeps focus.
   - Inactive tab: transparent, `muted` `ui` 12.5 title; hover wash `hover` +
     `ink`; dragged tab gets `pressed` wash. A floating `surface` ghost chip with
     a hairline and the title follows the pointer while dragging.
@@ -459,7 +483,8 @@ all-caps); concrete numerals for page counts.
   shared live through the document. Closing the last tab in the main workspace
   returns to the library; pop-out windows keep running until closed/docked.
 - **Shared `Document`:** one in-memory `Document` per normalized PDF path
-  (`src/document.rs`) owns book info, marks, 100-step undo/redo, dirty/save
+  (`src/document.rs`) owns book info, marks, mark-history routing into the
+  app-wide 100-step history (`attach_history`), dirty/save
   state, LRU page texture cache, 64-page text cache and failed sets. Every tab,
   pane and pop-out view shares it via `Rc<RefCell<Document>>`; opening the same
   PDF again reuses it without re-reading, probing, re-parsing or duplicating
@@ -601,12 +626,17 @@ all-caps); concrete numerals for page counts.
   (ui 12 muted, single line, truncated with tooltip-free ellipsis at the minimum
   window) on the left, right-aligned control on the right.
   - Reading: switches Reopen where I left off, Remember view for each book,
-    Remember tabs and splits for each book (all on by default), Default zoom
+    Remember tabs and splits for each book (all on by default), **Undo/Redo
+    applies on** multi-pick button (caption "Choose which actions undo and redo
+    restore.": 220×30 secondary-style button summarizing all/selected categories,
+    opening a 224 px popover of 28 px `check_item` rows with 14 px radius-4
+    checkboxes on the right for Marks, Zoom, Navigation, Layout, Rotation — all
+    checked by default; rows toggle in place), Default zoom
     segmented (Fit width / Fit height / 100%), Default layout segmented (Scroll /
     Pages). Captions: "Jump to the last page you were reading.", "Restore zoom,
     layout and rotation per book.", "Reopen each book with its tabs, splits and
-    pop-outs.", "For new books, and when a book has no saved view.", "Continuous
-    scroll or one page at a time."
+    pop-outs.", "Choose which actions undo and redo restore.", "For new books, and
+    when a book has no saved view.", "Continuous scroll or one page at a time."
   - Library: When importing segmented (Ask every time default / Shortcut / Copy;
     caption "Ask every time, add a shortcut, or copy into the Library folder.")
     and Recents folder switch (default on; "Collect shortcuts to PDFs opened from

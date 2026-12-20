@@ -5,10 +5,13 @@
 
 use crate::engine::text::TextPage;
 use crate::engine::{DocumentInfo, RenderKey, RenderedPage};
+use crate::history::History;
 use crate::model::{Annotation, AnnotationKind, MarkColor, new_mark_id};
 use crate::storage::{BookRecord, limits};
 use eframe::egui::{self, Context, TextureHandle, TextureOptions};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -45,6 +48,9 @@ pub struct Document {
     pub annotations: Vec<Annotation>,
     undo_stack: Vec<Vec<Annotation>>,
     redo_stack: Vec<Vec<Annotation>>,
+    /// When attached to the app's unified history, mark edits are recorded
+    /// there instead of in the document-local fallback stacks above.
+    shared_history: Option<(Rc<RefCell<History>>, Weak<RefCell<Document>>)>,
 
     // Shared render and text caches.
     textures: HashMap<RenderKey, CachedTexture>,
@@ -86,6 +92,7 @@ impl Document {
             annotations,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            shared_history: None,
             textures: HashMap::new(),
             texture_clock: 0,
             texture_bytes: 0,
@@ -154,11 +161,20 @@ impl Document {
         !self.redo_stack.is_empty()
     }
 
+    /// Route mark history into the app-wide unified undo/redo timeline.
+    pub fn attach_history(&mut self, history: Rc<RefCell<History>>, weak: Weak<RefCell<Document>>) {
+        self.shared_history = Some((history, weak));
+    }
+
     pub fn snapshot(&self) -> Vec<Annotation> {
         self.annotations.clone()
     }
 
     pub fn push_undo(&mut self, previous: Vec<Annotation>) {
+        if let Some((history, weak)) = &self.shared_history {
+            history.borrow_mut().record_marks(weak.clone(), previous);
+            return;
+        }
         self.undo_stack.push(previous);
         if self.undo_stack.len() > MAX_UNDO_STEPS {
             self.undo_stack.remove(0);
@@ -169,6 +185,17 @@ impl Document {
     pub fn record_history(&mut self) {
         let snapshot = self.annotations.clone();
         self.push_undo(snapshot);
+    }
+
+    /// Replace the annotations for an app-history undo/redo step, marking
+    /// every affected page dirty. Returns the previous annotations.
+    pub fn replace_annotations_for_history(
+        &mut self,
+        annotations: Vec<Annotation>,
+    ) -> Vec<Annotation> {
+        let current = std::mem::replace(&mut self.annotations, annotations);
+        self.after_history_change(&current);
+        current
     }
 
     fn after_history_change(&mut self, other: &[Annotation]) {
