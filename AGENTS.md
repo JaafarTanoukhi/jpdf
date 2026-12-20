@@ -123,16 +123,21 @@ real subfolders, PDF copies and Windows `.lnk` shortcuts (small shortcut badge;
 unsupported files ignored). External Explorer changes are picked up
 automatically (~800 ms while the Library page is visible) and via Refresh.
 Existing database books are migrated once into shortcuts in the root
-(`library_fs_v1` meta flag). Minimal header: clickable `Library` title (returns to
-the root) + quiet count + **Folders / All books** segmented toggle; no back
+(`library_fs_v1` meta flag). Minimal header: title row with clickable `Library`
+title (returns to the root), then a 92 px canvas row aligned to the grid's
+visual bounds: breadcrumbs start at the first card column, the quiet count sits
+right after the breadcrumb (or at the canvas start at the root / in All books),
+and the **Folders / All books** segmented toggle ends the canvas row; header
+height stays constant across views so switching does not jump the grid; no back
 button, top-right action buttons or refresh icon. Inside a folder a single
-quiet breadcrumb row under the title starts directly at the first folder inside
-the Library (`Folder › Subfolder`, no `Library` segment; 12 px; earlier segments
-muted and clickable with hover `accent_text`, current segment `ui_medium` ink,
-small `ChevronRight` separators; overlong paths keep trailing folders with a
-leading `…`; hidden at the root and in All books). Dragging a PDF over an
-ancestor crumb opens that folder immediately while the drag stays alive (ghost
-and dragged item remain in hand).
+quiet breadcrumb trail starts directly at the first folder inside the Library
+(`Folder › Subfolder`, no `Library` segment; 12 px; earlier segments muted and
+clickable with hover `accent_text`, current segment `ui_medium` ink, small
+`ChevronRight` separators; overlong paths keep trailing folders with a leading
+`…`; hidden at the root and in All books). Dragging a PDF over an ancestor crumb
+opens that folder immediately while the drag stays alive (ghost and dragged item
+remain in hand); releasing anywhere else in folder view (empty canvas, header or
+crumb row) moves the PDF into the open folder (same-parent drops are no-ops).
 Right-click empty
 space in folder view opens a context menu (Refresh, then New folder directly
 under it, divider, Import file, Import folder; inside Recents only Refresh; no
@@ -469,19 +474,25 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
 - **Note popover:** 6 px surface frame, 12 px padding, header + close, 4 note colour
   dots, focused multiline text area, Delete (left) + Save primary (right).
 - **Library page:** shared `library_browser_ui` (also embedded in the tab `+`
-  popup): minimal header with clickable 24 px `Library` title (goes root; hover
-  `accent_text`), quiet count ("Empty folder"/"1 item"/"N items" or "N books"),
-  and right-aligned `Folders` / `All books` segmented control; no back button,
-  top-right action buttons or refresh icon. Inside folders a minimal breadcrumb
-  row sits under the title (`library_breadcrumbs_ui`), starting at the first
-  folder inside the Library (no `Library` segment): 12 px `ui` muted ancestor
+  popup): always-92 px header: title row with clickable 24 px `Library` title
+  (goes root; hover `accent_text`), then a canvas row aligned to the grid's
+  visual bounds (`library_grid_metrics` slot padding): breadcrumbs start at the
+  first folder column (`library_breadcrumbs_ui`), quiet count ("Empty folder"/
+  "1 item"/"N items" or "N books") sits 12 px after the breadcrumb (or at the
+  canvas start when no crumbs are shown), and `Folders` / `All books` segmented
+  control sits at the canvas end; no back button, top-right action buttons or
+  refresh icon, and the constant header height keeps the grid from jumping when
+  switching views. Inside folders breadcrumbs start at the first folder inside
+  the Library (no `Library` segment): 12 px `ui` muted ancestor
   links (clickable to truncate `nav`; hover `accent_text` and `accent_soft` wash
   when dragged over), small `ChevronRight` separators, current folder `ui_medium`
   `ink`, middle segments collapsing to `…` when too long; hidden at the root and
   in All books (the row also works in the tab popup). Drag-hovering an ancestor
   crumb opens that folder immediately while preserving the in-progress PDF drag
   (ghost and item stay in hand); the hover latch stays held until the pointer
-  leaves the crumb row so a reflowed truncated trail can't cascade upward. Body scrolls a grid of column slots (min 168, max 5 cols, cap 214);
+  leaves the crumb row so a reflowed truncated trail can't cascade upward.
+  Releasing a dragged PDF anywhere in folder view outside a card (empty canvas,
+  header, crumb row) moves it into the open folder (same-parent no-op). Body scrolls a grid of column slots (min 168, max 5 cols, cap 214);
   visual items use 78% of the slot width: folders are custom landscape
   open-folder illustrations (`paint_library_folder`) at the old size — `surface`
   tabbed back + `desk` hollow opening + front flap, empty folders show the

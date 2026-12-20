@@ -359,13 +359,19 @@ pub fn create_unique_folder(parent: &Path, base_name: &str) -> Result<PathBuf, S
     Ok(dest)
 }
 
+/// True when `path` already lives directly inside `dest_dir`.
+pub fn is_same_parent(path: &Path, dest_dir: &Path) -> bool {
+    path.parent()
+        .is_some_and(|parent| same_path(parent, dest_dir))
+}
+
 pub fn move_entry_into(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
     let name = src
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .ok_or_else(|| "The item has no name.".to_string())?;
     // Dropping an item back into its own folder is a no-op (not a rename).
-    if src.parent().is_some_and(|parent| same_path(parent, dest_dir)) {
+    if is_same_parent(src, dest_dir) {
         return Ok(src.to_path_buf());
     }
     let is_dir = src.is_dir();

@@ -6095,6 +6095,19 @@ fn drag_crumb_pointer(
     }
 }
 
+/// Shared column-slot metrics for the Library grid and its canvas header.
+/// Returns `(columns, slot_width, visual_item_width)`.
+fn library_grid_metrics(content_w: f32, entry_count: usize) -> (usize, f32, f32) {
+    let gap_x = 28.0_f32;
+    let min_card_w = 168.0_f32;
+    let capacity = (((content_w + gap_x) / (min_card_w + gap_x)).floor() as usize)
+        .clamp(1, 5);
+    let cols = capacity.min(entry_count).max(1);
+    let card_w = ((content_w - gap_x * (cols - 1) as f32) / cols as f32).min(214.0);
+    let visual_w = (card_w * 0.78).max(96.0).min(card_w);
+    (cols, card_w, visual_w)
+}
+
 /// Lay out the folder trail (nav[1..]); indices in the result are navigation
 /// indices (1..=widths.len()). A full trail fits as-is; overlong trails keep
 /// trailing folders with a leading ellipsis, or just the current folder.
@@ -6135,7 +6148,8 @@ fn breadcrumb_slots(
 /// first folder inside the Library (no "Library" segment); ancestor folders are
 /// clickable/drag-hover targets and the current folder is ink `ui_medium`.
 /// Overlong paths keep trailing folders with a leading "…".
-/// Returns the target ancestor index and whether drag-hover triggered it.
+/// Returns the target ancestor (with whether drag-hover triggered it) and the
+/// x coordinate just past the painted trail.
 fn library_breadcrumbs_ui(
     ui: &mut Ui,
     pal: &Palette,
@@ -6145,10 +6159,10 @@ fn library_breadcrumbs_ui(
     top: f32,
     locked: bool,
     drag_pointer: Option<Pos2>,
-) -> Option<BreadcrumbHit> {
+) -> (Option<BreadcrumbHit>, f32) {
     let count = nav.len();
     if count <= 1 || max_w <= 0.0 {
-        return None;
+        return (None, left);
     }
     let link_font = fonts::ui(12.0);
     let current_font = fonts::ui_medium(12.0);
@@ -6256,7 +6270,7 @@ fn library_breadcrumbs_ui(
             x += width;
         }
     }
-    clicked
+    (clicked, x)
 }
 
 fn build_all_books_list(recents_enabled: bool) -> Vec<LibraryBookItem> {
@@ -6319,8 +6333,9 @@ fn library_browser_ui(
 ) -> LibraryUiActions {
     let mut actions = LibraryUiActions::default();
     let ctx = ui.ctx().clone();
+    let browser_area = ui.max_rect();
     let bg_response = ui.interact(
-        ui.max_rect(),
+        browser_area,
         ui.scope_id().with("jpdf-library-bg"),
         Sense::click(),
     );
@@ -6377,12 +6392,23 @@ fn library_browser_ui(
             let margin = ((avail_w - 980.0) * 0.5).clamp(28.0, 160.0);
             let content_w = (avail_w - 2.0 * margin).max(200.0);
 
-            // ---- Header: clickable Library title, count and view toggle ----
+            // ---- Header: clickable Library title, then the canvas row with
+            // breadcrumbs/count on the left and the view toggle on the right ----
             let show_crumbs = view == LibraryView::Folders && nav.len() > 1;
-            let header_h = if show_crumbs { 92.0 } else { 72.0 };
+            let header_h = 92.0;
             let (header, _) = ui.allocate_exact_size(vec2(avail_w, header_h), Sense::hover());
             let left = header.min.x + margin;
             let right = header.max.x - margin;
+            let row_cy = header.min.y + 66.0;
+            let count_items = if view == LibraryView::AllBooks {
+                all_books.len()
+            } else {
+                entries.len()
+            };
+            let (_, slot_w, visual_w) = library_grid_metrics(content_w, count_items);
+            let canvas_inset = (slot_w - visual_w) * 0.5;
+            let canvas_left = left + canvas_inset;
+            let canvas_right = right - canvas_inset;
             let can_go_root = nav.len() > 1 || view != LibraryView::Folders;
             let title_w = text_width(ui, "Library", fonts::ui_medium(24.0));
             let title_rect = Rect::from_min_size(
@@ -6402,6 +6428,12 @@ fn library_browser_ui(
             } else {
                 pal.ink
             };
+            {
+                let painter = ui.painter().with_clip_rect(ui.clip_rect());
+                let galley =
+                    painter.layout_no_wrap("Library".to_string(), fonts::ui_medium(24.0), title_color);
+                painter.galley(pos2(left, header.min.y + 18.0), galley, title_color);
+            }
             let count = if view == LibraryView::AllBooks {
                 match all_books.len() {
                     0 => "No books".to_string(),
@@ -6415,27 +6447,14 @@ fn library_browser_ui(
                     n => format!("{n} items"),
                 }
             };
-            {
-                let painter = ui.painter().with_clip_rect(ui.clip_rect());
-                let galley = painter.layout_no_wrap("Library".to_string(), fonts::ui_medium(24.0), title_color);
-                let size = galley.size();
-                let title_pos = pos2(left, header.min.y + 18.0);
-                painter.galley(title_pos, galley, title_color);
-                painter.text(
-                    pos2(left + size.x + 12.0, title_pos.y + size.y - 3.0),
-                    Align2::LEFT_BOTTOM,
-                    count,
-                    fonts::ui(12.0),
-                    pal.muted,
-                );
-            }
+            let count_w = text_width(ui, &count, fonts::ui(12.0));
             let view_options = [
                 (LibraryView::Folders, "Folders"),
                 (LibraryView::AllBooks, "All books"),
             ];
             let seg_w = segmented_width(ui, &view_options);
             let seg_rect = Rect::from_min_size(
-                pos2(right - seg_w, header.min.y + 24.0),
+                pos2(canvas_right - seg_w, row_cy - 13.0),
                 vec2(seg_w, 26.0),
             );
             {
@@ -6450,30 +6469,47 @@ fn library_browser_ui(
                     actions.switch_view = Some(picked);
                 }
             }
+            let count_gap = 12.0_f32;
+            let toggle_gap = 14.0_f32;
+            let crumbs_max_w =
+                (seg_rect.min.x - toggle_gap - canvas_left - count_w - count_gap).max(40.0);
+            let mut count_x = canvas_left;
             if show_crumbs {
-                let crumb_top = header.min.y + 58.0;
+                let crumb_top = row_cy - 8.0;
                 let crumb_row = Rect::from_min_size(
-                    pos2(left, crumb_top - 6.0),
-                    vec2(content_w, 32.0),
+                    pos2(canvas_left, crumb_top - 6.0),
+                    vec2((canvas_right - canvas_left).max(0.0), 32.0),
                 );
                 let (crumb_pointer, latched) =
                     drag_crumb_pointer(drag_pointer, true, drag_nav_latched, crumb_row);
                 drag_nav_latched = latched;
-                if let Some(hit) = library_breadcrumbs_ui(
+                let (hit, crumb_end) = library_breadcrumbs_ui(
                     ui,
                     pal,
                     &nav,
-                    left,
-                    content_w,
+                    canvas_left,
+                    crumbs_max_w,
                     crumb_top,
                     had_inline_edit,
                     crumb_pointer,
-                ) {
+                );
+                if let Some(hit) = hit {
                     actions.navigate = Some(nav[..=hit.index].to_vec());
                     if hit.drag_hover {
                         drag_nav_latched = true;
                     }
                 }
+                count_x = crumb_end + count_gap;
+            }
+            {
+                let painter = ui.painter().with_clip_rect(ui.clip_rect());
+                painter.text(
+                    pos2(count_x, row_cy),
+                    Align2::LEFT_CENTER,
+                    count,
+                    fonts::ui(12.0),
+                    pal.muted,
+                );
             }
             ui.add_space(8.0);
 
@@ -6557,17 +6593,11 @@ fn library_browser_ui(
 
                 let gap_x = 28.0_f32;
                 let gap_y = 28.0_f32;
-                let min_card_w = 168.0_f32;
-                let capacity = (((content_w + gap_x) / (min_card_w + gap_x)).floor() as usize)
-                    .clamp(1, 5);
-                let cols = capacity.min(entries.len()).max(1);
-                let card_w =
-                    ((content_w - gap_x * (cols - 1) as f32) / cols as f32).min(214.0);
+                let (cols, card_w, visual_w) = library_grid_metrics(content_w, entries.len());
                 let grid_left = left;
                 // Folders and paper covers share the same visual width (the old
                 // folder size); titles/meta sit directly beneath, centered on a
                 // shared shelf baseline for each row.
-                let visual_w = (card_w * 0.78).max(96.0).min(card_w);
                 let folder_h = (visual_w * 0.82).round();
                 let file_h = (visual_w * 4.0 / 3.0).round();
                 let text_h = 82.0_f32;
@@ -6991,14 +7021,8 @@ fn library_browser_ui(
 
                 let gap_x = 28.0_f32;
                 let gap_y = 28.0_f32;
-                let min_card_w = 168.0_f32;
-                let capacity = (((content_w + gap_x) / (min_card_w + gap_x)).floor() as usize)
-                    .clamp(1, 5);
-                let cols = capacity.min(all_books.len()).max(1);
-                let card_w =
-                    ((content_w - gap_x * (cols - 1) as f32) / cols as f32).min(214.0);
+                let (cols, card_w, visual_w) = library_grid_metrics(content_w, all_books.len());
                 let grid_left = left;
-                let visual_w = (card_w * 0.78).max(96.0).min(card_w);
                 let cover_h = (visual_w * 4.0 / 3.0).round();
                 let text_h = 82.0_f32;
                 let cell_h = cover_h + text_h;
@@ -7210,17 +7234,33 @@ fn library_browser_ui(
         && let Some(drag) = browser.drag.take()
     {
         browser.drag_nav_latched = false;
+        let mut dropped = false;
         if let Some((target_path, _, is_dir, folder_target)) = card_rects
             .iter()
             .find(|(path, rect, ..)| *path != drag.path && rect.contains(drag.pointer))
         {
+            dropped = true;
             if *is_dir {
-                if folder_target.is_dir() && !library::is_recents_dir(folder_target) {
-                    actions.move_entry = Some((drag.path, folder_target.clone()));
+                if folder_target.is_dir()
+                    && !library::is_recents_dir(folder_target)
+                    && !library::is_same_parent(&drag.path, folder_target)
+                {
+                    actions.move_entry = Some((drag.path.clone(), folder_target.clone()));
                 }
             } else {
-                actions.group_pdfs = Some((drag.path, target_path.clone()));
+                actions.group_pdfs = Some((drag.path.clone(), target_path.clone()));
             }
+        }
+        // Releasing anywhere else in folder view drops the PDF into the open
+        // folder (e.g. after hover-navigating to an ancestor breadcrumb).
+        if !dropped
+            && browser_area.contains(drag.pointer)
+            && view == LibraryView::Folders
+            && !in_recents
+            && let Some(current_dir) = nav.last().map(|segment| segment.path.clone())
+            && !library::is_same_parent(&drag.path, &current_dir)
+        {
+            actions.move_entry = Some((drag.path, current_dir));
         }
     }
     if let Some(drag) = &browser.drag {

@@ -18,13 +18,17 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 
 - Home sidebar (app icon + `jpdf` wordmark, **Quick open**, Library / Settings)
   with a **real Windows folder-backed library** (`Documents\jpdf\Library`):
-  minimal header with clickable **Library** title, quiet count and a **Folders /
-  All books** segmented toggle; no back button, action buttons or refresh icon.
-  Inside folders a minimal breadcrumb row under the title starts at the first
-  folder inside the Library (`New folder`, `Folder › Subfolder` — no `Library`
-  crumb; earlier segments clickable, current folder emphasized, small chevrons;
-  hidden at the root and in All books, also inside the tab popup; drag-hovering
-  an ancestor crumb opens it immediately with the dragged item still in hand). Right-click empty space for Refresh, New folder (directly under
+  minimal header with clickable **Library** title and a **Folders / All books**
+  segmented toggle on the canvas row, with the quiet count after the breadcrumb
+  (or at the canvas start without one); no back button, action buttons or
+  refresh icon, and the header keeps a constant height so toggling views does
+  not jump the grid. Inside folders a minimal breadcrumb trail starts at the
+  first card column at the start of the canvas (`New folder`, `Folder ›
+  Subfolder` — no `Library` crumb; earlier segments clickable, current folder
+  emphasized, small chevrons; hidden at the root and in All books, also inside
+  the tab popup; drag-hovering an ancestor crumb opens it immediately with the
+  dragged item still in hand). Releasing a dragged PDF anywhere else in folder
+  view (empty canvas, header, crumb row) moves it into that open folder. Right-click empty space for Refresh, New folder (directly under
   Refresh, with an inline Windows-style naming field: type, Enter or click
   outside to confirm, Esc cancels — no modal), Import file and Import folder
   (inside Recents only Refresh); in All books it offers Switch to folder view.
