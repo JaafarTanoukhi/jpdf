@@ -219,11 +219,13 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   Ask tool (`R`) to drag a rectangle on a page; the cropped region is rendered and
   attached to the prompt. You can also paste an image from the clipboard
   (`Ctrl`+`V` in the composer) or drop PNG/JPEG/WebP/GIF files onto the AI tab.
-- **Chat rendering:** streaming Markdown (headings, lists, quotes, code blocks,
-  tables, inline code) with collapsible reasoning and tool calls (arguments,
-  result summary, error state), attached-image thumbnails, error cards with
-  recovery actions, and a `Using ChatGPT plan` / Go allowance line with a Manage
-  usage link on plan usage limits.
+- **Chat rendering:** streaming Markdown with inline/display LaTeX math (math
+  rendered as readable Unicode/rich text, display math in its own well; headings,
+  lists, quotes, tables, code blocks, inline code) with plain assistant prose on
+  the chat background, collapsible reasoning and tool calls (arguments, result
+  summary, error state), attached-image thumbnails, error cards with recovery
+  actions, and a `Using ChatGPT plan` / Go allowance line with a Manage usage link
+  on plan usage limits.
 
 ## Keyboard shortcuts
 
@@ -578,7 +580,7 @@ src/
   ai/pdf_worker.rs   background PDF text/search/render/highlight worker for tools
   ai/tools.rs        PDF tool schemas, system prompt and tool reply types
   ai/overlay.rs      conversation-scoped temporary overlay marks (rect/highlight/note)
-  ai_ui.rs           chat history parser, Markdown renderer and image thumbnail cache
+  ai_ui.rs           chat history parser, Markdown + LaTeX math renderer and image thumbnail cache
   engine/mod.rs      document probing, render worker pool, job queue
   engine/text.rs     text-layer extraction through hayro's Device interface
   model.rs           annotations, colors, rotation math, normalized coordinates

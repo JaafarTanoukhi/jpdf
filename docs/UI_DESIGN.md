@@ -262,7 +262,10 @@ Rules enforced by `theme::tests`:
   (e.g. `F11`), AI code blocks and expanded tool-call JSON, never for body copy.
 - **Source**: `theme::install_fonts` registers the bundled faces with egui's
   bundled fonts as glyph fallback; `system_font_fallback` stays `false` (no
-  fontique scan).
+  fontique scan). Math symbols missing from Source Sans 3 / Ubuntu-Light use the
+  `mono` stack (Consolas, Hack) per run, and symbols absent from every app font
+  fall back to covered alternatives (`\setminus` → `\`, `\bigsqcup` → `⊔`,
+  `\mathbb{R}` → semibold `R`, `\mathcal{E}` → slanted `E`).
 
 Scale (px): 10–10.5 (kbd hints), 11.5–12 (meta/captions), 13 (body/controls),
 14–15 (card & top-bar titles, semibold), 19 (drawer / modal headings, semibold),
@@ -733,17 +736,23 @@ all-caps); concrete numerals for page counts.
   The stage is `desk` with a 780 px content column (up to 240 px side padding):
   user turns are right-aligned `surface_alt` + `hairline` cards with 4 px radius
   and 10 px padding (text via Markdown, attached-image thumbnails up to 220 ×
-  180); assistant turns are full-width `surface` + `hairline` 4 px cards with a
-  collapsible `Reasoning` section (muted 12 px, closed by default) and Markdown
-  body; tool calls are collapsible rows (`Tool name · Done/Failed/Running…`,
-  danger header on errors) whose body shows pretty JSON `mono` arguments and
-  the result summary (or "Waiting for the tool result…"). Markdown: 13 px body,
-  `ui_medium` headings, `input_bg` code blocks/wells with `mono` 12 px, inline
-  code in `input_bg` 4 px radius, block quotes with a 2 px `hairline` left rule,
-  lists with muted bullets, tables from the same tokens; links are
-  `accent_text`. Live turns stream the same shapes for reasoning/text/tool
-  arguments. Errors sit in a `danger_bg` + `danger_border` 4 px card with
-  "Manage usage" (plan limit) and/or "Open AI settings" (auth/model) buttons.
+  180); assistant turns render plainly on the desk column (no card, border or
+  inner padding) with a collapsible `Reasoning` section (muted 12 px, closed by
+  default) above the Markdown body; tool calls are collapsible rows (`Tool name ·
+  Done/Failed/Running…`, danger header on errors) whose body shows pretty JSON
+  `mono` arguments and the result summary (or "Waiting for the tool result…").
+  Markdown: 13 px body, `ui_medium` headings, plain lists/block quotes/tables
+  (2 px `hairline` quote rule, table row hairlines); only fenced code blocks and
+  display math blocks are `input_bg` wells with a 1 px `hairline_soft` border,
+  4 px radius and 10 px padding (`mono` 12 px for code, centered 15 px math for
+  `\[…\]` / `$$…$$`), inline code chips (`input_bg`, 1 px `hairline_soft`,
+  4 px radius), inline math
+  (`\(…\)` / `$…$`) in the surrounding 13 px UI font with raised/lowered
+  scripts and `mono` fallback glyphs for symbols Source Sans 3 lacks; links are
+  `accent_text`. Live turns stream the same shapes (plain assistant body,
+  reasoning, tool arguments). Errors sit in a `danger_bg` + `danger_border`
+  4 px card with "Manage usage" (plan limit) and/or "Open AI settings"
+  (auth/model) buttons.
   The composer is a `surface` bottom panel with a 1 px top hairline, attachment
   chips (`surface_alt`, 42 px thumbnails, X button), a multiline `input_bg`
   text box (1 px `hairline_soft`, `accent` when focused, 4 px radius, 13 px),

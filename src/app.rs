@@ -9486,37 +9486,31 @@ impl JpdfApp {
                                             ui.add_space(8.0);
                                         }
                                         ChatEntry::Assistant { text, reasoning } => {
-                                            Frame::NONE
-                                                .fill(pal.surface)
-                                                .stroke(Stroke::new(1.0, pal.hairline))
-                                                .corner_radius(CornerRadius::same(4))
-                                                .inner_margin(Margin::same(12))
-                                                .show(ui, |ui| {
-                                                    ui.set_min_width((content_w - 26.0).max(100.0));
-                                                    ui.set_max_width(content_w);
-                                                    if !reasoning.trim().is_empty() {
-                                                        egui::CollapsingHeader::new(
-                                                            RichText::new("Reasoning")
-                                                                .font(fonts::ui_medium(12.0))
-                                                                .color(pal.muted),
-                                                        )
-                                                        .id_salt(("jpdf-ai-reasoning", index))
-                                                        .default_open(false)
-                                                        .show(ui, |ui| {
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    RichText::new(reasoning)
-                                                                        .font(fonts::ui(12.0))
-                                                                        .color(pal.muted),
-                                                                )
-                                                                .selectable(true)
-                                                                .wrap(),
-                                                            );
-                                                        });
-                                                        ui.add_space(4.0);
-                                                    }
-                                                    ai_ui::markdown_ui(ui, pal, text);
-                                                });
+                                            ui.scope(|ui| {
+                                                ui.set_width(content_w);
+                                                if !reasoning.trim().is_empty() {
+                                                    egui::CollapsingHeader::new(
+                                                        RichText::new("Reasoning")
+                                                            .font(fonts::ui_medium(12.0))
+                                                            .color(pal.muted),
+                                                    )
+                                                    .id_salt(("jpdf-ai-reasoning", index))
+                                                    .default_open(false)
+                                                    .show(ui, |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(reasoning)
+                                                                    .font(fonts::ui(12.0))
+                                                                    .color(pal.muted),
+                                                            )
+                                                            .selectable(true)
+                                                            .wrap(),
+                                                        );
+                                                    });
+                                                    ui.add_space(4.0);
+                                                }
+                                                ai_ui::markdown_ui(ui, pal, text);
+                                            });
                                             ui.add_space(8.0);
                                         }
                                         ChatEntry::ToolCall {
@@ -9639,16 +9633,10 @@ impl JpdfApp {
                                         ui.add_space(4.0);
                                     }
                                     if !live.text.trim().is_empty() {
-                                        Frame::NONE
-                                            .fill(pal.surface)
-                                            .stroke(Stroke::new(1.0, pal.hairline))
-                                            .corner_radius(CornerRadius::same(4))
-                                            .inner_margin(Margin::same(12))
-                                            .show(ui, |ui| {
-                                                ui.set_min_width((content_w - 26.0).max(100.0));
-                                                ui.set_max_width(content_w);
-                                                ai_ui::markdown_ui(ui, pal, &live.text);
-                                            });
+                                        ui.scope(|ui| {
+                                            ui.set_width(content_w);
+                                            ai_ui::markdown_ui(ui, pal, &live.text);
+                                        });
                                         ui.add_space(8.0);
                                     }
                                     for tool in &live.tools {
