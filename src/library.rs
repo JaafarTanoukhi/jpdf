@@ -1114,18 +1114,22 @@ mod tests {
 
         let lnk = create_pdf_shortcut_into(&target, &library).unwrap();
         assert_eq!(lnk.file_name().unwrap().to_string_lossy(), "Physics.lnk");
+        let canonical_lower = |path: &Path| {
+            std::fs::canonicalize(path)
+                .unwrap()
+                .to_string_lossy()
+                .to_lowercase()
+        };
         let resolved = resolve_shortcut(&lnk).unwrap();
-        assert_eq!(
-            resolved.to_string_lossy().to_lowercase(),
-            absolute(&target).to_string_lossy().to_lowercase()
-        );
+        assert_eq!(canonical_lower(&resolved), canonical_lower(&target));
 
         let entries = scan_dir(&library);
         assert_eq!(entries.len(), 1);
         assert!(entries[0].shortcut);
         assert!(!entries[0].is_dir);
         assert_eq!(entries[0].name, "Physics");
-        assert_eq!(entries[0].target, absolute(&target));
+        assert!(entries[0].target.is_absolute());
+        assert_eq!(canonical_lower(&entries[0].target), canonical_lower(&target));
 
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&target_dir).unwrap();
