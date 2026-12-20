@@ -176,6 +176,40 @@ impl LayoutMode {
     }
 }
 
+/// Reading direction for the continuous Scroll layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScrollDirection {
+    /// Pages stack top to bottom.
+    #[default]
+    Vertical,
+    /// Pages sit side by side from left to right.
+    Horizontal,
+}
+
+impl ScrollDirection {
+    pub fn name(self) -> &'static str {
+        match self {
+            ScrollDirection::Vertical => "vertical",
+            ScrollDirection::Horizontal => "horizontal",
+        }
+    }
+
+    pub fn parse(name: &str) -> ScrollDirection {
+        match name {
+            "horizontal" => ScrollDirection::Horizontal,
+            _ => ScrollDirection::Vertical,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ScrollDirection::Vertical => "Vertical",
+            ScrollDirection::Horizontal => "Horizontal",
+        }
+    }
+}
+
 /// How the scale of pages is chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ZoomMode {

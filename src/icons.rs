@@ -16,6 +16,8 @@ pub enum Icon {
     ZoomOut,
     FitWidth,
     FitHeight,
+    ScrollVertical,
+    ScrollHorizontal,
     RotateCcw,
     RotateCw,
     Lock,
@@ -55,7 +57,7 @@ pub enum Icon {
 
 impl Icon {
     /// Total number of icons (keeps exhaustive matches honest in tests).
-    pub const COUNT: usize = 43;
+    pub const COUNT: usize = 45;
 }
 
 /// Paint a wider bookmark outline with a numeric count centered inside it
@@ -195,6 +197,14 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
             seg(12.0, 3.5, 12.0, 20.5);
             line(vec![p(8.2, 7.2), p(12.0, 3.5), p(15.8, 7.2)]);
             line(vec![p(8.2, 16.8), p(12.0, 20.5), p(15.8, 16.8)]);
+        }
+        Icon::ScrollVertical => {
+            line(vec![p(8.2, 9.0), p(12.0, 5.2), p(15.8, 9.0)]);
+            line(vec![p(8.2, 15.0), p(12.0, 18.8), p(15.8, 15.0)]);
+        }
+        Icon::ScrollHorizontal => {
+            line(vec![p(9.0, 8.2), p(5.2, 12.0), p(9.0, 15.8)]);
+            line(vec![p(15.0, 8.2), p(18.8, 12.0), p(15.0, 15.8)]);
         }
         Icon::RotateCw | Icon::RotateCcw => {
             let sweep = if icon == Icon::RotateCw { 300.0 } else { -300.0 };

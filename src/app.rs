@@ -15,7 +15,7 @@ use crate::history::{
 use crate::icon;
 use crate::icons::{Icon, paint_icon};
 use crate::library::{self, LibraryEntry};
-use crate::model::{Annotation, LayoutMode, MarkColor, Rotation, ZoomMode};
+use crate::model::{Annotation, LayoutMode, MarkColor, Rotation, ScrollDirection, ZoomMode};
 use crate::shell;
 use crate::storage::{
     BookRecord, DefaultZoom, ImportPreference, MarkGrouping, Settings, Storage, ThemePref,
@@ -24,10 +24,10 @@ use crate::theme::{self, Palette, fonts, metrics, popover_shadow, with_alpha};
 use crate::update::{self, DownloadProgress, LatestRelease, UpdateState};
 use crate::viewer::{EngineRequest, SaveStatus, Tool, ViewSnapshot, Viewer, ViewerConfig};
 use crate::widgets::{
-    ButtonKind, button, button_width, check_item, icon_button, menu_divider, menu_item,
-    paint_centered_clamped, paint_centered_truncated, paint_clamped, paint_truncated,
-    popover_frame, rail_button, segmented, segmented_width, swatch_dot, switch, text_width,
-    toolbar_button, toolbar_button_width,
+    ButtonKind, attached_icon_segmented, button, button_width, check_item, icon_button,
+    menu_divider, menu_item, paint_centered_clamped, paint_centered_truncated, paint_clamped,
+    paint_truncated, popover_frame, rail_button, segmented, segmented_width, swatch_dot, switch,
+    text_width, toolbar_button, toolbar_button_width,
 };
 use crate::workspace::{
     DropZone, LayoutNode, Pane, PaneId, Popout, PopoutId, SplitAxis, TabId, Workspace,
@@ -275,6 +275,7 @@ enum ViewerAction {
     Zoom(ZoomAction),
     Rotate(i32),
     Layout(LayoutMode),
+    ScrollDirection(ScrollDirection),
     NextPage,
     PreviousPage,
     GoToPage(usize),
@@ -331,6 +332,8 @@ struct SavedTab {
     zoom: ZoomMode,
     layout: LayoutMode,
     rotation: Rotation,
+    #[serde(default)]
+    scroll_direction: ScrollDirection,
 }
 
 /// One PDF's remembered workspace: every tab showing that PDF (with its own
@@ -1242,6 +1245,7 @@ impl JpdfApp {
                 zoom: st.zoom,
                 layout: st.layout,
                 rotation: st.rotation,
+                scroll_direction: st.scroll_direction,
                 initial_page: st.page.max(1),
             };
             match self.create_tab_for_path(Path::new(&st.path), Some(config)) {
@@ -1362,19 +1366,26 @@ impl JpdfApp {
         }
         .clamp(1, page_count);
         let remember = self.settings.remember_view && had_book;
-        let (zoom, layout, rotation) = if remember {
-            (record.zoom, record.layout, record.rotation)
+        let (zoom, layout, rotation, scroll_direction) = if remember {
+            (
+                record.zoom,
+                record.layout,
+                record.rotation,
+                record.scroll_direction,
+            )
         } else {
             (
                 self.settings.default_zoom_mode(),
                 self.settings.default_layout,
                 Rotation::ZERO,
+                self.settings.default_scroll_direction,
             )
         };
         ViewerConfig {
             zoom,
             layout,
             rotation,
+            scroll_direction,
             initial_page,
         }
     }
@@ -1668,6 +1679,7 @@ impl JpdfApp {
                         tab.viewer.zoom,
                         tab.viewer.layout,
                         tab.viewer.rotation,
+                        tab.viewer.scroll_direction,
                     );
                 }
             }
@@ -1820,6 +1832,7 @@ impl JpdfApp {
                 zoom: tab.viewer.zoom,
                 layout: tab.viewer.layout,
                 rotation: tab.viewer.rotation,
+                scroll_direction: tab.viewer.scroll_direction,
             });
         }
         if tabs.is_empty() {
@@ -1879,6 +1892,7 @@ impl JpdfApp {
                 zoom: st.zoom,
                 layout: st.layout,
                 rotation: st.rotation,
+                scroll_direction: st.scroll_direction,
                 initial_page: st.page,
             };
             match self.create_tab_for_path(Path::new(&st.path), Some(config)) {
@@ -1965,6 +1979,7 @@ impl JpdfApp {
                     zoom: tab.viewer.zoom,
                     layout: tab.viewer.layout,
                     rotation: tab.viewer.rotation,
+                    scroll_direction: tab.viewer.scroll_direction,
                 }
             })
             .collect();
@@ -3592,8 +3607,36 @@ impl JpdfApp {
             }
         }
 
+        // Scroll direction extends the layout switch as a compact two-icon
+        // attachment, bound to the current book's view state.
+        let extension_w = 52.0;
+        let extension_rect = Rect::from_min_size(
+            pos2(seg_rect.max.x, seg_rect.min.y),
+            vec2(extension_w, seg_rect.height()),
+        );
+        if let Some(direction) = attached_icon_segmented(
+            ui,
+            pal,
+            extension_rect,
+            &[
+                (
+                    ScrollDirection::Vertical,
+                    Icon::ScrollVertical,
+                    "Vertical scroll",
+                ),
+                (
+                    ScrollDirection::Horizontal,
+                    Icon::ScrollHorizontal,
+                    "Horizontal scroll",
+                ),
+            ],
+            viewer.scroll_direction,
+        ) {
+            result.action = Some(ViewerAction::ScrollDirection(direction));
+        }
+
         let rotate_right_rect = Rect::from_min_size(
-            pos2(seg_rect.max.x + 6.0, cy - 15.0),
+            pos2(extension_rect.max.x + 6.0, cy - 15.0),
             vec2(30.0, 30.0),
         );
         {
@@ -4439,6 +4482,7 @@ impl JpdfApp {
                         let undo_categories = &mut settings.undo_categories;
                         let default_zoom = &mut settings.default_zoom;
                         let default_layout = &mut settings.default_layout;
+                        let default_scroll_direction = &mut settings.default_scroll_direction;
                         settings_panel(ui, pal, |ui| {
                             setting_row(
                                 ui,
@@ -4453,7 +4497,7 @@ impl JpdfApp {
                                 ui,
                                 pal,
                                 "Remember view for each book",
-                                "Restore zoom, layout and rotation per book.",
+                                "Restore zoom, layout, rotation and scroll direction per book.",
                                 false,
                                 56.0,
                                 |ui| switch(ui, pal, remember, ""),
@@ -4504,7 +4548,7 @@ impl JpdfApp {
                                 pal,
                                 "Default layout",
                                 "Continuous scroll or one page at a time.",
-                                true,
+                                false,
                                 140.0,
                                 |ui| {
                                     segmented(
@@ -4517,6 +4561,28 @@ impl JpdfApp {
                             );
                             if let Some(value) = picked_layout {
                                 *default_layout = value;
+                            }
+                            let picked_direction = setting_row(
+                                ui,
+                                pal,
+                                "Default scroll direction",
+                                "Direction for Scroll layout in new books.",
+                                true,
+                                190.0,
+                                |ui| {
+                                    segmented(
+                                        ui,
+                                        pal,
+                                        &[
+                                            (ScrollDirection::Vertical, "Vertical"),
+                                            (ScrollDirection::Horizontal, "Horizontal"),
+                                        ],
+                                        *default_scroll_direction,
+                                    )
+                                },
+                            );
+                            if let Some(value) = picked_direction {
+                                *default_scroll_direction = value;
                             }
                         });
 
@@ -6246,6 +6312,7 @@ fn apply_viewer_action_to_viewer(viewer: &mut Viewer, action: ViewerAction) {
         ViewerAction::Zoom(action) => apply_zoom_action_to_viewer(viewer, action),
         ViewerAction::Rotate(delta) => viewer.rotate_by(delta),
         ViewerAction::Layout(mode) => viewer.set_layout(mode),
+        ViewerAction::ScrollDirection(direction) => viewer.set_scroll_direction(direction),
         ViewerAction::NextPage => viewer.next_page(),
         ViewerAction::PreviousPage => viewer.previous_page(),
         ViewerAction::GoToPage(page) => viewer.go_to_page(page),
@@ -6265,7 +6332,12 @@ fn apply_viewer_action_to_viewer(viewer: &mut Viewer, action: ViewerAction) {
                     viewer.previous_page();
                 }
             } else {
-                let step = (viewer.viewport_height() * 0.85).max(60.0);
+                let extent = if viewer.scroll_direction == ScrollDirection::Horizontal {
+                    viewer.viewport_width()
+                } else {
+                    viewer.viewport_height()
+                };
+                let step = (extent * 0.85).max(60.0);
                 viewer.scroll_by(step * direction as f32);
             }
         }
@@ -6459,7 +6531,9 @@ fn viewer_action_history(action: ViewerAction) -> Option<(UndoCategory, bool)> {
     match action {
         ViewerAction::Zoom(_) => Some((UndoCategory::Zoom, false)),
         ViewerAction::Rotate(_) => Some((UndoCategory::Rotation, false)),
-        ViewerAction::Layout(_) => Some((UndoCategory::Layout, false)),
+        ViewerAction::Layout(_) | ViewerAction::ScrollDirection(_) => {
+            Some((UndoCategory::Layout, false))
+        }
         ViewerAction::NextPage
         | ViewerAction::PreviousPage
         | ViewerAction::GoToPage(_) => Some((UndoCategory::Navigation, false)),
@@ -9666,6 +9740,7 @@ mod tests {
             zoom: ZoomMode::Width,
             layout: LayoutMode::Scroll,
             rotation: Rotation::ZERO,
+            scroll_direction: ScrollDirection::Vertical,
             added_at: 0,
             last_opened_at: 0,
         };
@@ -9685,6 +9760,7 @@ mod tests {
                 zoom,
                 layout: LayoutMode::Scroll,
                 rotation: Rotation::ZERO,
+                scroll_direction: ScrollDirection::Vertical,
                 initial_page: 1,
             },
         );
@@ -9766,6 +9842,72 @@ mod tests {
     }
 
     #[test]
+    fn scroll_direction_is_scoped_and_undoes_as_a_layout_action() {
+        let mut tabs = HashMap::new();
+        tabs.insert(1, make_tab_with_pages(ZoomMode::Width, 1.0, 5));
+        tabs.insert(2, make_tab_with_pages(ZoomMode::Width, 1.0, 5));
+        let history = Rc::new(RefCell::new(History::new(UndoCategories::default())));
+        let mut workspace = Workspace::new();
+        workspace.set_root_pane(1, 1);
+        workspace.set_active_pane(1);
+        let mut zoom_focus = None;
+
+        // Focused: only that tab flips and undo restores it.
+        apply_viewer_action_to_tabs_scoped(
+            &mut tabs,
+            Some(1),
+            ViewerAction::ScrollDirection(ScrollDirection::Horizontal),
+            None,
+            Some(&history),
+        );
+        assert_eq!(tabs[&1].viewer.scroll_direction, ScrollDirection::Horizontal);
+        assert_eq!(tabs[&2].viewer.scroll_direction, ScrollDirection::Vertical);
+        assert!(undo_history(
+            &history,
+            &mut tabs,
+            &mut workspace,
+            &mut zoom_focus,
+            None
+        ));
+        assert_eq!(tabs[&1].viewer.scroll_direction, ScrollDirection::Vertical);
+
+        // Unfocused: applies to every open tab and undoes on the same set.
+        apply_viewer_action_to_tabs_scoped(
+            &mut tabs,
+            None,
+            ViewerAction::ScrollDirection(ScrollDirection::Horizontal),
+            None,
+            Some(&history),
+        );
+        assert_eq!(tabs[&1].viewer.scroll_direction, ScrollDirection::Horizontal);
+        assert_eq!(tabs[&2].viewer.scroll_direction, ScrollDirection::Horizontal);
+        assert!(undo_history(
+            &history,
+            &mut tabs,
+            &mut workspace,
+            &mut zoom_focus,
+            None
+        ));
+        assert_eq!(tabs[&1].viewer.scroll_direction, ScrollDirection::Vertical);
+        assert_eq!(tabs[&2].viewer.scroll_direction, ScrollDirection::Vertical);
+
+        // Turning off the Layout category stops recording direction changes.
+        let gated = Rc::new(RefCell::new(History::new(UndoCategories::default())));
+        let mut categories = UndoCategories::default();
+        categories.set(UndoCategory::Layout, false);
+        gated.borrow_mut().set_categories(categories);
+        apply_viewer_action_to_tabs_scoped(
+            &mut tabs,
+            Some(1),
+            ViewerAction::ScrollDirection(ScrollDirection::Horizontal),
+            None,
+            Some(&gated),
+        );
+        assert_eq!(tabs[&1].viewer.scroll_direction, ScrollDirection::Horizontal);
+        assert!(!gated.borrow().can_undo());
+    }
+
+    #[test]
     fn selecting_a_mark_moves_all_tabs_of_its_document_when_unfocused() {
         // Focused tab: only that tab jumps to and focuses the mark.
         let first = make_tab_with_pages(ZoomMode::Width, 1.0, 5);
@@ -9780,6 +9922,7 @@ mod tests {
                     zoom: ZoomMode::Width,
                     layout: LayoutMode::Scroll,
                     rotation: Rotation::ZERO,
+                    scroll_direction: ScrollDirection::Vertical,
                     initial_page: 1,
                 },
             ),
@@ -9811,6 +9954,7 @@ mod tests {
                     zoom: ZoomMode::Width,
                     layout: LayoutMode::Scroll,
                     rotation: Rotation::ZERO,
+                    scroll_direction: ScrollDirection::Vertical,
                     initial_page: 1,
                 },
             ),
@@ -9842,6 +9986,7 @@ mod tests {
                     zoom: ZoomMode::Width,
                     layout: LayoutMode::Scroll,
                     rotation: Rotation::ZERO,
+                    scroll_direction: ScrollDirection::Vertical,
                     initial_page: 1,
                 },
             ),
@@ -9990,6 +10135,7 @@ mod tests {
                     zoom: ZoomMode::Width,
                     layout: LayoutMode::Scroll,
                     rotation: Rotation::ZERO,
+                    scroll_direction: ScrollDirection::Vertical,
                     initial_page: 1,
                 },
             ),

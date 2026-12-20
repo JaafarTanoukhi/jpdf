@@ -12,8 +12,9 @@ use crate::engine::text::{PageRect, TextSelection};
 use crate::engine::{DocumentInfo, PageInfo, RenderKey, render_target};
 use crate::icons::{Icon, paint_icon};
 use crate::model::{
-    Annotation, AnnotationKind, LayoutMode, MarkColor, NormPoint, NormRect, Rotation, ZoomMode,
-    clamp_scale, clamp_to_page, new_mark_id, rotate_point, rotate_rect, unrotate_point,
+    Annotation, AnnotationKind, LayoutMode, MarkColor, NormPoint, NormRect, Rotation,
+    ScrollDirection, ZoomMode, clamp_scale, clamp_to_page, new_mark_id, rotate_point, rotate_rect,
+    unrotate_point,
 };
 use crate::storage::{clamp_point, limits, round_norm};
 use crate::theme::{Palette, fonts, popover_shadow, with_alpha};
@@ -36,6 +37,10 @@ const OVERSCAN_FRACTION: f32 = 0.75;
 const ZOOM_DEBOUNCE: Duration = Duration::from_millis(140);
 const FOCUS_DURATION: f32 = 2.4;
 const TEXT_HIT_RADIUS_PT: f32 = 14.0;
+/// Drag distance before a left-button press on empty page space becomes a pan.
+const PAN_DRAG_THRESHOLD: f32 = 3.0;
+/// Trackpad points accumulated before a Pages-layout swipe turns one page.
+const WHEEL_PAGE_POINTS: f32 = 120.0;
 
 // Sticky note cards.
 const NOTE_COLLAPSED_W: f32 = 190.0;
@@ -100,6 +105,7 @@ pub struct ViewerConfig {
     pub zoom: ZoomMode,
     pub layout: LayoutMode,
     pub rotation: Rotation,
+    pub scroll_direction: ScrollDirection,
     pub initial_page: usize,
 }
 
@@ -116,10 +122,11 @@ pub struct ViewSnapshot {
     layout: LayoutMode,
     zoom: ZoomMode,
     rotation: Rotation,
+    scroll_direction: ScrollDirection,
     scroll: Vec2,
     pending_anchor: Option<Anchor>,
     pending_jump: Option<usize>,
-    pending_reveal: Option<(usize, f32)>,
+    pending_reveal: Option<(usize, f32, f32)>,
     last_scale: f32,
     focus_mark: Option<String>,
     note_pinned: Option<String>,
@@ -149,9 +156,11 @@ impl PageLayout {
     }
 
     fn visible<'a>(&'a self, stage: Rect, overscan: f32) -> impl Iterator<Item = &'a PageGeom> + 'a {
-        self.pages.iter().filter(move |g| {
-            g.rect.max.y >= stage.min.y - overscan && g.rect.min.y <= stage.max.y + overscan
-        })
+        let bounds = stage.expand2(vec2(
+            stage.width() * overscan,
+            stage.height() * overscan,
+        ));
+        self.pages.iter().filter(move |g| g.rect.intersects(bounds))
     }
 }
 
@@ -184,6 +193,14 @@ struct NoteDrag {
     grab: Vec2,
     moved: bool,
     history_recorded: bool,
+}
+
+/// In-progress left-button pan on free page/desk space.
+#[derive(Clone, Copy)]
+struct PanDrag {
+    press: Pos2,
+    start_scroll: Vec2,
+    moved: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -222,10 +239,13 @@ pub struct Viewer {
     pub layout: LayoutMode,
     pub zoom: ZoomMode,
     pub rotation: Rotation,
+    pub scroll_direction: ScrollDirection,
     scroll: Vec2,
     pending_anchor: Option<Anchor>,
     pending_jump: Option<usize>,
-    pending_reveal: Option<(usize, f32)>,
+    pending_reveal: Option<(usize, f32, f32)>,
+    /// Pages-layout wheel/swipe accumulator (in wheel notches).
+    page_wheel_accum: f32,
     zoom_settling_until: Option<Instant>,
     last_stage: Rect,
     last_layout: Option<PageLayout>,
@@ -251,6 +271,7 @@ pub struct Viewer {
     note_hover_suppressed: Option<String>,
     note_scroll: HashMap<String, f32>,
     note_drag: Option<NoteDrag>,
+    pan_drag: Option<PanDrag>,
 
     /// Snapshot for a right-click erase gesture in progress (per view).
     erase_history_pending: Option<Vec<Annotation>>,
@@ -274,6 +295,7 @@ impl Viewer {
             zoom,
             layout,
             rotation,
+            scroll_direction,
             initial_page,
         } = config;
         let info = doc.borrow().info.clone();
@@ -295,10 +317,12 @@ impl Viewer {
             layout,
             zoom,
             rotation,
+            scroll_direction,
             scroll: Vec2::ZERO,
             pending_anchor: None,
             pending_jump: if scroll_layout && page > 1 { Some(page) } else { None },
             pending_reveal: None,
+            page_wheel_accum: 0.0,
             zoom_settling_until: None,
             last_stage: Rect::NOTHING,
             last_layout: None,
@@ -320,6 +344,7 @@ impl Viewer {
             note_hover_suppressed: None,
             note_scroll: HashMap::new(),
             note_drag: None,
+            pan_drag: None,
             erase_history_pending: None,
             requests: Vec::new(),
             progress_dirty: false,
@@ -385,15 +410,27 @@ impl Viewer {
         self.last_stage.height()
     }
 
+    pub fn viewport_width(&self) -> f32 {
+        self.last_stage.width()
+    }
+
+    fn is_horizontal_scroll(&self) -> bool {
+        self.layout == LayoutMode::Scroll && self.scroll_direction == ScrollDirection::Horizontal
+    }
+
     pub fn focused_id(&self) -> Option<&str> {
         self.focus.as_ref().map(|f| f.id.as_str())
     }
 
-    /// Scroll the document by `dy` screen pixels (wheel-like), clamped to the
-    /// current layout. Used by PageUp / PageDown / arrow shortcuts.
-    pub fn scroll_by(&mut self, dy: f32) {
+    /// Scroll the document along its reading axis by `amount` screen pixels
+    /// (wheel-like), clamped to the current layout. Used by PageUp / PageDown.
+    pub fn scroll_by(&mut self, amount: f32) {
         if let Some(layout) = &self.last_layout {
-            self.scroll.y = (self.scroll.y + dy).clamp(0.0, layout.max_scroll.y);
+            if self.is_horizontal_scroll() {
+                self.scroll.x = (self.scroll.x + amount).clamp(0.0, layout.max_scroll.x);
+            } else {
+                self.scroll.y = (self.scroll.y + amount).clamp(0.0, layout.max_scroll.y);
+            }
         }
     }
 
@@ -478,6 +515,7 @@ impl Viewer {
             layout: self.layout,
             zoom: self.zoom,
             rotation: self.rotation,
+            scroll_direction: self.scroll_direction,
             scroll: self.scroll,
             pending_anchor: self.pending_anchor,
             pending_jump: self.pending_jump,
@@ -493,12 +531,15 @@ impl Viewer {
         self.layout = snapshot.layout;
         self.zoom = snapshot.zoom;
         self.rotation = snapshot.rotation;
+        self.scroll_direction = snapshot.scroll_direction;
         self.scroll = snapshot.scroll;
         self.pending_anchor = snapshot.pending_anchor;
         self.pending_jump = snapshot.pending_jump;
         self.pending_reveal = snapshot.pending_reveal;
         self.last_scale = snapshot.last_scale;
         self.zoom_settling_until = None;
+        self.pan_drag = None;
+        self.page_wheel_accum = 0.0;
         self.note_pinned = snapshot.note_pinned.clone();
         self.focus = snapshot.focus_mark.as_ref().and_then(|id| {
             self.doc
@@ -613,23 +654,27 @@ impl Viewer {
     }
 
     pub fn focus_annotation(&mut self, id: &str) {
-        let Some((page, natural_y, is_note)) = ({
+        let Some((page, natural_x, natural_y, is_note)) = ({
             let doc = self.doc.borrow();
             let Some(annotation) = doc.annotations.iter().find(|a| a.id == id) else {
                 return;
             };
             let page = annotation.page;
-            let natural_y = match &annotation.kind {
-                AnnotationKind::Note { y, .. } => *y,
+            let (natural_x, natural_y) = match &annotation.kind {
+                AnnotationKind::Note { x, y, .. } => (*x, *y),
                 AnnotationKind::Highlight { rects, .. } => rects
                     .first()
-                    .map(|r| r.y + r.h * 0.5)
-                    .unwrap_or(0.0),
-                AnnotationKind::Ink { points } => points.first().map(|p| p.y).unwrap_or(0.0),
-                AnnotationKind::Bookmark {} => 0.0,
+                    .map(|r| (r.x + r.w * 0.5, r.y + r.h * 0.5))
+                    .unwrap_or((0.5, 0.0)),
+                AnnotationKind::Ink { points } => points
+                    .first()
+                    .map(|p| (p.x, p.y))
+                    .unwrap_or((0.0, 0.0)),
+                AnnotationKind::Bookmark {} => (0.5, 0.0),
             };
             Some((
                 page,
+                natural_x,
                 natural_y,
                 matches!(annotation.kind, AnnotationKind::Note { .. }),
             ))
@@ -645,7 +690,7 @@ impl Viewer {
             started: Instant::now(),
         });
         self.go_to_page(page);
-        self.pending_reveal = Some((page, natural_y));
+        self.pending_reveal = Some((page, natural_x, natural_y));
     }
 
     // ---------------------------------------------------------------------
@@ -787,6 +832,23 @@ impl Viewer {
         } else {
             None
         };
+        self.page_wheel_accum = 0.0;
+        self.pan_drag = None;
+        self.zoom_settling_until = None;
+        self.view_dirty = true;
+    }
+
+    pub fn set_scroll_direction(&mut self, direction: ScrollDirection) {
+        if self.scroll_direction == direction {
+            return;
+        }
+        self.scroll_direction = direction;
+        if self.layout == LayoutMode::Scroll {
+            self.scroll = Vec2::ZERO;
+            self.pending_anchor = None;
+            self.pending_jump = Some(self.page);
+        }
+        self.pan_drag = None;
         self.zoom_settling_until = None;
         self.view_dirty = true;
     }
@@ -805,6 +867,7 @@ impl Viewer {
         self.mark_edit_mode = false;
         self.mark_bar_rect = None;
         self.note_drag = None;
+        self.pan_drag = None;
     }
 
     // ---------------------------------------------------------------------
@@ -958,6 +1021,54 @@ impl Viewer {
                 natural,
                 rot: self.rotation,
             });
+            PageLayout {
+                scale,
+                pages,
+                max_scroll,
+                content_size: vec2(content_w, content_h),
+            }
+        } else if self.scroll_direction == ScrollDirection::Horizontal {
+            let count = self.page_count.max(1);
+            let mut row_h = 0.0_f32;
+            let mut content_w = 2.0 * PAGE_PAD;
+            let mut sizes = Vec::with_capacity(count);
+            for (i, p) in self.info.pages.iter().enumerate() {
+                let (dw, dh) = p.displayed(swaps);
+                let (pw, ph) = (dw * scale, dh * scale);
+                row_h = row_h.max(ph);
+                content_w += pw;
+                if i + 1 < count {
+                    content_w += PAGE_GAP;
+                }
+                sizes.push((pw, ph));
+            }
+            let content_h = row_h + 2.0 * PAGE_PAD;
+            let max_scroll = vec2(
+                (content_w - avail_w).max(0.0),
+                (content_h - stage.height()).max(0.0),
+            );
+            let ox = if content_w <= avail_w {
+                ((avail_w - content_w) * 0.5).floor()
+            } else {
+                -scroll.x
+            };
+            let oy = if content_h <= stage.height() {
+                ((stage.height() - content_h) * 0.5).floor()
+            } else {
+                -scroll.y
+            };
+            let mut x = ox + PAGE_PAD;
+            for (i, p) in self.info.pages.iter().enumerate() {
+                let (pw, ph) = sizes[i];
+                let y = oy + PAGE_PAD + ((row_h - ph) * 0.5).floor();
+                pages.push(PageGeom {
+                    page: i,
+                    rect: Rect::from_min_size(stage.min + vec2(x, y), vec2(pw, ph)),
+                    natural: *p,
+                    rot: self.rotation,
+                });
+                x += pw + PAGE_GAP;
+            }
             PageLayout {
                 scale,
                 pages,
@@ -1298,30 +1409,67 @@ impl Viewer {
         if let Some(anchor) = self.pending_anchor.take() {
             layout = self.resolve_anchor(anchor, stage);
         }
+        let horizontal_scroll = self.is_horizontal_scroll();
         if let Some(target_page) = self.pending_jump.take() {
             if self.layout == LayoutMode::Scroll {
                 if let Some(geom) = layout.pages.get(target_page.saturating_sub(1)) {
-                    let ns_y = (geom.rect.min.y - stage.min.y + self.scroll.y)
-                        .clamp(0.0, layout.max_scroll.y);
-                    if (ns_y - self.scroll.y).abs() > 0.01 {
-                        self.scroll.y = ns_y;
-                        layout = self.compute_layout(stage, self.scroll);
+                    if horizontal_scroll {
+                        let ns_x = (geom.rect.min.x - stage.min.x + self.scroll.x)
+                            .clamp(0.0, layout.max_scroll.x);
+                        if (ns_x - self.scroll.x).abs() > 0.01 {
+                            self.scroll.x = ns_x;
+                            layout = self.compute_layout(stage, self.scroll);
+                        }
+                    } else {
+                        let ns_y = (geom.rect.min.y - stage.min.y + self.scroll.y)
+                            .clamp(0.0, layout.max_scroll.y);
+                        if (ns_y - self.scroll.y).abs() > 0.01 {
+                            self.scroll.y = ns_y;
+                            layout = self.compute_layout(stage, self.scroll);
+                        }
                     }
                 }
             }
         }
-        if let Some((page, natural_y)) = self.pending_reveal.take() {
+        if let Some((page, natural_x, natural_y)) = self.pending_reveal.take() {
             if page == self.page {
-                if let Some(geom) = layout.geom(page.saturating_sub(1)) {
-                    // Map the natural y position to the displayed (rotated) page.
-                    let displayed_y = rotate_point(NormPoint { x: 0.5, y: natural_y }, geom.rot).y;
-                    let content_y = geom.rect.min.y - stage.min.y + self.scroll.y;
-                    let ns_y = (content_y - stage.height() * 0.3
-                        + displayed_y.clamp(0.0, 1.0) * geom.rect.height())
-                    .clamp(0.0, layout.max_scroll.y);
-                    if (ns_y - self.scroll.y).abs() > 0.01 {
-                        self.scroll.y = ns_y;
-                        layout = self.compute_layout(stage, self.scroll);
+                if let Some(geom) = layout.geom(page.saturating_sub(1)).cloned() {
+                    // Map the natural position to the displayed (rotated) page.
+                    let shown = rotate_point(
+                        NormPoint {
+                            x: natural_x,
+                            y: natural_y,
+                        },
+                        geom.rot,
+                    );
+                    if horizontal_scroll {
+                        let content_x = geom.rect.min.x - stage.min.x + self.scroll.x;
+                        let ns_x = (content_x - stage.width() * 0.3
+                            + shown.x.clamp(0.0, 1.0) * geom.rect.width())
+                        .clamp(0.0, layout.max_scroll.x);
+                        if (ns_x - self.scroll.x).abs() > 0.01 {
+                            self.scroll.x = ns_x;
+                            layout = self.compute_layout(stage, self.scroll);
+                        }
+                        if layout.max_scroll.y > 0.5 {
+                            let content_y = geom.rect.min.y - stage.min.y + self.scroll.y;
+                            let ns_y = (content_y - stage.height() * 0.3
+                                + shown.y.clamp(0.0, 1.0) * geom.rect.height())
+                            .clamp(0.0, layout.max_scroll.y);
+                            if (ns_y - self.scroll.y).abs() > 0.01 {
+                                self.scroll.y = ns_y;
+                                layout = self.compute_layout(stage, self.scroll);
+                            }
+                        }
+                    } else {
+                        let content_y = geom.rect.min.y - stage.min.y + self.scroll.y;
+                        let ns_y = (content_y - stage.height() * 0.3
+                            + shown.y.clamp(0.0, 1.0) * geom.rect.height())
+                        .clamp(0.0, layout.max_scroll.y);
+                        if (ns_y - self.scroll.y).abs() > 0.01 {
+                            self.scroll.y = ns_y;
+                            layout = self.compute_layout(stage, self.scroll);
+                        }
                     }
                 }
             }
@@ -1390,9 +1538,32 @@ impl Viewer {
                 }
             }
         }
+        let primary_down_now = ui.input(|i| i.pointer.primary_down());
+        let mut layout_dirty = false;
+
+        // Left-button drag pans the document from free page/desk space. Text
+        // selection, note/mark dragging and other tools claim the press first.
+        if let Some(pan) = self.pan_drag {
+            if primary_down_now {
+                if let Some(pos) = pointer {
+                    if let Some(next_scroll) =
+                        pan_scroll(pan.start_scroll, pan.press, pos, pan.moved)
+                    {
+                        if let Some(active) = self.pan_drag.as_mut() {
+                            active.moved = true;
+                        }
+                        self.scroll = next_scroll;
+                        layout_dirty = true;
+                    }
+                }
+            } else {
+                self.pan_drag = None;
+            }
+        }
         if pointer_in_stage.is_some()
             && !popover_block
             && !scroll_drag
+            && self.pan_drag.is_none()
             && self.ink.is_none()
             && self.note_drag.is_none()
             && !note_scroll_used
@@ -1400,13 +1571,67 @@ impl Viewer {
             if middle_drag {
                 let delta = ui.input(|i| i.pointer.delta());
                 self.scroll -= delta;
-                layout = self.compute_layout(stage, self.scroll);
+                layout_dirty = true;
             } else if scroll_delta != Vec2::ZERO {
                 // egui reports how the content should move; `scroll` grows as
                 // the content moves up, so apply the delta with the opposite sign.
-                self.scroll -= scroll_delta;
-                layout = self.compute_layout(stage, self.scroll);
+                let mapped = scroll_axis_delta(self.layout, self.scroll_direction, scroll_delta);
+                if mapped != Vec2::ZERO {
+                    self.scroll -= mapped;
+                    layout_dirty = true;
+                }
             }
+        }
+
+        // In Pages layout the wheel flips one page per notch (or per accumulated
+        // trackpad swipe), clamped at the first and last page.
+        if self.layout == LayoutMode::Paged
+            && pointer_in_stage.is_some()
+            && !popover_block
+            && !scroll_drag
+            && self.pan_drag.is_none()
+            && self.ink.is_none()
+            && self.note_drag.is_none()
+            && !note_scroll_used
+        {
+            let mut notches = Vec::new();
+            ui.input(|i| {
+                for event in &i.events {
+                    if let egui::Event::MouseWheel {
+                        unit,
+                        delta,
+                        modifiers,
+                        ..
+                    } = event
+                    {
+                        let amount = wheel_page_notches(*unit, *delta, *modifiers);
+                        if amount != 0.0 {
+                            notches.push(amount);
+                        }
+                    }
+                }
+            });
+            let mut steps = 0i32;
+            for amount in notches {
+                steps += accumulate_page_wheel(&mut self.page_wheel_accum, amount);
+            }
+            if steps != 0 {
+                self.page_wheel_accum = 0.0;
+                for _ in 0..steps.unsigned_abs() {
+                    if steps > 0 {
+                        self.next_page();
+                    } else {
+                        self.previous_page();
+                    }
+                }
+                layout_dirty = true;
+            }
+        } else if self.layout != LayoutMode::Paged {
+            self.page_wheel_accum = 0.0;
+        }
+
+        if layout_dirty {
+            layout = self.compute_layout(stage, self.scroll);
             let clamped = vec2(
                 self.scroll.x.clamp(0.0, layout.max_scroll.x),
                 self.scroll.y.clamp(0.0, layout.max_scroll.y),
@@ -1438,8 +1663,7 @@ impl Viewer {
         }
 
         // ---- Scheduling + page painting ----
-        let overscan = stage.height() * OVERSCAN_FRACTION;
-        let visible: Vec<PageGeom> = layout.visible(stage, overscan).cloned().collect();
+        let visible: Vec<PageGeom> = layout.visible(stage, OVERSCAN_FRACTION).cloned().collect();
         let zoom_settling = self.zoom_settling_until.is_some();
         let focus_point = stage.center();
         let mut requested_pages: Vec<(RenderKey, f32, i64)> = Vec::new();
@@ -1469,7 +1693,11 @@ impl Viewer {
                     && !requested_pages.iter().any(|(k, _, _)| *k == key)
                 {
                     let center = geom.rect.center();
-                    let offscreen = geom.rect.max.y < stage.min.y || geom.rect.min.y > stage.max.y;
+                    let offscreen = if horizontal_scroll {
+                        geom.rect.max.x < stage.min.x || geom.rect.min.x > stage.max.x
+                    } else {
+                        geom.rect.max.y < stage.min.y || geom.rect.min.y > stage.max.y
+                    };
                     let priority = ((center - focus_point).length()
                         + if offscreen { 2500.0 } else { 0.0 }) as i64;
                     requested_pages.push((key, eff_scale, priority));
@@ -1574,6 +1802,7 @@ impl Viewer {
         // Primary press.
         if primary_pressed {
             if let Some(pos) = interactive_pointer {
+                let mut claimed = false;
                 let geom_here = layout
                     .pages
                     .iter()
@@ -1597,6 +1826,7 @@ impl Viewer {
                     .and_then(|geom| hit_page_mark(&annotations, geom, pos));
 
                 if let Some((id, origin, action)) = card_hit {
+                    claimed = true;
                     self.selected_mark = None;
                     self.mark_edit_mode = false;
                     self.mark_bar_rect = None;
@@ -1630,6 +1860,7 @@ impl Viewer {
                         }
                     }
                 } else if let Some(id) = page_mark_hit {
+                    claimed = true;
                     self.selected_mark = Some(id);
                     self.mark_edit_mode = false;
                     self.selection = None;
@@ -1639,6 +1870,7 @@ impl Viewer {
                     match self.tool {
                         Tool::Note => {
                             if let Some(geom) = &geom_here {
+                                claimed = true;
                                 let pt = clamp_point(screen_to_natural_norm(geom, pos));
                                 self.note_draft = Some(NoteDraft {
                                     id: None,
@@ -1654,6 +1886,7 @@ impl Viewer {
                         }
                         Tool::Marker => {
                             if let Some(geom) = &geom_here {
+                                claimed = true;
                                 let pt = clamp_point(screen_to_natural_norm(geom, pos));
                                 self.ink = Some(InkDraft {
                                     page: geom.page + 1,
@@ -1687,12 +1920,21 @@ impl Viewer {
                                 };
                                 if !started {
                                     self.selection = None;
+                                } else {
+                                    claimed = true;
                                 }
                             } else {
                                 self.selection = None;
                             }
                         }
                     }
+                }
+                if !claimed && self.tool == Tool::Select {
+                    self.pan_drag = Some(PanDrag {
+                        press: pos,
+                        start_scroll: self.scroll,
+                        moved: false,
+                    });
                 }
             }
         }
@@ -1751,6 +1993,7 @@ impl Viewer {
             self.mark_bar_rect = None;
             self.selection = None;
             self.note_drag = None;
+            self.pan_drag = None;
         }
         if erase_active {
             if let Some(pos) = pointer_in_stage.filter(|p| !in_scroll_zone(*p) && !popover_block) {
@@ -2025,12 +2268,21 @@ impl Viewer {
         // ---- Current page tracking while scrolling ----
         // The page nearest the viewport's middle is "the page you are reading".
         if self.layout == LayoutMode::Scroll && self.ink.is_none() && self.selection.as_ref().is_none_or(|s| !s.dragging) {
-            let probe = stage.center().y;
-            if let Some(geom) = layout
-                .pages
-                .iter()
-                .min_by(|a, b| (a.rect.center().y - probe).abs().total_cmp(&(b.rect.center().y - probe).abs()))
-            {
+            let probe = stage.center();
+            let horizontal = self.scroll_direction == ScrollDirection::Horizontal;
+            if let Some(geom) = layout.pages.iter().min_by(|a, b| {
+                let da = if horizontal {
+                    (a.rect.center().x - probe.x).abs()
+                } else {
+                    (a.rect.center().y - probe.y).abs()
+                };
+                let db = if horizontal {
+                    (b.rect.center().x - probe.x).abs()
+                } else {
+                    (b.rect.center().y - probe.y).abs()
+                };
+                da.total_cmp(&db)
+            }) {
                 let current = geom.page + 1;
                 if current != self.page {
                     self.page = current;
@@ -2040,7 +2292,11 @@ impl Viewer {
         }
 
         // ---- Cursor feedback ----
-        if let Some(pos) = interactive_pointer {
+        if self.note_drag.as_ref().is_some_and(|d| d.moved)
+            || self.pan_drag.as_ref().is_some_and(|d| d.moved)
+        {
+            ctx.set_cursor_icon(CursorIcon::Grabbing);
+        } else if let Some(pos) = interactive_pointer {
             let over_page = layout.pages.iter().any(|g| g.rect.contains(pos));
             if self.note_drag.as_ref().is_some_and(|d| d.moved) {
                 ctx.set_cursor_icon(CursorIcon::Grabbing);
@@ -2635,6 +2891,77 @@ impl Viewer {
 // Geometry helpers (natural page coords <-> screen)
 // -------------------------------------------------------------------------
 
+/// Map a smooth scroll delta onto the active reading axes. Horizontal Scroll
+/// folds both wheel axes onto the horizontal axis; Pages handles the wheel as
+/// page turns instead of panning.
+fn scroll_axis_delta(layout: LayoutMode, direction: ScrollDirection, delta: Vec2) -> Vec2 {
+    match layout {
+        LayoutMode::Paged => Vec2::ZERO,
+        LayoutMode::Scroll if direction == ScrollDirection::Horizontal => {
+            vec2(delta.x + delta.y, 0.0)
+        }
+        LayoutMode::Scroll => delta,
+    }
+}
+
+/// New scroll position for a left-button pan, or `None` while the pointer is
+/// still inside the click threshold. Dragging content right/down moves it with
+/// the pointer (scroll decreases); dragging left/up reveals later content.
+fn pan_scroll(start_scroll: Vec2, press: Pos2, current: Pos2, already_moved: bool) -> Option<Vec2> {
+    let delta = current - press;
+    if !already_moved && delta.length() <= PAN_DRAG_THRESHOLD {
+        return None;
+    }
+    Some(start_scroll - delta)
+}
+
+/// Accumulate signed page-turn notches for Pages layout. Returns whole page
+/// steps (positive = next, negative = previous) and keeps the remainder.
+fn accumulate_page_wheel(accum: &mut f32, amount: f32) -> i32 {
+    if *accum != 0.0 && accum.signum() != amount.signum() {
+        *accum = 0.0;
+    }
+    *accum += amount;
+    let mut steps = 0i32;
+    while *accum >= 1.0 {
+        steps += 1;
+        *accum -= 1.0;
+    }
+    while *accum <= -1.0 {
+        steps -= 1;
+        *accum += 1.0;
+    }
+    steps
+}
+
+/// Convert one raw wheel event into signed page-turn notches for Pages layout:
+/// positive = next page, negative = previous page. Lines/pages count as whole
+/// notches; smooth trackpad points accumulate to one notch.
+fn wheel_page_notches(
+    unit: egui::MouseWheelUnit,
+    delta: Vec2,
+    modifiers: egui::Modifiers,
+) -> f32 {
+    if modifiers.command || modifiers.ctrl {
+        return 0.0;
+    }
+    let mut delta = delta;
+    if modifiers.shift && !modifiers.alt {
+        delta = vec2(delta.x + delta.y, 0.0);
+    } else if modifiers.alt && !modifiers.shift {
+        delta = vec2(0.0, delta.x + delta.y);
+    }
+    let axis = if delta.y.abs() >= delta.x.abs() {
+        delta.y
+    } else {
+        delta.x
+    };
+    match unit {
+        egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => -axis,
+        egui::MouseWheelUnit::Point => -axis / WHEEL_PAGE_POINTS,
+    }
+}
+
 fn natural_to_screen(geom: &PageGeom, pt: NormPoint) -> Pos2 {
     let shown = rotate_point(pt, geom.rot);
     pos2(
@@ -3087,6 +3414,7 @@ mod tests {
             zoom: ZoomMode::Width,
             layout: LayoutMode::Scroll,
             rotation: Rotation::ZERO,
+            scroll_direction: ScrollDirection::Vertical,
             added_at: 0,
             last_opened_at: 0,
         };
@@ -3106,6 +3434,7 @@ mod tests {
                 zoom: ZoomMode::Width,
                 layout: LayoutMode::Scroll,
                 rotation: Rotation::ZERO,
+                scroll_direction: ScrollDirection::Vertical,
                 initial_page: 1,
             },
         )
@@ -3165,6 +3494,7 @@ mod tests {
                 zoom: ZoomMode::Height,
                 layout: LayoutMode::Paged,
                 rotation: Rotation::ZERO,
+                scroll_direction: ScrollDirection::Vertical,
                 initial_page: 2,
             },
         );
@@ -3257,6 +3587,136 @@ mod tests {
         viewer.note_pinned = Some("n1".into());
         let cards = viewer.layout_note_cards(&painter, &layout, stage, &pal, None);
         assert!(cards[0].expanded, "pinned note stays open");
+    }
+
+    #[test]
+    fn horizontal_scroll_lays_pages_side_by_side_and_centers_vertically() {
+        let mut viewer = test_viewer(5);
+        viewer.zoom = ZoomMode::Height;
+        viewer.scroll_direction = ScrollDirection::Horizontal;
+        let stage = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 760.0));
+        let layout = viewer.compute_layout(stage, Vec2::ZERO);
+        assert_eq!(layout.pages.len(), 5);
+        assert!(layout.pages.windows(2).all(|pair| {
+            (pair[1].rect.min.x - pair[0].rect.max.x - PAGE_GAP).abs() < 0.01
+        }));
+        assert!(
+            layout
+                .pages
+                .iter()
+                .all(|geom| (geom.rect.center().y - stage.center().y).abs() < 0.01)
+        );
+        assert!(layout.max_scroll.x > 0.0);
+        assert_eq!(layout.max_scroll.y, 0.0);
+
+        let visible_start: Vec<usize> = layout
+            .visible(stage, OVERSCAN_FRACTION)
+            .map(|geom| geom.page)
+            .collect();
+        assert!(visible_start.contains(&0));
+        assert!(!visible_start.contains(&4));
+
+        let end = viewer.compute_layout(stage, vec2(layout.max_scroll.x, 0.0));
+        let visible_end: Vec<usize> = end
+            .visible(stage, OVERSCAN_FRACTION)
+            .map(|geom| geom.page)
+            .collect();
+        assert!(visible_end.contains(&4));
+        assert!(!visible_end.contains(&0));
+    }
+
+    #[test]
+    fn changing_scroll_direction_keeps_the_current_page_and_marks_view_dirty() {
+        let mut viewer = test_viewer(5);
+        viewer.go_to_page(4);
+        assert_eq!(viewer.pending_jump, Some(4));
+        let _ = viewer.take_view_dirty();
+        viewer.set_scroll_direction(ScrollDirection::Horizontal);
+        assert_eq!(viewer.scroll_direction, ScrollDirection::Horizontal);
+        assert_eq!(viewer.pending_jump, Some(4));
+        assert_eq!(viewer.scroll, Vec2::ZERO);
+        assert!(viewer.take_view_dirty());
+        viewer.set_scroll_direction(ScrollDirection::Horizontal);
+        assert!(!viewer.take_view_dirty());
+    }
+
+    #[test]
+    fn wheel_and_pan_mapping_is_direction_aware() {
+        let plain = egui::Modifiers::default();
+        assert_eq!(
+            wheel_page_notches(egui::MouseWheelUnit::Line, vec2(0.0, -1.0), plain),
+            1.0
+        );
+        assert_eq!(
+            wheel_page_notches(egui::MouseWheelUnit::Line, vec2(0.0, 1.0), plain),
+            -1.0
+        );
+        assert_eq!(
+            wheel_page_notches(egui::MouseWheelUnit::Line, vec2(-1.0, 0.0), plain),
+            1.0
+        );
+        assert_eq!(
+            wheel_page_notches(
+                egui::MouseWheelUnit::Line,
+                vec2(0.0, -1.0),
+                egui::Modifiers::SHIFT
+            ),
+            1.0
+        );
+        assert_eq!(
+            wheel_page_notches(
+                egui::MouseWheelUnit::Line,
+                vec2(0.0, -1.0),
+                egui::Modifiers::COMMAND
+            ),
+            0.0
+        );
+        let half = wheel_page_notches(
+            egui::MouseWheelUnit::Point,
+            vec2(0.0, -WHEEL_PAGE_POINTS / 2.0),
+            plain,
+        );
+        assert!((half - 0.5).abs() < 1e-4);
+        let mut accum = 0.0;
+        assert_eq!(accumulate_page_wheel(&mut accum, half), 0);
+        assert_eq!(accumulate_page_wheel(&mut accum, half), 1);
+        assert!(accum.abs() < 1e-4);
+        assert_eq!(accumulate_page_wheel(&mut accum, -1.0), -1);
+
+        assert_eq!(
+            scroll_axis_delta(
+                LayoutMode::Scroll,
+                ScrollDirection::Horizontal,
+                vec2(4.0, -9.0)
+            ),
+            vec2(-5.0, 0.0)
+        );
+        assert_eq!(
+            scroll_axis_delta(
+                LayoutMode::Scroll,
+                ScrollDirection::Vertical,
+                vec2(4.0, -9.0)
+            ),
+            vec2(4.0, -9.0)
+        );
+        assert_eq!(
+            scroll_axis_delta(
+                LayoutMode::Paged,
+                ScrollDirection::Horizontal,
+                vec2(4.0, -9.0)
+            ),
+            Vec2::ZERO
+        );
+
+        assert!(pan_scroll(Vec2::ZERO, pos2(10.0, 10.0), pos2(12.0, 12.0), false).is_none());
+        assert_eq!(
+            pan_scroll(vec2(0.0, 50.0), pos2(10.0, 10.0), pos2(10.0, 0.0), false),
+            Some(vec2(0.0, 60.0))
+        );
+        assert_eq!(
+            pan_scroll(vec2(50.0, 0.0), pos2(10.0, 10.0), pos2(20.0, 10.0), false),
+            Some(vec2(40.0, 0.0))
+        );
     }
 
     #[test]

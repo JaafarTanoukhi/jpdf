@@ -57,12 +57,12 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   intact). Multiple jpdf instances can run side by side.
 - **Settings is a page**, not a modal: Reading (reopen where I left off, remember
   view per book, remember tabs and splits per book — default on, default zoom,
-  default layout), Library (when importing: Ask every time / Shortcut / Copy;
-  Recents folder), Marks (group marks by — *By mark* by default, or *By page*;
-  multiple bookmarks off by default), Appearance (System / Light / Dark theme —
-  light and dark "Charcoal"), Memory (page cache slider), **Updates** (check for
-  updates), and on Windows a **Windows** group with *Default PDF app → Set as
-  default* (opens Windows Default apps for jpdf). Reading also has
+  default layout, default scroll direction), Library (when importing: Ask every
+  time / Shortcut / Copy; Recents folder), Marks (group marks by — *By mark* by
+  default, or *By page*; multiple bookmarks off by default), Appearance (System /
+  Light / Dark theme — light and dark "Charcoal"), Memory (page cache slider),
+  **Updates** (check for updates), and on Windows a **Windows** group with
+  *Default PDF app → Set as default* (opens Windows Default apps for jpdf). Reading also has
   **Undo/Redo applies on** — a multi-pick of Marks, Zoom, Navigation, Layout and
   Rotation (all on by default) shown as a compact dropdown of checkbox rows.
 - Drop a PDF anywhere or use `Ctrl`+`O` (quick open adds a new tab in the active
@@ -79,7 +79,8 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   the page or canvas focuses that pane's active tab, and clicking empty tab-strip
   space focuses the active tab in that strip. Clicking empty chrome outside the
   tab strips (top bar, tool rail, status bar) clears tab focus; then zoom, layout
-  (Scroll/Pages), rotation (same step per tab), and tool/colour buttons apply to
+  (Scroll/Pages) and scroll direction, rotation (same step per tab), and
+  tool/colour buttons apply to
   every open tab, while navigation (page prev/next, typed jumps, Home/End,
   progress-bar slider/ticks and bookmark jumps) applies to every open tab of the
   displayed main tab's document — when unfocused, the page field and progress
@@ -103,7 +104,8 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   layouts.
 - Opening the same PDF again (tab picker, `+`, `Ctrl`+`O`, drop) adds another
   tab/view over the **same in-memory document** — no second parse or cache;
-  each tab keeps its own page, scroll, zoom, layout, rotation and tool, while
+  each tab keeps its own page, scroll, zoom, layout, scroll direction, rotation
+  and tool, while
   marks, notes, bookmarks and undo/redo stay shared live across every view.
 - Pop-out OS windows: drag a tab outside the window to pop it out; the pop-out
   has its own tab strip, top bar, rail and status bar and shares
@@ -117,7 +119,16 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 
 **Reading**
 
-- Continuous **Scroll** or one-page **Pages** layout (status-bar switch)
+- Continuous **Scroll** layout, vertical or horizontal (default in Settings →
+  Reading, toggled per book from the compact Vertical / Horizontal icon extension
+  attached to the status-bar **Scroll / Pages** switch), or one-page **Pages** layout
+- Direction-aware wheel: wheel scrolls down/up in vertical Scroll, scrolls
+  left/right in horizontal Scroll (vertical wheel, horizontal wheel and
+  `Shift`+wheel all move along the reading axis), and flips one page per notch
+  (or per accumulated trackpad swipe) in Pages, stopping at the first and last
+  page. In Select tool, dragging empty page/desk space with the left button pans
+  up/down/left/right; text selection, marks, note cards and other tools take
+  priority.
 - **Top bar**: book title, centred `‹ 4 / 329 ›` page navigator whose number you can
   click and type into, undo/redo buttons, zoom cluster, and the **Marks** drawer
   toggle (shown once the book has at least one mark)
@@ -133,10 +144,11 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   highlight in one click; `Ctrl`+`C` also copies
 - **Undo/redo** buttons in the top bar (`Ctrl`+`Z`, `Ctrl`+`Y` / `Ctrl`+`Shift`+`Z`)
   cover marks, zoom (mouse-wheel/pinch zoom groups into one step without a
-  timer), explicit page navigation and mark/bookmark jumps, layout, rotation and
-  tab selection — all-tab actions undo on the same tabs, and tab clicks undo in
-  order. Plain scrolling isn't recorded.
-- **Reopens every book exactly where you left off** (page, zoom, layout, rotation)
+  timer), explicit page navigation and mark/bookmark jumps, layout (including
+  scroll direction), rotation and tab selection — all-tab actions undo on the
+  same tabs, and tab clicks undo in order. Plain scrolling isn't recorded.
+- **Reopens every book exactly where you left off** (page, zoom, layout, rotation,
+  scroll direction)
 
 **Marks** (Select, Note and Marker on a slim left rail, plus the Bookmark button)
 
@@ -174,16 +186,18 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 | `Ctrl`+`+` / `Ctrl`+`-` | Zoom in / out |
 | `Ctrl`+`0` | Reset zoom to 100% |
 | `Ctrl`+`C` | Copy selected text |
-| `PageUp` / `PageDown` | Scroll a screen (Scroll layout) or flip pages (Pages layout) |
+| `PageUp` / `PageDown` | Scroll a screen along the reading axis (Scroll layout) or flip pages (Pages layout) |
 | `←` / `→` | Previous / next page (Pages layout) |
 | `Home` / `End` | First / last page |
 | `F11` | Toggle full screen |
 | `Esc` | Cancel page field, close popover, clear selection, exit full screen |
 
-Mouse: `Ctrl`+wheel zooms, middle-button drag pans, wheel scrolls, right-click hold
-erases marks, scrollbar thumbs, note cards, the bookmark rail button, the reading
-ribbon and the page-cache slider can be dragged; clicking the page number in the
-top bar lets you type a page.
+Mouse: `Ctrl`+wheel zooms, left-button drag pans from empty page/desk space in
+Select tool (text selection and other tools win), middle-button drag pans, wheel
+scrolls/scrolls horizontally/turns pages as above, right-click hold erases marks,
+scrollbar thumbs, note cards, the bookmark rail button, the reading ribbon and the
+page-cache slider can be dragged; clicking the page number in the top bar lets you
+type a page.
 
 ## Install on Windows
 

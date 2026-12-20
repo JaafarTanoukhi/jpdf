@@ -299,7 +299,7 @@ all-caps); concrete numerals for page counts.
 │ ─    │                                                       │             │
 │ dots │                                                       │             │
 ├──────┴───────────────────────────────────────────────────────┴─────────────┤
-│ Status bar 32 [Scroll|Pages] ↺ ↻ 🔒  ───●─── 12% ────      Marks saved      │
+│ Status bar 32 [Scroll|Pages][↕|↔] ↺ ↻  ───●─── 12% ────     Marks saved      │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -327,14 +327,19 @@ all-caps); concrete numerals for page counts.
   hairline, and the 26 px palette dots of the active colour tool only (4 note, 4
   marker). Keyboard: V, N, P.
 - **Status bar** (32 px): Rotate left 30 px icon button, layout switch
-  (segmented Scroll / Pages), then Rotate right 30 px icon button; reading ribbon
+  (segmented Scroll / Pages) with an attached 52 px two-icon scroll-direction
+  extension (vertical ↕ / horizontal ↔ chevrons on a shared square-left track;
+  active option = raised `surface` tile + `hairline`, inactive `muted` icon with
+  `hover` wash; tooltips "Vertical scroll" / "Horizontal scroll"; sets the
+  per-book reading direction, remembered with the view and undoable as a Layout
+  action), then Rotate right 30 px icon button; reading ribbon
   centre (track in hairline, accent fill, 24 px paper knob with 2 px accent ring
   showing the reading percentage inside, 15 px accent halo on hover/drag, small
   bookmark-logo markers on the track that jump to their page when clicked,
   tooltip "Page N of M · drag to jump"); status text right. When no tab is
   focused, the page/ribbon values come from the active document's main tab
-  viewer; rotate buttons, Scroll/Pages and zoom still apply to every open tab
-  (same layout, each rotated by the same step), while navigation
+  viewer; rotate buttons, Scroll/Pages, scroll direction and zoom still apply to
+  every open tab (same layout/direction, each rotated by the same step), while navigation
   (slider/ticks/bookmark jumps, page prev/next, typed jumps, Home/End,
   PageUp/PageDown) applies to every open tab of the displayed main tab's
   document only — tabs of other documents must be focused explicitly. See the
@@ -390,8 +395,13 @@ all-caps); concrete numerals for page counts.
   while a note editor is open, and for whitespace-only selections.
 - **Stage**: neutral gray desk; pages are white sheets with a 6-step layered soft shadow and
   1 px hairline; 12 px gap between sheets, 20 px padding; slim 6 px overlay
-  scrollbars. Floating items above pages are sticky note cards, the mark actions
-  bar, the note popover and the selection bar.
+  scrollbars. Scroll layout stacks pages vertically or side by side horizontally
+  (the other axis is centered when there is room). In Select tool, dragging empty
+  page/desk space with the left button pans up/down/left/right (3 px threshold,
+  `Grabbing` cursor); text selection, sticky note drag, mark hits, note/marker
+  tools, scrollbars and floating popovers claim the press first. Floating items
+  above pages are sticky note cards, the mark actions bar, the note popover and the
+  selection bar.
 - Annotation palette (user data, unchanged): highlighter yellow `#F6C945`,
   green `#63D68F`, blue `#6EABF4`, pink `#F28AB8`, orange `#FBAB60`; marker red
   `#EF5B5B`, blue `#6EABF4`, black `#27344B`, green `#63D68F`.
@@ -428,8 +438,9 @@ all-caps); concrete numerals for page counts.
     active tab in that strip; clicking empty chrome outside the tab strips — top
     bar, tool rail or status bar — clears focus from all tabs. With no focused
     tab zoom (wheel/pinch/shortcuts/zoom cluster/menu/Fit modes, same relative
-    step), layout Scroll/Pages, rotate left/right (same rotation step) and rail
-    tool/colour buttons apply to every open tab. Navigation (reading-ribbon
+    step), layout Scroll/Pages and scroll direction, rotate left/right (same
+    rotation step) and rail tool/colour buttons apply to every open tab.
+    Navigation (reading-ribbon
     slider/ticks/bookmark jumps, page prev/next, typed page jumps, Home/End,
     PageUp/PageDown) applies to every open tab of the displayed main tab's
     document only; tabs of other documents stay put unless focused explicitly.
@@ -490,7 +501,7 @@ all-caps); concrete numerals for page counts.
   PDF again reuses it without re-reading, probing, re-parsing or duplicating
   caches. Views only keep per-tab camera/tool/transient UI state.
 - Workspace state (split tree/ratios, panes/tabs/active tabs, active pane, pop-out
-  windows/bounds and each tab's path/page/zoom/layout/rotation) persists to
+  windows/bounds and each tab's path/page/zoom/layout/rotation/scroll direction) persists to
   `workspace.json` in the data folder and restores on launch when Settings →
   Reading → **Remember tabs and splits for each book** is on (default); missing/
   failed files are dropped with a toast. The same setting also snapshots each
@@ -633,10 +644,12 @@ all-caps); concrete numerals for page counts.
     checkboxes on the right for Marks, Zoom, Navigation, Layout, Rotation — all
     checked by default; rows toggle in place), Default zoom
     segmented (Fit width / Fit height / 100%), Default layout segmented (Scroll /
-    Pages). Captions: "Jump to the last page you were reading.", "Restore zoom,
-    layout and rotation per book.", "Reopen each book with its tabs, splits and
-    pop-outs.", "Choose which actions undo and redo restore.", "For new books, and
-    when a book has no saved view.", "Continuous scroll or one page at a time."
+    Pages), Default scroll direction segmented (Vertical / Horizontal, default
+    Vertical). Captions: "Jump to the last page you were reading.", "Restore zoom,
+    layout, rotation and scroll direction per book.", "Reopen each book with its
+    tabs, splits and pop-outs.", "Choose which actions undo and redo restore.",
+    "For new books, and when a book has no saved view.", "Continuous scroll or one
+    page at a time.", "Direction for Scroll layout in new books."
   - Library: When importing segmented (Ask every time default / Shortcut / Copy;
     caption "Ask every time, add a shortcut, or copy into the Library folder.")
     and Recents folder switch (default on; "Collect shortcuts to PDFs opened from
@@ -714,8 +727,16 @@ all-caps); concrete numerals for page counts.
   "Marks saved" → notice → "Text selected · Ctrl+C copies" → empty). Status text
   truncates at 320 px with a hover tooltip for the full message.
 - **Current page rule**: while scrolling, the current page is the one whose centre
-  is nearest the viewport's vertical centre (so focusing a mark near the top of a
-  page no longer flips the indicator to the previous page).
+  is nearest the viewport's centre along the reading axis (vertical centre in
+  vertical Scroll, horizontal centre in horizontal Scroll; so focusing a mark
+  near the top of a page no longer flips the indicator to the previous page).
+- **Wheel & drag rules**: vertical Scroll applies the wheel directly; horizontal
+  Scroll folds vertical wheel, horizontal wheel and `Shift`+wheel onto the
+  horizontal reading axis; Pages ignores smooth panning and turns one page per
+  wheel notch (lines/pages) or per accumulated 120 pt trackpad swipe, clamped at
+  the first/last page. `PageUp`/`PageDown` scroll a viewport along the reading
+  axis in Scroll and flip pages in Pages. Left-button drag pans from free space
+  in Select tool; all existing tools/selections claim the pointer first.
 - **Resize anchoring**: when the stage changes size (window resize, drawer toggle),
   the page point at the old stage's top-left is kept in place only if that point
   was actually inside a page. In Paged mode the top-left usually sits in the desk

@@ -321,6 +321,80 @@ pub fn segmented<T: Copy + PartialEq>(
     picked
 }
 
+/// Compact icon-only segmented extension attached to the right edge of
+/// another control (status-bar scroll direction). Square left corners let it
+/// read as one piece with the adjacent track. Returns a newly picked option.
+pub fn attached_icon_segmented<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    pal: &Palette,
+    rect: Rect,
+    options: &[(T, Icon, &str)],
+    selected: T,
+) -> Option<T> {
+    if options.is_empty() {
+        return None;
+    }
+    let painter = ui.painter().with_clip_rect(ui.clip_rect());
+    let radius = CornerRadius {
+        nw: 0,
+        ne: 4,
+        sw: 0,
+        se: 4,
+    };
+    painter.rect_filled(rect, radius, pal.surface_alt);
+    painter.rect_stroke(
+        rect.shrink(0.5),
+        radius,
+        Stroke::new(1.0, pal.hairline_soft),
+        StrokeKind::Inside,
+    );
+    let inner = rect.shrink2(vec2(2.0, 2.0));
+    let seg_w = inner.width() / options.len() as f32;
+    let mut picked = None;
+    for (index, (value, icon, tooltip)) in options.iter().enumerate() {
+        let seg = Rect::from_min_size(
+            pos2(inner.min.x + index as f32 * seg_w, inner.min.y),
+            vec2(seg_w, inner.height()),
+        );
+        let response = ui.interact(
+            seg,
+            ui.scope_id()
+                .with(("attached-icon-segmented", index, *tooltip)),
+            Sense::click(),
+        );
+        let active = *value == selected;
+        if active {
+            painter.rect_filled(seg, CornerRadius::same(3), pal.surface);
+            painter.rect_stroke(
+                seg.shrink(0.5),
+                CornerRadius::same(3),
+                Stroke::new(1.0, pal.hairline),
+                StrokeKind::Inside,
+            );
+        } else if response.hovered() {
+            painter.rect_filled(seg, CornerRadius::same(3), pal.hover);
+        }
+        let color = if active || response.hovered() {
+            pal.ink
+        } else {
+            pal.muted
+        };
+        paint_icon(
+            &painter,
+            Rect::from_center_size(seg.center(), Vec2::splat(14.0)),
+            *icon,
+            color,
+            1.6,
+        );
+        hover_cursor(ui, &response);
+        let response = response.on_hover_text(*tooltip);
+        if !active && response.clicked() {
+            picked = Some(*value);
+        }
+    }
+    picked
+}
+
 /// On/off switch for settings rows. Returns true when toggled.
 pub fn switch(ui: &mut Ui, pal: &Palette, on: &mut bool, tooltip: &str) -> bool {
     let (rect, response) = ui.allocate_exact_size(vec2(36.0, 24.0), Sense::click());

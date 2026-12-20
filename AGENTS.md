@@ -80,7 +80,7 @@ checkout.
 
 ```sh
 cargo check --all-targets          # must finish with 0 warnings
-cargo test                         # 103 tests: 87 lib + 7 engine + 6 perf + 3 real books
+cargo test                         # 108 tests: 92 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 5 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -98,9 +98,14 @@ cargo build --release --bin jpdf --bin jpdf-cli
 ## Non-negotiable product behaviour
 
 Keep all existing features working: library with rendered cover cards, resume page,
-per-book view memory, Scroll/Pages layouts, zoom range 10%–1000% (buttons, `Ctrl`+wheel
-anchored at pointer, pinch, fit width/height, 100%), rotation buttons in the
-status bar (rotation remembered per book), full screen (`F11` and the zoom menu),
+per-book view memory, Scroll (vertical/horizontal) / Pages layouts, zoom range
+10%–1000% (buttons, `Ctrl`+wheel anchored at pointer, pinch, fit width/height,
+100%), rotation buttons in the status bar (rotation and scroll direction
+remembered per book), direction-aware wheel (Scroll scrolls along its axis, with
+vertical wheel/horizontal wheel/Shift+wheel all moving horizontally in horizontal
+Scroll; Pages turns one page per wheel notch or accumulated trackpad swipe,
+clamped at first/last), left-button drag panning from free space in Select tool
+without overriding text selection or other tools, full screen (`F11` and the zoom menu),
 text selection & copy,
 highlights (5 colours, select text then pick a colour), sticky note cards (4 colours;
 hover expands, click pins open, drag moves across pages, Minimize/Edit/Delete on the
@@ -113,7 +118,8 @@ highlight bar, marks drawer (By mark default — Bookmarks, Notes, Highlights,
 Drawings — or By page; jump + focus pulse + delete; button hidden until a mark
 exists), settings (resume, remember view, remember tabs and splits per book,
 import default Ask/Shortcut/Copy, Recents folder, default zoom, default layout,
-group marks by, multiple bookmarks, Light/Dark/System, page-cache budget), drag &
+default scroll direction, group marks by, multiple bookmarks, Light/Dark/System,
+page-cache budget), drag &
 drop, keyboard shortcuts, multiple app instances, folder-backed Library with
 shortcuts/copies/recents/import prompt/quick open.
 
@@ -204,14 +210,15 @@ out (at least one tab always stays in the main window; a toast explains it).
 Dragging a pop-out tab outside its window docks it back, and
 closing a pop-out docks main tabs back while closing side tabs. Tab right-click
 context menus are removed (no Pop out / Close / Dock dropdown). Every tab has independent page, scroll, zoom, layout,
-rotation and tool state; marks/notes/bookmarks/undo history are shared live
+scroll direction, rotation and tool state; marks/notes/bookmarks/undo history are shared live
 across every view of the same PDF. View focus (`zoom_focus`): clicking a tab or
 canvas focuses that pane's active tab; clicking empty tab-strip space focuses
 the active tab in that strip; clicking empty chrome outside the tab strips (top
 bar, tool rail, status bar) clears it while control clicks keep it. With a
 focused tab only it changes; with no focused tab zoom (same relative step/Fit
-mode), layout Scroll/Pages (same mode), rotate left/right (same rotation step
-per tab), and rail tool/colour buttons apply to every open tab. Navigation
+mode), layout Scroll/Pages and scroll direction (same mode/direction), rotate
+left/right (same rotation step per tab), and rail tool/colour buttons apply to
+every open tab. Navigation
 commands (page prev/next, typed page jumps, Home/End, PageUp/PageDown,
 reading-ribbon slider/ticks and bookmark jumps) when no tab is focused follow
 the document of the displayed main tab: every open tab showing that document
@@ -228,8 +235,8 @@ are skipped.
 
 Undo/redo is one chronological app-wide history (`src/history.rs`,
 `HistoryEntry`): shared mark edits (routed from `Document`), scoped view
-snapshots (`ViewSnapshot`: page, zoom, scroll/anchor, layout, rotation, focus
-mark) for the exact tabs an action affected, and tab/workspace selection
+snapshots (`ViewSnapshot`: page, zoom, scroll/anchor, layout, rotation, scroll
+direction, focus mark) for the exact tabs an action affected, and tab/workspace selection
 changes (active pane/tab + `zoom_focus`, always recorded so scoped sequences
 replay in order). Undo/redo in the active tab/window walks this stack; an
 all-tab action is undone on the same set of tabs, a single-tab action on that
@@ -449,8 +456,9 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   controls apply only to the focused tab, or to every open tab when no tab is
   focused (`ViewerAction`): with no focused tab zoom in/out (Ctrl+wheel/pinch,
   Ctrl+`+`/`-`/`0`, zoom cluster, zoom menu, Fit width/height, Actual size) by
-  the same relative step/mode, layout Scroll/Pages (same mode on all) and
-  rotate left/right (same rotation step per tab) apply to every open tab;
+  the same relative step/mode, layout Scroll/Pages and scroll direction (same
+  mode/direction on all) and rotate left/right (same rotation step per tab)
+  apply to every open tab;
   navigation (reading-ribbon slider/ticks and bookmark jumps, page prev/next,
   typed page jumps, Home/End, PageUp/PageDown) applies only to every open tab
   of the displayed main tab's document; rail tool and note/pen colour buttons
@@ -482,8 +490,8 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   in pop-outs keep those windows alive). Workspace state is saved to
   `workspace.json` in the data folder (debounced by dirty flags, always on exit)
   and restored on launch: panes/tree/ratios, tab order, active pane/tab, per-tab
-  path/page/zoom/layout/rotation and pop-out windows/bounds. Missing files or
-  failed restores are dropped with one toast ("Couldn't reopen N saved tabs.").
+  path/page/zoom/layout/rotation/scroll direction and pop-out windows/bounds.
+  Missing files or failed restores are dropped with one toast ("Couldn't reopen N saved tabs.").
 - **Shared document model:** every open PDF has one `Document` (in
   `src/document.rs`, held in `Rc<RefCell<Document>>`) keyed by normalized path.
   Tabs and pop-out windows are views over it (`Viewer` holds only its own camera,
@@ -508,6 +516,14 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   The Marks button is omitted until at least one annotation (or bookmark) exists;
   its count is drawn inside a wider bookmark outline (`paint_bookmark_count` via
   `toolbar_button`) instead of trailing the label.
+- **Status bar:** Rotate left 30 px icon button, `[Scroll][Pages]` segmented layout
+  switch, then an attached 52 px two-icon scroll-direction extension
+  (`attached_icon_segmented`: vertical ↕ / horizontal ↔ chevrons, active =
+  raised `surface` tile + hairline, inactive `muted` with hover wash; tooltips
+  "Vertical scroll" / "Horizontal scroll"; bound to the per-book view and
+  undoable as a Layout action), then Rotate right icon button; reading ribbon
+  fills the middle; status text right. `PageUp`/`PageDown` step along the reading
+  axis in Scroll and flip pages in Pages.
 - **Tool rail:** 36 px `rail_button`s (Select V, Note N, Marker P), hairline,
   Bookmark button (click toggles current page, drag onto a page bookmarks it),
   hairline, then 26 px `swatch_dot`s for the active annotation tool only (4 note,
@@ -616,7 +632,7 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   muted ui_medium, not all-caps.
   Groups: Reading (Reopen where I left off, Remember view for each book,
   Remember tabs and splits for each book, Undo/Redo applies on, Default zoom,
-  Default layout), Library
+  Default layout, Default scroll direction: Vertical / Horizontal), Library
   (When importing: Ask every time default / Shortcut / Copy; Recents folder
   switch default on), Marks (Group marks by: By mark default / By page;
   Multiple bookmarks switch default off), Appearance (Theme), Memory (Page
@@ -653,7 +669,21 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
 ### Layout behaviour rules (viewer)
 
 - Current page while scrolling in Scroll layout = the page whose centre is nearest
-  the viewport's vertical centre. Do not go back to "first partially visible page".
+  the viewport's centre along the reading axis (vertical centre in vertical Scroll,
+  horizontal centre in horizontal Scroll). Do not go back to "first partially
+  visible page".
+- Scroll layout is vertical or horizontal (`ScrollDirection`); horizontal lays
+  pages side by side, centers the row vertically when there is room, scrolls on
+  the horizontal axis, and uses `ScrollDirection` for pending page jumps, mark
+  reveals and current-page tracking. Wheel mapping is direction-aware: vertical
+  Scroll scrolls normally; horizontal Scroll folds vertical wheel, horizontal
+  wheel and Shift+wheel onto the horizontal axis; Pages turns one page per wheel
+  notch (Line/Page units) or per 120 pt accumulated trackpad swipe and clamps at
+  first/last. Mouse Ctrl+wheel zoom still wins.
+- In Select tool, left-button drag from free page/desk space pans up/down/left/right
+  after a 3 px threshold (`Grabbing` cursor); text selection, sticky-note drag,
+  mark hits, note/marker tools, scrollbars and popovers claim the press first and
+  are never overridden by panning.
 - On stage resize (window resize, drawer/rail toggle), re-anchor the page point at the
   old stage's top-left **only if that point was actually inside the page**; if it was
   in the desk padding (normal in Paged mode), leave scroll untouched.

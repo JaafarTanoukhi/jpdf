@@ -3,7 +3,8 @@
 
 use crate::history::UndoCategories;
 use crate::model::{
-    Annotation, AnnotationKind, LayoutMode, MarkColor, NormPoint, NormRect, Rotation, ZoomMode,
+    Annotation, AnnotationKind, LayoutMode, MarkColor, NormPoint, NormRect, Rotation,
+    ScrollDirection, ZoomMode,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -79,6 +80,8 @@ pub struct Settings {
     pub recents_enabled: bool,
     pub default_zoom: DefaultZoom,
     pub default_layout: LayoutMode,
+    /// Reading direction for continuous Scroll layout in new books.
+    pub default_scroll_direction: ScrollDirection,
     pub theme: ThemePref,
     /// Memory budget for cached page bitmaps.
     pub cache_budget_mb: u32,
@@ -100,6 +103,7 @@ impl Default for Settings {
             recents_enabled: true,
             default_zoom: DefaultZoom::FitWidth,
             default_layout: LayoutMode::Scroll,
+            default_scroll_direction: ScrollDirection::Vertical,
             theme: ThemePref::Light,
             cache_budget_mb: DEFAULT_CACHE_MB,
             multiple_bookmarks: false,
@@ -136,6 +140,7 @@ pub struct BookRecord {
     pub zoom: ZoomMode,
     pub layout: LayoutMode,
     pub rotation: Rotation,
+    pub scroll_direction: ScrollDirection,
     pub added_at: i64,
     pub last_opened_at: i64,
 }
@@ -189,7 +194,8 @@ CREATE TABLE IF NOT EXISTS books (
     layout TEXT NOT NULL DEFAULT 'scroll',
     rotation INTEGER NOT NULL DEFAULT 0,
     added_at INTEGER NOT NULL,
-    last_opened_at INTEGER NOT NULL
+    last_opened_at INTEGER NOT NULL,
+    scroll_direction TEXT NOT NULL DEFAULT 'vertical'
 );
 CREATE TABLE IF NOT EXISTS annotations (
     id TEXT PRIMARY KEY,
@@ -209,7 +215,7 @@ CREATE TABLE IF NOT EXISTS book_layouts (
     path TEXT PRIMARY KEY,
     layout TEXT NOT NULL
 );
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 ";
 
 pub struct Storage {
@@ -229,10 +235,34 @@ impl Storage {
         conn.busy_timeout(std::time::Duration::from_secs(3))?;
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
         conn.execute_batch(SCHEMA)?;
+        Self::migrate(&conn)?;
         Ok(Storage {
             conn,
             path: path.to_path_buf(),
         })
+    }
+
+    /// Bring databases created by older versions up to the current schema.
+    fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+        if !Self::column_exists(conn, "books", "scroll_direction")? {
+            conn.execute_batch(
+                "ALTER TABLE books ADD COLUMN scroll_direction TEXT NOT NULL DEFAULT 'vertical';",
+            )?;
+        }
+        conn.execute_batch("PRAGMA user_version = 2;")?;
+        Ok(())
+    }
+
+    fn column_exists(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            if name == column {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Open the default per-user database.
@@ -245,6 +275,7 @@ impl Storage {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         conn.execute_batch(SCHEMA)?;
+        Self::migrate(&conn)?;
         Ok(Storage {
             conn,
             path: PathBuf::from(":memory:"),
@@ -343,6 +374,7 @@ impl Storage {
         let custom_scale: f64 = row.get(6)?;
         let layout: String = row.get(7)?;
         let rotation: i64 = row.get(8)?;
+        let scroll_direction: String = row.get(11)?;
         let zoom = match zoom.as_str() {
             "height" => ZoomMode::Height,
             "custom" => ZoomMode::Custom(custom_scale as f32),
@@ -359,12 +391,13 @@ impl Storage {
             zoom,
             layout: LayoutMode::parse(&layout),
             rotation: Rotation::from_degrees(rotation as i32),
+            scroll_direction: ScrollDirection::parse(&scroll_direction),
             added_at: row.get(9)?,
             last_opened_at: row.get(10)?,
         })
     }
 
-    const BOOK_COLUMNS: &'static str = "id, path, title, page_count, last_page, zoom, custom_scale, layout, rotation, added_at, last_opened_at";
+    const BOOK_COLUMNS: &'static str = "id, path, title, page_count, last_page, zoom, custom_scale, layout, rotation, added_at, last_opened_at, scroll_direction";
 
     pub fn book_by_path(&self, path: &str) -> Option<BookRecord> {
         self.conn
@@ -445,13 +478,14 @@ impl Storage {
         Ok(())
     }
 
-    /// Save the per-book view state (zoom, layout, rotation).
+    /// Save the per-book view state (zoom, layout, rotation, scroll direction).
     pub fn save_view(
         &self,
         book_id: i64,
         zoom: ZoomMode,
         layout: LayoutMode,
         rotation: Rotation,
+        scroll_direction: ScrollDirection,
     ) -> rusqlite::Result<()> {
         let (zoom_name, custom_scale) = match zoom {
             ZoomMode::Width => ("width", 1.0_f32),
@@ -459,13 +493,14 @@ impl Storage {
             ZoomMode::Custom(scale) => ("custom", scale),
         };
         self.conn.execute(
-            "UPDATE books SET zoom = ?2, custom_scale = ?3, layout = ?4, rotation = ?5 WHERE id = ?1",
+            "UPDATE books SET zoom = ?2, custom_scale = ?3, layout = ?4, rotation = ?5, scroll_direction = ?6 WHERE id = ?1",
             params![
                 book_id,
                 zoom_name,
                 custom_scale as f64,
                 layout.name(),
-                rotation.degrees() as i64
+                rotation.degrees() as i64,
+                scroll_direction.name()
             ],
         )?;
         Ok(())
@@ -671,9 +706,11 @@ mod tests {
         assert!(s.settings().recents_enabled);
         assert_eq!(s.settings().import_preference, ImportPreference::Ask);
         assert_eq!(s.settings().undo_categories, UndoCategories::default());
+        assert_eq!(s.settings().default_scroll_direction, ScrollDirection::Vertical);
         let mut custom = Settings::default();
         custom.resume_last_position = false;
         custom.default_zoom = DefaultZoom::Actual;
+        custom.default_scroll_direction = ScrollDirection::Horizontal;
         custom.theme = ThemePref::Dark;
         custom.cache_budget_mb = 9999;
         custom.multiple_bookmarks = true;
@@ -687,6 +724,7 @@ mod tests {
         let loaded = s.settings();
         assert!(!loaded.resume_last_position);
         assert_eq!(loaded.default_zoom, DefaultZoom::Actual);
+        assert_eq!(loaded.default_scroll_direction, ScrollDirection::Horizontal);
         assert_eq!(loaded.theme, ThemePref::Dark);
         assert_eq!(loaded.cache_budget_mb, 2048);
         assert!(loaded.multiple_bookmarks);
@@ -699,9 +737,10 @@ mod tests {
         assert!(loaded.undo_categories.marks);
         assert!(loaded.undo_categories.layout);
         assert!(loaded.undo_categories.rotation);
-        // Older settings JSON without undo_categories defaults every category on.
+        // Older settings JSON without newer fields defaults them cleanly.
         let legacy: Settings = serde_json::from_str("{\"theme\":\"dark\"}").unwrap();
         assert_eq!(legacy.undo_categories, UndoCategories::default());
+        assert_eq!(legacy.default_scroll_direction, ScrollDirection::Vertical);
     }
 
     #[test]
@@ -755,13 +794,20 @@ mod tests {
         assert_eq!(b.last_page, 1);
         assert_eq!(b.page_count, 300);
         s.save_progress(b.id, 42).unwrap();
-        s.save_view(b.id, ZoomMode::Custom(1.5), LayoutMode::Paged, Rotation::from_degrees(90))
-            .unwrap();
+        s.save_view(
+            b.id,
+            ZoomMode::Custom(1.5),
+            LayoutMode::Paged,
+            Rotation::from_degrees(90),
+            ScrollDirection::Horizontal,
+        )
+        .unwrap();
         let again = s.touch_book(r"C:\Books\Math.pdf", "Math", 300).unwrap();
         assert_eq!(again.last_page, 42);
         assert_eq!(again.zoom, ZoomMode::Custom(1.5));
         assert_eq!(again.layout, LayoutMode::Paged);
         assert_eq!(again.rotation.degrees(), 90);
+        assert_eq!(again.scroll_direction, ScrollDirection::Horizontal);
         assert_eq!(s.books().len(), 1);
         s.reset_progress(r"C:\Books\Math.pdf").unwrap();
         let reset = s.book_by_id(b.id).unwrap();
@@ -788,6 +834,57 @@ mod tests {
         // Deleting the book cascades to marks.
         s.remove_book(b.id).unwrap();
         assert!(s.annotations_for_book(b.id).is_empty());
+    }
+
+    #[test]
+    fn old_databases_gain_scroll_direction_with_vertical_default() {
+        let path = std::env::temp_dir().join(format!(
+            "jpdf-scroll-direction-migration-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE books (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    page_count INTEGER NOT NULL,
+                    last_page INTEGER NOT NULL DEFAULT 1,
+                    zoom TEXT NOT NULL DEFAULT 'width',
+                    custom_scale REAL NOT NULL DEFAULT 1.0,
+                    layout TEXT NOT NULL DEFAULT 'scroll',
+                    rotation INTEGER NOT NULL DEFAULT 0,
+                    added_at INTEGER NOT NULL,
+                    last_opened_at INTEGER NOT NULL
+                );
+                INSERT INTO books (path, title, page_count, added_at, last_opened_at)
+                VALUES ('C:\\Books\\Old.pdf', 'Old', 10, 0, 0);",
+            )
+            .unwrap();
+        }
+        let s = Storage::open(&path).unwrap();
+        let old = s.book_by_path(r"C:\Books\Old.pdf").unwrap();
+        assert_eq!(old.scroll_direction, ScrollDirection::Vertical);
+        let b = s.touch_book(r"C:\Books\New.pdf", "New", 5).unwrap();
+        assert_eq!(b.scroll_direction, ScrollDirection::Vertical);
+        s.save_view(
+            b.id,
+            ZoomMode::Width,
+            LayoutMode::Scroll,
+            Rotation::ZERO,
+            ScrollDirection::Horizontal,
+        )
+        .unwrap();
+        assert_eq!(
+            s.book_by_id(b.id).unwrap().scroll_direction,
+            ScrollDirection::Horizontal
+        );
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
     }
 
     #[test]
