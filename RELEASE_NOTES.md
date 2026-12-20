@@ -1,4 +1,27 @@
-What's new in jpdf v0.1.1
+What's new in jpdf v0.1.2
 
-- feat: Charcoal & Red identity with red-J icon and bundled Source Sans 3
-- docs: document GitHub remote and release workflow operations in AGENTS.md
+- fix: compare shortcut targets by canonical path in test
+- fix: clean up refresh icon arrowhead
+- fix: center library card highlight tiles and add hover highlight
+- feat: library multi-selection, marquee, bulk actions and centered selection tiles
+- fix: tighten Scroll split button and equalize Scroll/Pages widths
+- feat: split Scroll button with scroll direction dropdown
+- feat: scroll direction, direction-aware wheel and drag panning
+- feat: unified undo/redo history, main tab document navigation, crown tab and undo settings
+- feat: selecting a mark moves all tabs of its document when unfocused
+- fix: library header spacing and numeric empty counts
+- feat: reorder library folders by drag with Recents pinned first
+- fix: library canvas header alignment, non-jumping views and folder background drop
+- feat: folder-only breadcrumbs with drag hover, marks icon count and view-wide controls
+- feat: folder breadcrumbs, matched library card sizes and tab focus fixes
+- feat: minimal folder library, all-books view, inline rename and popup browser
+- feat: folder-backed library, tab picker, recents and per-book layouts
+- feat: focus tab from canvas and show page bookmark badge
+- feat: tab-focused zoom, status bar order and minimized new notes
+- feat: workspace tabs, splits, pop-outs and shared documents
+- perf: trim stale background work while reading
+- feat: remove rotation lock control
+- perf: drop queued render/text jobs outside the visible set
+- fix: center top-bar page label between chevrons
+- docs: fix shortcut list after removing eraser tool
+- feat: note cards, mark actions, bookmarks, undo/redo and UI cleanup
