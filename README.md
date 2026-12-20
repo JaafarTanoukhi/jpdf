@@ -77,9 +77,13 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   *Default PDF app → Set as default* (opens Windows Default apps for jpdf). Reading also has
   **Undo/Redo applies on** — a multi-pick of Marks, Zoom, Navigation, Layout and
   Rotation (all on by default) shown as a compact dropdown of checkbox rows.
-  **AI** connects ChatGPT with the official **Sign in with ChatGPT** flow (ChatGPT
-  Plus/Pro plan usage), connects **OpenCode Go** with a personal API key, shows Go
-  usage limits, and picks a default model.
+  **AI** has two rows — **Providers** (a quiet summary plus **Manage providers**,
+  which opens the in-page **AI providers** subpage) and **Default model** (model picker
+  grouped by provider). The subpage has one flat panel per provider: **ChatGPT plan**
+  connects with the official **Sign in with ChatGPT** flow (ChatGPT Plus/Pro plan
+  usage) and notes that plan usage is managed in ChatGPT settings (with **Manage
+  usage**); **OpenCode Go** connects with a personal API key and shows 5-hour, weekly
+  and monthly usage meters when connected.
 - Drop a PDF anywhere or use `Ctrl`+`O` (quick open adds a new tab in the active
   pane; files opened this way or via Windows double-click land in Recents).
   Context menus and buttons use plain labels without trailing ellipses.

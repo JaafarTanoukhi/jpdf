@@ -366,6 +366,8 @@ struct AiUiState {
     go_key_error: Option<String>,
     disconnect_busy: bool,
     settings_model_open: bool,
+    /// Settings is showing the dedicated AI providers subpage.
+    providers_open: bool,
 }
 
 impl AiUiState {
@@ -4157,8 +4159,9 @@ impl JpdfApp {
         pal: &Palette,
         page: &mut HomePage,
         logo: &TextureHandle,
-    ) -> Option<AppCmd> {
+    ) -> (Option<AppCmd>, bool) {
         let mut cmd = None;
+        let mut nav_clicked = false;
         let rect = ui.max_rect();
         let left = rect.min.x + 16.0;
         let width = rect.width() - 32.0;
@@ -4228,13 +4231,16 @@ impl JpdfApp {
             if hovered {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            if response.clicked() && !active {
-                *page = target;
+            if response.clicked() {
+                nav_clicked = true;
+                if !active {
+                    *page = target;
+                }
             }
             y += 36.0;
         }
 
-        cmd
+        (cmd, nav_clicked)
     }
 
     fn library_ui(&mut self, ui: &mut Ui, pal: &Palette) -> Option<AppCmd> {
@@ -5015,6 +5021,10 @@ impl JpdfApp {
 
     fn settings_ui(&mut self, ctx: &egui::Context, ui: &mut Ui, pal: &Palette) {
         self.ai_ensure_loaded(ctx);
+        if self.ai_state.providers_open {
+            self.ai_providers_settings_ui(ctx, ui, pal);
+            return;
+        }
         let before = self.settings.clone();
         let history = self.history.clone();
         let db_display = self.storage.path().display().to_string();
@@ -9784,16 +9794,76 @@ enum AiSettingsAction {
     DisconnectGo,
     OpenUsage,
     RetryModels,
+    OpenProviders,
+    CloseProviders,
 }
 
+const AI_CHATGPT_USAGE_NOTE: &str =
+    "ChatGPT plan usage isn't available through the API. Use Manage usage to open ChatGPT settings.";
+
+/// Quiet one-line provider summary for the main Settings → AI group.
+fn ai_providers_summary(ai_state: &AiUiState) -> String {
+    let active = ai_state.active_summary();
+    let chatgpt_connected =
+        active.is_some_and(|profile| profile.status == ProfileStatus::Connected || profile.sharing);
+    let chatgpt_needs_sign_in = !chatgpt_connected
+        && active.is_some_and(|profile| profile.status == ProfileStatus::ReauthRequired);
+    let mut connected: Vec<&str> = Vec::new();
+    if chatgpt_connected {
+        connected.push("ChatGPT plan");
+    }
+    if ai_state.go_key_set {
+        connected.push("OpenCode Go");
+    }
+    if connected.is_empty() {
+        return if chatgpt_needs_sign_in {
+            "ChatGPT plan needs sign-in.".to_string()
+        } else {
+            "No providers connected.".to_string()
+        };
+    }
+    let names = match connected.as_slice() {
+        [only] => (*only).to_string(),
+        [first, second] => format!("{first} and {second}"),
+        many => many.join(", "),
+    };
+    if chatgpt_needs_sign_in {
+        format!("{names} connected; ChatGPT plan needs sign-in.")
+    } else {
+        format!("{names} connected.")
+    }
+}
+
+/// Inline danger text row inside a provider panel, aligned with the 14 px
+/// horizontal padding of settings rows.
 fn ai_settings_error_line(ui: &mut Ui, pal: &Palette, text: &str) {
-    ui.horizontal(|ui| {
-        ui.add_space(14.0);
-        ui.add(
-            egui::Label::new(RichText::new(text).font(fonts::ui(11.5)).color(pal.danger)).wrap(),
-        );
-    });
-    ui.add_space(8.0);
+    let width = (ui.available_width() - 28.0).max(120.0);
+    Frame::NONE
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(width);
+            ui.add(
+                egui::Label::new(RichText::new(text).font(fonts::ui(11.5)).color(pal.danger))
+                    .wrap(),
+            );
+        });
+}
+
+/// Padded body inside a provider panel, aligned with the header row's 14 px
+/// horizontal padding.
+fn ai_provider_body(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    let width = (ui.available_width() - 28.0).max(120.0);
+    Frame::NONE
+        .inner_margin(Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            add_contents(ui);
+        });
+}
+
+/// Hairline between sections inside a provider panel.
+fn ai_provider_divider(ui: &mut Ui, pal: &Palette) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter().hline(
         (rect.min.x + 14.0)..=(rect.max.x - 14.0),
@@ -9812,287 +9882,31 @@ impl JpdfApp {
     ) {
         group_label(ui, pal, "AI");
         settings_panel(ui, pal, |ui| {
-            let active = ai_state
-                .active_profile
-                .clone()
-                .and_then(|id| ai_state.profiles.iter().find(|p| p.id == id).cloned());
-            let pending = ai_state.sign_in_pending.is_some();
-            let busy = ai_state.disconnect_busy;
-            let sign_in_error = ai_state.sign_in_error.clone();
-
-            let (caption, control_w): (String, f32) = if pending {
-                ("Waiting for browser sign-in. Finish in your browser.".to_string(), 110.0)
-            } else if let Some(profile) = &active {
-                if profile.sharing {
-                    (
-                        format!("{} — ChatGPT plan usage enabled", profile.display_label),
-                        250.0,
-                    )
-                } else if profile.status == ProfileStatus::Connected {
-                    (
-                        format!("{} — plan usage disabled", profile.display_label),
-                        290.0,
-                    )
-                } else {
-                    ("Sign in to use your ChatGPT Plus or Pro plan.".to_string(), 210.0)
-                }
-            } else {
-                ("Use your ChatGPT Plus or Pro plan in jpdf.".to_string(), 210.0)
-            };
+            let summary = ai_providers_summary(ai_state);
+            let manage_w = button_width(ui, "Manage providers", None, 0.0);
             setting_row(
                 ui,
                 pal,
-                "ChatGPT plan",
-                &caption,
+                "Providers",
+                &summary,
                 false,
-                control_w,
+                manage_w,
                 |ui| {
-                    if pending {
-                        if button(ui, pal, "Cancel", None, ButtonKind::Secondary, true, 0.0)
-                            .clicked()
-                        {
-                            actions.push(AiSettingsAction::CancelSignIn);
-                        }
-                        return;
-                    }
-                    if let Some(profile) = &active {
-                        if profile.sharing {
-                            if button(
-                                ui,
-                                pal,
-                                "Disconnect",
-                                None,
-                                ButtonKind::Secondary,
-                                !busy,
-                                0.0,
-                            )
-                            .clicked()
-                            {
-                                actions.push(AiSettingsAction::RequestDisconnectChatGpt(
-                                    profile.id.clone(),
-                                ));
-                            }
-                            ui.add_space(6.0);
-                            if button(ui, pal, "Manage usage", None, ButtonKind::Ghost, true, 0.0)
-                                .clicked()
-                            {
-                                actions.push(AiSettingsAction::OpenUsage);
-                            }
-                        } else if profile.status == ProfileStatus::Connected {
-                            if button(
-                                ui,
-                                pal,
-                                "Disconnect",
-                                None,
-                                ButtonKind::Secondary,
-                                !busy,
-                                0.0,
-                            )
-                            .clicked()
-                            {
-                                actions.push(AiSettingsAction::RequestDisconnectChatGpt(
-                                    profile.id.clone(),
-                                ));
-                            }
-                            ui.add_space(6.0);
-                            if button(
-                                ui,
-                                pal,
-                                "Enable plan usage",
-                                None,
-                                ButtonKind::Primary,
-                                true,
-                                0.0,
-                            )
-                            .clicked()
-                            {
-                                actions.push(AiSettingsAction::ContinueChatGpt {
-                                    profile_id: Some(profile.id.clone()),
-                                    new_profile: false,
-                                    reconsent: true,
-                                });
-                            }
-                        } else if button(
-                            ui,
-                            pal,
-                            "Continue with ChatGPT",
-                            None,
-                            ButtonKind::Primary,
-                            true,
-                            0.0,
-                        )
-                        .clicked()
-                        {
-                            actions.push(AiSettingsAction::ContinueChatGpt {
-                                profile_id: Some(profile.id.clone()),
-                                new_profile: false,
-                                reconsent: false,
-                            });
-                        }
-                    } else if button(
+                    if button(
                         ui,
                         pal,
-                        "Continue with ChatGPT",
+                        "Manage providers",
                         None,
-                        ButtonKind::Primary,
+                        ButtonKind::Secondary,
                         true,
                         0.0,
                     )
                     .clicked()
                     {
-                        actions.push(AiSettingsAction::ContinueChatGpt {
-                            profile_id: None,
-                            new_profile: false,
-                            reconsent: false,
-                        });
+                        actions.push(AiSettingsAction::OpenProviders);
                     }
                 },
             );
-            if let Some(error) = &sign_in_error {
-                ai_settings_error_line(ui, pal, error);
-            }
-
-            if ai_state.go_key_set {
-                setting_row(
-                    ui,
-                    pal,
-                    "OpenCode Go",
-                    "Connected with a personal API key. Usage counts toward your Go allowance.",
-                    false,
-                    150.0,
-                    |ui| {
-                        if button(ui, pal, "Disconnect", None, ButtonKind::Secondary, true, 0.0)
-                            .clicked()
-                        {
-                            actions.push(AiSettingsAction::DisconnectGo);
-                        }
-                    },
-                );
-                if ai_state.go_usage_loading {
-                    ui.horizontal(|ui| {
-                        ui.add_space(14.0);
-                        ui.label(
-                            RichText::new("Loading usage…")
-                                .font(fonts::ui(11.5))
-                                .color(pal.muted),
-                        );
-                    });
-                    ui.add_space(8.0);
-                } else if let Some(error) = &ai_state.go_usage_error {
-                    let error = error.clone();
-                    ai_settings_error_line(ui, pal, &error);
-                } else if let Some(usage) = ai_state.go_usage.clone() {
-                    Frame::NONE
-                        .inner_margin(Margin::symmetric(14, 10))
-                        .show(ui, |ui| {
-                            ui.set_width((ui.available_width() - 28.0).max(120.0));
-                            let meters = [
-                                ("5-hour limit", &usage.rolling),
-                                ("Weekly limit", &usage.weekly),
-                                ("Monthly limit", &usage.monthly),
-                            ];
-                            for (index, (label, meter)) in meters.iter().enumerate() {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(*label)
-                                            .font(fonts::ui(12.0))
-                                            .color(pal.text),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let text = if meter.limited() {
-                                            format!("{}% used · limit reached", meter.percent)
-                                        } else {
-                                            format!("{}% used", meter.percent)
-                                        };
-                                        ui.label(
-                                            RichText::new(text)
-                                                .font(fonts::ui(11.5))
-                                                .color(if meter.limited() {
-                                                    pal.danger
-                                                } else {
-                                                    pal.muted
-                                                }),
-                                        );
-                                    });
-                                });
-                                let (rect, _) = ui.allocate_exact_size(
-                                    vec2(ui.available_width(), 5.0),
-                                    Sense::hover(),
-                                );
-                                ui.painter()
-                                    .rect_filled(rect, CornerRadius::same(2), pal.hairline);
-                                let fraction = (meter.percent as f32 / 100.0).clamp(0.0, 1.0);
-                                if fraction > 0.0 {
-                                    let fill = Rect::from_min_size(
-                                        rect.min,
-                                        vec2(rect.width() * fraction, rect.height()),
-                                    );
-                                    ui.painter().rect_filled(
-                                        fill,
-                                        CornerRadius::same(2),
-                                        if meter.limited() { pal.danger } else { pal.accent },
-                                    );
-                                }
-                                if index + 1 < meters.len() {
-                                    ui.add_space(8.0);
-                                }
-                            }
-                        });
-                    let (line, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-                    ui.painter().hline(
-                        (line.min.x + 14.0)..=(line.max.x - 14.0),
-                        line.center().y,
-                        Stroke::new(1.0, pal.hairline_soft),
-                    );
-                }
-            } else {
-                let busy = ai_state.go_key_busy;
-                setting_row(
-                    ui,
-                    pal,
-                    "OpenCode Go",
-                    "Use your Go subscription with a personal API key from the OpenCode Console.",
-                    false,
-                    332.0,
-                    |ui| {
-                        if button(
-                            ui,
-                            pal,
-                            if busy { "Checking…" } else { "Connect" },
-                            None,
-                            ButtonKind::Secondary,
-                            !busy,
-                            0.0,
-                        )
-                        .clicked()
-                        {
-                            actions.push(AiSettingsAction::ConnectGo);
-                        }
-                        ui.add_space(6.0);
-                        Frame::NONE
-                            .fill(pal.input_bg)
-                            .stroke(Stroke::new(1.0, pal.hairline_soft))
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(8, 4))
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut ai_state.go_key_input)
-                                        .password(true)
-                                        .hint_text("oc_sk_...")
-                                        .font(fonts::ui(12.5))
-                                        .text_color(pal.ink)
-                                        .frame(Frame::NONE)
-                                        .desired_width(210.0),
-                                );
-                            });
-                    },
-                );
-                if let Some(error) = &ai_state.go_key_error {
-                    let error = error.clone();
-                    ai_settings_error_line(ui, pal, &error);
-                }
-            }
 
             let chatgpt_ready = ai_state.chatgpt_ready();
             let go_ready = ai_state.go_key_set;
@@ -10283,6 +10097,394 @@ impl JpdfApp {
         });
     }
 
+    /// Dedicated Settings subpage: one flat panel per AI provider (connection
+    /// state, actions and usage), keeping the main AI group slim.
+    fn ai_providers_page_ui(
+        ui: &mut Ui,
+        pal: &Palette,
+        ai_state: &mut AiUiState,
+        actions: &mut Vec<AiSettingsAction>,
+    ) {
+        // ---- ChatGPT plan ----
+        let active = ai_state
+            .active_profile
+            .clone()
+            .and_then(|id| ai_state.profiles.iter().find(|p| p.id == id).cloned());
+        let pending = ai_state.sign_in_pending.is_some();
+        let busy = ai_state.disconnect_busy;
+        let sign_in_error = ai_state.sign_in_error.clone();
+
+        settings_panel(ui, pal, |ui| {
+            let (caption, control_w): (String, f32) = if pending {
+                (
+                    "Waiting for browser sign-in. Finish in your browser.".to_string(),
+                    button_width(ui, "Cancel", None, 0.0),
+                )
+            } else if let Some(profile) = &active {
+                if profile.sharing {
+                    (
+                        format!("{} — ChatGPT plan usage enabled", profile.display_label),
+                        button_width(ui, "Manage usage", None, 0.0)
+                            + 6.0
+                            + button_width(ui, "Disconnect", None, 0.0),
+                    )
+                } else if profile.status == ProfileStatus::Connected {
+                    (
+                        format!("{} — plan usage disabled", profile.display_label),
+                        button_width(ui, "Disconnect", None, 0.0)
+                            + 6.0
+                            + button_width(ui, "Enable plan usage", None, 0.0),
+                    )
+                } else {
+                    (
+                        "Sign in to use your ChatGPT Plus or Pro plan.".to_string(),
+                        button_width(ui, "Continue with ChatGPT", None, 0.0),
+                    )
+                }
+            } else {
+                (
+                    "Use your ChatGPT Plus or Pro plan in jpdf.".to_string(),
+                    button_width(ui, "Continue with ChatGPT", None, 0.0),
+                )
+            };
+            setting_row(
+                ui,
+                pal,
+                "ChatGPT plan",
+                &caption,
+                false,
+                control_w,
+                |ui| {
+                    if pending {
+                        if button(ui, pal, "Cancel", None, ButtonKind::Secondary, true, 0.0)
+                            .clicked()
+                        {
+                            actions.push(AiSettingsAction::CancelSignIn);
+                        }
+                        return;
+                    }
+                    if let Some(profile) = &active {
+                        if profile.sharing {
+                            if button(
+                                ui,
+                                pal,
+                                "Disconnect",
+                                None,
+                                ButtonKind::Secondary,
+                                !busy,
+                                0.0,
+                            )
+                            .clicked()
+                            {
+                                actions.push(AiSettingsAction::RequestDisconnectChatGpt(
+                                    profile.id.clone(),
+                                ));
+                            }
+                            ui.add_space(6.0);
+                            if button(ui, pal, "Manage usage", None, ButtonKind::Ghost, true, 0.0)
+                                .clicked()
+                            {
+                                actions.push(AiSettingsAction::OpenUsage);
+                            }
+                        } else if profile.status == ProfileStatus::Connected {
+                            if button(
+                                ui,
+                                pal,
+                                "Disconnect",
+                                None,
+                                ButtonKind::Secondary,
+                                !busy,
+                                0.0,
+                            )
+                            .clicked()
+                            {
+                                actions.push(AiSettingsAction::RequestDisconnectChatGpt(
+                                    profile.id.clone(),
+                                ));
+                            }
+                            ui.add_space(6.0);
+                            if button(
+                                ui,
+                                pal,
+                                "Enable plan usage",
+                                None,
+                                ButtonKind::Primary,
+                                true,
+                                0.0,
+                            )
+                            .clicked()
+                            {
+                                actions.push(AiSettingsAction::ContinueChatGpt {
+                                    profile_id: Some(profile.id.clone()),
+                                    new_profile: false,
+                                    reconsent: true,
+                                });
+                            }
+                        } else if button(
+                            ui,
+                            pal,
+                            "Continue with ChatGPT",
+                            None,
+                            ButtonKind::Primary,
+                            true,
+                            0.0,
+                        )
+                        .clicked()
+                        {
+                            actions.push(AiSettingsAction::ContinueChatGpt {
+                                profile_id: Some(profile.id.clone()),
+                                new_profile: false,
+                                reconsent: false,
+                            });
+                        }
+                    } else if button(
+                        ui,
+                        pal,
+                        "Continue with ChatGPT",
+                        None,
+                        ButtonKind::Primary,
+                        true,
+                        0.0,
+                    )
+                    .clicked()
+                    {
+                        actions.push(AiSettingsAction::ContinueChatGpt {
+                            profile_id: None,
+                            new_profile: false,
+                            reconsent: false,
+                        });
+                    }
+                },
+            );
+            if let Some(error) = &sign_in_error {
+                ai_settings_error_line(ui, pal, error);
+                ai_provider_divider(ui, pal);
+            }
+            ai_provider_body(ui, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(AI_CHATGPT_USAGE_NOTE)
+                            .font(fonts::ui(12.0))
+                            .color(pal.muted),
+                    )
+                    .wrap(),
+                );
+            });
+        });
+
+        // ---- OpenCode Go ----
+        if ai_state.go_key_set {
+            let has_usage_body = ai_state.go_usage_loading
+                || ai_state.go_usage_error.is_some()
+                || ai_state.go_usage.is_some();
+            settings_panel(ui, pal, |ui| {
+                setting_row(
+                    ui,
+                    pal,
+                    "OpenCode Go",
+                    "Connected with a personal API key. Usage counts toward your Go allowance.",
+                    !has_usage_body,
+                    button_width(ui, "Disconnect", None, 0.0),
+                    |ui| {
+                        if button(ui, pal, "Disconnect", None, ButtonKind::Secondary, true, 0.0)
+                            .clicked()
+                        {
+                            actions.push(AiSettingsAction::DisconnectGo);
+                        }
+                    },
+                );
+                if ai_state.go_usage_loading {
+                    ai_provider_body(ui, |ui| {
+                        ui.label(
+                            RichText::new("Loading usage…")
+                                .font(fonts::ui(11.5))
+                                .color(pal.muted),
+                        );
+                    });
+                } else if let Some(error) = &ai_state.go_usage_error {
+                    let error = error.clone();
+                    ai_settings_error_line(ui, pal, &error);
+                } else if let Some(usage) = ai_state.go_usage.clone() {
+                    ai_provider_body(ui, |ui| {
+                        let meters = [
+                            ("5-hour limit", &usage.rolling),
+                            ("Weekly limit", &usage.weekly),
+                            ("Monthly limit", &usage.monthly),
+                        ];
+                        for (index, (label, meter)) in meters.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(*label)
+                                        .font(fonts::ui(12.0))
+                                        .color(pal.text),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let text = if meter.limited() {
+                                        format!("{}% used · limit reached", meter.percent)
+                                    } else {
+                                        format!("{}% used", meter.percent)
+                                    };
+                                    ui.label(
+                                        RichText::new(text)
+                                            .font(fonts::ui(11.5))
+                                            .color(if meter.limited() {
+                                                pal.danger
+                                            } else {
+                                                pal.muted
+                                            }),
+                                    );
+                                });
+                            });
+                            ui.add_space(4.0);
+                            let (rect, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 5.0),
+                                Sense::hover(),
+                            );
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(2), pal.hairline);
+                            let fraction = (meter.percent as f32 / 100.0).clamp(0.0, 1.0);
+                            if fraction > 0.0 {
+                                let fill = Rect::from_min_size(
+                                    rect.min,
+                                    vec2(rect.width() * fraction, rect.height()),
+                                );
+                                ui.painter().rect_filled(
+                                    fill,
+                                    CornerRadius::same(2),
+                                    if meter.limited() { pal.danger } else { pal.accent },
+                                );
+                            }
+                            if index + 1 < meters.len() {
+                                ui.add_space(10.0);
+                            }
+                        }
+                    });
+                }
+            });
+        } else {
+            let busy = ai_state.go_key_busy;
+            let key_error = ai_state.go_key_error.clone();
+            settings_panel(ui, pal, |ui| {
+                const KEY_INPUT_W: f32 = 120.0;
+                let connect_w = button_width(ui, "Connect", None, 0.0)
+                    .max(button_width(ui, "Checking…", None, 0.0));
+                let control_w = KEY_INPUT_W + 18.0 + 6.0 + connect_w;
+                setting_row(
+                    ui,
+                    pal,
+                    "OpenCode Go",
+                    "Use your Go subscription with a personal API key from the OpenCode Console.",
+                    key_error.is_none(),
+                    control_w,
+                    |ui| {
+                        if button(
+                            ui,
+                            pal,
+                            if busy { "Checking…" } else { "Connect" },
+                            None,
+                            ButtonKind::Secondary,
+                            !busy,
+                            0.0,
+                        )
+                        .clicked()
+                        {
+                            actions.push(AiSettingsAction::ConnectGo);
+                        }
+                        ui.add_space(6.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(KEY_INPUT_W + 18.0, 30.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                Frame::NONE
+                                    .fill(pal.input_bg)
+                                    .stroke(Stroke::new(1.0, pal.hairline_soft))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(Margin::symmetric(8, 4))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut ai_state.go_key_input,
+                                            )
+                                            .password(true)
+                                            .hint_text("oc_sk_...")
+                                            .font(fonts::ui(12.5))
+                                            .text_color(pal.ink)
+                                            .frame(Frame::NONE)
+                                            .desired_width(KEY_INPUT_W),
+                                        );
+                                    });
+                            },
+                        );
+                    },
+                );
+                if let Some(error) = &key_error {
+                    ai_settings_error_line(ui, pal, error);
+                }
+            });
+        }
+    }
+
+    fn ai_providers_settings_ui(&mut self, ctx: &egui::Context, ui: &mut Ui, pal: &Palette) {
+        let mut ai_actions: Vec<AiSettingsAction> = Vec::new();
+        let ai_state = &mut self.ai_state;
+        ScrollArea::vertical()
+            .id_salt("jpdf-settings-ai-providers")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let avail_w = ui.available_width();
+                let content_w = (avail_w - 56.0).clamp(280.0, 680.0);
+                let left_pad = ((avail_w - content_w) * 0.5).max(28.0);
+                ui.add_space(26.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(left_pad);
+                    if button(
+                        ui,
+                        pal,
+                        "Back to settings",
+                        Some(Icon::ChevronLeft),
+                        ButtonKind::Ghost,
+                        true,
+                        0.0,
+                    )
+                    .clicked()
+                    {
+                        ai_actions.push(AiSettingsAction::CloseProviders);
+                    }
+                });
+                ui.add_space(10.0);
+                let (heading, _) = ui.allocate_exact_size(vec2(avail_w, 48.0), Sense::hover());
+                {
+                    let painter = ui.painter().with_clip_rect(ui.clip_rect());
+                    let galley = painter.layout_no_wrap(
+                        "AI providers".to_string(),
+                        fonts::ui_medium(24.0),
+                        pal.ink,
+                    );
+                    let size = galley.size();
+                    let pos = pos2(heading.min.x + left_pad, heading.min.y);
+                    painter.galley(pos, galley, pal.ink);
+                    painter.text(
+                        pos2(pos.x + size.x + 14.0, pos.y + size.y - 3.0),
+                        Align2::LEFT_BOTTOM,
+                        "Connect providers and review usage.",
+                        fonts::ui(12.5),
+                        pal.muted,
+                    );
+                }
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(left_pad);
+                    ui.vertical(|ui| {
+                        ui.set_width(content_w);
+                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                        JpdfApp::ai_providers_page_ui(ui, pal, ai_state, &mut ai_actions);
+                        ui.add_space(26.0);
+                    });
+                });
+            });
+        self.ai_handle_settings_actions(ctx, ai_actions);
+    }
+
     fn ai_handle_settings_actions(
         &mut self,
         ctx: &egui::Context,
@@ -10313,6 +10515,8 @@ impl JpdfApp {
                     self.ai_state.models_loaded = false;
                     self.ai_refresh_models(ctx);
                 }
+                AiSettingsAction::OpenProviders => self.ai_state.providers_open = true,
+                AiSettingsAction::CloseProviders => self.ai_state.providers_open = false,
             }
         }
     }
@@ -10573,6 +10777,7 @@ impl eframe::App for JpdfApp {
         let ctx = ui.ctx().clone();
         if self.home_page != HomePage::Settings || !self.show_library {
             self.settings_undo_open = false;
+            self.ai_state.providers_open = false;
         }
         self.close_pending_history(&ctx);
         self.tick(&ctx);
@@ -10712,12 +10917,20 @@ impl eframe::App for JpdfApp {
             }
         } else {
             let home_logo = if pal.dark { &self.logo_dark } else { &self.logo_light };
+            let mut nav_clicked = false;
             let side = egui::Panel::left("jpdf-sidebar")
                 .exact_size(metrics::SIDEBAR_WIDTH)
                 .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
                 .show(ui, |ui| {
-                    Self::sidebar_ui(ui, &pal, &mut self.home_page, home_logo)
+                    let (side_cmd, clicked) =
+                        Self::sidebar_ui(ui, &pal, &mut self.home_page, home_logo);
+                    nav_clicked = clicked;
+                    side_cmd
                 });
+            if nav_clicked {
+                self.ai_state.providers_open = false;
+                self.settings_undo_open = false;
+            }
             if let Some(c) = side.inner {
                 cmd = Some(c);
             }
@@ -15743,5 +15956,56 @@ mod tests {
         assert_eq!(legacy.version, 1);
         assert!(legacy.ai_tabs.is_empty());
         assert_eq!(WORKSPACE_VERSION, 2);
+    }
+
+    fn ai_profile_summary(id: &str, status: ProfileStatus, sharing: bool) -> AiProfileSummary {
+        AiProfileSummary {
+            id: id.to_string(),
+            display_label: "user@example.com".to_string(),
+            status,
+            sharing,
+        }
+    }
+
+    #[test]
+    fn ai_providers_summary_reflects_connected_providers() {
+        let mut state = AiUiState::default();
+        assert!(!state.providers_open);
+        assert_eq!(ai_providers_summary(&state), "No providers connected.");
+
+        state.go_key_set = true;
+        assert_eq!(ai_providers_summary(&state), "OpenCode Go connected.");
+
+        state.active_profile = Some("p1".to_string());
+        state.profiles = vec![ai_profile_summary("p1", ProfileStatus::Connected, false)];
+        assert_eq!(
+            ai_providers_summary(&state),
+            "ChatGPT plan and OpenCode Go connected."
+        );
+
+        state.go_key_set = false;
+        assert_eq!(ai_providers_summary(&state), "ChatGPT plan connected.");
+
+        state.profiles[0].sharing = true;
+        assert_eq!(ai_providers_summary(&state), "ChatGPT plan connected.");
+
+        state.profiles[0].status = ProfileStatus::ReauthRequired;
+        state.profiles[0].sharing = false;
+        assert_eq!(ai_providers_summary(&state), "ChatGPT plan needs sign-in.");
+
+        state.go_key_set = true;
+        assert_eq!(
+            ai_providers_summary(&state),
+            "OpenCode Go connected; ChatGPT plan needs sign-in."
+        );
+
+        state.profiles[0].status = ProfileStatus::Disconnected;
+        assert_eq!(ai_providers_summary(&state), "OpenCode Go connected.");
+
+        // Inactive or leftover disconnected registrations don't count.
+        state.go_key_set = false;
+        state.active_profile = None;
+        state.profiles = vec![ai_profile_summary("p1", ProfileStatus::Connected, true)];
+        assert_eq!(ai_providers_summary(&state), "No providers connected.");
     }
 }

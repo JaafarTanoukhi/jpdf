@@ -691,20 +691,42 @@ all-caps); concrete numerals for page counts.
   - Marks: Group marks by segmented (By mark / By page; default By mark; shared
     with the Marks drawer toggle) and a Multiple bookmarks switch (default off;
     keeps more than one bookmark per book).
-  - AI: `ChatGPT plan` row (connected email — "ChatGPT plan usage enabled" plus
-    Secondary "Disconnect" and Ghost "Manage usage"; or "Continue with ChatGPT" /
-    Primary "Enable plan usage" when re-consent is needed; "Waiting for browser
-    sign-in." + Cancel while the loopback OAuth flow runs; inline danger error
-    line when it fails), `OpenCode Go` row (Disconnected: caption "Use your Go
-    subscription with a personal API key from the OpenCode Console.", Secondary
-    "Connect" + masked `input_bg` field; Connected: "Connected with a personal
-    API key. Usage counts toward your Go allowance.", Disconnect, then three
-    thin accent/danger usage meters for 5-hour, weekly and monthly limits with
-    "N% used" / "N% used · limit reached"), and `Default model` (236 px
-    secondary-style dropdown opening a 292 px scrollable model popover grouped
-    by provider with `Name` + `Images` / `Text` caption and a Ghost "Refresh
-    models" action). Connecting Go verifies the key against models + usage
-    before saving.
+  - AI: two rows only — `Providers` (quiet single-line summary caption:
+    "No providers connected." / "ChatGPT plan connected." / "OpenCode Go
+    connected." / "ChatGPT plan and OpenCode Go connected." / "ChatGPT plan
+    needs sign-in."; right-aligned Secondary "Manage providers" button opening
+    the AI providers subpage; inactive/disconnected leftover ChatGPT
+    registrations don't count) and `Default model` (236 px secondary-style
+    dropdown opening a 292 px scrollable model popover grouped by provider with
+    `Name` + `Images` / `Text` caption and a Ghost "Refresh models" action).
+    Connecting Go verifies the key against models + usage before saving.
+  - AI providers subpage (in-page Settings screen, not a modal; same sidebar,
+    680 px centred column, vertical scroll): Ghost "Back to settings"
+    (`ChevronLeft`) above the `ui_medium` 24 px "AI providers" title + muted
+    12.5 px tagline "Connect providers and review usage."; Back (or the sidebar
+    Settings row) returns to the main Settings page. One flat panel per
+    provider (`settings_panel` + `setting_row` + 14 px-padded body):
+    - `ChatGPT plan`: connected + plan usage enabled — `<email> — ChatGPT plan
+      usage enabled` with Ghost "Manage usage" (opens
+      `chatgpt.com/settings/usage`) and Secondary "Disconnect"; connected with
+      sharing disabled — `<email> — plan usage disabled` with Secondary
+      "Disconnect" and Primary "Enable plan usage"; disconnected or reauth
+      required — "Use your ChatGPT Plus or Pro plan in jpdf." (or "Sign in to
+      use your ChatGPT Plus or Pro plan.") + Primary "Continue with ChatGPT";
+      pending sign-in — "Waiting for browser sign-in. Finish in your browser."
+      + Secondary "Cancel"; inline danger error line on failure. A muted 12 px
+      body note: "ChatGPT plan usage isn't available through the API. Use
+      Manage usage to open ChatGPT settings." (plan usage is not exposed via
+      the API, so there are no invented meters).
+    - `OpenCode Go`: disconnected — "Use your Go subscription with a personal
+      API key from the OpenCode Console." with masked `input_bg` key field
+      (`oc_sk_...`) + Secondary "Connect" (disabled "Checking…" while busy) and
+      inline danger key error; connected — "Connected with a personal API key.
+      Usage counts toward your Go allowance." + Secondary "Disconnect" and a
+      14 px-padded body with three 5 px radius-2 meter bars (5-hour limit,
+      Weekly limit, Monthly limit; accent fill, danger when limited, "N% used"
+      / "N% used · limit reached"), plus "Loading usage…" and inline error
+      states.
   - Appearance: Theme segmented (System / Light / Dark) — changes apply and persist
     immediately.
   - Memory: Page cache log slider (64–2048 MB, step 16, readout box "N MB").

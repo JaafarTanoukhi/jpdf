@@ -731,7 +731,13 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   with title + caption and a right-aligned control (`switch`, `segmented`,
   `cache_slider`, `undo_categories_picker`). Group labels are sentence-case
   muted ui_medium, not all-caps.
-  Groups: Reading (Reopen where I left off, Remember view for each book,
+  Groups: AI (two rows only: `Providers` with a quiet summary caption ("No
+  providers connected." / "ChatGPT plan connected." / "OpenCode Go connected." /
+  "ChatGPT plan and OpenCode Go connected." / "ChatGPT plan needs sign-in.";
+  only the active ChatGPT profile counts as connected when `status == Connected`
+  or sharing is enabled) + Secondary "Manage providers" button, and
+  `Default model` with the provider-grouped picker/Refresh models popover),
+  Reading (Reopen where I left off, Remember view for each book,
   Remember tabs and splits for each book, Undo/Redo applies on, Default zoom,
   Default layout, Default scroll direction: Vertical / Horizontal), Library
   (When importing: Ask every time default / Shortcut / Copy; Recents folder
@@ -742,6 +748,30 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   secondary button "Check for updates", switching to a disabled "Checking" while
   a check is in flight). Update UI lives in Settings only — do not add another
   check button to the library or sidebar.
+  **AI providers subpage:** "Manage providers" opens an in-page Settings screen
+  (`AiUiState.providers_open`, not persisted; reset by "Back to settings",
+  sidebar navigation or leaving Settings): Ghost "Back to settings"
+  (`ChevronLeft`), `ui_medium` 24 px "AI providers" title, muted tagline
+  "Connect providers and review usage.", same centred column and vertical
+  scroll, one flat `settings_panel` per provider (`setting_row` header + 14 px
+  padded body). ChatGPT plan panel: connected + sharing enabled → `<email> —
+  ChatGPT plan usage enabled` with Ghost "Manage usage" + Secondary
+  "Disconnect"; connected without sharing → `<email> — plan usage disabled` with
+  Secondary "Disconnect" + Primary "Enable plan usage"; disconnected/reauth →
+  "Use your ChatGPT Plus or Pro plan in jpdf." / "Sign in to use your ChatGPT
+  Plus or Pro plan." + Primary "Continue with ChatGPT"; pending sign-in →
+  "Waiting for browser sign-in. Finish in your browser." + Secondary "Cancel";
+  inline danger error line via `ai_settings_error_line`; muted body note
+  "ChatGPT plan usage isn't available through the API. Use Manage usage to open
+  ChatGPT settings." OpenCode Go panel: disconnected → caption "Use your Go
+  subscription with a personal API key from the OpenCode Console." with masked
+  `oc_sk_...` field + Secondary "Connect" (disabled "Checking…") + inline key
+  error; connected → "Connected with a personal API key. Usage counts toward
+  your Go allowance." + Secondary "Disconnect" and a padded body with the three
+  radius-2 accent/danger usage meters (5-hour limit, Weekly limit, Monthly
+  limit; "N% used" / "N% used · limit reached"), loading and error states.
+  Provider actions keep working through `AiSettingsAction`; disconnect modals
+  stay on the subpage.
   "Undo/Redo applies on" uses a 220×30 secondary-style button (surface, 1 px
   hairline, 4 px radius, hover wash, `ui_medium` 12.5 summarized selection —
   "All actions" / "None" / comma-separated labels, truncated; 13 px
