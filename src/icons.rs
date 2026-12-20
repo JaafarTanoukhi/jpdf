@@ -42,11 +42,16 @@ pub enum Icon {
     Undo,
     Redo,
     Columns,
+    Pin,
+    Folder,
+    FolderPlus,
+    Refresh,
+    Clock,
 }
 
 impl Icon {
     /// Total number of icons (keeps exhaustive matches honest in tests).
-    pub const COUNT: usize = 37;
+    pub const COUNT: usize = 42;
 }
 
 /// Paint `icon` centered inside `rect`.
@@ -342,6 +347,52 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
         Icon::Columns => {
             rounded_rect(3.5, 4.5, 20.5, 19.5, 2.2);
             seg(12.0, 4.5, 12.0, 19.5);
+        }
+        Icon::Pin => {
+            // Pushpin: cap, flared body/base and needle.
+            seg(9.0, 4.5, 15.0, 4.5);
+            line(vec![
+                p(10.4, 4.5),
+                p(10.4, 9.4),
+                p(6.8, 13.4),
+                p(17.2, 13.4),
+                p(13.6, 9.4),
+                p(13.6, 4.5),
+            ]);
+            seg(12.0, 13.4, 12.0, 20.0);
+        }
+        Icon::Folder => {
+            line(vec![
+                p(3.5, 19.0),
+                p(3.5, 6.0),
+                p(9.0, 6.0),
+                p(11.2, 8.8),
+                p(20.5, 8.8),
+                p(20.5, 19.0),
+                p(3.5, 19.0),
+            ]);
+        }
+        Icon::FolderPlus => {
+            line(vec![
+                p(3.5, 19.0),
+                p(3.5, 6.0),
+                p(9.0, 6.0),
+                p(11.2, 8.8),
+                p(20.5, 8.8),
+                p(20.5, 19.0),
+                p(3.5, 19.0),
+            ]);
+            seg(9.0, 13.9, 15.0, 13.9);
+            seg(12.0, 10.9, 12.0, 16.9);
+        }
+        Icon::Refresh => {
+            line(arc(12.0, 12.0, 7.2, -60.0, 300.0));
+            line(vec![p(15.2, 3.6), p(17.0, 8.1), p(12.2, 8.6)]);
+        }
+        Icon::Clock => {
+            circle(12.0, 12.0, 7.6);
+            seg(12.0, 7.6, 12.0, 12.0);
+            seg(12.0, 12.0, 15.4, 14.0);
         }
     }
 }

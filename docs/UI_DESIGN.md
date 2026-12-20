@@ -165,7 +165,7 @@ tight shadows. It is a study instrument, not a marketing page.
 | Density | 24 px semibold screen titles (Library / Settings), compact controls, flat hairline panels | Desktop-application rhythm; the document stays the loud element in the viewer. |
 | Chrome layout | Window-level top bar + left sidebar or tool rail + right dock (Marks today, Assistant tab later) | Pane-based layout so opening the same PDF in another window and adding a right-hand AI assistant pane later fit naturally. |
 | Logo | Near-black rounded tile, red geometric **J**, white baseline; lowercase `jpdf` wordmark in Source Sans 3 Bold | An app identity, not a generic book pictogram. |
-| Copy | Terse, concrete, sentence case, no exclamation marks | "Open PDF…", "Marks saved", "2 books". No "effortlessly", no title-case-everything. |
+| Copy | Terse, concrete, sentence case, no exclamation marks | "Quick open…", "Import PDF…", "Add shortcut", "Marks saved". No "effortlessly", no title-case-everything. |
 
 It is explicitly **not** a reskin of Rawan's Concour. Feature parity is kept
 (view, zoom, rotate, fullscreen, scroll/paged, highlight/note/marker, bookmarks, undo/redo, right-click erase,
@@ -395,10 +395,14 @@ all-caps); concrete numerals for page counts.
 - **Per-pane tab strip** (32 px `TABSTRIP_HEIGHT`, `surface` fill, bottom
   `hairline`): tabs are 4 px-radius controls between `TAB_MIN_WIDTH 64` and
   `TAB_MAX_WIDTH 208` (natural width = title width at `ui_medium` 12.5 + close
-  area; all tabs shrink together when crowded). Title truncated; a 20 px
-  `TAB_CLOSE_SIZE` hit target is registered every frame (painted on the active
-  tab and hover/focus; tooltip "Close tab"). A trailing 26 px `+` icon button
-  ("Open PDF in a new tab (Ctrl+O)") sits after the tabs.
+  area; main-tab variant has a pin icon instead of the close area; all tabs
+  shrink together when crowded). Title truncated; the first tab of each PDF is
+  its **main tab** (`Icon::Pin` left of the title, no X, cannot be closed or
+  popped away permanently; it alone writes the book's saved reading page/view
+  and library progress). Side tabs register a 20 px `TAB_CLOSE_SIZE` close hit
+  target every frame (painted on the active tab and hover/focus; tooltip "Close
+  tab"). A trailing 26 px `+` icon button opens the **Open PDF in new tab**
+  picker modal (Mac-style library list; see Library).
   - Focused tab (the clicked tab): `accent_soft` fill, 1 px
     `accent_soft_border`, `accent_text` `ui_medium` 12.5 title, 2 px `accent`
     bottom bar.
@@ -406,10 +410,10 @@ all-caps); concrete numerals for page counts.
     `hairline_soft`, `ink` `ui_medium` title. Clicking a tab focuses it for zoom
     (wheel/pinch/shortcuts/zoom cluster/menu/Fit modes apply only to it). Clicking
     the document stage/page/canvas focuses that pane's active tab for zoom;
-    clicking empty tab-strip space clears focus from all tabs; with no focused tab
-    every zoom action applies to every open tab with the same relative step
-    (Fit/mode actions set that mode on all). Clicking controls/settings keeps
-    focus.
+    clicking empty chrome — tab-strip space, top bar, tool rail or status bar —
+    clears focus from all tabs; with no focused tab every zoom action applies to
+    every open tab with the same relative step (Fit/mode actions set that mode on
+    all). Clicking controls/settings keeps focus.
   - Inactive tab: transparent, `muted` `ui` 12.5 title; hover wash `hover` +
     `ink`; dragged tab gets `pressed` wash. A floating `surface` ghost chip with
     a hairline and the title follows the pointer while dragging.
@@ -444,47 +448,94 @@ all-caps); concrete numerals for page counts.
   caches. Views only keep per-tab camera/tool/transient UI state.
 - Workspace state (split tree/ratios, panes/tabs/active tabs, active pane, pop-out
   windows/bounds and each tab's path/page/zoom/layout/rotation) persists to
-  `workspace.json` in the data folder and restores on launch; missing/failed
-  files are dropped with a toast.
+  `workspace.json` in the data folder and restores on launch when Settings →
+  Reading → **Remember tabs and splits for each book** is on (default); missing/
+  failed files are dropped with a toast. The same setting also snapshots each
+  PDF's own tabs/splits/pop-outs/pages in SQLite (`book_layouts`): opening that
+  PDF from the Library restores its saved layout and replaces the workspace.
+  With the setting off the app starts at the Library, opens single fresh views,
+  and discards/stops updating stored layouts.
 
 **Library**
 
 - Left sidebar 204 px (surface): app icon tile (24 px) + `jpdf` wordmark in
-  `ui_bold` 22 px, primary **Open PDF…** button (accent, radius 4) with its
-  `Ctrl O` hint, nav items **Workspace** (only while tabs are open;
-  `Icon::Columns`; returns to the workspace without opening a tab), **Library**
-  and **Settings** (active = accent-soft + 2 px accent bar + accent icon/text).
-  The viewer top-bar wordmark returns to the library without closing open tabs.
-- Top padding 22 px. Books are shown as covers in a left-aligned grid (min card
-  168 px, max 5 columns, cards never wider than 214 px; fewer books → larger cards):
-  3:4 paper cards, tight 3-step shadow that deepens on hover, hairline in
-  `page_border`, semibold sans title clamped to 2 lines, a concrete meta line
-  ("Page 4 of 586" / "596 pages" / "File missing" in danger) and, once a book has
-  been read past page 1, a thin accent progress bar under the meta line (= last
-  page / page count).
-- Covers are rendered at 320 px width by one dedicated background worker
-  (`src/covers.rs`, fresh hayro cache per book, dropped after rendering) and drawn
-  aspect-fit (never stretched or cropped) on the white card; until a cover arrives
-  the card shows a typographic placeholder (short accent rule + title in `ui_medium` up
-  to 5 lines). Missing files get a `surface_alt` card with "File not found" in
-  danger and are not clickable.
-- Hovering a card shows a 26 px surface circle with a trash icon at the cover's
-  top-right ("Remove from library (keeps the file)"); clicking the rest of the card
-  opens the book.
+  `ui_bold` 22 px, primary **Quick open…** button (accent, radius 4) with its
+  `Ctrl O` hint, nav items **Library** and **Settings** (active = accent-soft +
+  2 px accent bar + accent icon/text; no Workspace row). The viewer top-bar
+  wordmark returns to the library without closing open tabs.
+- **Real folder source of truth:** the page mirrors `Documents\jpdf\Library`
+  (`$JPDF_DATA_DIR\Library` when set): real subfolders, PDF copies and Windows
+  `.lnk` shortcuts (created/read through Shell Link COM, no extra crates);
+  unsupported files are ignored. Existing database books are migrated once into
+  shortcuts in the root. Manual Explorer edits appear automatically (rescanned
+  about every 800 ms while the Library is visible) and via the Refresh icon.
+- Header: 24 px `Library` title + quiet item count ("Empty folder" / "N items"),
+  and secondary buttons **Import folder…**, **Import PDF…**, **New folder**
+  (hidden inside Recents, replaced by muted "Shortcuts are added automatically").
+  Navigation row: Back icon button, clickable breadcrumb (`ChevronRight`
+  separators, current folder `ui_medium` ink, others `muted`/`accent_text` hover,
+  path tooltip), Refresh icon button.
+- Grid: 3:4 cards (min 168 px, max 5 columns, growth cap 214 px), folders first
+  then PDFs, sorted case-insensitively. Folder tiles are flat `surface` panels
+  with a 1 px `hairline`, 54 px `Icon::Folder` and meta "Folder"/"Shortcut
+  folder"/"Folder missing"; PDF cards reuse paper covers, shadow, title/meta and
+  progress bar. Shortcuts carry a 22 px `surface` badge with `ArrowUpRight` at
+  the cover's bottom-left (plus hover tooltip "Shortcut to …"). Delete button on
+  hover top-right (hidden for the managed Recents folder; real folders open a
+  Delete folder? confirmation modal).
+- **Import:** Import PDF… / Import folder… pick natively then use Settings →
+  Library → **When importing** (Ask every time default / Shortcut / Copy). Ask
+  opens a compact `egui::Modal` (430 px): source name, "Add a shortcut to the
+  original or copy it into <folder>?", buttons Cancel (Ghost), Add shortcut
+  (Secondary), Copy (Primary). New folder opens a focused name modal (Create +
+  Cancel); invalid Windows names/conflicts show a toast and keep the dialog.
+- **Drag & drop:** dragging a PDF card shows a floating `surface` chip; valid
+  target card gets a 2 px `accent` border. Dropping on a folder moves the file
+  inside; dropping on another PDF creates `New folder` containing both and opens
+  the Rename folder modal (focused input, Rename + Cancel; Enter commits, Esc
+  keeps the default name).
+- **Recents:** managed `Recents` folder in the root holds shortcuts to PDFs
+  opened outside the Library (Quick open / `Ctrl`+`O`, file drop, Windows
+  double-click, `Quick open…` in the tab picker). Nothing can be imported,
+  created or dragged into it; items are shortcuts (badge visible), actions are
+  hidden and the header reads "Shortcuts are added automatically"; empty state
+  "No recent files yet". Settings → Library → Recents folder hides it and stops
+  adding shortcuts while the real folder and shortcuts stay intact.
+- **Open panel (`+`):** `egui::Modal` with 720 px content (Mac-style open
+  dialog): title "Open PDF in new tab", Back/breadcrumb/Refresh, 340 px list
+  area with 34 px rows (16 px `Icon::Folder`/`Icon::BookOpen`, 13 px name,
+  `ArrowUpRight` for shortcut files, `ChevronRight` for folders, `accent_soft`
+  selected row). Footer: Import PDF… and Quick open… on the left; Cancel (Ghost)
+  and Open (Primary, disabled without a selection) on the right; double-click or
+  Enter opens a folder/PDF, Esc closes. Starts at the last picker folder used
+  this session, otherwise the Library folder containing the active book. Import
+  PDF… imports into the picker's current folder (same Ask setting/prompt) and
+  opens it in a new tab; Quick open… picks any PDF natively, adds a Recents
+  shortcut and opens it without importing.
 - Empty state: quiet centred block — 44 px app icon, "Your library is empty" in
-  `ui_medium` 21 px, one muted line, primary "Open PDF…" button. Header count reads
-  "No books yet".
+  `ui_medium` 21 px, muted "Add PDFs as shortcuts or copies. The Library folder
+  mirrors this page.", primary Import PDF… button; subfolders show "This folder
+  is empty". Header count reads "Empty folder" / "1 item" / "N items".
+- Clicking a Library folder enters it; clicking a PDF card opens its workspace
+  (restoring the book's remembered layout and replacing the current workspace).
+  Toolbar Import PDF… in the Library page only adds the file to the folder.
 - **Settings is a page, not a modal window**: same sidebar (Settings active),
   "Settings" heading in `ui_medium` 24 px + muted tagline "Reading, appearance and
   memory", centred column (max 680 px), groups as flat panels (radius 4, hairline, no
   shadow) with 60 px hairline-separated rows: title (ui_medium 13.5) + caption
   (ui 12 muted, single line, truncated with tooltip-free ellipsis at the minimum
   window) on the left, right-aligned control on the right.
-  - Reading: two switches, Default zoom segmented (Fit width / Fit height / 100%),
-    Default layout segmented (Scroll / Pages). Captions: "Jump to the last page you
-    were reading.", "Restore zoom, layout and rotation per book.", "For new
-    books, and when a book has no saved view.", "Continuous scroll or one page at
-    a time."
+  - Reading: switches Reopen where I left off, Remember view for each book,
+    Remember tabs and splits for each book (all on by default), Default zoom
+    segmented (Fit width / Fit height / 100%), Default layout segmented (Scroll /
+    Pages). Captions: "Jump to the last page you were reading.", "Restore zoom,
+    layout and rotation per book.", "Reopen each book with its tabs, splits and
+    pop-outs.", "For new books, and when a book has no saved view.", "Continuous
+    scroll or one page at a time."
+  - Library: When importing segmented (Ask every time default / Shortcut / Copy;
+    caption "Ask every time, add a shortcut, or copy into the Library folder.")
+    and Recents folder switch (default on; "Collect shortcuts to PDFs opened from
+    outside the Library.").
   - Marks: Group marks by segmented (By mark / By page; default By mark; shared
     with the Marks drawer toggle) and a Multiple bookmarks switch (default off;
     keeps more than one bookmark per book).

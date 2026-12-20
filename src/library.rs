@@ -1,0 +1,768 @@
+//! Real-folder library: the Library page mirrors a normal Windows folder
+//! holding user folders, PDF copies and `.lnk` shortcuts. Supported files are
+//! PDFs; unsupported entries are ignored. Shortcut targets are read and written
+//! through the Windows Shell Link COM interfaces (no extra crates).
+
+use std::path::{Path, PathBuf};
+
+/// One visible item in a Library folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryEntry {
+    /// Display name without the `.pdf`/`.lnk` extension.
+    pub name: String,
+    /// Physical path inside the current folder (the `.lnk` for shortcuts).
+    pub path: PathBuf,
+    /// Resolved target (same as `path` for real folders/PDFs).
+    pub target: PathBuf,
+    pub is_dir: bool,
+    pub shortcut: bool,
+    pub missing: bool,
+}
+
+/// Root of the real Library folder. Uses Documents\jpdf\Library on Windows so
+/// clearing app caches never touches it; `JPDF_DATA_DIR` (tests/portable) keeps
+/// the Library inside that isolated folder instead.
+pub fn library_root() -> PathBuf {
+    if let Some(dir) = std::env::var_os("JPDF_DATA_DIR") {
+        return PathBuf::from(dir).join("Library");
+    }
+    documents_dir().join("jpdf").join("Library")
+}
+
+#[cfg(target_os = "windows")]
+fn documents_dir() -> PathBuf {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStringExt;
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetFolderPathW(
+            hwnd: *mut c_void,
+            csidl: i32,
+            token: *mut c_void,
+            flags: u32,
+            path: *mut u16,
+        ) -> i32;
+    }
+    const CSIDL_PERSONAL: i32 = 0x0005;
+    const CSIDL_FLAG_CREATE: u32 = 0x8000;
+    let mut buf = [0u16; 260];
+    // SAFETY: `buf` is a valid writable MAX_PATH UTF-16 buffer.
+    let hr = unsafe {
+        SHGetFolderPathW(
+            std::ptr::null_mut(),
+            CSIDL_PERSONAL,
+            std::ptr::null_mut(),
+            CSIDL_FLAG_CREATE,
+            buf.as_mut_ptr(),
+        )
+    };
+    if hr >= 0 {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        if len > 0 {
+            return PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
+        }
+    }
+    fallback_documents_dir()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn documents_dir() -> PathBuf {
+    fallback_documents_dir()
+}
+
+fn fallback_documents_dir() -> PathBuf {
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        return PathBuf::from(profile).join("Documents");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join("Documents");
+    }
+    crate::storage::data_dir()
+}
+
+/// Create the root folder if needed and return it.
+pub fn ensure_root() -> Result<PathBuf, String> {
+    let root = library_root();
+    std::fs::create_dir_all(&root)
+        .map_err(|error| format!("Couldn't create {}: {error}", root.display()))?;
+    Ok(root)
+}
+
+pub fn is_pdf(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+}
+
+fn is_lnk(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+}
+
+fn display_stem(path: &Path) -> String {
+    if is_lnk(path) {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| path.to_string_lossy().to_string())
+    } else {
+        path.file_stem()
+            .or_else(|| path.file_name())
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string_lossy().to_string())
+    }
+}
+
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// List the supported entries of `dir`: folders first, then PDFs, each sorted
+/// by case-insensitive name. Unsupported files and broken/non-PDF shortcuts are
+/// ignored.
+pub fn scan_dir(dir: &Path) -> Vec<LibraryEntry> {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for item in read.flatten() {
+        let path = item.path();
+        let file_name = item.file_name().to_string_lossy().to_string();
+        if file_name.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&path) else {
+            // Broken shortcut/not accessible symlink: still try .lnk below.
+            if is_lnk(&path) && let Some(target) = resolve_shortcut(&path) {
+                let missing = !target.exists();
+                let is_dir = target.is_dir();
+                if is_dir || is_pdf(&target) {
+                    entries.push(LibraryEntry {
+                        name: display_stem(&path),
+                        path: path.clone(),
+                        target,
+                        is_dir,
+                        shortcut: true,
+                        missing,
+                    });
+                }
+            }
+            continue;
+        };
+        if meta.is_dir() {
+            entries.push(LibraryEntry {
+                name: file_name,
+                path: path.clone(),
+                target: path,
+                is_dir: true,
+                shortcut: false,
+                missing: false,
+            });
+        } else if is_pdf(&path) {
+            entries.push(LibraryEntry {
+                name: display_stem(&path),
+                path: path.clone(),
+                target: path,
+                is_dir: false,
+                shortcut: false,
+                missing: false,
+            });
+        } else if is_lnk(&path)
+            && let Some(target) = resolve_shortcut(&path)
+        {
+            let is_dir = target.is_dir();
+            let missing = !target.exists();
+            if is_dir || is_pdf(&target) {
+                entries.push(LibraryEntry {
+                    name: display_stem(&path),
+                    path: path.clone(),
+                    target,
+                    is_dir,
+                    shortcut: true,
+                    missing,
+                });
+            }
+        }
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    entries
+}
+
+/// The managed Recents folder inside the Library root.
+pub fn recents_dir() -> PathBuf {
+    library_root().join("Recents")
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let a = std::path::absolute(a).unwrap_or_else(|_| a.to_path_buf());
+    let b = std::path::absolute(b).unwrap_or_else(|_| b.to_path_buf());
+    a.to_string_lossy()
+        .eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+pub fn is_recents_dir(path: &Path) -> bool {
+    same_path(path, &recents_dir())
+}
+
+pub fn ensure_recents() -> Result<PathBuf, String> {
+    let dir = recents_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("Couldn't create {}: {error}", dir.display()))?;
+    Ok(dir)
+}
+
+/// Add a shortcut to a quick-opened PDF in the Recents folder. Existing
+/// shortcut to the same file is reused (never duplicated).
+pub fn add_recent_shortcut(path: &Path) -> Result<PathBuf, String> {
+    if !is_pdf(path) {
+        return Err("Only PDF files can be added to Recents.".to_string());
+    }
+    let dir = ensure_recents()?;
+    let target = absolute(path);
+    if let Ok(read) = std::fs::read_dir(&dir) {
+        for item in read.flatten() {
+            let lnk = item.path();
+            if !is_lnk(&lnk) {
+                continue;
+            }
+            if let Some(existing) = resolve_shortcut(&lnk)
+                && same_path(&existing, &target)
+            {
+                return Ok(lnk);
+            }
+        }
+    }
+    let stem = display_stem(&target);
+    let dest = unique_child(&dir, &format!("{stem}.lnk"), false);
+    create_shortcut(&dest, &target)?;
+    Ok(dest)
+}
+
+/// Move a file or folder into `dest_dir`, keeping its name (uniquified on
+/// conflict). Falls back to copy+remove across volumes.
+pub fn move_entry_into(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+    let name = src
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .ok_or_else(|| "The item has no name.".to_string())?;
+    let is_dir = src.is_dir();
+    let dest = unique_child(dest_dir, &name, is_dir);
+    if std::fs::rename(src, &dest).is_ok() {
+        return Ok(dest);
+    }
+    if is_dir {
+        copy_tree(src, &dest)?;
+        std::fs::remove_dir_all(src)
+            .map_err(|error| format!("Couldn't move {}: {error}", src.display()))?;
+    } else {
+        std::fs::copy(src, &dest)
+            .map_err(|error| format!("Couldn't move {}: {error}", src.display()))?;
+        std::fs::remove_file(src)
+            .map_err(|error| format!("Couldn't move {}: {error}", src.display()))?;
+    }
+    Ok(dest)
+}
+
+/// Drag one PDF onto another: create a new "New folder" in `parent`, move both
+/// files inside, and return the new folder path (the caller prompts to rename).
+pub fn group_files_into_new_folder(
+    parent: &Path,
+    first: &Path,
+    second: &Path,
+) -> Result<PathBuf, String> {
+    let folder = unique_child(parent, "New folder", true);
+    std::fs::create_dir(&folder)
+        .map_err(|error| format!("Couldn't create folder: {error}"))?;
+    let moved = move_entry_into(first, &folder)?;
+    if let Err(error) = move_entry_into(second, &folder) {
+        let _ = move_entry_into(&moved, parent);
+        let _ = std::fs::remove_dir(&folder);
+        return Err(error);
+    }
+    Ok(folder)
+}
+
+/// Pick a non-colliding name in `parent` (Windows-style "Name (2).ext").
+fn unique_child(parent: &Path, name: &str, is_dir: bool) -> PathBuf {
+    let first = parent.join(name);
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..10_000 {
+        let candidate_name = if is_dir {
+            format!("{name} ({n})")
+        } else {
+            let path = Path::new(name);
+            match (
+                path.file_stem().and_then(|s| s.to_str()),
+                path.extension().and_then(|e| e.to_str()),
+            ) {
+                (Some(stem), Some(ext)) => format!("{stem} ({n}).{ext}"),
+                (Some(stem), None) => format!("{stem} ({n})"),
+                _ => format!("{name} ({n})"),
+            }
+        };
+        let candidate = parent.join(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    parent.join(name)
+}
+
+/// Copy a PDF from anywhere into `dest_dir`, keeping its file name.
+pub fn copy_pdf_into(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+    if !is_pdf(src) {
+        return Err("Only PDF files can be added to the Library.".to_string());
+    }
+    let name = src
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .ok_or_else(|| "The file has no name.".to_string())?;
+    let dest = unique_child(dest_dir, &name, false);
+    std::fs::copy(src, &dest)
+        .map_err(|error| format!("Couldn't copy {}: {error}", src.display()))?;
+    Ok(dest)
+}
+
+/// Create a Windows `.lnk` shortcut to a PDF inside `dest_dir`.
+pub fn create_pdf_shortcut_into(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+    if !is_pdf(src) {
+        return Err("Only PDF files can be added to the Library.".to_string());
+    }
+    let stem = display_stem(src);
+    let dest = unique_child(dest_dir, &format!("{stem}.lnk"), false);
+    create_shortcut(&dest, &absolute(src))?;
+    Ok(dest)
+}
+
+/// Create a Windows `.lnk` shortcut to a folder inside `dest_dir`.
+pub fn create_folder_shortcut_into(src_dir: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+    if !src_dir.is_dir() {
+        return Err("The selected folder no longer exists.".to_string());
+    }
+    let name = src_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .ok_or_else(|| "The folder has no name.".to_string())?;
+    let dest = unique_child(dest_dir, &format!("{name}.lnk"), false);
+    create_shortcut(&dest, &absolute(src_dir))?;
+    Ok(dest)
+}
+
+/// Copy an entire folder tree into `dest_dir` (all files and subfolders), using
+/// a non-colliding name when something with that name already exists.
+pub fn copy_folder_into(src_dir: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+    if !src_dir.is_dir() {
+        return Err("The selected folder no longer exists.".to_string());
+    }
+    let name = src_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .ok_or_else(|| "The folder has no name.".to_string())?;
+    let dest = unique_child(dest_dir, &name, true);
+    copy_tree(src_dir, &dest)?;
+    Ok(dest)
+}
+
+fn copy_tree(src: &Path, dest: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dest)
+        .map_err(|error| format!("Couldn't create {}: {error}", dest.display()))?;
+    let read = std::fs::read_dir(src)
+        .map_err(|error| format!("Couldn't read {}: {error}", src.display()))?;
+    for item in read {
+        let item = item.map_err(|error| format!("Couldn't read {}: {error}", src.display()))?;
+        let path = item.path();
+        let target = dest.join(item.file_name());
+        let Ok(kind) = item.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            copy_tree(&path, &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(&path, &target)
+                .map_err(|error| format!("Couldn't copy {}: {error}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Delete a file or folder tree from the Library.
+pub fn delete_entry(path: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("Couldn't find {}: {error}", path.display()))?;
+    if meta.is_dir() {
+        std::fs::remove_dir_all(path)
+            .map_err(|error| format!("Couldn't delete {}: {error}", path.display()))
+    } else {
+        std::fs::remove_file(path)
+            .map_err(|error| format!("Couldn't delete {}: {error}", path.display()))
+    }
+}
+
+/// Resolve a `.lnk` shortcut to its target path.
+#[cfg(target_os = "windows")]
+pub fn resolve_shortcut(path: &Path) -> Option<PathBuf> {
+    win::resolve(path)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn resolve_shortcut(_path: &Path) -> Option<PathBuf> {
+    None
+}
+
+/// Write a `.lnk` shortcut at `shortcut_path` pointing at `target`.
+pub fn create_shortcut(shortcut_path: &Path, target: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        win::create(shortcut_path, target)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (shortcut_path, target);
+        Err("Shortcuts are only supported on Windows.".to_string())
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const CLSID_SHELLLINK: Guid = Guid {
+        data1: 0x0002_1401,
+        data2: 0,
+        data3: 0,
+        data4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46],
+    };
+    const IID_ISHELLLINKW: Guid = Guid {
+        data1: 0x0002_14F9,
+        data2: 0,
+        data3: 0,
+        data4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46],
+    };
+    const IID_IPERSISTFILE: Guid = Guid {
+        data1: 0x0000_010b,
+        data2: 0,
+        data3: 0,
+        data4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46],
+    };
+    const CLSCTX_INPROC_SERVER: u32 = 1;
+    const COINIT_APARTMENTTHREADED: u32 = 2;
+    const STGM_READ: u32 = 0;
+    const SLR_NO_UI: u32 = 0x1;
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            rclsid: *const Guid,
+            outer: *mut c_void,
+            clsctx: u32,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    struct Com {
+        uninit: bool,
+    }
+    impl Com {
+        fn new() -> Self {
+            // SAFETY: plain COM initialization on the calling thread.
+            let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
+            Com { uninit: hr >= 0 }
+        }
+    }
+    impl Drop for Com {
+        fn drop(&mut self) {
+            if self.uninit {
+                // SAFETY: balances the successful CoInitializeEx above.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct ComPtr(*mut c_void);
+    impl Drop for ComPtr {
+        fn drop(&mut self) {
+            if self.0.is_null() {
+                return;
+            }
+            // SAFETY: `self.0` is a live COM interface pointer.
+            unsafe {
+                let vtable = *(self.0 as *const *const *const c_void);
+                let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(*vtable.add(2));
+                release(self.0);
+            }
+        }
+    }
+
+    fn wide_path(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe fn query_interface(ptr: *mut c_void, iid: &Guid) -> Option<*mut c_void> {
+        // SAFETY: `ptr` is a live COM interface pointer with a standard vtable.
+        unsafe {
+            let vtable = *(ptr as *const *const *const c_void);
+            let qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*vtable.add(0));
+            let mut out: *mut c_void = std::ptr::null_mut();
+            if qi(ptr, iid, &mut out) == 0 && !out.is_null() {
+                Some(out)
+            } else {
+                None
+            }
+        }
+    }
+
+    unsafe fn get_path(link: *mut c_void) -> Option<PathBuf> {
+        // SAFETY: IShellLinkW vtable slot 3 is GetPath.
+        unsafe {
+            let vtable = *(link as *const *const *const c_void);
+            let get: unsafe extern "system" fn(
+                *mut c_void,
+                *mut u16,
+                i32,
+                *mut c_void,
+                u32,
+            ) -> i32 = std::mem::transmute(*vtable.add(3));
+            let mut buf = vec![0u16; 32_768];
+            if get(link, buf.as_mut_ptr(), buf.len() as i32, std::ptr::null_mut(), 0) != 0 {
+                return None;
+            }
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            if len == 0 {
+                return None;
+            }
+            Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+        }
+    }
+
+    pub fn resolve(path: &Path) -> Option<PathBuf> {
+        let _com = Com::new();
+        let mut link: *mut c_void = std::ptr::null_mut();
+        // SAFETY: valid CLSIDs/GUIDs and out-pointer.
+        let hr = unsafe {
+            CoCreateInstance(
+                &CLSID_SHELLLINK,
+                std::ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_ISHELLLINKW,
+                &mut link,
+            )
+        };
+        if hr != 0 || link.is_null() {
+            return None;
+        }
+        let link = ComPtr(link);
+        // SAFETY: `link` is a live IShellLinkW.
+        let persist = unsafe { query_interface(link.0, &IID_IPERSISTFILE) }?;
+        let persist = ComPtr(persist);
+        let path_w = wide_path(path);
+        // SAFETY: IPersistFile::Load is vtable slot 5 (slot 4 is IsDirty);
+        // buffer is NUL-terminated.
+        let loaded = unsafe {
+            let vtable = *(persist.0 as *const *const *const c_void);
+            let load: unsafe extern "system" fn(*mut c_void, *const u16, u32) -> i32 =
+                std::mem::transmute(*vtable.add(5));
+            load(persist.0, path_w.as_ptr(), STGM_READ) == 0
+        };
+        if !loaded {
+            return None;
+        }
+        // SAFETY: `link` still refers to the loaded ShellLink.
+        let mut target = unsafe { get_path(link.0) };
+        if target.as_ref().is_none_or(|t| !t.exists()) {
+            // Let the shell resolve relative paths; no UI, no network search.
+            unsafe {
+                let vtable = *(link.0 as *const *const *const c_void);
+                let resolve: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) -> i32 =
+                    std::mem::transmute(*vtable.add(19));
+                let _ = resolve(link.0, std::ptr::null_mut(), SLR_NO_UI);
+                if let Some(resolved) = get_path(link.0) {
+                    target = Some(resolved);
+                }
+            }
+        }
+        target
+    }
+
+    pub fn create(shortcut_path: &Path, target: &Path) -> Result<(), String> {
+        let _com = Com::new();
+        let mut link: *mut c_void = std::ptr::null_mut();
+        // SAFETY: valid CLSIDs/GUIDs and out-pointer.
+        let hr = unsafe {
+            CoCreateInstance(
+                &CLSID_SHELLLINK,
+                std::ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_ISHELLLINKW,
+                &mut link,
+            )
+        };
+        if hr != 0 || link.is_null() {
+            return Err(format!("Couldn't create the shortcut (0x{:08X}).", hr as u32));
+        }
+        let link = ComPtr(link);
+        // SAFETY: `link` is a live IShellLinkW; vtable slot 20 is SetPath.
+        let hr = unsafe {
+            let vtable = *(link.0 as *const *const *const c_void);
+            let set_path: unsafe extern "system" fn(*mut c_void, *const u16) -> i32 =
+                std::mem::transmute(*vtable.add(20));
+            let target_w = wide_path(target);
+            set_path(link.0, target_w.as_ptr())
+        };
+        if hr != 0 {
+            return Err(format!("Couldn't set the shortcut target (0x{:08X}).", hr as u32));
+        }
+        // SAFETY: `link` is a live IShellLinkW.
+        let persist = unsafe { query_interface(link.0, &IID_IPERSISTFILE) }
+            .ok_or_else(|| "Couldn't save the shortcut.".to_string())?;
+        let persist = ComPtr(persist);
+        let path_w = wide_path(shortcut_path);
+        if let Some(parent) = shortcut_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("Couldn't create {}: {error}", parent.display()))?;
+        }
+        // SAFETY: IPersistFile::Save is vtable slot 6; path is NUL-terminated.
+        let hr = unsafe {
+            let vtable = *(persist.0 as *const *const *const c_void);
+            let save: unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32 =
+                std::mem::transmute(*vtable.add(6));
+            save(persist.0, path_w.as_ptr(), 1)
+        };
+        if hr != 0 {
+            return Err(format!("Couldn't save the shortcut (0x{:08X}).", hr as u32));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "jpdf-library-test-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn scan_sorts_folders_first_and_ignores_unsupported_files() {
+        let dir = temp_dir("scan");
+        std::fs::create_dir_all(dir.join("Zeta")).unwrap();
+        std::fs::create_dir_all(dir.join("alpha")).unwrap();
+        std::fs::write(dir.join("Note.txt"), b"not a pdf").unwrap();
+        std::fs::write(dir.join("Math.pdf"), b"%PDF-1.4").unwrap();
+        std::fs::write(dir.join("bio.PDF"), b"%PDF-1.4").unwrap();
+        // A shortcut to a text file must be ignored.
+        create_shortcut(&dir.join("ignored.lnk"), &dir.join("Note.txt")).unwrap();
+
+        let entries = scan_dir(&dir);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(entries[0].is_dir && entries[1].is_dir);
+        assert_eq!(entries[0].name, "alpha");
+        assert_eq!(entries[1].name, "Zeta");
+        assert!(entries[2..].iter().all(|e| !e.is_dir));
+        assert!(names.contains(&"Math"));
+        assert!(names.contains(&"bio"));
+        assert!(!names.contains(&"Note"));
+        assert!(!names.contains(&"ignored"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn pdf_shortcut_round_trips_and_is_listed_as_shortcut() {
+        let dir = temp_dir("shortcut");
+        let target_dir = temp_dir("shortcut-target");
+        let target = target_dir.join("Physics.pdf");
+        std::fs::write(&target, b"%PDF-1.4").unwrap();
+        let library = dir.join("Library");
+        std::fs::create_dir_all(&library).unwrap();
+
+        let lnk = create_pdf_shortcut_into(&target, &library).unwrap();
+        assert_eq!(lnk.file_name().unwrap().to_string_lossy(), "Physics.lnk");
+        let resolved = resolve_shortcut(&lnk).unwrap();
+        assert_eq!(
+            resolved.to_string_lossy().to_lowercase(),
+            absolute(&target).to_string_lossy().to_lowercase()
+        );
+
+        let entries = scan_dir(&library);
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].shortcut);
+        assert!(!entries[0].is_dir);
+        assert_eq!(entries[0].name, "Physics");
+        assert_eq!(entries[0].target, absolute(&target));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&target_dir).unwrap();
+    }
+
+    #[test]
+    fn copy_and_unique_names_do_not_overwrite() {
+        let dir = temp_dir("copy");
+        let src_dir = temp_dir("copy-src");
+        let src = src_dir.join("Book.pdf");
+        std::fs::write(&src, b"one").unwrap();
+        let first = copy_pdf_into(&src, &dir).unwrap();
+        let second = copy_pdf_into(&src, &dir).unwrap();
+        assert_eq!(first.file_name().unwrap().to_string_lossy(), "Book.pdf");
+        assert_eq!(second.file_name().unwrap().to_string_lossy(), "Book (2).pdf");
+        assert_eq!(std::fs::read(&first).unwrap(), b"one");
+
+        let folder = src_dir.join("Course");
+        std::fs::create_dir_all(folder.join("Week 1")).unwrap();
+        std::fs::write(folder.join("Week 1").join("Slides.pdf"), b"pdf").unwrap();
+        std::fs::write(folder.join("syllabus.docx"), b"doc").unwrap();
+        let copied = copy_folder_into(&folder, &dir).unwrap();
+        assert!(copied.join("Week 1").join("Slides.pdf").exists());
+        // The entire folder is copied; unsupported files are simply ignored by the UI.
+        assert!(copied.join("syllabus.docx").exists());
+
+        // Moving a file into a folder and grouping two PDFs uses unique folders.
+        let moved = move_entry_into(&first, &copied).unwrap();
+        assert!(moved.exists());
+        let a = dir.join("A.pdf");
+        let b = dir.join("B.pdf");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let grouped = group_files_into_new_folder(&dir, &a, &b).unwrap();
+        assert_eq!(grouped.file_name().unwrap().to_string_lossy(), "New folder");
+        assert!(grouped.join("A.pdf").exists() && grouped.join("B.pdf").exists());
+        assert!(!a.exists() && !b.exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&src_dir).unwrap();
+    }
+}

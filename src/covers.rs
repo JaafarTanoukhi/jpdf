@@ -13,9 +13,9 @@ use std::thread;
 /// Target width of a rendered cover in pixels (height follows the page aspect).
 const COVER_WIDTH: f32 = 320.0;
 
-/// A finished cover bitmap (premultiplied RGBA8, opaque white background).
+/// What a background render of a cover is for.
 pub struct CoverResult {
-    pub book_id: i64,
+    pub key: String,
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
@@ -23,7 +23,7 @@ pub struct CoverResult {
 
 /// Handle to the cover worker. Requests are deduplicated by the caller.
 pub struct CoverLoader {
-    jobs: Sender<(i64, String)>,
+    jobs: Sender<(String, String)>,
     results: Receiver<CoverResult>,
     paused: Arc<(Mutex<bool>, Condvar)>,
     _worker: thread::JoinHandle<()>,
@@ -33,7 +33,7 @@ impl CoverLoader {
     /// Spawn the worker thread. `wake` is called whenever a cover is ready
     /// (typically `egui::Context::request_repaint`).
     pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
-        let (jobs_tx, jobs_rx) = mpsc::channel::<(i64, String)>();
+        let (jobs_tx, jobs_rx) = mpsc::channel::<(String, String)>();
         let (results_tx, results_rx) = mpsc::channel::<CoverResult>();
         let paused = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_paused = paused.clone();
@@ -42,7 +42,7 @@ impl CoverLoader {
             .spawn(move || {
                 let interpreter = InterpreterSettings::default();
                 let settings = RenderSettings::default();
-                while let Ok((book_id, path)) = jobs_rx.recv() {
+                while let Ok((key, path)) = jobs_rx.recv() {
                     // Don't steal disk/CPU from the reader's page renders.
                     {
                         let (lock, ready) = &*worker_paused;
@@ -79,7 +79,7 @@ impl CoverLoader {
                         },
                     );
                     let _ = results_tx.send(CoverResult {
-                        book_id,
+                        key,
                         width: pixmap.width() as u32,
                         height: pixmap.height() as u32,
                         rgba: pixmap.data_as_u8_slice().to_vec(),
@@ -105,9 +105,9 @@ impl CoverLoader {
         }
     }
 
-    /// Queue a cover render for a book (first page).
-    pub fn request(&self, book_id: i64, path: &str) {
-        let _ = self.jobs.send((book_id, path.to_string()));
+    /// Queue a cover render (first page) for a path under `key`.
+    pub fn request(&self, key: &str, path: &str) {
+        let _ = self.jobs.send((key.to_string(), path.to_string()));
     }
 
     /// Non-blocking poll for a finished cover.

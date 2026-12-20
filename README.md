@@ -16,30 +16,58 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 
 **Library & settings**
 
-- Home sidebar (app icon + `jpdf` wordmark, Open PDF, Library / Settings) with a
-  **cover grid**: first-page covers rendered in the background, reading-progress
-  bars, "Page 4 of 586" meta, hover remove, missing-file state, typographic
-  placeholder while a cover renders
+- Home sidebar (app icon + `jpdf` wordmark, **Quick open…**, Library / Settings)
+  with a **real Windows folder-backed library** (`Documents\jpdf\Library`):
+  create folders, browse with Back/breadcrumb/Refresh, and see manual Explorer
+  changes appear automatically. Entries are folders, PDF copies and Windows
+  `.lnk` shortcuts (marked with a small shortcut badge); unsupported files are
+  ignored. Cover grid with rendered first-page covers, reading-progress bars,
+  "Page 4 of 586" meta, hover delete, missing-file state and typographic
+  placeholders. Drag a PDF onto a folder to move it, or onto another PDF to group
+  both into a new folder and rename it immediately.
+- Import PDFs/folders with a quick **Add shortcut / Copy** prompt (or pick a
+  default in Settings → Library). Existing database books are migrated into
+  the Library root as shortcuts once.
+- **Quick open** (`Ctrl`+`O`, drop, or double-clicking a PDF in Windows) opens
+  any PDF without importing it first and adds a shortcut to the managed
+  **Recents** folder (hidden by a Settings switch while the real folder stays
+  intact). Multiple jpdf instances can run side by side.
 - **Settings is a page**, not a modal: Reading (reopen where I left off, remember
-  view per book, default zoom, default layout), Marks (group marks by — *By mark*
-  by default, or *By page*; multiple bookmarks off by default), Appearance
-  (System / Light / Dark theme — light and dark "Charcoal"), Memory (page cache
-  slider), **Updates** (check for updates), and on Windows a **Windows** group
-  with *Default PDF app → Set as default…* (opens Windows Default apps for jpdf)
-- Drop a PDF anywhere or use `Ctrl`+`O` (always opens in a new tab in the active
-  pane)
+  view per book, remember tabs and splits per book — default on, default zoom,
+  default layout), Library (when importing: Ask every time / Shortcut / Copy;
+  Recents folder), Marks (group marks by — *By mark* by default, or *By page*;
+  multiple bookmarks off by default), Appearance (System / Light / Dark theme —
+  light and dark "Charcoal"), Memory (page cache slider), **Updates** (check for
+  updates), and on Windows a **Windows** group with *Default PDF app → Set as
+  default…* (opens Windows Default apps for jpdf)
+- Drop a PDF anywhere or use `Ctrl`+`O` (quick open adds a new tab in the active
+  pane; files opened this way or via Windows double-click land in Recents)
 
 **Tabs, splits & pop-outs**
 
 - Tabs and recursive split panes: each pane has its own tab strip above its
-  viewer; switch tabs, close with X, reorder by dragging, move to another pane
-  (drop in its centre), or split side-by-side/top-bottom by dropping on a pane
-  edge. Drag the gap divider to resize splits. Clicking a tab focuses it for
-  zoom (accent highlight), so zooming only affects that tab; clicking the page
-  or canvas focuses that pane's active tab, while clicking empty tab-strip space
-  clears tab focus and zoom then applies the same relative step to every open
-  tab. Zoom buttons/menu/shortcuts follow the same focused-vs-all rule.
-- Opening the same PDF again (library card, `Ctrl`+`O`, drop, `+`) adds another
+  viewer; switch tabs, close side tabs with X, reorder by dragging, move to
+  another pane (drop in its centre), or split side-by-side/top-bottom by dropping
+  on a pane edge. Drag the gap divider to resize splits. Clicking a tab focuses
+  it for zoom (accent highlight), so zooming only affects that tab; clicking the
+  page or canvas focuses that pane's active tab, while clicking empty chrome
+  (tab strip, top bar, tool rail, status bar) clears tab focus and zoom then
+  applies the same relative step to every open tab. Zoom buttons/menu/shortcuts
+  follow the same focused-vs-all rule.
+- **Main tab per PDF:** the first tab of each PDF is pinned with a small pin, has
+  no close button and cannot be popped away permanently; it alone defines the
+  book's saved reading position/view and library progress. Side tabs are
+  closable.
+- The trailing `+` opens a Mac-style **Library open panel** to pick a PDF for a
+  new tab, import a PDF into the Library and open it, or **Quick open…** a PDF
+  from anywhere. It starts in the last folder used by the picker this session,
+  or the active book's Library folder.
+- **Remember tabs and splits for each book** (default on) remembers each PDF's
+  tabs, splits, pop-outs and per-tab pages; opening that book from the Library
+  restores its exact layout and replaces the current workspace. Turning it off
+  gives a fresh single view, starts the app at the Library, and discards stored
+  layouts.
+- Opening the same PDF again (tab picker, `+`, `Ctrl`+`O`, drop) adds another
   tab/view over the **same in-memory document** — no second parse or cache;
   each tab keeps its own page, scroll, zoom, layout, rotation and tool, while
   marks, notes, bookmarks and undo/redo stay shared live across every view.
@@ -48,9 +76,9 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   and shares documents/caches with the main window. Dock back via the tab's
   right-click menu **Dock to main window** / **Dock all tabs to main window** or
   by dragging outside the pop-out.
-- The wordmark returns to the library without closing tabs; a **Workspace**
-  sidebar row returns to them. Open tabs, splits, active tabs, per-tab view
-  state and pop-out windows restore on launch.
+- The wordmark returns to the library without closing tabs. Open tabs, splits,
+  active tabs, per-tab view state and pop-out windows restore on launch
+  (`workspace.json`).
 
 **Reading**
 
@@ -242,7 +270,8 @@ cargo build --release --bin jpdf
 target/release/jpdf.exe "C:\path\to\book.pdf"
 ```
 
-Without an argument it opens the library (recent books + Open button). The exe
+Without an argument it opens the Library page (folder-backed browser of
+`Documents\jpdf\Library`, with Quick open… in the sidebar). The exe
 embeds its icon and version info (`build.rs`, using the build-only `winresource`
 crate; if the Windows SDK resource compiler is missing the build still succeeds
 without the embedded resources).
@@ -373,7 +402,12 @@ configurable cache budget in Settings.
 
 ## Where data lives
 
-- Library, reading positions, marks, settings: `%APPDATA%\jpdf\jpdf.db` (SQLite).
+- **Library files**: `Documents\jpdf\Library` (real Windows folders, PDF copies
+  and `.lnk` shortcuts); its managed `Recents` subfolder holds shortcuts to
+  quick-opened PDFs. When `JPDF_DATA_DIR` is set (tests/portable), the Library
+  folder lives inside it instead.
+- Reading positions, marks, settings, remembered per-book layouts and the
+  library-migration flag: `%APPDATA%\jpdf\jpdf.db` (SQLite).
 - Open tabs/splits/pop-out window state: `%APPDATA%\jpdf\workspace.json`.
 - Acknowledged release notes version for the updater: `%APPDATA%\jpdf\updates.json`.
   Set `JPDF_DATA_DIR` to use a different folder for all three (handy for
@@ -395,6 +429,8 @@ src/
   workspace.rs       recursive pane tree, drop zones, divider layout, pop-outs, serde
   viewer.rs          one tab's view: page layout, preview lookup, zoom/scroll, selection,
                      selection bar, markup tools, note popover, scrollbars
+  library.rs         folder-backed Library: scanning folders, PDFs and .lnk
+                     shortcuts, Recents shortcuts, copy/group/move operations
   covers.rs          background first-page cover renderer for the library
   icon.rs            procedural app icon (one source for window, exe and .ico)
   shell.rs           opens Windows Default apps for jpdf (ms-settings URI)

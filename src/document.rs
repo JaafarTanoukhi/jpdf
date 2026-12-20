@@ -32,6 +32,9 @@ pub struct CachedTexture {
 pub struct Document {
     /// Unique id/generation used by the render engine for this open document.
     pub generation: u64,
+    /// The first tab opened for this PDF; it is not closable and defines the
+    /// saved reading position/view and library progress for the document.
+    pub main_tab: Option<u64>,
     pub book_id: i64,
     pub path: String,
     pub title: String,
@@ -74,6 +77,7 @@ impl Document {
         let page_count = info.page_count();
         Document {
             generation,
+            main_tab: None,
             book_id: book.id,
             path: book.path.clone(),
             title: book.title.clone(),

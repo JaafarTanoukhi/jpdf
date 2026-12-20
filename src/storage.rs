@@ -48,6 +48,16 @@ pub enum MarkGrouping {
     ByPage,
 }
 
+/// Default behavior when importing PDFs/folders into the Library folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ImportPreference {
+    #[default]
+    Ask,
+    Shortcut,
+    Copy,
+}
+
 /// User preferences, editable from the settings window and stored as one JSON row.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -57,6 +67,15 @@ pub struct Settings {
     /// Reopen books with their last zoom, layout and rotation. When off, the
     /// defaults below are used for every book.
     pub remember_view: bool,
+    /// Reopen each book with its remembered tabs, splits, pop-outs and pages.
+    /// When off, books open as a fresh single view and launch starts at the
+    /// library; remembered layouts are discarded and no longer updated.
+    pub remember_tabs: bool,
+    /// How imports into the Library folder are added by default.
+    pub import_preference: ImportPreference,
+    /// Keep the Recents folder (shortcuts to quick-opened PDFs). When off the
+    /// folder stays on disk but is hidden and nothing new is added to it.
+    pub recents_enabled: bool,
     pub default_zoom: DefaultZoom,
     pub default_layout: LayoutMode,
     pub theme: ThemePref,
@@ -73,6 +92,9 @@ impl Default for Settings {
         Settings {
             resume_last_position: true,
             remember_view: true,
+            remember_tabs: true,
+            import_preference: ImportPreference::Ask,
+            recents_enabled: true,
             default_zoom: DefaultZoom::FitWidth,
             default_layout: LayoutMode::Scroll,
             theme: ThemePref::Light,
@@ -179,6 +201,10 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS book_layouts (
+    path TEXT PRIMARY KEY,
+    layout TEXT NOT NULL
+);
 PRAGMA user_version = 1;
 ";
 
@@ -194,6 +220,9 @@ impl Storage {
             let _ = std::fs::create_dir_all(parent);
         }
         let conn = Connection::open(path)?;
+        // Multiple jpdf instances may share one data folder; wait briefly
+        // instead of failing when another instance holds the write lock.
+        conn.busy_timeout(std::time::Duration::from_secs(3))?;
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
         conn.execute_batch(SCHEMA)?;
         Ok(Storage {
@@ -242,6 +271,64 @@ impl Storage {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![json],
         )?;
+        Ok(())
+    }
+
+    // ----- small metadata flags (e.g. one-time library migration) -----------
+
+    pub fn meta(&self, key: &str) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    // ----- per-book tab/split layouts ---------------------------------------
+
+    /// All remembered book layouts as `(normalized path, serialized JSON)`.
+    pub fn book_layouts(&self) -> Vec<(String, String)> {
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT path, layout FROM book_layouts")
+        else {
+            return Vec::new();
+        };
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn save_book_layout(&self, path: &str, layout: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO book_layouts (path, layout) VALUES (?1, ?2)
+             ON CONFLICT(path) DO UPDATE SET layout = excluded.layout",
+            params![path, layout],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_book_layout(&self, path: &str) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM book_layouts WHERE path = ?1", params![path])?;
+        Ok(())
+    }
+
+    pub fn clear_book_layouts(&self) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM book_layouts", [])?;
         Ok(())
     }
 
@@ -568,6 +655,9 @@ mod tests {
         assert_eq!(s.settings(), Settings::default());
         assert!(!s.settings().multiple_bookmarks);
         assert_eq!(s.settings().group_marks_by, MarkGrouping::ByMark);
+        assert!(s.settings().remember_tabs);
+        assert!(s.settings().recents_enabled);
+        assert_eq!(s.settings().import_preference, ImportPreference::Ask);
         let mut custom = Settings::default();
         custom.resume_last_position = false;
         custom.default_zoom = DefaultZoom::Actual;
@@ -575,6 +665,9 @@ mod tests {
         custom.cache_budget_mb = 9999;
         custom.multiple_bookmarks = true;
         custom.group_marks_by = MarkGrouping::ByPage;
+        custom.remember_tabs = false;
+        custom.recents_enabled = false;
+        custom.import_preference = ImportPreference::Copy;
         s.save_settings(&custom).unwrap();
         let loaded = s.settings();
         assert!(!loaded.resume_last_position);
@@ -583,6 +676,34 @@ mod tests {
         assert_eq!(loaded.cache_budget_mb, 2048);
         assert!(loaded.multiple_bookmarks);
         assert_eq!(loaded.group_marks_by, MarkGrouping::ByPage);
+        assert!(!loaded.remember_tabs);
+        assert!(!loaded.recents_enabled);
+        assert_eq!(loaded.import_preference, ImportPreference::Copy);
+    }
+
+    #[test]
+    fn per_book_layouts_and_meta_round_trip() {
+        let s = Storage::open_in_memory().unwrap();
+        assert!(s.book_layouts().is_empty());
+        s.save_book_layout(r"C:\Books\Math.pdf", r#"{"v":1}"#).unwrap();
+        s.save_book_layout(r"C:\Books\Math.pdf", r#"{"v":2}"#).unwrap();
+        s.save_book_layout(r"C:\Books\Bio.pdf", r#"{"v":3}"#).unwrap();
+        let mut layouts = s.book_layouts();
+        layouts.sort();
+        assert_eq!(
+            layouts,
+            vec![
+                (r"C:\Books\Bio.pdf".to_string(), r#"{"v":3}"#.to_string()),
+                (r"C:\Books\Math.pdf".to_string(), r#"{"v":2}"#.to_string()),
+            ]
+        );
+        s.delete_book_layout(r"C:\Books\Bio.pdf").unwrap();
+        assert_eq!(s.book_layouts().len(), 1);
+        s.clear_book_layouts().unwrap();
+        assert!(s.book_layouts().is_empty());
+        assert!(s.meta("library_fs_v1").is_none());
+        s.set_meta("library_fs_v1", "1").unwrap();
+        assert_eq!(s.meta("library_fs_v1").as_deref(), Some("1"));
     }
 
     #[test]
