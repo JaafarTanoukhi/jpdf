@@ -80,7 +80,7 @@ checkout.
 
 ```sh
 cargo check --all-targets          # must finish with 0 warnings
-cargo test                         # 90 tests: 74 lib + 7 engine + 6 perf + 3 real books
+cargo test                         # 91 tests: 75 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 5 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -125,13 +125,22 @@ automatically (~800 ms while the Library page is visible) and via Refresh.
 Existing database books are migrated once into shortcuts in the root
 (`library_fs_v1` meta flag). Minimal header: clickable `Library` title (returns to
 the root) + quiet count + **Folders / All books** segmented toggle; no back
-button, breadcrumb, top-right action buttons or refresh icon. Right-click empty
+button, top-right action buttons or refresh icon. Inside a folder a single
+quiet breadcrumb row under the title shows `Library › Folder › Subfolder`
+(12 px; earlier segments muted and clickable with hover `accent_text`, current
+segment `ui_medium` ink, small `ChevronRight` separators; overlong paths keep
+the root and trailing segments with `…`; hidden at the root and in All books).
+Right-click empty
 space in folder view opens a context menu (Refresh, then New folder directly
 under it, divider, Import file, Import folder; inside Recents only Refresh; no
 trailing ellipses) and in All books view shows Switch to folder view. Folder
 cards are open-folder illustrations (hollow interior when empty; up to three
-real covers peeking out behind the front flap when non-empty, sized clearly) not
-flat rectangles; books show paper covers. Both cover views support right-click
+real covers peeking out behind the front flap when non-empty) sized like the
+old landscape folder; books show paper covers at the same visual width (3:4) so
+files don't dwarf folders. Titles and meta lines are centered directly beneath
+each folder/cover (on a shared shelf baseline per row), and both folders and
+paper covers share the same hover treatment (1 px `muted` outline + deeper
+3-step shadow). Both cover views support right-click
 menus with icons: books → Show in File Explorer, Reset book progress, Delete
 (plus Show in folder view in All books); folders → Show in File Explorer, Rename
 folder, Delete folder/Remove shortcut (delete hidden for Recents). New folder and
@@ -173,13 +182,16 @@ closed (X), reordered by dragging, moved to another pane (drop in the centre),
 or docked as a recursive side-by-side/top-bottom split (drop on a pane edge).
 Splits resize by dragging the gap divider. Tabs can be popped out into OS
 windows (drag a tab outside the window) rendered in-process with the same shared
-documents/caches; dragging a pop-out tab outside its window docks it back, and
+documents/caches; the last tab remaining in the main workspace cannot be popped
+out (at least one tab always stays in the main window; a toast explains it).
+Dragging a pop-out tab outside its window docks it back, and
 closing a pop-out docks main tabs back while closing side tabs. Tab right-click
 context menus are removed (no Pop out / Close / Dock dropdown). Every tab has independent page, scroll, zoom, layout,
 rotation and tool state; marks/notes/bookmarks/undo history are shared live
 across every view of the same PDF. Zoom focus: clicking a tab or canvas focuses
-that pane's active tab; clicking empty chrome (tab-strip space, top bar, tool
-rail, status bar) clears zoom focus while control clicks keep it; with no
+that pane's active tab; clicking empty tab-strip space focuses the active tab in
+that strip; clicking empty chrome outside the tab strips (top bar, tool rail,
+status bar) clears zoom focus while control clicks keep it; with no
 focused tab zoom applies the same relative step to every open tab. Open
 tabs/splits/active pane/pop-outs restore on launch from `workspace.json` when
 "Remember tabs and splits" is on; with it off the app starts at the Library,
@@ -315,9 +327,12 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 `SIDEBAR_WIDTH 204`, `TABSTRIP_HEIGHT 32` (per-pane tab strip above every stage),
 `SPLIT_GAP 6` (gap between split panes / divider hit target), `TAB_MIN_WIDTH 64`,
 `TAB_MAX_WIDTH 208`, `TAB_CLOSE_SIZE 20`. Stage: `PAGE_PAD 20`, `PAGE_GAP 12`, `SCROLLBAR_GUTTER 14`
-(viewer). Library grid: side margin `clamp((avail-980)/2, 28, 160)`, min card 168,
-max 5 columns, cards grow to 214 px when there are fewer entries, 3:4 folder/paper
-cards with aspect-fit rendered covers; settings column max 680 px, row height 60 px.
+(viewer). Library grid: side margin `clamp((avail-980)/2, 28, 160)`, column slot
+min 168, max 5 columns, slots grow to 214 px when there are fewer entries;
+visual items use 78% of the slot width (the old folder size, ~167 px at max):
+folders are landscape open-folder illustrations (height 0.82 × width), paper
+covers are 3:4 at the same width, and centered titles/meta sit directly beneath
+on a per-row shelf baseline; settings column max 680 px, row height 60 px.
 
 ### Component recipes
 
@@ -325,7 +340,8 @@ cards with aspect-fit rendered covers; settings column max 680 px, row height 60
   accent action per view; e.g. Save, Import PDF), `Secondary` (surface +
   hairline; e.g. Reset to defaults), `Ghost` (Copy, tertiary), `Danger` (Delete
   note). The sidebar's "Quick open" button (no ellipsis) is the custom
-  `open_pdf_button` (4 px radius) with its `Ctrl O` hint in Consolas.
+  `open_pdf_button` (4 px radius, no printed shortcut hint; tooltip names
+  `Ctrl+O`).
 - **Wordmark:** the app icon tile (24 px sidebar / 20 px top bar / 44 px empty
   state) + lowercase `jpdf` in `fonts::ui_bold` (22 / 20 px), painted by
   `paint_wordmark` in `app.rs`. The tile is the dark variant in dark mode and the
@@ -362,7 +378,9 @@ cards with aspect-fit rendered covers; settings column max 680 px, row height 60
   wash; dragged tabs get a `pressed` wash + floating `surface` ghost chip
   (`paint_tab_ghost`). Tab drags: drop in a strip to reorder/move, drop centre of a
   pane stage to move, drop on a stage edge (25% band, accent-soft preview with 2 px
-  accent border) to split left/right/top/bottom, drop outside the window to pop out.
+  accent border) to split left/right/top/bottom, drop outside the window to pop out
+  (refused for the last tab left in the main workspace so at least one tab always
+  stays in the main window; restored layouts also bring one tab back to main).
   Tab right-click context menus are removed (no Pop out / Close / Dock dropdown).
   Pop-out windows are `show_viewport_immediate` OS windows
   with the same 32 px tab strip, top bar (title, page navigator, undo/redo, zoom
@@ -373,8 +391,9 @@ cards with aspect-fit rendered covers; settings column max 680 px, row height 60
   focuses that tab's zoom target (accent-soft active tab style); zoom in/out
   (Ctrl+wheel/pinch, Ctrl+`+`/`-`/`0`, zoom cluster, zoom menu, Fit width/height,
   Actual size) applies only to the focused tab. Clicking the document stage or a
-  page focuses that pane's active tab for zoom; clicking empty chrome (tab strip,
-  top bar, tool rail or status bar) clears zoom focus from all tabs (all selected
+  page focuses that pane's active tab for zoom; clicking empty tab-strip space
+  focuses the active tab in that strip; clicking empty chrome outside the strips
+  (top bar, tool rail or status bar) clears zoom focus from all tabs (all selected
   tabs render neutral) while control clicks keep it; with no focused tab, every
   zoom action applies to every open tab using the same relative step (Fit/mode
   actions set that mode on all). Bookmarked pages show an accent bookmark badge
@@ -437,13 +456,25 @@ cards with aspect-fit rendered covers; settings column max 680 px, row height 60
   popup): minimal header with clickable 24 px `Library` title (goes root; hover
   `accent_text`), quiet count ("Empty folder"/"1 item"/"N items" or "N books"),
   and right-aligned `Folders` / `All books` segmented control; no back button,
-  breadcrumb, top-right action buttons or refresh icon. Body scrolls the same
-  3:4 grid (min 168, max 5 cols, cap 214). Folders first: custom open-folder
-  illustration (`paint_library_folder`) — `surface` tabbed back + `desk` hollow
-  opening + front flap; empty folders show the empty opening, non-empty folders
-  show up to 3 paper covers peeking from behind the flap (real rendered covers
-  or paper+accent placeholder). PDF cards use paper covers/shadow; shortcuts get
-  the 22 px `surface` ArrowUpRight badge. No hover delete buttons. Context
+  top-right action buttons or refresh icon. Inside folders a minimal breadcrumb
+  row sits under the title (`library_breadcrumbs_ui`): 12 px `ui` muted ancestor
+  links (clickable to truncate `nav`; hover `accent_text`), small `ChevronRight`
+  separators, current folder `ui_medium` `ink`, middle segments collapsing to `…`
+  when too long; hidden at the root and in All books (the row also works in the
+  tab popup). Body scrolls a grid of column slots (min 168, max 5 cols, cap 214);
+  visual items use 78% of the slot width: folders are custom landscape
+  open-folder illustrations (`paint_library_folder`) at the old size — `surface`
+  tabbed back + `desk` hollow opening + front flap, empty folders show the
+  opening, non-empty folders show up to 3 paper covers peeking behind the flap
+  (real rendered covers or paper+accent placeholder) — and paper covers are 3:4
+  at the same width with aspect-fit rendered covers. Row heights follow the
+  tallest visual in the row (`folder_h` ~0.82 × width, `file_h` = 4/3 × width)
+  plus 82 px text; visuals are bottom-aligned on that shelf so titles
+  (`paint_centered_clamped`, `ui_medium` 14 px, 2 lines max) and meta
+  (`paint_centered_truncated`) are centered directly 10 px under each item.
+  Folders and paper covers both hover to a 1 px `muted` outline with the same
+  deeper 3-step shadow (`paint_library_card_shadow`); shortcuts get the 22 px
+  `surface` ArrowUpRight badge. No hover delete buttons. Context
   menus (`Popup::context_menu`, 220 px): empty space in folder view → Refresh,
   New folder (FolderPlus), divider, Import file (BookOpen), Import folder
   (FolderOpen); hidden import/new folder in Recents. Empty space in All books →
@@ -464,13 +495,15 @@ cards with aspect-fit rendered covers; settings column max 680 px, row height 60
   folder/Remove shortcut, Delete book, Reset reading progress (accent Reset +
   Cancel). "Show in File Explorer" uses `shell::show_in_explorer`
   (`explorer.exe /select,"path"`).
-- **Library cards:** 3:4 paper (`pal.paper`), 4 px radius, hairline, tight 3-step
-  shadow that deepens on hover, semibold sans title (`ui_medium` 14 px, 2 lines max,
-  word wrap), concrete meta line (`ui` 11.5 px; "Page 4 of 586" / "N pages" /
-  "PDF" / "File missing"), and a thin accent progress bar under the meta line
-  once a book has been read past page 1. Missing covers show "File not found" in
-  `danger` and are not clickable. No hover delete button; book actions are in
-  the right-click menu.
+- **Library cards:** paper covers are 3:4 at the shared visual width (78% of the
+  slot, `pal.paper`), 4 px radius, hairline, tight 3-step shadow
+  (`paint_library_card_shadow`) that deepens on hover with a 1 px `muted` outline
+  (same hover treatment as folders). Semibold sans title (`ui_medium` 14 px, 2
+  lines max, word wrap, centered under the item), centered concrete meta line
+  (`ui` 11.5 px; "Page 4 of 586" / "N pages" / "PDF" / "File missing"), and a
+  thin accent progress bar centered under the meta line once a book has been
+  read past page 1. Missing covers show "File not found" in `danger` and are not
+  clickable. No hover delete button; book actions are in the right-click menu.
 - **Settings page:** flat panels (radius 4, hairline, no shadow), 60 px rows
   with title + caption and a right-aligned control (`switch`, `segmented`,
   `cache_slider`). Group labels are sentence-case muted ui_medium, not all-caps.

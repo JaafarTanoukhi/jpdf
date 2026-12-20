@@ -259,7 +259,7 @@ Rules enforced by `theme::tests`:
   = the lowercase `jpdf` wordmark and heavy emphasis.
 - **Mono**: Consolas (`consola.ttf`) loaded from `%WINDIR%\Fonts` when present,
   falling back to egui's bundled monospace — only for keyboard shortcut hints
-  (`Ctrl O`, `F11`), never for body copy.
+  (e.g. `F11`), never for body copy.
 - **Source**: `theme::install_fonts` registers the bundled faces with egui's
   bundled fonts as glyph fallback; `system_font_fallback` stays `false` (no
   fontique scan).
@@ -410,7 +410,8 @@ all-caps); concrete numerals for page counts.
     `hairline_soft`, `ink` `ui_medium` title. Clicking a tab focuses it for zoom
     (wheel/pinch/shortcuts/zoom cluster/menu/Fit modes apply only to it). Clicking
     the document stage/page/canvas focuses that pane's active tab for zoom;
-    clicking empty chrome — tab-strip space, top bar, tool rail or status bar —
+    clicking empty tab-strip space focuses the active tab in that strip; clicking
+    empty chrome outside the tab strips — top bar, tool rail or status bar —
     clears focus from all tabs; with no focused tab every zoom action applies to
     every open tab with the same relative step (Fit/mode actions set that mode on
     all). Clicking controls/settings keeps focus.
@@ -424,7 +425,10 @@ all-caps); concrete numerals for page counts.
   dragging, the drop preview is painted over the panes: a 2 px `accent`
   insertion line in strips; a 2 px `accent` border + translucent `accent_soft`
   fill over the target stage half for edges, or over the whole stage for centre;
-  dropping outside the window creates a new OS pop-out window with the tab.
+  dropping outside the window creates a new OS pop-out window with the tab
+  (refused when it is the last tab in the main workspace, so at least one tab
+  always remains in the main window; a toast explains it, and restored/remapped
+  layouts bring one tab back to the main workspace).
   Tabs have no right-click context menu (no Pop out / Close / Dock dropdown).
 - **Pop-out windows:** in-process `ViewportBuilder` immediate OS viewports
   sharing the same `Document`s/caches. Each has its own 32 px tab strip (no `+`),
@@ -458,10 +462,11 @@ all-caps); concrete numerals for page counts.
 **Library**
 
 - Left sidebar 204 px (surface): app icon tile (24 px) + `jpdf` wordmark in
-  `ui_bold` 22 px, primary **Quick open** button (no ellipsis; accent, radius 4)
-  with its `Ctrl O` hint, nav items **Library** and **Settings** (active =
-  accent-soft + 2 px accent bar + accent icon/text; no Workspace row). The viewer
-  top-bar wordmark returns to the library without closing open tabs.
+  `ui_bold` 22 px, primary **Quick open** button (no ellipsis; accent, radius 4;
+  no printed shortcut hint, tooltip names `Ctrl+O`), nav items **Library** and
+  **Settings** (active = accent-soft + 2 px accent bar + accent icon/text; no
+  Workspace row). The viewer top-bar wordmark returns to the library without
+  closing open tabs.
 - **Real folder source of truth:** the page mirrors `Documents\jpdf\Library`
   (`$JPDF_DATA_DIR\Library` when set): real subfolders, PDF copies and Windows
   `.lnk` shortcuts (created/read through Shell Link COM, no extra crates);
@@ -473,18 +478,33 @@ all-caps); concrete numerals for page counts.
   when inside a folder or in All books; hover `accent_text`), quiet count
   ("Empty folder"/"N items" in folders, "N books" in All books), and a
   right-aligned `Folders` / `All books` segmented control. No back button,
-  breadcrumb, top-right action buttons or Refresh icon.
-- **Folder view:** 3:4 grid (min 168 px, max 5 columns, cap 214 px), folders
-  first then PDFs, sorted case-insensitively. Folders are custom open-folder
-  illustrations (`paint_library_folder`): tabbed `surface` back, hollow `desk`
+  top-right action buttons or Refresh icon.
+- **Breadcrumbs:** shown only inside a folder in Folders view (`nav.len() > 1`,
+  hidden at the root and in All books), as one quiet row under the title
+  (`library_breadcrumbs_ui`, header grows 72 → 92 px): `Library › Folder ›
+  Subfolder` at 12 px with small `ChevronRight` separators (16 px slots).
+  Earlier segments are `muted` `ui` links (hover `accent_text` + pointer) that
+  truncate the navigation back to that folder; the current folder is `ui_medium`
+  `ink` (truncated to the remaining width if needed). Overlong paths keep the
+  root and trailing segments and collapse the middle to `…`. The same row is
+  embedded in the tab `+` popup.
+- **Folder view:** grid of column slots (min 168 px, max 5 columns, cap 214 px),
+  folders first then PDFs, sorted case-insensitively. Visual items use 78% of the
+  slot width (the old folder size): folders are landscape open-folder
+  illustrations (`paint_library_folder`) — tabbed `surface` back, hollow `desk`
   interior, front flap; empty folders show the hollow opening, non-empty folders
   show up to 3 paper covers peeking out behind the flap (rendered covers, or
-  paper + accent rule while rendering; previews collected recursively up to 3).
-  Folder width is ~78% of the card with a lower front flap (~64% of folder
-  height) and larger 1/2/3-cover spreads so the cover is clearly legible.
-  PDF cards reuse paper covers, shadow, title/meta and progress bar. Shortcuts
-  carry the 22 px `surface` badge with `ArrowUpRight` bottom-left. No hover
-  delete buttons.
+  paper + accent rule while rendering; previews collected recursively up to 3);
+  folder height is 0.82 × width, lower flap top at 64% of folder height, with
+  larger 1/2/3-cover spreads so covers stay legible. PDF covers are 3:4 paper at
+  the same visual width (no longer 214 px wide) with aspect-fit rendered covers,
+  `paint_library_card_shadow` 3-step shadow, title/meta and progress bar.
+  Row heights = tallest visual in the row + 82 px text; visuals sit on a shared
+  shelf bottom, and titles (`paint_centered_clamped`, `ui_medium` 14 px, 2 lines
+  max), meta (`paint_centered_truncated`, 11.5 px) and the progress bar are
+  centered directly 10 px beneath each item. Hovering a folder or file gives the
+  same 1 px `muted` outline and deeper shadow. Shortcuts carry the 22 px
+  `surface` badge with `ArrowUpRight` bottom-left. No hover delete buttons.
 - **Right-click menus** (`Popup::context_menu`, 220 px, `popover_frame`, 28 px
   `menu_item`s with icons, plain labels without trailing ellipses): empty space
   in folder view → Refresh (Refresh), New folder (FolderPlus), divider, Import
@@ -507,7 +527,8 @@ all-caps); concrete numerals for page counts.
   live; other card clicks/navigation and context menus are suppressed while
   editing so an outside click only commits.
 - **All books view:** every PDF recursively under Library (deduplicated by
-  target, sorted by name), using the same paper cards; click opens the book's
+  target, sorted by name), using the same shared-width paper cards with centered
+  titles/meta; click opens the book's
   workspace, Show in folder view navigates folder view to its containing folder
   (including Recents when shown).
 - **Import:** native pickers then Settings → Library → **When importing** ask

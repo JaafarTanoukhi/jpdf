@@ -8,8 +8,8 @@ use crate::model::MarkColor;
 use crate::theme::{Palette, fonts, popover_shadow};
 use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{
-    Color32, CornerRadius, CursorIcon, FontId, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind,
-    Ui, Vec2, pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, FontId, Id, Pos2, Rect, Response, Sense, Stroke,
+    StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 pub fn text_width(ui: &Ui, text: &str, font: FontId) -> f32 {
@@ -581,6 +581,52 @@ pub fn paint_truncated(
     let galley = painter.layout_job(job);
     let size = galley.size();
     painter.galley(pos, galley, color);
+    size
+}
+
+/// Paint a single truncated line of text centered on `center_x`.
+pub fn paint_centered_truncated(
+    painter: &eframe::egui::Painter,
+    center_x: f32,
+    y: f32,
+    max_width: f32,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> Vec2 {
+    let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.halign = Align::Center;
+    job.wrap = TextWrapping {
+        max_width,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+        ..Default::default()
+    };
+    let galley = painter.layout_job(job);
+    let size = galley.size();
+    painter.galley(pos2(center_x, y), galley, color);
+    size
+}
+
+/// Paint wrapped text clamped to `max_rows` lines, centered on `center_x`.
+pub fn paint_centered_clamped(
+    painter: &eframe::egui::Painter,
+    center_x: f32,
+    y: f32,
+    max_width: f32,
+    max_rows: usize,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> Vec2 {
+    let mut job = LayoutJob::simple(text.to_owned(), font, color, max_width);
+    job.halign = Align::Center;
+    job.wrap.max_rows = max_rows;
+    job.wrap.overflow_character = Some('…');
+    let galley = painter.layout_job(job);
+    let size = galley.size();
+    painter.galley(pos2(center_x, y), galley, color);
     size
 }
 

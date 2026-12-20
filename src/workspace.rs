@@ -632,6 +632,10 @@ impl Workspace {
         let Some(from) = self.locate_tab(tab) else {
             return false;
         };
+        // Never move the last tab out of the main workspace.
+        if matches!(from, TabLocation::Pane(_)) && self.all_tabs().len() <= 1 {
+            return false;
+        }
         if from == TabLocation::Popout(to) {
             let Some(p) = self.popout_mut(to) else {
                 return false;
@@ -701,7 +705,8 @@ impl Workspace {
     }
 
     /// Pull `tab` out of a main pane into a new pop-out window. Returns false
-    /// if the tab is already in a popout or unknown.
+    /// if the tab is already in a popout, unknown, or the last tab left in the
+    /// main workspace.
     pub fn popout_tab(
         &mut self,
         tab: TabId,
@@ -717,6 +722,9 @@ impl Workspace {
         if !matches!(self.locate_tab(tab), Some(TabLocation::Pane(_))) {
             return false;
         }
+        if self.all_tabs().len() <= 1 {
+            return false;
+        }
         self.remove_tab(tab);
         self.popouts.push(Popout::new(
             popout_id,
@@ -727,6 +735,35 @@ impl Workspace {
             width,
             height,
         ));
+        true
+    }
+
+    /// Guarantee the main workspace has a tab: when all remaining tabs live
+    /// in pop-out windows, move one back into a fresh root pane. Returns true
+    /// when a tab was moved.
+    pub fn ensure_main_tab(&mut self, new_pane_id: PaneId) -> bool {
+        if self.root.is_some() {
+            return false;
+        }
+        let mut removed_popout = None;
+        let Some(tab) = self.popouts.iter_mut().find_map(|popout| {
+            let tab = popout
+                .active
+                .filter(|tab| popout.tabs.contains(tab))
+                .or_else(|| popout.tabs.first().copied())?;
+            popout.tabs.retain(|&t| t != tab);
+            popout.normalize();
+            if popout.tabs.is_empty() {
+                removed_popout = Some(popout.id);
+            }
+            Some(tab)
+        }) else {
+            return false;
+        };
+        if let Some(id) = removed_popout {
+            self.popouts.retain(|popout| popout.id != id);
+        }
+        self.set_root_pane(new_pane_id, tab);
         true
     }
 
@@ -1035,15 +1072,33 @@ mod tests {
         assert!(ws.pane(2).is_none());
         assert_eq!(ws.popouts.len(), 1);
         assert_eq!(ws.popouts[0].active, Some(11));
-        ws.move_tab_to_popout(10, 7, None);
-        assert!(ws.is_empty());
-        assert_eq!(ws.popouts[0].tabs, vec![11, 10]);
 
         let moved = ws.dock_popout(7, 3);
-        assert_eq!(moved.len(), 2);
+        assert_eq!(moved.len(), 1);
         assert!(ws.popouts.is_empty());
-        assert_eq!(ws.active_pane(), Some(3));
-        assert_eq!(ws.pane(3).unwrap().tabs, vec![11, 10]);
+        assert_eq!(ws.active_pane(), Some(1));
+        assert_eq!(ws.pane(1).unwrap().tabs, vec![10, 11]);
+    }
+
+    #[test]
+    fn at_least_one_tab_stays_in_the_main_workspace() {
+        let mut ws = Workspace::new();
+        ws.set_root_pane(1, 10);
+        ws.add_tab(1, 11, None);
+        assert!(ws.popout_tab(11, 7, 100.0, 80.0, 900.0, 700.0));
+        assert!(!ws.popout_tab(10, 8, 100.0, 80.0, 900.0, 700.0));
+        assert!(!ws.move_tab_to_popout(10, 7, None));
+        assert_eq!(ws.all_tabs(), vec![10]);
+        assert_eq!(ws.popouts[0].tabs, vec![11]);
+
+        // Restoring an all-popped-out layout brings one tab back to main.
+        ws.remove_tab(10);
+        assert!(ws.is_empty());
+        assert!(ws.ensure_main_tab(2));
+        assert!(!ws.ensure_main_tab(3));
+        assert_eq!(ws.all_tabs(), vec![11]);
+        assert!(ws.popouts.is_empty());
+        assert_eq!(ws.pane(2).unwrap().active, Some(11));
     }
 
     #[test]

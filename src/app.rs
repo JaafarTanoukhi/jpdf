@@ -20,9 +20,9 @@ use crate::theme::{self, Palette, fonts, metrics, popover_shadow, with_alpha};
 use crate::update::{self, DownloadProgress, LatestRelease, UpdateState};
 use crate::viewer::{EngineRequest, SaveStatus, Tool, Viewer, ViewerConfig};
 use crate::widgets::{
-    ButtonKind, button, button_width, icon_button, menu_divider, menu_item, paint_clamped,
-    paint_truncated, popover_frame, rail_button, segmented, segmented_width, swatch_dot, switch,
-    text_width, toolbar_button, toolbar_button_width,
+    ButtonKind, button, button_width, icon_button, menu_divider, menu_item, paint_centered_clamped,
+    paint_centered_truncated, paint_clamped, paint_truncated, popover_frame, rail_button, segmented,
+    segmented_width, swatch_dot, switch, text_width, toolbar_button, toolbar_button_width,
 };
 use crate::workspace::{
     DropZone, LayoutNode, Pane, PaneId, Popout, PopoutId, SplitAxis, TabId, Workspace,
@@ -76,6 +76,7 @@ enum AppCmd {
 /// One breadcrumb/navigation segment in the folder-backed Library.
 #[derive(Clone, Debug)]
 struct LibrarySegment {
+    name: String,
     path: PathBuf,
 }
 
@@ -146,7 +147,7 @@ struct LibraryUiActions {
     go_root: bool,
     switch_view: Option<LibraryView>,
     enter_folder: Option<LibrarySegment>,
-    show_in_folder: Option<Vec<LibrarySegment>>,
+    navigate: Option<Vec<LibrarySegment>>,
     refresh: bool,
     import_pdf: bool,
     import_folder: bool,
@@ -569,7 +570,7 @@ impl JpdfApp {
         if self.settings.recents_enabled {
             let _ = library::ensure_recents();
         }
-        self.library.nav = vec![LibrarySegment { path: root.clone() }];
+        self.library.nav = vec![library_root_segment(root.clone())];
         if self.storage.meta("library_fs_v1").is_none() {
             for book in self.storage.books() {
                 let path = PathBuf::from(&book.path);
@@ -940,7 +941,7 @@ impl JpdfApp {
     /// or the Library root when it isn't in the Library.
     fn initial_tab_picker_nav(&self) -> Vec<LibrarySegment> {
         let root = library::library_root();
-        let root_nav = vec![LibrarySegment { path: root.clone() }];
+        let root_nav = vec![library_root_segment(root.clone())];
         let Some(target) = self
             .workspace
             .active_tab()
@@ -965,6 +966,7 @@ impl JpdfApp {
                     }
                     let mut next = current.to_vec();
                     next.push(LibrarySegment {
+                        name: entry.name.clone(),
                         path: entry.path.clone(),
                     });
                     let children = library::scan_dir(&entry.path);
@@ -1183,6 +1185,10 @@ impl JpdfApp {
                 self.next_pane_id += 1;
                 workspace.set_root_pane(pane, id);
             }
+        }
+        let pane = self.next_pane_id;
+        if workspace.ensure_main_tab(pane) {
+            self.next_pane_id += 1;
         }
 
         self.tabs = created;
@@ -1797,6 +1803,10 @@ impl JpdfApp {
             .next_popout_id
             .max(workspace.popouts.iter().map(|p| p.id).max().unwrap_or(0) + 1)
             .max(1);
+        let pane = self.next_pane_id;
+        if workspace.ensure_main_tab(pane) {
+            self.next_pane_id += 1;
+        }
         self.tabs = restored;
         self.workspace = workspace;
         self.zoom_focus = None;
@@ -3485,7 +3495,7 @@ impl JpdfApp {
             paint_wordmark(&painter, logo, left, top + 12.0, 24.0, 22.0, pal.ink);
         }
 
-        // Primary action: Open PDF… with its shortcut hint.
+        // Primary action: Quick open.
         let open_rect = Rect::from_min_size(pos2(left, top + 44.0), vec2(width, 34.0));
         if open_pdf_button(ui, pal, open_rect).clicked() {
             cmd = Some(AppCmd::OpenDialog);
@@ -3567,7 +3577,7 @@ impl JpdfApp {
             go_root,
             switch_view,
             enter_folder,
-            show_in_folder,
+            navigate,
             refresh,
             import_pdf,
             import_folder,
@@ -3592,7 +3602,7 @@ impl JpdfApp {
             self.library.drag = None;
             self.refresh_library();
         }
-        if let Some(nav) = show_in_folder {
+        if let Some(nav) = navigate {
             self.library.view = LibraryView::Folders;
             self.library.nav = nav;
             self.library.drag = None;
@@ -3793,7 +3803,7 @@ impl JpdfApp {
             picker.browser.drag = None;
             nav_changed = true;
         }
-        if let Some(nav) = actions.show_in_folder.take() {
+        if let Some(nav) = actions.navigate.take() {
             picker.browser.view = LibraryView::Folders;
             picker.browser.nav = nav;
             picker.browser.drag = None;
@@ -4701,6 +4711,10 @@ impl JpdfApp {
         };
         match target {
             DragTarget::Outside => {
+                if self.workspace.all_tabs().len() <= 1 {
+                    self.set_toast("Keep at least one tab in the main window.".to_string());
+                    return;
+                }
                 let outer = ctx.input(|i| i.viewport().outer_rect);
                 let base = outer.map(|r| r.min).unwrap_or_else(|| pos2(80.0, 80.0));
                 let width = outer.map(|r| r.width()).unwrap_or(1100.0).clamp(640.0, 1100.0);
@@ -4829,7 +4843,11 @@ impl JpdfApp {
             pane_tab_rects.push((pane_id, out.tab_rects.clone()));
 
             if out.empty_clicked {
-                self.zoom_focus = None;
+                self.zoom_focus = self
+                    .workspace
+                    .pane(pane_id)
+                    .and_then(|pane| pane.active)
+                    .or(self.zoom_focus);
             }
             if out.open_dialog {
                 self.workspace.set_active_pane(pane_id);
@@ -5146,7 +5164,7 @@ impl JpdfApp {
                 );
                 let strip_tabs = out.tab_rects.clone();
                 if out.empty_clicked {
-                    *zoom_focus = None;
+                    *zoom_focus = popout.active.or(*zoom_focus);
                 }
                 if let Some((tab, grab_x)) = out.drag_started
                     && tab_drag.is_none()
@@ -5830,6 +5848,13 @@ fn collect_cover_requests(
     }
 }
 
+fn library_root_segment(path: PathBuf) -> LibrarySegment {
+    LibrarySegment {
+        name: "Library".to_string(),
+        path,
+    }
+}
+
 fn library_scanned_entries(nav: &[LibrarySegment], recents_enabled: bool) -> Vec<LibraryEntry> {
     let dir = nav
         .last()
@@ -5866,17 +5891,160 @@ fn refresh_library_browser(browser: &mut LibraryBrowserState, recents_enabled: b
     }
 }
 
+/// Minimal single-line breadcrumb row under the Library header: root and
+/// ancestor folders are clickable; the current folder is ink `ui_medium`.
+/// Overlong paths keep the root and trailing folders with a leading "…".
+/// Returns the clicked ancestor index, if any.
+fn library_breadcrumbs_ui(
+    ui: &mut Ui,
+    pal: &Palette,
+    nav: &[LibrarySegment],
+    left: f32,
+    max_w: f32,
+    top: f32,
+    locked: bool,
+) -> Option<usize> {
+    let count = nav.len();
+    if count <= 1 || max_w <= 0.0 {
+        return None;
+    }
+    let link_font = fonts::ui(12.0);
+    let current_font = fonts::ui_medium(12.0);
+    let sep = 16.0_f32;
+    let widths: Vec<f32> = nav
+        .iter()
+        .enumerate()
+        .map(|(index, segment)| {
+            let font = if index + 1 == count {
+                current_font.clone()
+            } else {
+                link_font.clone()
+            };
+            text_width(ui, &segment.name, font)
+        })
+        .collect();
+    let ellipsis_w = text_width(ui, "…", link_font.clone());
+    let full_w: f32 = widths.iter().sum::<f32>() + sep * (count - 1) as f32;
+    // Slots are (nav index or None for "…", width).
+    let mut slots: Vec<(Option<usize>, f32)> = Vec::new();
+    if full_w <= max_w {
+        for (index, width) in widths.iter().enumerate() {
+            slots.push((Some(index), *width));
+        }
+    } else {
+        let mut suffix_start = None;
+        for start in 1..count {
+            let tail: f32 =
+                widths[start..].iter().sum::<f32>() + sep * (count - 1 - start) as f32;
+            if widths[0] + sep + ellipsis_w + sep + tail <= max_w {
+                suffix_start = Some(start);
+                break;
+            }
+        }
+        if let Some(start) = suffix_start {
+            slots.push((Some(0), widths[0]));
+            slots.push((None, ellipsis_w));
+            for (index, width) in widths.iter().enumerate().skip(start) {
+                slots.push((Some(index), *width));
+            }
+        } else if ellipsis_w + sep + widths[count - 1] <= max_w {
+            slots.push((None, ellipsis_w));
+            slots.push((Some(count - 1), widths[count - 1]));
+        } else {
+            slots.push((Some(count - 1), widths[count - 1]));
+        }
+    }
+
+    let cy = top + 8.0;
+    let clip = ui.clip_rect();
+    let painter = ui.painter().with_clip_rect(clip);
+    let mut x = left;
+    let mut clicked = None;
+    for (slot_index, &(index, width)) in slots.iter().enumerate() {
+        if slot_index > 0 {
+            paint_icon(
+                &painter,
+                Rect::from_center_size(pos2(x + sep * 0.5, cy), Vec2::splat(10.0)),
+                Icon::ChevronRight,
+                pal.muted,
+                1.5,
+            );
+            x += sep;
+        }
+        let Some(index) = index else {
+            painter.text(
+                pos2(x, cy),
+                Align2::LEFT_CENTER,
+                "…",
+                link_font.clone(),
+                pal.muted,
+            );
+            x += width;
+            continue;
+        };
+        let is_last = index + 1 == count;
+        let label = nav[index].name.as_str();
+        if is_last {
+            let remaining = (left + max_w - x).max(0.0);
+            if width <= remaining {
+                painter.text(
+                    pos2(x, cy),
+                    Align2::LEFT_CENTER,
+                    label,
+                    current_font.clone(),
+                    pal.ink,
+                );
+            } else {
+                paint_truncated(
+                    &painter,
+                    pos2(x, cy - 8.0),
+                    remaining,
+                    label,
+                    current_font.clone(),
+                    pal.ink,
+                );
+            }
+            x += width.min(remaining);
+        } else {
+            let hit = Rect::from_min_size(pos2(x - 2.0, top - 2.0), vec2(width + 4.0, 20.0));
+            let response =
+                ui.interact(hit, ui.scope_id().with(("jpdf-crumb", index)), Sense::click());
+            let hovered = response.hovered();
+            let color = if hovered && !locked {
+                pal.accent_text
+            } else {
+                pal.muted
+            };
+            painter.text(
+                pos2(x, cy),
+                Align2::LEFT_CENTER,
+                label,
+                link_font.clone(),
+                color,
+            );
+            if hovered && !locked {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if response.clicked() && !locked {
+                clicked = Some(index);
+            }
+            x += width;
+        }
+    }
+    clicked
+}
+
 fn build_all_books_list(recents_enabled: bool) -> Vec<LibraryBookItem> {
     let root = library::library_root();
-    let root_segment = LibrarySegment { path: root.clone() };
+    let root_segment = library_root_segment(root.clone());
     let nested = library::walk_books(&root, recents_enabled);
     let mut dedup: HashMap<String, LibraryBookItem> = HashMap::new();
     for nested_book in nested {
         let key = crate::storage::normalize_path(&nested_book.entry.target);
         let mut nav = Vec::with_capacity(1 + nested_book.folders.len());
         nav.push(root_segment.clone());
-        for (_name, path) in nested_book.folders {
-            nav.push(LibrarySegment { path });
+        for (name, path) in nested_book.folders {
+            nav.push(LibrarySegment { name, path });
         }
         let is_recents = nav
             .last()
@@ -5977,7 +6145,9 @@ fn library_browser_ui(
             let content_w = (avail_w - 2.0 * margin).max(200.0);
 
             // ---- Header: clickable Library title, count and view toggle ----
-            let (header, _) = ui.allocate_exact_size(vec2(avail_w, 72.0), Sense::hover());
+            let show_crumbs = view == LibraryView::Folders && nav.len() > 1;
+            let header_h = if show_crumbs { 92.0 } else { 72.0 };
+            let (header, _) = ui.allocate_exact_size(vec2(avail_w, header_h), Sense::hover());
             let left = header.min.x + margin;
             let right = header.max.x - margin;
             let can_go_root = nav.len() > 1 || view != LibraryView::Folders;
@@ -6046,6 +6216,19 @@ fn library_browser_ui(
                 {
                     actions.switch_view = Some(picked);
                 }
+            }
+            if show_crumbs
+                && let Some(index) = library_breadcrumbs_ui(
+                    ui,
+                    pal,
+                    &nav,
+                    left,
+                    content_w,
+                    header.min.y + 58.0,
+                    had_inline_edit,
+                )
+            {
+                actions.navigate = Some(nav[..=index].to_vec());
             }
             ui.add_space(8.0);
 
@@ -6136,12 +6319,33 @@ fn library_browser_ui(
                 let card_w =
                     ((content_w - gap_x * (cols - 1) as f32) / cols as f32).min(214.0);
                 let grid_left = left;
-                let cover_h = (card_w * 4.0 / 3.0).round();
+                // Folders and paper covers share the same visual width (the old
+                // folder size); titles/meta sit directly beneath, centered on a
+                // shared shelf baseline for each row.
+                let visual_w = (card_w * 0.78).max(96.0).min(card_w);
+                let folder_h = (visual_w * 0.82).round();
+                let file_h = (visual_w * 4.0 / 3.0).round();
                 let text_h = 82.0_f32;
-                let cell_h = cover_h + text_h;
                 let rows = entries.len().div_ceil(cols);
-                let grid_h =
-                    rows as f32 * cell_h + rows.saturating_sub(1) as f32 * gap_y + 36.0;
+                let mut row_heights = Vec::with_capacity(rows);
+                for row in 0..rows {
+                    let start = row * cols;
+                    let end = ((row + 1) * cols).min(entries.len());
+                    let visual_h = entries[start..end]
+                        .iter()
+                        .map(|entry| if entry.is_dir { folder_h } else { file_h })
+                        .fold(0.0_f32, f32::max);
+                    row_heights.push(visual_h + text_h);
+                }
+                let mut row_y = Vec::with_capacity(rows);
+                let mut row_top = 0.0_f32;
+                for height in &row_heights {
+                    row_y.push(row_top);
+                    row_top += height + gap_y;
+                }
+                let grid_h = row_heights.iter().sum::<f32>()
+                    + rows.saturating_sub(1) as f32 * gap_y
+                    + 36.0;
                 let (grid, _) = ui.allocate_exact_size(vec2(avail_w, grid_h), Sense::hover());
                 let clip = ui.clip_rect();
                 let painter = ui.painter().with_clip_rect(clip);
@@ -6149,18 +6353,24 @@ fn library_browser_ui(
                 for (index, entry) in entries.iter().enumerate() {
                     let col = index % cols;
                     let row = index / cols;
+                    let row_height = row_heights[row];
                     let cell = Rect::from_min_size(
                         pos2(
                             grid_left + col as f32 * (card_w + gap_x),
-                            grid.min.y + row as f32 * (cell_h + gap_y),
+                            grid.min.y + row_y[row],
                         ),
-                        vec2(card_w, cell_h),
+                        vec2(card_w, row_height),
                     );
                     if !cell.intersects(clip) {
                         continue;
                     }
-                    let cover = Rect::from_min_size(cell.min, vec2(card_w, cover_h));
                     let is_folder = entry.is_dir;
+                    let visual_h = if is_folder { folder_h } else { file_h };
+                    let shelf_bottom = cell.min.y + row_height - text_h;
+                    let visual = Rect::from_min_size(
+                        pos2(cell.center().x - visual_w * 0.5, shelf_bottom - visual_h),
+                        vec2(visual_w, visual_h),
+                    );
                     let shortcut = entry.shortcut;
                     let missing = entry.missing;
                     let managed = library::is_recents_dir(&entry.path);
@@ -6211,10 +6421,10 @@ fn library_browser_ui(
                                 cover_textures.get(&preview_key)
                             })
                             .collect();
-                        paint_library_folder(&painter, pal, cover, &slots, hovered, shortcut);
+                        paint_library_folder(&painter, pal, visual, &slots, hovered, shortcut);
                         if missing {
                             painter.text(
-                                cover.center(),
+                                visual.center(),
                                 Align2::CENTER_CENTER,
                                 "Folder not found",
                                 fonts::ui(12.5),
@@ -6225,7 +6435,7 @@ fn library_browser_ui(
                         paint_pdf_cover(
                             &painter,
                             pal,
-                            cover,
+                            visual,
                             &entry.name,
                             cover_textures.get(&key),
                             missing,
@@ -6240,7 +6450,7 @@ fn library_browser_ui(
                             && cell.contains(drag.pointer)
                     }) {
                         painter.rect_stroke(
-                            cover.expand(2.0),
+                            visual.expand(2.0),
                             CornerRadius::same(5),
                             Stroke::new(2.0, pal.accent),
                             StrokeKind::Inside,
@@ -6250,7 +6460,7 @@ fn library_browser_ui(
                     let meta_y = if editing_this {
                         let edit = inline_edit.as_mut().expect("editing folder");
                         let field_rect = Rect::from_min_size(
-                            pos2(cover.min.x, cover.max.y + 8.0),
+                            pos2(cell.min.x, visual.max.y + 8.0),
                             vec2(card_w, 26.0),
                         );
                         {
@@ -6301,16 +6511,17 @@ fn library_browser_ui(
                         }
                         field_rect.max.y + 3.0
                     } else {
-                        let title_size = paint_clamped(
+                        let title_size = paint_centered_clamped(
                             &painter,
-                            pos2(cover.min.x, cover.max.y + 10.0),
+                            cell.center().x,
+                            visual.max.y + 10.0,
                             card_w,
                             2,
                             &entry.name,
                             fonts::ui_medium(14.0),
                             if missing { pal.muted } else { pal.ink },
                         );
-                        cover.max.y + 10.0 + title_size.y + 1.0
+                        visual.max.y + 10.0 + title_size.y + 1.0
                     };
                     let (meta, meta_color) = if missing {
                         (
@@ -6344,9 +6555,10 @@ fn library_browser_ui(
                     } else {
                         ("PDF".to_string(), pal.muted)
                     };
-                    paint_truncated(
+                    paint_centered_truncated(
                         &painter,
-                        pos2(cover.min.x, meta_y),
+                        cell.center().x,
+                        meta_y,
                         card_w,
                         &meta,
                         fonts::ui(11.5),
@@ -6361,8 +6573,8 @@ fn library_browser_ui(
                             .clamp(0.0, 1.0);
                         let bar_y = meta_y + 19.0;
                         let track = Rect::from_min_max(
-                            pos2(cover.min.x, bar_y),
-                            pos2(cover.max.x, bar_y + 3.0),
+                            pos2(visual.min.x, bar_y),
+                            pos2(visual.max.x, bar_y + 3.0),
                         );
                         painter.rect_filled(
                             track,
@@ -6484,6 +6696,7 @@ fn library_browser_ui(
                     if !had_inline_edit && response.clicked() && !missing {
                         if is_folder {
                             actions.enter_folder = Some(LibrarySegment {
+                                name: entry.name.clone(),
                                 path: if shortcut {
                                     entry.target.clone()
                                 } else {
@@ -6540,7 +6753,8 @@ fn library_browser_ui(
                 let card_w =
                     ((content_w - gap_x * (cols - 1) as f32) / cols as f32).min(214.0);
                 let grid_left = left;
-                let cover_h = (card_w * 4.0 / 3.0).round();
+                let visual_w = (card_w * 0.78).max(96.0).min(card_w);
+                let cover_h = (visual_w * 4.0 / 3.0).round();
                 let text_h = 82.0_f32;
                 let cell_h = cover_h + text_h;
                 let rows = all_books.len().div_ceil(cols);
@@ -6563,7 +6777,10 @@ fn library_browser_ui(
                     if !cell.intersects(clip) {
                         continue;
                     }
-                    let cover = Rect::from_min_size(cell.min, vec2(card_w, cover_h));
+                    let cover = Rect::from_min_size(
+                        pos2(cell.center().x - visual_w * 0.5, cell.min.y),
+                        vec2(visual_w, cover_h),
+                    );
                     let entry = &book.entry;
                     let missing = entry.missing;
                     let shortcut = entry.shortcut;
@@ -6581,9 +6798,10 @@ fn library_browser_ui(
                         shortcut,
                         hovered,
                     );
-                    let title_size = paint_clamped(
+                    let title_size = paint_centered_clamped(
                         &painter,
-                        pos2(cover.min.x, cover.max.y + 10.0),
+                        cell.center().x,
+                        cover.max.y + 10.0,
                         card_w,
                         2,
                         &entry.name,
@@ -6607,9 +6825,10 @@ fn library_browser_ui(
                         ("PDF".to_string(), pal.muted)
                     };
                     let meta_y = cover.max.y + 10.0 + title_size.y + 1.0;
-                    paint_truncated(
+                    paint_centered_truncated(
                         &painter,
-                        pos2(cover.min.x, meta_y),
+                        cell.center().x,
+                        meta_y,
                         card_w,
                         &meta,
                         fonts::ui(11.5),
@@ -6657,7 +6876,7 @@ fn library_browser_ui(
                             )
                             .clicked()
                             {
-                                actions.show_in_folder = Some(book.nav.clone());
+                                actions.navigate = Some(book.nav.clone());
                                 ui.close();
                             }
                             if menu_item(
@@ -6872,41 +7091,61 @@ fn paint_shortcut_badge(painter: &egui::Painter, pal: &Palette, cover: Rect) {
     );
 }
 
-/// Open-folder illustration: an empty open folder has a visible empty interior;
-/// non-empty folders show up to three paper covers peeking out behind the front
-/// flap (with texture once rendered, placeholder paper before that).
+/// Three-step soft shadow shared by Library folder and paper cards; hover
+/// deepens it slightly for both.
+fn paint_library_card_shadow(
+    painter: &egui::Painter,
+    pal: &Palette,
+    rect: Rect,
+    hovered: bool,
+) {
+    let strength = if hovered { 1.35 } else { 1.0 };
+    let base_alpha = pal.page_shadow.a() as f32 / 255.0;
+    for (expand, dy, mul) in [
+        (5.0_f32, 2.5_f32, 0.12_f32),
+        (2.6, 1.3, 0.24),
+        (1.0, 0.5, 0.46),
+    ] {
+        let alpha = (base_alpha * mul * strength).clamp(0.0, 0.7);
+        painter.rect_filled(
+            rect.expand(expand).translate(vec2(0.0, dy)),
+            CornerRadius::same(4),
+            with_alpha(pal.page_shadow, alpha),
+        );
+    }
+}
+
+/// Open-folder illustration at its own landscape size: empty folders show the
+/// hollow interior; non-empty folders show up to three paper covers peeking
+/// behind the front flap. Hover uses the same muted outline and deepened
+/// shadow as paper covers.
 fn paint_library_folder(
     painter: &egui::Painter,
     pal: &Palette,
-    cover: Rect,
+    folder: Rect,
     preview_slots: &[Option<&(TextureHandle, f32)>],
     hovered: bool,
     shortcut: bool,
 ) {
-    let fw = (cover.width() * 0.78).max(96.0);
-    let fh = fw * 0.82;
-    let x0 = cover.center().x - fw * 0.5;
-    let y0 = cover.center().y - fh * 0.5;
-    let x1 = x0 + fw;
-    let y1 = y0 + fh;
-    let tab_h = (fh * 0.14).clamp(8.0, 14.0);
-    let tab_w = fw * 0.38;
+    let x0 = folder.min.x;
+    let y0 = folder.min.y;
+    let x1 = folder.max.x;
+    let y1 = folder.max.y;
+    let tab_h = (folder.height() * 0.14).clamp(8.0, 14.0);
+    let tab_w = folder.width() * 0.38;
     let body_top = y0 + tab_h;
-    let stroke = Stroke::new(1.0, if hovered { pal.muted } else { pal.hairline });
-    let hover_wash = |rect: Rect, radius: u8| {
-        if hovered {
-            painter.rect_filled(rect, CornerRadius::same(radius), pal.hover);
-        }
-    };
+    let stroke = Stroke::new(
+        1.0,
+        if hovered { pal.muted } else { pal.page_border },
+    );
 
     let body = Rect::from_min_max(pos2(x0, body_top), pos2(x1, y1));
+    paint_library_card_shadow(painter, pal, body, hovered);
     painter.rect_filled(body, CornerRadius::same(4), pal.surface);
-    hover_wash(body, 4);
     painter.rect_stroke(body, CornerRadius::same(4), stroke, StrokeKind::Inside);
 
     let tab = Rect::from_min_max(pos2(x0, y0), pos2(x0 + tab_w, body_top + 4.0));
     painter.rect_filled(tab, CornerRadius::same(4), pal.surface);
-    hover_wash(tab, 4);
     painter.rect_stroke(tab, CornerRadius::same(4), stroke, StrokeKind::Inside);
 
     // Hollow interior of the open folder.
@@ -6922,7 +7161,7 @@ fn paint_library_folder(
         StrokeKind::Inside,
     );
 
-    let y_front = y0 + fh * 0.64;
+    let y_front = y0 + folder.height() * 0.64;
     if !preview_slots.is_empty() {
         let n = preview_slots.len().min(3);
         let gap = 3.0;
@@ -6934,7 +7173,7 @@ fn paint_library_folder(
         };
         let ph = pw * 4.0 / 3.0;
         let total = n as f32 * pw + (n as f32 - 1.0) * gap;
-        let start_x = cover.center().x - total * 0.5;
+        let start_x = folder.center().x - total * 0.5;
         let top_y = (y_front + 8.0 - ph).max(y0 + tab_h - 4.0);
         for (index, slot) in preview_slots.iter().take(3).enumerate() {
             let rect = Rect::from_min_size(
@@ -6977,13 +7216,12 @@ fn paint_library_folder(
         }
     }
 
-    let flap = Rect::from_min_max(pos2(x0 - 2.0, y_front), pos2(x1 + 2.0, y1 + 2.0));
+    let flap = Rect::from_min_max(pos2(x0, y_front), pos2(x1, y1));
     painter.rect_filled(flap, CornerRadius::same(4), pal.surface);
-    hover_wash(flap, 4);
     painter.rect_stroke(flap, CornerRadius::same(4), stroke, StrokeKind::Inside);
 
     if shortcut {
-        paint_shortcut_badge(painter, pal, cover);
+        paint_shortcut_badge(painter, pal, folder);
     }
 }
 
@@ -6997,20 +7235,7 @@ fn paint_pdf_cover(
     shortcut: bool,
     hovered: bool,
 ) {
-    let strength = if hovered { 1.35 } else { 1.0 };
-    let base_alpha = pal.page_shadow.a() as f32 / 255.0;
-    for (expand, dy, mul) in [
-        (5.0_f32, 2.5_f32, 0.12_f32),
-        (2.6, 1.3, 0.24),
-        (1.0, 0.5, 0.46),
-    ] {
-        let alpha = (base_alpha * mul * strength).clamp(0.0, 0.7);
-        painter.rect_filled(
-            cover.expand(expand).translate(vec2(0.0, dy)),
-            CornerRadius::same(4),
-            with_alpha(pal.page_shadow, alpha),
-        );
-    }
+    paint_library_card_shadow(painter, pal, cover, hovered);
     painter.rect_filled(
         cover,
         CornerRadius::same(4),
@@ -7058,7 +7283,7 @@ fn paint_pdf_cover(
     painter.rect_stroke(
         cover.shrink(0.5),
         CornerRadius::same(4),
-        Stroke::new(1.0, if hovered { pal.hairline } else { pal.page_border }),
+        Stroke::new(1.0, if hovered { pal.muted } else { pal.page_border }),
         StrokeKind::Inside,
     );
     if shortcut {
@@ -7156,6 +7381,10 @@ fn remap_workspace(
     }
     let valid: HashSet<TabId> = tab_map.values().copied().collect();
     workspace.retain_tabs(&valid);
+    let pane = *next_pane_id;
+    if workspace.ensure_main_tab(pane) {
+        *next_pane_id += 1;
+    }
     workspace
 }
 
@@ -7771,7 +8000,7 @@ fn zoom_cluster(
     (hit, pct_response)
 }
 
-/// Accent primary button in the home sidebar with its keyboard hint on the right.
+/// Accent primary button in the home sidebar.
 fn open_pdf_button(ui: &mut Ui, pal: &Palette, rect: Rect) -> Response {
     let response = ui.interact(rect, ui.scope_id().with("jpdf-open-pdf"), Sense::click());
     let hovered = response.hovered();
@@ -7793,13 +8022,6 @@ fn open_pdf_button(ui: &mut Ui, pal: &Palette, rect: Rect) -> Response {
             "Quick open",
             fonts::ui_medium(13.0),
             fg,
-        );
-        painter.text(
-            pos2(rect.max.x - 10.0, rect.center().y),
-            Align2::RIGHT_CENTER,
-            "Ctrl O",
-            fonts::mono(10.0),
-            with_alpha(fg, 0.72),
         );
     }
     if hovered {

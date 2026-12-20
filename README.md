@@ -19,13 +19,19 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 - Home sidebar (app icon + `jpdf` wordmark, **Quick open**, Library / Settings)
   with a **real Windows folder-backed library** (`Documents\jpdf\Library`):
   minimal header with clickable **Library** title, quiet count and a **Folders /
-  All books** segmented toggle; no back button, breadcrumb, action buttons or
-  refresh icon. Right-click empty space for Refresh, New folder (directly under
+  All books** segmented toggle; no back button, action buttons or refresh icon.
+  Inside folders a minimal breadcrumb row under the title shows `Library ›
+  Folder › Subfolder` (earlier segments clickable, current folder emphasized,
+  small chevrons; hidden at the root and in All books, also inside the tab
+  popup). Right-click empty space for Refresh, New folder (directly under
   Refresh, with an inline Windows-style naming field: type, Enter or click
   outside to confirm, Esc cancels — no modal), Import file and Import folder
   (inside Recents only Refresh); in All books it offers Switch to folder view.
-  Folder cards are open-folder illustrations that stay hollow when empty and
-  show up to three real book covers peeking out when non-empty. Manual Explorer
+  Folder cards are open-folder illustrations that keep their landscape size,
+  stay hollow when empty and show up to three real book covers peeking out when
+  non-empty; PDF paper covers are 3:4 at that same visual width, and every
+  title/meta line is centered directly beneath its folder or cover (hover
+  outlines and shadow match for both). Manual Explorer
   changes appear automatically. Right-click a book for Show in File Explorer,
   Reset book progress (plus Show in folder view in All books) and Delete — reset
   and delete ask for confirmation. Unsupported files are ignored. Drag a PDF
@@ -47,7 +53,7 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   multiple bookmarks off by default), Appearance (System / Light / Dark theme —
   light and dark "Charcoal"), Memory (page cache slider), **Updates** (check for
   updates), and on Windows a **Windows** group with *Default PDF app → Set as
-  default…* (opens Windows Default apps for jpdf)
+  default* (opens Windows Default apps for jpdf)
 - Drop a PDF anywhere or use `Ctrl`+`O` (quick open adds a new tab in the active
   pane; files opened this way or via Windows double-click land in Recents).
   Context menus and buttons use plain labels without trailing ellipses.
@@ -59,8 +65,9 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   another pane (drop in its centre), or split side-by-side/top-bottom by dropping
   on a pane edge. Drag the gap divider to resize splits. Clicking a tab focuses
   it for zoom (accent highlight), so zooming only affects that tab; clicking the
-  page or canvas focuses that pane's active tab, while clicking empty chrome
-  (tab strip, top bar, tool rail, status bar) clears tab focus and zoom then
+  page or canvas focuses that pane's active tab, and clicking empty tab-strip
+  space focuses the active tab in that strip. Clicking empty chrome outside the
+  tab strips (top bar, tool rail, status bar) clears tab focus and zoom then
   applies the same relative step to every open tab. Zoom buttons/menu/shortcuts
   follow the same focused-vs-all rule.
 - **Main tab per PDF:** the first tab of each PDF has no close button and
@@ -83,8 +90,10 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   marks, notes, bookmarks and undo/redo stay shared live across every view.
 - Pop-out OS windows: drag a tab outside the window to pop it out; the pop-out
   has its own tab strip, top bar, rail and status bar and shares
-  documents/caches with the main window. Tabs have no right-click menu; drag a
-  pop-out tab outside its window (or close the window) to dock back.
+  documents/caches with the main window. The last tab left in the main window
+  can't be popped out — at least one tab always stays in the main window. Tabs
+  have no right-click menu; drag a pop-out tab outside its window (or close the
+  window) to dock back.
 - The wordmark returns to the library without closing tabs. Open tabs, splits,
   active tabs, per-tab view state and pop-out windows restore on launch
   (`workspace.json`).
