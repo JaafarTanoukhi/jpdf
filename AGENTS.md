@@ -145,9 +145,10 @@ clickable with hover `accent_text`, current segment `ui_medium` ink, small
 anchor, Ctrl+Shift adds a range); double-click enters a folder or opens a PDF.
 Dragging from empty grid space draws a Windows-style selection rectangle
 (1 px `accent` border + translucent fill) and selects intersecting cards
-(Ctrl/Shift keeps the base). Selected cards paint an `accent_soft` +
-`accent_soft_border` tile centered around the visual, title and meta line
-(including the progress bar). Dragging a selection over an ancestor crumb
+(Ctrl/Shift keeps the base). Hovering a card paints the same 4 px tile with
+`hover` fill + `hairline` border; selected cards paint an `accent_soft` +
+`accent_soft_border` tile vertically centered around the visual, title and meta
+line (including the progress bar). Dragging a selection over an ancestor crumb
 opens that folder immediately while the drag stays alive (ghost label `N items`
 and dragged items remain in hand); releasing anywhere else in folder view (empty
 canvas, header or crumb row) moves the selection into the open folder
@@ -625,7 +626,10 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   grid drag paints a 1 px `accent` border + translucent fill marquee selecting
   intersecting cards (Ctrl/Shift adds); selected cards paint an `accent_soft` +
   `accent_soft_border` 4 px tile centered around visual + title + meta/progress
-  (`library_card_selection_rect`). Right-click on an unselected card selects only
+  (`library_card_selection_rect`). Hover on an unselected card paints the same
+  tile with `hover` fill + `hairline` border (`paint_library_card_tile`), in
+  addition to the muted visual outline and deeper shadow. Right-click on an
+  unselected card selects only
   it; on a selected card keeps the selection; empty space clears it. Del opens
   the selection's delete confirmation. Context
   menus (`Popup::context_menu`, 220 px): empty space in folder view → Refresh,

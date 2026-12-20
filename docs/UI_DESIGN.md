@@ -578,9 +578,11 @@ all-caps); concrete numerals for page counts.
   range); double-click enters a folder or opens a book. Dragging from empty grid
   space draws a Windows-style selection rectangle (`pal.accent` 1 px border with
   translucent fill) and live-selects intersecting cards; Ctrl/Shift keeps the
-  base selection. Selected cards paint an `accent_soft` fill + 1 px
-  `accent_soft_border` tile (4 px radius) vertically centered around the visual,
-  title and meta line (including the progress bar when shown). Right-clicking an
+  base selection. Hovering an unselected card paints the same rounded tile with
+  `hover` fill + 1 px `hairline` border (`paint_library_card_tile`); selected
+  cards switch to an `accent_soft` fill + 1 px `accent_soft_border` tile (4 px
+  radius) visually centered around the visual, title and meta line (including
+  the progress bar when shown). Right-clicking an
   unselected card selects only it; right-clicking a selected card keeps the
   selection for the shared menu; right-clicking empty space clears the selection
   and opens the background menu. Del opens the selection's delete confirmation.

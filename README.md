@@ -32,7 +32,8 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   folder. Single click selects a card; double-click enters a folder or opens a
   PDF; Ctrl+click toggles items, Shift+click selects a range, and dragging from
   empty grid space draws a Windows-style marquee selection box (Ctrl/Shift adds
-  to the existing selection). Selected cards paint a soft red tile centered
+  to the existing selection). Hovering a card shows the same rounded tile with a
+  quiet hover wash; selected cards paint a soft red tile centered
   around the visual, title and meta line (including the progress bar). Right-click
   empty space for Refresh, New folder (directly under
   Refresh, with an inline Windows-style naming field: type, Enter or click

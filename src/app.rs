@@ -7778,6 +7778,31 @@ fn library_context_menu(
 /// Shared Library browser used by the main Library page and by the tab "+"
 /// open-panel popup: header with clickable Library title and Folders / All
 /// books toggle, folder illustration/cover grid, drag/drop and context menus.
+fn paint_library_card_tile(
+    painter: &egui::Painter,
+    pal: &Palette,
+    tile: Rect,
+    selected: bool,
+) {
+    if selected {
+        painter.rect_filled(tile, CornerRadius::same(4), pal.accent_soft);
+        painter.rect_stroke(
+            tile.shrink(0.5),
+            CornerRadius::same(4),
+            Stroke::new(1.0, pal.accent_soft_border),
+            StrokeKind::Inside,
+        );
+    } else {
+        painter.rect_filled(tile, CornerRadius::same(4), pal.hover);
+        painter.rect_stroke(
+            tile.shrink(0.5),
+            CornerRadius::same(4),
+            Stroke::new(1.0, pal.hairline),
+            StrokeKind::Inside,
+        );
+    }
+}
+
 fn centered_clamped_height(
     painter: &egui::Painter,
     max_width: f32,
@@ -7815,13 +7840,17 @@ fn library_card_selection_rect(
         .y;
     let meta_y = visual.max.y + 10.0 + title_h + 1.0;
     let mut content_bottom = meta_y + meta_h;
-    if has_progress {
+    let bottom_pad = if has_progress {
         content_bottom = content_bottom.max(meta_y + 22.0);
-    }
-    let pad = 8.0;
+        8.0
+    } else {
+        // The single-line meta box reserves descender space below its glyphs;
+        // a smaller bottom pad keeps the visible card content centered.
+        4.0
+    };
     Rect::from_min_max(
-        pos2(cell.min.x, visual.min.y - pad),
-        pos2(cell.max.x, (content_bottom + pad).min(cell.max.y - 4.0)),
+        pos2(cell.min.x, visual.min.y - 8.0),
+        pos2(cell.max.x, (content_bottom + bottom_pad).min(cell.max.y - 4.0)),
     )
 }
 
@@ -8286,12 +8315,13 @@ fn library_browser_ui(
                         }
                     }
                     let is_selected = selected.contains(&entry.path);
-                    let hovered = response.hovered() || response.dragged();
-                    if is_selected {
+                    let card_hovered = response.hovered();
+                    let hovered = card_hovered || response.dragged();
+                    if is_selected || (card_hovered && !had_inline_edit) {
                         let has_progress = !missing
                             && !is_folder
                             && record.is_some_and(|book| book.last_page > 1);
-                        let selection = library_card_selection_rect(
+                        let tile = library_card_selection_rect(
                             &painter,
                             cell,
                             visual,
@@ -8300,13 +8330,7 @@ fn library_browser_ui(
                             editing_this,
                             has_progress,
                         );
-                        painter.rect_filled(selection, CornerRadius::same(4), pal.accent_soft);
-                        painter.rect_stroke(
-                            selection.shrink(0.5),
-                            CornerRadius::same(4),
-                            Stroke::new(1.0, pal.accent_soft_border),
-                            StrokeKind::Inside,
-                        );
+                        paint_library_card_tile(&painter, pal, tile, is_selected);
                     }
                     if is_folder {
                         let previews = folder_previews
@@ -8667,10 +8691,10 @@ fn library_browser_ui(
                     }
                     let is_selected = selected.contains(&entry.path);
                     let hovered = response.hovered();
-                    if is_selected {
+                    if is_selected || (hovered && !had_inline_edit) {
                         let has_progress =
                             !missing && record.is_some_and(|book| book.last_page > 1);
-                        let selection = library_card_selection_rect(
+                        let tile = library_card_selection_rect(
                             &painter,
                             cell,
                             cover,
@@ -8679,13 +8703,7 @@ fn library_browser_ui(
                             false,
                             has_progress,
                         );
-                        painter.rect_filled(selection, CornerRadius::same(4), pal.accent_soft);
-                        painter.rect_stroke(
-                            selection.shrink(0.5),
-                            CornerRadius::same(4),
-                            Stroke::new(1.0, pal.accent_soft_border),
-                            StrokeKind::Inside,
-                        );
+                        paint_library_card_tile(&painter, pal, tile, is_selected);
                     }
                     paint_pdf_cover(
                         &painter,
