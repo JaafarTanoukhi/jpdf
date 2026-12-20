@@ -120,8 +120,9 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 **Reading**
 
 - Continuous **Scroll** layout, vertical or horizontal (default in Settings →
-  Reading, toggled per book from the compact Vertical / Horizontal icon extension
-  attached to the status-bar **Scroll / Pages** switch), or one-page **Pages** layout
+  Reading; the status-bar layout switch has a two-part **Scroll** button: the main
+  part selects Scroll and its direction part opens a small menu above with
+  Vertical / Horizontal, remembered per book), or one-page **Pages** layout
 - Direction-aware wheel: wheel scrolls down/up in vertical Scroll, scrolls
   left/right in horizontal Scroll (vertical wheel, horizontal wheel and
   `Shift`+wheel all move along the reading axis), and flips one page per notch

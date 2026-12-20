@@ -4,12 +4,12 @@
 //! invent their own colours, radii or fonts (see `docs/UI_DESIGN.md`).
 
 use crate::icons::{Icon, paint_bookmark_count, paint_icon};
-use crate::model::MarkColor;
+use crate::model::{LayoutMode, MarkColor, ScrollDirection};
 use crate::theme::{Palette, fonts, popover_shadow};
 use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{
-    Align, Color32, CornerRadius, CursorIcon, FontId, Id, Pos2, Rect, Response, Sense, Stroke,
-    StrokeKind, Ui, Vec2, pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, FontId, Id, Layout, Pos2, Popup, PopupCloseBehavior,
+    PopupKind, Rect, RectAlign, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 pub fn text_width(ui: &Ui, text: &str, font: FontId) -> f32 {
@@ -321,78 +321,289 @@ pub fn segmented<T: Copy + PartialEq>(
     picked
 }
 
-/// Compact icon-only segmented extension attached to the right edge of
-/// another control (status-bar scroll direction). Square left corners let it
-/// read as one piece with the adjacent track. Returns a newly picked option.
-pub fn attached_icon_segmented<T: Copy + PartialEq>(
+const SCROLL_DIRECTION_PART_W: f32 = 24.0;
+
+fn scroll_layout_label_width(ui: &Ui) -> f32 {
+    let font = fonts::ui_medium(12.5);
+    ["Scroll", "Pages"]
+        .iter()
+        .map(|label| text_width(ui, label, font.clone()) + 24.0)
+        .fold(44.0_f32, f32::max)
+        .ceil()
+}
+
+/// Width [`scroll_layout_switch`] will occupy.
+pub fn scroll_layout_switch_width(ui: &Ui) -> f32 {
+    scroll_layout_label_width(ui) * 2.0 + SCROLL_DIRECTION_PART_W + 4.0
+}
+
+/// Result of interacting with the status-bar layout switch.
+#[derive(Default)]
+pub struct ScrollLayoutSwitchResult {
+    /// A layout segment (Scroll main part or Pages) was picked.
+    pub layout: Option<LayoutMode>,
+    /// A scroll direction was picked from the split dropdown.
+    pub direction: Option<ScrollDirection>,
+}
+
+/// Status-bar layout switch with a split **Scroll** button: the main part
+/// selects Scroll, and its attached direction part opens a small menu above
+/// with Vertical / Horizontal. `menu_open` is the persistent popup state.
+pub fn scroll_layout_switch(
     ui: &mut Ui,
     pal: &Palette,
-    rect: Rect,
-    options: &[(T, Icon, &str)],
-    selected: T,
-) -> Option<T> {
-    if options.is_empty() {
-        return None;
-    }
+    layout: LayoutMode,
+    direction: ScrollDirection,
+    menu_open: &mut bool,
+) -> ScrollLayoutSwitchResult {
+    let mut result = ScrollLayoutSwitchResult::default();
+    let label_w = scroll_layout_label_width(ui);
+    let total_w = scroll_layout_switch_width(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(total_w, 26.0), Sense::hover());
     let painter = ui.painter().with_clip_rect(ui.clip_rect());
-    let radius = CornerRadius {
-        nw: 0,
-        ne: 4,
-        sw: 0,
-        se: 4,
-    };
-    painter.rect_filled(rect, radius, pal.surface_alt);
+    let outer_radius = CornerRadius::same(4);
+    painter.rect_filled(rect, outer_radius, pal.surface_alt);
     painter.rect_stroke(
         rect.shrink(0.5),
-        radius,
+        outer_radius,
         Stroke::new(1.0, pal.hairline_soft),
         StrokeKind::Inside,
     );
-    let inner = rect.shrink2(vec2(2.0, 2.0));
-    let seg_w = inner.width() / options.len() as f32;
-    let mut picked = None;
-    for (index, (value, icon, tooltip)) in options.iter().enumerate() {
-        let seg = Rect::from_min_size(
-            pos2(inner.min.x + index as f32 * seg_w, inner.min.y),
-            vec2(seg_w, inner.height()),
-        );
-        let response = ui.interact(
-            seg,
-            ui.scope_id()
-                .with(("attached-icon-segmented", index, *tooltip)),
+
+    let inner_y = rect.min.y + 2.0;
+    let inner_h = rect.height() - 4.0;
+    let x0 = rect.min.x + 2.0;
+    let scroll_main = Rect::from_min_size(pos2(x0, inner_y), vec2(label_w, inner_h));
+    let scroll_arrow = Rect::from_min_size(
+        pos2(scroll_main.max.x, inner_y),
+        vec2(SCROLL_DIRECTION_PART_W, inner_h),
+    );
+    let scroll_button = Rect::from_min_max(scroll_main.min, scroll_arrow.max);
+    let pages = Rect::from_min_size(
+        pos2(scroll_arrow.max.x, inner_y),
+        vec2(label_w, inner_h),
+    );
+
+    let scroll_resp = ui.interact(
+        scroll_main,
+        ui.scope_id().with("scroll-layout-scroll"),
+        Sense::click(),
+    );
+    let direction_tip = format!("Scroll direction: {}", direction.label());
+    let arrow_resp = ui
+        .interact(
+            scroll_arrow,
+            ui.scope_id().with("scroll-layout-direction"),
             Sense::click(),
-        );
-        let active = *value == selected;
-        if active {
-            painter.rect_filled(seg, CornerRadius::same(3), pal.surface);
-            painter.rect_stroke(
-                seg.shrink(0.5),
-                CornerRadius::same(3),
-                Stroke::new(1.0, pal.hairline),
-                StrokeKind::Inside,
+        )
+        .on_hover_text(direction_tip);
+    let pages_resp = ui.interact(
+        pages,
+        ui.scope_id().with("scroll-layout-pages"),
+        Sense::click(),
+    );
+
+    let scroll_active = layout == LayoutMode::Scroll;
+    let pages_active = layout == LayoutMode::Paged;
+    let mut is_open = if arrow_resp.clicked() {
+        !*menu_open
+    } else {
+        *menu_open
+    };
+
+    let seg_radius = CornerRadius::same(3);
+    if scroll_active {
+        painter.rect_filled(scroll_button, seg_radius, pal.surface);
+        if is_open {
+            painter.rect_filled(
+                scroll_arrow,
+                CornerRadius {
+                    nw: 0,
+                    ne: 3,
+                    sw: 0,
+                    se: 3,
+                },
+                pal.pressed,
             );
-        } else if response.hovered() {
-            painter.rect_filled(seg, CornerRadius::same(3), pal.hover);
+        } else if arrow_resp.hovered() {
+            painter.rect_filled(
+                scroll_arrow,
+                CornerRadius {
+                    nw: 0,
+                    ne: 3,
+                    sw: 0,
+                    se: 3,
+                },
+                pal.hover,
+            );
         }
-        let color = if active || response.hovered() {
-            pal.ink
-        } else {
-            pal.muted
-        };
-        paint_icon(
-            &painter,
-            Rect::from_center_size(seg.center(), Vec2::splat(14.0)),
-            *icon,
-            color,
-            1.6,
+        painter.rect_stroke(
+            scroll_button.shrink(0.5),
+            seg_radius,
+            Stroke::new(1.0, pal.hairline),
+            StrokeKind::Inside,
         );
-        hover_cursor(ui, &response);
-        let response = response.on_hover_text(*tooltip);
-        if !active && response.clicked() {
-            picked = Some(*value);
+    } else {
+        if scroll_resp.hovered() {
+            painter.rect_filled(
+                scroll_main,
+                CornerRadius {
+                    nw: 3,
+                    ne: 0,
+                    sw: 3,
+                    se: 0,
+                },
+                pal.hover,
+            );
+        }
+        if is_open {
+            painter.rect_filled(
+                scroll_arrow,
+                CornerRadius {
+                    nw: 0,
+                    ne: 3,
+                    sw: 0,
+                    se: 3,
+                },
+                pal.pressed,
+            );
+        } else if arrow_resp.hovered() {
+            painter.rect_filled(
+                scroll_arrow,
+                CornerRadius {
+                    nw: 0,
+                    ne: 3,
+                    sw: 0,
+                    se: 3,
+                },
+                pal.hover,
+            );
         }
     }
-    picked
+    if pages_active {
+        painter.rect_filled(pages, seg_radius, pal.surface);
+        painter.rect_stroke(
+            pages.shrink(0.5),
+            seg_radius,
+            Stroke::new(1.0, pal.hairline),
+            StrokeKind::Inside,
+        );
+    } else if pages_resp.hovered() {
+        painter.rect_filled(pages, seg_radius, pal.hover);
+    }
+
+    // Split-button divider between "Scroll" and its direction part.
+    painter.line_segment(
+        [
+            pos2(scroll_arrow.min.x, inner_y + 4.0),
+            pos2(scroll_arrow.min.x, inner_y + inner_h - 4.0),
+        ],
+        Stroke::new(1.0, pal.hairline_soft),
+    );
+
+    let scroll_color = if scroll_active || scroll_resp.hovered() {
+        pal.ink
+    } else {
+        pal.muted
+    };
+    painter.text(
+        scroll_main.center(),
+        eframe::egui::Align2::CENTER_CENTER,
+        "Scroll",
+        if scroll_active {
+            fonts::ui_medium(12.5)
+        } else {
+            fonts::ui(12.5)
+        },
+        scroll_color,
+    );
+    let direction_icon = match direction {
+        ScrollDirection::Vertical => Icon::ScrollVertical,
+        ScrollDirection::Horizontal => Icon::ScrollHorizontal,
+    };
+    let arrow_color = if scroll_active || is_open || arrow_resp.hovered() {
+        pal.ink
+    } else {
+        pal.muted
+    };
+    paint_icon(
+        &painter,
+        Rect::from_center_size(scroll_arrow.center(), Vec2::splat(14.0)),
+        direction_icon,
+        arrow_color,
+        1.6,
+    );
+    let pages_color = if pages_active || pages_resp.hovered() {
+        pal.ink
+    } else {
+        pal.muted
+    };
+    painter.text(
+        pages.center(),
+        eframe::egui::Align2::CENTER_CENTER,
+        "Pages",
+        if pages_active {
+            fonts::ui_medium(12.5)
+        } else {
+            fonts::ui(12.5)
+        },
+        pages_color,
+    );
+
+    if !scroll_active {
+        hover_cursor(ui, &scroll_resp);
+    }
+    hover_cursor(ui, &arrow_resp);
+    if !pages_active {
+        hover_cursor(ui, &pages_resp);
+    }
+    if !scroll_active && scroll_resp.clicked() {
+        result.layout = Some(LayoutMode::Scroll);
+    }
+    if !pages_active && pages_resp.clicked() {
+        result.layout = Some(LayoutMode::Paged);
+    }
+
+    // Small dropdown above the direction part; picking an entry also closes it.
+    let menu_w = 168.0;
+    let mut picked_direction = None;
+    Popup::from_response(&arrow_resp)
+        .open_bool(&mut is_open)
+        .kind(PopupKind::Menu)
+        .layout(Layout::top_down_justified(Align::Min))
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+        .align(RectAlign::TOP_START)
+        .gap(6.0)
+        .width(menu_w)
+        .frame(popover_frame(pal))
+        .show(|ui| {
+            ui.set_width(menu_w - 12.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for option in [ScrollDirection::Vertical, ScrollDirection::Horizontal] {
+                let icon = match option {
+                    ScrollDirection::Vertical => Icon::ScrollVertical,
+                    ScrollDirection::Horizontal => Icon::ScrollHorizontal,
+                };
+                if menu_item(
+                    ui,
+                    pal,
+                    Some(icon),
+                    option.label(),
+                    None,
+                    Some(option == direction),
+                )
+                .clicked()
+                {
+                    picked_direction = Some(option);
+                }
+            }
+        });
+    if let Some(option) = picked_direction {
+        result.direction = Some(option);
+        is_open = false;
+    }
+    *menu_open = is_open;
+    result
 }
 
 /// On/off switch for settings rows. Returns true when toggled.

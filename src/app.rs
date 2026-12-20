@@ -24,10 +24,10 @@ use crate::theme::{self, Palette, fonts, metrics, popover_shadow, with_alpha};
 use crate::update::{self, DownloadProgress, LatestRelease, UpdateState};
 use crate::viewer::{EngineRequest, SaveStatus, Tool, ViewSnapshot, Viewer, ViewerConfig};
 use crate::widgets::{
-    ButtonKind, attached_icon_segmented, button, button_width, check_item, icon_button,
-    menu_divider, menu_item, paint_centered_clamped, paint_centered_truncated, paint_clamped,
-    paint_truncated, popover_frame, rail_button, segmented, segmented_width, swatch_dot, switch,
-    text_width, toolbar_button, toolbar_button_width,
+    ButtonKind, button, button_width, check_item, icon_button, menu_divider, menu_item,
+    paint_centered_clamped, paint_centered_truncated, paint_clamped, paint_truncated,
+    popover_frame, rail_button, scroll_layout_switch, scroll_layout_switch_width, segmented,
+    segmented_width, swatch_dot, switch, text_width, toolbar_button, toolbar_button_width,
 };
 use crate::workspace::{
     DropZone, LayoutNode, Pane, PaneId, Popout, PopoutId, SplitAxis, TabId, Workspace,
@@ -242,6 +242,7 @@ struct PopoutUi {
     open_menu: Option<MenuId>,
     fullscreen: bool,
     bookmark_drag: bool,
+    scroll_menu_open: bool,
 }
 
 #[derive(Default)]
@@ -455,6 +456,8 @@ pub struct JpdfApp {
     history: HistoryHandle,
     /// Whether the Settings "Undo/Redo applies on" popover is open.
     settings_undo_open: bool,
+    /// Whether the status-bar Scroll direction dropdown is open (main window).
+    scroll_menu_open: bool,
     popout_ui: HashMap<PopoutId, PopoutUi>,
     /// Folder-backed Library browser state (main Library page).
     library: LibraryBrowserState,
@@ -566,6 +569,7 @@ impl JpdfApp {
             tab_drag: None,
             zoom_focus: None,
             settings_undo_open: false,
+            scroll_menu_open: false,
             popout_ui: HashMap::new(),
             library: LibraryBrowserState::default(),
             library_dialog: None,
@@ -3569,14 +3573,19 @@ impl JpdfApp {
         None
     }
 
-    fn statusbar_ui(ui: &mut Ui, pal: &Palette, viewer: &Viewer) -> StatusbarResult {
+    fn statusbar_ui(
+        ui: &mut Ui,
+        pal: &Palette,
+        viewer: &Viewer,
+        scroll_menu_open: &mut bool,
+    ) -> StatusbarResult {
         let mut result = StatusbarResult::default();
         let bar = ui.max_rect();
         let cy = bar.center().y;
         let base = Id::unique("jpdf-statusbar");
         let empty_resp = ui.interact(bar, base.with("empty"), Sense::click());
 
-        // Left rotation, layout switch (Scroll / Pages), right rotation.
+        // Left rotation, layout switch (two-part Scroll + Pages), right rotation.
         let rotate_left_rect =
             Rect::from_min_size(pos2(bar.min.x + 10.0, cy - 15.0), vec2(30.0, 30.0));
         {
@@ -3590,11 +3599,10 @@ impl JpdfApp {
             }
         }
 
-        let options = [(LayoutMode::Scroll, "Scroll"), (LayoutMode::Paged, "Pages")];
-        let seg_w = segmented_width(ui, &options);
+        let switch_w = scroll_layout_switch_width(ui);
         let seg_rect = Rect::from_min_size(
             pos2(rotate_left_rect.max.x + 6.0, cy - 13.0),
-            vec2(seg_w, 26.0),
+            vec2(switch_w, 26.0),
         );
         {
             let mut child = ui.new_child(
@@ -3602,41 +3610,23 @@ impl JpdfApp {
                     .max_rect(seg_rect)
                     .layout(Layout::left_to_right(Align::Min)),
             );
-            if let Some(mode) = segmented(&mut child, pal, &options, viewer.layout) {
+            let picked = scroll_layout_switch(
+                &mut child,
+                pal,
+                viewer.layout,
+                viewer.scroll_direction,
+                scroll_menu_open,
+            );
+            if let Some(mode) = picked.layout {
                 result.action = Some(ViewerAction::Layout(mode));
+            }
+            if let Some(direction) = picked.direction {
+                result.action = Some(ViewerAction::ScrollDirection(direction));
             }
         }
 
-        // Scroll direction extends the layout switch as a compact two-icon
-        // attachment, bound to the current book's view state.
-        let extension_w = 52.0;
-        let extension_rect = Rect::from_min_size(
-            pos2(seg_rect.max.x, seg_rect.min.y),
-            vec2(extension_w, seg_rect.height()),
-        );
-        if let Some(direction) = attached_icon_segmented(
-            ui,
-            pal,
-            extension_rect,
-            &[
-                (
-                    ScrollDirection::Vertical,
-                    Icon::ScrollVertical,
-                    "Vertical scroll",
-                ),
-                (
-                    ScrollDirection::Horizontal,
-                    Icon::ScrollHorizontal,
-                    "Horizontal scroll",
-                ),
-            ],
-            viewer.scroll_direction,
-        ) {
-            result.action = Some(ViewerAction::ScrollDirection(direction));
-        }
-
         let rotate_right_rect = Rect::from_min_size(
-            pos2(extension_rect.max.x + 6.0, cy - 15.0),
+            pos2(seg_rect.max.x + 6.0, cy - 15.0),
             vec2(30.0, 30.0),
         );
         {
@@ -5013,6 +5003,7 @@ impl JpdfApp {
             workspace,
             zoom_focus,
             history,
+            scroll_menu_open,
             ..
         } = self;
         let Some(tab_id) = workspace.active_tab() else {
@@ -5024,7 +5015,7 @@ impl JpdfApp {
             let Some(tab) = tabs.get(&display_id) else {
                 return;
             };
-            JpdfApp::statusbar_ui(ui, pal, &tab.viewer)
+            JpdfApp::statusbar_ui(ui, pal, &tab.viewer, scroll_menu_open)
         };
         let focus = main_action_focus(workspace, *zoom_focus);
         if result.unfocus {
@@ -5894,6 +5885,7 @@ impl JpdfApp {
         let status_active = popout.active;
         let status_display = status_active.map(|id| display_tab_id(tabs, id, *zoom_focus));
         let status_nav_doc = status_active.and_then(|id| tab_doc(tabs, id));
+        let status_scroll_menu_open = &mut pui.scroll_menu_open;
         let bottom = egui::Panel::bottom(Id::unique(("jpdf-popout-status", popout.id)))
             .exact_size(metrics::STATUSBAR_HEIGHT)
             .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
@@ -5901,7 +5893,8 @@ impl JpdfApp {
                 if let Some(tab_id) = status_display
                     && let Some(tab) = tabs.get(&tab_id)
                 {
-                    let result = JpdfApp::statusbar_ui(ui, pal, &tab.viewer);
+                    let result =
+                        JpdfApp::statusbar_ui(ui, pal, &tab.viewer, status_scroll_menu_open);
                     status_action = result.action;
                     status_unfocus = result.unfocus;
                 }
@@ -6145,6 +6138,9 @@ impl eframe::App for JpdfApp {
         }
 
         let workspace_visible = !self.show_library && !self.workspace.is_empty();
+        if !workspace_visible {
+            self.scroll_menu_open = false;
+        }
         let mut cmd: Option<AppCmd> = None;
         if workspace_visible {
             let top = egui::Panel::top("jpdf-topbar")
@@ -6312,7 +6308,10 @@ fn apply_viewer_action_to_viewer(viewer: &mut Viewer, action: ViewerAction) {
         ViewerAction::Zoom(action) => apply_zoom_action_to_viewer(viewer, action),
         ViewerAction::Rotate(delta) => viewer.rotate_by(delta),
         ViewerAction::Layout(mode) => viewer.set_layout(mode),
-        ViewerAction::ScrollDirection(direction) => viewer.set_scroll_direction(direction),
+        ViewerAction::ScrollDirection(direction) => {
+            viewer.set_scroll_direction(direction);
+            viewer.set_layout(LayoutMode::Scroll);
+        }
         ViewerAction::NextPage => viewer.next_page(),
         ViewerAction::PreviousPage => viewer.previous_page(),
         ViewerAction::GoToPage(page) => viewer.go_to_page(page),
@@ -9905,6 +9904,29 @@ mod tests {
         );
         assert_eq!(tabs[&1].viewer.scroll_direction, ScrollDirection::Horizontal);
         assert!(!gated.borrow().can_undo());
+
+        // Picking a direction from the split menu activates Scroll as one undo step.
+        let split_history = Rc::new(RefCell::new(History::new(UndoCategories::default())));
+        tabs.get_mut(&1).unwrap().viewer.set_layout(LayoutMode::Paged);
+        tabs.get_mut(&1).unwrap().viewer.set_scroll_direction(ScrollDirection::Vertical);
+        apply_viewer_action_to_tabs_scoped(
+            &mut tabs,
+            Some(1),
+            ViewerAction::ScrollDirection(ScrollDirection::Horizontal),
+            None,
+            Some(&split_history),
+        );
+        assert_eq!(tabs[&1].viewer.layout, LayoutMode::Scroll);
+        assert_eq!(tabs[&1].viewer.scroll_direction, ScrollDirection::Horizontal);
+        assert!(undo_history(
+            &split_history,
+            &mut tabs,
+            &mut workspace,
+            &mut zoom_focus,
+            None
+        ));
+        assert_eq!(tabs[&1].viewer.layout, LayoutMode::Paged);
+        assert_eq!(tabs[&1].viewer.scroll_direction, ScrollDirection::Vertical);
     }
 
     #[test]

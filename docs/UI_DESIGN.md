@@ -299,7 +299,7 @@ all-caps); concrete numerals for page counts.
 │ ─    │                                                       │             │
 │ dots │                                                       │             │
 ├──────┴───────────────────────────────────────────────────────┴─────────────┤
-│ Status bar 32 [Scroll|Pages][↕|↔] ↺ ↻  ───●─── 12% ────     Marks saved      │
+│ Status bar 32 [Scroll|↕][Pages] ↺ ↻  ───●─── 12% ────     Marks saved      │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -327,12 +327,17 @@ all-caps); concrete numerals for page counts.
   hairline, and the 26 px palette dots of the active colour tool only (4 note, 4
   marker). Keyboard: V, N, P.
 - **Status bar** (32 px): Rotate left 30 px icon button, layout switch
-  (segmented Scroll / Pages) with an attached 52 px two-icon scroll-direction
-  extension (vertical ↕ / horizontal ↔ chevrons on a shared square-left track;
-  active option = raised `surface` tile + `hairline`, inactive `muted` icon with
-  `hover` wash; tooltips "Vertical scroll" / "Horizontal scroll"; sets the
-  per-book reading direction, remembered with the view and undoable as a Layout
-  action), then Rotate right 30 px icon button; reading ribbon
+  (`[Scroll|↕][Pages]` track): a two-part **Scroll** button (main "Scroll" part
+  selects Scroll; attached 24 px direction part shows the current ↕/↔ chevron and
+  is separated by a hairline) plus **Pages**. The active layout has a raised
+  `surface` tile + `hairline`; the active Scroll tile spans both its parts, and
+  hover/open states use `hover`/`pressed` washes from the ramp. Clicking the
+  direction part opens a small 168 px `popover_frame` menu **above** it
+  (`RectAlign::TOP_START`, 6 px gap) with 28 px `menu_item` rows "Vertical" and
+  "Horizontal" (chevron icons, check on the current direction); picking either
+  selects that direction and activates Scroll in one undoable Layout action.
+  Tooltip on the direction part: "Scroll direction: Vertical" / "Horizontal".
+  Remembered per book. Then Rotate right 30 px icon button; reading ribbon
   centre (track in hairline, accent fill, 24 px paper knob with 2 px accent ring
   showing the reading percentage inside, 15 px accent halo on hover/drag, small
   bookmark-logo markers on the track that jump to their page when clicked,

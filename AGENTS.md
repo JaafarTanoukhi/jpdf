@@ -359,7 +359,7 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | File | Responsibility |
 | --- | --- |
 | `src/theme.rs` | `Palette` tokens, `metrics::*`, `fonts::*` (bundled Source Sans 3 + Consolas hints), `install_fonts`, egui `Visuals` + style, WCAG helpers and design-system tests. |
-| `src/widgets.rs` | Standard components: `button`, `icon_button`, `rail_button`, `toolbar_button`, `segmented`, `switch`, `swatch_dot`, `menu_item`, `check_item`, `popover_frame`, `paint_truncated`, `paint_clamped`, width helpers. |
+| `src/widgets.rs` | Standard components: `button`, `icon_button`, `rail_button`, `toolbar_button`, `segmented`, `scroll_layout_switch` (split Scroll button + direction dropdown), `switch`, `swatch_dot`, `menu_item`, `check_item`, `popover_frame`, `paint_truncated`, `paint_clamped`, width helpers. |
 | `src/icons.rs` | 24-unit vector icons painted with egui shapes (includes `Crown` for main tabs). Add new icons here (update `Icon::COUNT`). |
 | `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon); open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
 | `src/history.rs` | Unified app undo/redo timeline: `HistoryEntry` (shared mark edits, scoped `ViewChange`s with `ViewSnapshot`s, `SelectionSnapshot` for active pane/tab/pop-out + `zoom_focus`), lazy coalescing (`close_pending`), `UndoCategories` ("Undo/Redo applies on") and pruning. |
@@ -516,14 +516,17 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   The Marks button is omitted until at least one annotation (or bookmark) exists;
   its count is drawn inside a wider bookmark outline (`paint_bookmark_count` via
   `toolbar_button`) instead of trailing the label.
-- **Status bar:** Rotate left 30 px icon button, `[Scroll][Pages]` segmented layout
-  switch, then an attached 52 px two-icon scroll-direction extension
-  (`attached_icon_segmented`: vertical ↕ / horizontal ↔ chevrons, active =
-  raised `surface` tile + hairline, inactive `muted` with hover wash; tooltips
-  "Vertical scroll" / "Horizontal scroll"; bound to the per-book view and
-  undoable as a Layout action), then Rotate right icon button; reading ribbon
-  fills the middle; status text right. `PageUp`/`PageDown` step along the reading
-  axis in Scroll and flip pages in Pages.
+- **Status bar:** Rotate left 30 px icon button, `[Scroll|↕][Pages]` layout switch
+  where **Scroll** is a two-part button (`scroll_layout_switch` in `widgets.rs`):
+  the main part selects Scroll, and its attached 24 px direction part (separated
+  by a hairline, showing the current ↕/↔ chevron with tooltip "Scroll direction:
+  Vertical" / "Horizontal") opens a 168 px `popover_frame` dropdown **above**
+  (`RectAlign::TOP_START`, 6 px gap) with 28 px `menu_item` rows Vertical /
+  Horizontal (icons + check on current). Picking an entry sets the direction and
+  activates Scroll as one undoable Layout action; active tile spans both Scroll
+  parts, Pages is the other segment. Then Rotate right icon button; reading
+  ribbon fills the middle; status text right. `PageUp`/`PageDown` step along the
+  reading axis in Scroll and flip pages in Pages.
 - **Tool rail:** 36 px `rail_button`s (Select V, Note N, Marker P), hairline,
   Bookmark button (click toggles current page, drag onto a page bookmarks it),
   hairline, then 26 px `swatch_dot`s for the active annotation tool only (4 note,
