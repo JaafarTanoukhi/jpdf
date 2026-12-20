@@ -91,6 +91,9 @@ pub struct Settings {
     pub group_marks_by: MarkGrouping,
     /// Which action categories participate in app undo/redo ("Undo/Redo applies on").
     pub undo_categories: UndoCategories,
+    /// Last selected AI provider (`chatgpt` / `opencode-go`) and model.
+    pub ai_default_provider: String,
+    pub ai_default_model: String,
 }
 
 impl Default for Settings {
@@ -109,6 +112,8 @@ impl Default for Settings {
             multiple_bookmarks: false,
             group_marks_by: MarkGrouping::ByMark,
             undo_categories: UndoCategories::default(),
+            ai_default_provider: String::new(),
+            ai_default_model: String::new(),
         }
     }
 }
@@ -143,6 +148,22 @@ pub struct BookRecord {
     pub scroll_direction: ScrollDirection,
     pub added_at: i64,
     pub last_opened_at: i64,
+}
+
+/// Metadata for one AI conversation, always attached to one PDF book path.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AiConversationRecord {
+    pub id: String,
+    pub book_path: String,
+    pub book_title: String,
+    pub title: String,
+    /// Provider id string (`chatgpt` / `opencode-go`).
+    pub provider: String,
+    pub model: String,
+    /// Stable provider session id (sent as `x-opencode-session` for Go).
+    pub session_id: String,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 fn now_unix() -> i64 {
@@ -215,7 +236,24 @@ CREATE TABLE IF NOT EXISTS book_layouts (
     path TEXT PRIMARY KEY,
     layout TEXT NOT NULL
 );
-PRAGMA user_version = 2;
+CREATE TABLE IF NOT EXISTS ai_conversations (
+    id TEXT PRIMARY KEY,
+    book_path TEXT NOT NULL,
+    book_title TEXT NOT NULL,
+    title TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_conversations_book ON ai_conversations(book_path, updated_at DESC);
+CREATE TABLE IF NOT EXISTS ai_conversation_state (
+    conversation_id TEXT PRIMARY KEY REFERENCES ai_conversations(id) ON DELETE CASCADE,
+    history TEXT NOT NULL,
+    overlays TEXT NOT NULL DEFAULT '[]'
+);
+PRAGMA user_version = 3;
 ";
 
 pub struct Storage {
@@ -249,7 +287,7 @@ impl Storage {
                 "ALTER TABLE books ADD COLUMN scroll_direction TEXT NOT NULL DEFAULT 'vertical';",
             )?;
         }
-        conn.execute_batch("PRAGMA user_version = 2;")?;
+        conn.execute_batch("PRAGMA user_version = 3;")?;
         Ok(())
     }
 
@@ -364,6 +402,154 @@ impl Storage {
 
     pub fn clear_book_layouts(&self) -> rusqlite::Result<()> {
         self.conn.execute("DELETE FROM book_layouts", [])?;
+        Ok(())
+    }
+
+    // ----- AI conversations -------------------------------------------------
+
+    pub fn ai_conversations_for_book(&self, book_path: &str) -> Vec<AiConversationRecord> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, book_path, book_title, title, provider, model, session_id, created_at, updated_at
+             FROM ai_conversations WHERE book_path = ?1 ORDER BY updated_at DESC, created_at DESC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![book_path], Self::row_to_ai_conversation)
+            .map(|rows| rows.filter_map(|row| row.ok()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn ai_all_conversations(&self) -> Vec<AiConversationRecord> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, book_path, book_title, title, provider, model, session_id, created_at, updated_at
+             FROM ai_conversations ORDER BY updated_at DESC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([], Self::row_to_ai_conversation)
+            .map(|rows| rows.filter_map(|row| row.ok()).collect())
+            .unwrap_or_default()
+    }
+
+    fn row_to_ai_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<AiConversationRecord> {
+        Ok(AiConversationRecord {
+            id: row.get(0)?,
+            book_path: row.get(1)?,
+            book_title: row.get(2)?,
+            title: row.get(3)?,
+            provider: row.get(4)?,
+            model: row.get(5)?,
+            session_id: row.get(6)?,
+            created_at: row.get(7)?,
+            updated_at: row.get(8)?,
+        })
+    }
+
+    pub fn ai_conversation(&self, id: &str) -> Option<AiConversationRecord> {
+        self.conn
+            .query_row(
+                "SELECT id, book_path, book_title, title, provider, model, session_id, created_at, updated_at
+                 FROM ai_conversations WHERE id = ?1",
+                params![id],
+                Self::row_to_ai_conversation,
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn insert_ai_conversation(&self, record: &AiConversationRecord) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO ai_conversations (id, book_path, book_title, title, provider, model, session_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                record.id,
+                record.book_path,
+                record.book_title,
+                record.title,
+                record.provider,
+                record.model,
+                record.session_id,
+                record.created_at,
+                record.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn rename_ai_conversation(&self, id: &str, title: &str, updated_at: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE ai_conversations SET title = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, title, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_ai_conversation_model(
+        &self,
+        id: &str,
+        provider: &str,
+        model: &str,
+        updated_at: i64,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE ai_conversations SET provider = ?2, model = ?3, updated_at = ?4 WHERE id = ?1",
+            params![id, provider, model, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn touch_ai_conversation(&self, id: &str, updated_at: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE ai_conversations SET updated_at = ?2 WHERE id = ?1",
+            params![id, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_ai_conversation(&self, id: &str) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM ai_conversation_state WHERE conversation_id = ?1", params![id])?;
+        self.conn
+            .execute("DELETE FROM ai_conversations WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn load_ai_conversation_state(&self, id: &str) -> (Vec<serde_json::Value>, Vec<crate::ai::overlay::OverlayMark>) {
+        let row: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT history, overlays FROM ai_conversation_state WHERE conversation_id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some((history, overlays)) = row else {
+            return (Vec::new(), Vec::new());
+        };
+        let history = serde_json::from_str::<Vec<serde_json::Value>>(&history).unwrap_or_default();
+        let overlays = serde_json::from_str::<Vec<crate::ai::overlay::OverlayMark>>(&overlays).unwrap_or_default();
+        (history, overlays)
+    }
+
+    pub fn save_ai_conversation_state(
+        &self,
+        id: &str,
+        history: &[serde_json::Value],
+        overlays: &[crate::ai::overlay::OverlayMark],
+        updated_at: i64,
+    ) -> rusqlite::Result<()> {
+        let history = serde_json::to_string(history).unwrap_or_else(|_| "[]".to_string());
+        let overlays = serde_json::to_string(overlays).unwrap_or_else(|_| "[]".to_string());
+        self.conn.execute(
+            "INSERT INTO ai_conversation_state (conversation_id, history, overlays)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(conversation_id) DO UPDATE SET history = excluded.history, overlays = excluded.overlays",
+            params![id, history, overlays],
+        )?;
+        self.touch_ai_conversation(id, updated_at)?;
         Ok(())
     }
 
@@ -718,6 +904,8 @@ mod tests {
         custom.remember_tabs = false;
         custom.recents_enabled = false;
         custom.import_preference = ImportPreference::Copy;
+        custom.ai_default_provider = "opencode-go".to_string();
+        custom.ai_default_model = "gpt-6.2-sol".to_string();
         custom.undo_categories.zoom = false;
         custom.undo_categories.navigation = false;
         s.save_settings(&custom).unwrap();
@@ -732,6 +920,8 @@ mod tests {
         assert!(!loaded.remember_tabs);
         assert!(!loaded.recents_enabled);
         assert_eq!(loaded.import_preference, ImportPreference::Copy);
+        assert_eq!(loaded.ai_default_provider, "opencode-go");
+        assert_eq!(loaded.ai_default_model, "gpt-6.2-sol");
         assert!(!loaded.undo_categories.zoom);
         assert!(!loaded.undo_categories.navigation);
         assert!(loaded.undo_categories.marks);
@@ -741,6 +931,143 @@ mod tests {
         let legacy: Settings = serde_json::from_str("{\"theme\":\"dark\"}").unwrap();
         assert_eq!(legacy.undo_categories, UndoCategories::default());
         assert_eq!(legacy.default_scroll_direction, ScrollDirection::Vertical);
+        assert!(legacy.ai_default_provider.is_empty());
+        assert!(legacy.ai_default_model.is_empty());
+    }
+
+    #[test]
+    fn ai_conversations_and_state_round_trip() {
+        let s = Storage::open_in_memory().unwrap();
+        assert!(s.ai_all_conversations().is_empty());
+        let record = |id: &str, book: &str, title: &str, updated_at: i64| AiConversationRecord {
+            id: id.to_string(),
+            book_path: book.to_string(),
+            book_title: "Book".to_string(),
+            title: title.to_string(),
+            provider: "chatgpt".to_string(),
+            model: "gpt-6.2-sol".to_string(),
+            session_id: format!("ses_{id}"),
+            created_at: 1,
+            updated_at,
+        };
+        let first = record("conv_1", r"C:\Books\Math.pdf", "First", 10);
+        let second = record("conv_2", r"C:\Books\Math.pdf", "Second", 20);
+        let other = record("conv_3", r"C:\Books\Bio.pdf", "Other", 15);
+        s.insert_ai_conversation(&first).unwrap();
+        s.insert_ai_conversation(&second).unwrap();
+        s.insert_ai_conversation(&other).unwrap();
+
+        let math = s.ai_conversations_for_book(r"C:\Books\Math.pdf");
+        assert_eq!(
+            math.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["conv_2", "conv_1"]
+        );
+        assert_eq!(s.ai_all_conversations().len(), 3);
+
+        s.rename_ai_conversation("conv_1", "Renamed", 30).unwrap();
+        s.set_ai_conversation_model("conv_1", "opencode-go", "glm-5", 31)
+            .unwrap();
+        let renamed = s.ai_conversation("conv_1").unwrap();
+        assert_eq!(renamed.title, "Renamed");
+        assert_eq!(renamed.provider, "opencode-go");
+        assert_eq!(renamed.model, "glm-5");
+        assert_eq!(renamed.updated_at, 31);
+        assert_eq!(
+            s.ai_conversations_for_book(r"C:\Books\Math.pdf")[0].id,
+            "conv_1"
+        );
+
+        let history = vec![
+            serde_json::json!({"role": "user", "content": "Explain page 2"}),
+            serde_json::json!({"role": "assistant", "content": "Page 2 covers ..."}),
+        ];
+        let overlays = vec![
+            crate::ai::overlay::OverlayMark {
+                page: 2,
+                kind: crate::ai::overlay::OverlayKind::Rectangle {
+                    rect: crate::model::NormRect::new(0.1, 0.2, 0.3, 0.1),
+                    label: Some("Key equation".to_string()),
+                },
+            },
+            crate::ai::overlay::OverlayMark {
+                page: 2,
+                kind: crate::ai::overlay::OverlayKind::Note {
+                    point: crate::model::NormPoint { x: 0.5, y: 0.5 },
+                    text: "Remember this".to_string(),
+                },
+            },
+        ];
+        assert_eq!(s.load_ai_conversation_state("conv_1").0.len(), 0);
+        s.save_ai_conversation_state("conv_1", &history, &overlays, 40)
+            .unwrap();
+        let (loaded_history, loaded_overlays) = s.load_ai_conversation_state("conv_1");
+        assert_eq!(loaded_history, history);
+        assert_eq!(loaded_overlays, overlays);
+        assert_eq!(s.ai_conversation("conv_1").unwrap().updated_at, 40);
+
+        s.save_ai_conversation_state("conv_1", &history[..1], &[], 41)
+            .unwrap();
+        let (loaded_history, loaded_overlays) = s.load_ai_conversation_state("conv_1");
+        assert_eq!(loaded_history.len(), 1);
+        assert!(loaded_overlays.is_empty());
+
+        s.delete_ai_conversation("conv_1").unwrap();
+        assert!(s.ai_conversation("conv_1").is_none());
+        assert_eq!(s.load_ai_conversation_state("conv_1").0.len(), 0);
+        assert_eq!(s.ai_conversations_for_book(r"C:\Books\Math.pdf").len(), 1);
+    }
+
+    #[test]
+    fn older_databases_gain_ai_tables() {
+        let path = std::env::temp_dir().join(format!(
+            "jpdf-ai-migration-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE books (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    page_count INTEGER NOT NULL,
+                    last_page INTEGER NOT NULL DEFAULT 1,
+                    zoom TEXT NOT NULL DEFAULT 'width',
+                    custom_scale REAL NOT NULL DEFAULT 1.0,
+                    layout TEXT NOT NULL DEFAULT 'scroll',
+                    rotation INTEGER NOT NULL DEFAULT 0,
+                    added_at INTEGER NOT NULL,
+                    last_opened_at INTEGER NOT NULL,
+                    scroll_direction TEXT NOT NULL DEFAULT 'vertical'
+                );
+                PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+        let s = Storage::open(&path).unwrap();
+        s.insert_ai_conversation(&AiConversationRecord {
+            id: "conv_old".to_string(),
+            book_path: r"C:\Books\Legacy.pdf".to_string(),
+            book_title: "Legacy".to_string(),
+            title: "Question".to_string(),
+            provider: "chatgpt".to_string(),
+            model: "gpt-6.2-sol".to_string(),
+            session_id: "ses_old".to_string(),
+            created_at: 1,
+            updated_at: 2,
+        })
+        .unwrap();
+        assert_eq!(s.ai_all_conversations().len(), 1);
+        let version: i64 = s
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
     }
 
     #[test]

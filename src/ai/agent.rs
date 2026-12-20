@@ -1,0 +1,997 @@
+//! The scoped document agent loop: stream a Responses turn, execute requested
+//! PDF tools through the UI/PDF worker, feed results back, and stop when the
+//! model answers or the user cancels.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::time::Duration;
+
+use serde_json::Value;
+
+use super::chatgpt::{self, ChatGptEndpoints};
+use super::models::ProviderId;
+use super::overlay::OverlayMark;
+use super::responses::{
+    self, ImageAttachment, ProviderError, ProviderErrorKind, RequestConfig, StreamEvent,
+};
+use super::store::CredentialStore;
+use super::tools::{self, MAX_TOOL_STEPS, ToolReply, ToolSpec};
+use crate::http::CancelToken;
+
+#[derive(Clone, Debug)]
+pub struct UserInput {
+    pub text: String,
+    pub images: Vec<ImageAttachment>,
+}
+
+pub struct AgentBackend {
+    pub provider: ProviderId,
+    pub model: String,
+    pub store: CredentialStore,
+    /// None uses OpenAI's published discovery endpoints; tests pass local ones.
+    pub chatgpt_endpoints: Option<ChatGptEndpoints>,
+    /// Tests point OpenCode Go requests at a local mock server.
+    pub go_url_override: Option<String>,
+}
+
+pub struct AgentJob {
+    pub turn_id: u64,
+    pub conversation_id: String,
+    pub backend: AgentBackend,
+    pub session_id: String,
+    pub instructions: String,
+    pub supports_images: bool,
+    pub history: Vec<Value>,
+    pub user_input: Option<UserInput>,
+    pub cancel: CancelToken,
+    pub events: Sender<AgentEvent>,
+    pub wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+pub enum AgentEvent {
+    HistoryUpdated {
+        conversation_id: String,
+        turn_id: u64,
+        history: Vec<Value>,
+    },
+    TextDelta {
+        conversation_id: String,
+        turn_id: u64,
+        delta: String,
+    },
+    ReasoningDelta {
+        conversation_id: String,
+        turn_id: u64,
+        delta: String,
+    },
+    ToolStarted {
+        conversation_id: String,
+        turn_id: u64,
+        call_id: String,
+        name: String,
+    },
+    ToolArgsDelta {
+        conversation_id: String,
+        turn_id: u64,
+        call_id: String,
+        delta: String,
+    },
+    ToolRequest {
+        conversation_id: String,
+        turn_id: u64,
+        call_id: String,
+        name: String,
+        arguments: Value,
+        reply: Sender<ToolReply>,
+    },
+    ToolFinished {
+        conversation_id: String,
+        turn_id: u64,
+        call_id: String,
+        name: String,
+        summary: String,
+        is_error: bool,
+    },
+    Overlays {
+        conversation_id: String,
+        marks: Vec<OverlayMark>,
+    },
+    Completed {
+        conversation_id: String,
+        turn_id: u64,
+    },
+    Failed {
+        conversation_id: String,
+        turn_id: u64,
+        message: String,
+        kind: ProviderErrorKind,
+        retryable: bool,
+    },
+    Cancelled {
+        conversation_id: String,
+        turn_id: u64,
+    },
+}
+
+struct EventSink<'a> {
+    conversation_id: &'a str,
+    turn_id: u64,
+    events: &'a Sender<AgentEvent>,
+    wake: &'a Arc<dyn Fn() + Send + Sync>,
+}
+
+impl EventSink<'_> {
+    fn send(&self, event: AgentEvent) -> bool {
+        let ok = self.events.send(event).is_ok();
+        (self.wake)();
+        ok
+    }
+
+    fn history(&self, history: &[Value]) -> bool {
+        self.send(AgentEvent::HistoryUpdated {
+            conversation_id: self.conversation_id.to_string(),
+            turn_id: self.turn_id,
+            history: history.to_vec(),
+        })
+    }
+
+    fn completed(&self) -> bool {
+        self.send(AgentEvent::Completed {
+            conversation_id: self.conversation_id.to_string(),
+            turn_id: self.turn_id,
+        })
+    }
+
+    fn cancelled(&self) -> bool {
+        self.send(AgentEvent::Cancelled {
+            conversation_id: self.conversation_id.to_string(),
+            turn_id: self.turn_id,
+        })
+    }
+
+    fn failed(&self, error: &ProviderError) -> bool {
+        self.send(AgentEvent::Failed {
+            conversation_id: self.conversation_id.to_string(),
+            turn_id: self.turn_id,
+            message: error.message.clone(),
+            kind: error.kind,
+            retryable: error.retryable,
+        })
+    }
+}
+
+fn auth_failure(provider: ProviderId, message: String) -> ProviderError {
+    let lower = message.to_ascii_lowercase();
+    let retryable = lower.contains("couldn't reach")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("try again shortly")
+        || lower.contains("can't refresh yet");
+    let kind = if retryable {
+        ProviderErrorKind::Server
+    } else if lower.contains("settings → ai")
+        || lower.contains("sign in")
+        || lower.contains("api key")
+        || lower.contains("open code go")
+    {
+        ProviderErrorKind::Auth
+    } else if provider == ProviderId::ChatGpt {
+        ProviderErrorKind::Auth
+    } else {
+        ProviderErrorKind::Auth
+    };
+    ProviderError {
+        kind,
+        message,
+        code: None,
+        retryable,
+    }
+}
+
+fn resolve_request(
+    backend: &AgentBackend,
+    session_id: &str,
+) -> Result<RequestConfig, ProviderError> {
+    match backend.provider {
+        ProviderId::ChatGpt => {
+            let endpoints = match backend.chatgpt_endpoints.clone() {
+                Some(endpoints) => endpoints,
+                None => ChatGptEndpoints::production()
+                    .map_err(|message| auth_failure(ProviderId::ChatGpt, message))?,
+            };
+            let token = chatgpt::access_token_with(&backend.store, &endpoints, None)
+                .map_err(|message| auth_failure(ProviderId::ChatGpt, message))?;
+            Ok(responses::request_config(
+                ProviderId::ChatGpt,
+                &token,
+                Some(&endpoints),
+                session_id,
+            ))
+        }
+        ProviderId::OpenCodeGo => {
+            let secrets = backend
+                .store
+                .load()
+                .map_err(|message| auth_failure(ProviderId::OpenCodeGo, message))?;
+            let key = secrets
+                .go_api_key
+                .filter(|key| !key.trim().is_empty())
+                .ok_or_else(|| {
+                    auth_failure(
+                        ProviderId::OpenCodeGo,
+                        "OpenCode Go isn't connected. Add a personal API key in Settings → AI.".to_string(),
+                    )
+                })?;
+            let mut config =
+                responses::request_config(ProviderId::OpenCodeGo, &key, None, session_id);
+            if let Some(url) = backend.go_url_override.as_ref() {
+                config.url = url.clone();
+            }
+            Ok(config)
+        }
+    }
+}
+
+fn summarize_result(reply: &ToolReply) -> String {
+    let mut text = reply.result.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let char_count = text.chars().count();
+    if char_count > 220 {
+        text = text.chars().take(220).collect::<String>();
+        text.push('…');
+    }
+    if !reply.result.images.is_empty() {
+        if !text.is_empty() {
+            text.push_str(" · ");
+        }
+        text.push_str(&format!(
+            "{} image{}",
+            reply.result.images.len(),
+            if reply.result.images.len() == 1 { "" } else { "s" }
+        ));
+    }
+    if text.is_empty() {
+        if reply.result.is_error {
+            "Tool failed".to_string()
+        } else {
+            "Done".to_string()
+        }
+    } else {
+        text
+    }
+}
+
+fn execute_tool_call(
+    call_id: &str,
+    name: &str,
+    arguments: &str,
+    available: &HashSet<&'static str>,
+    cancel: &CancelToken,
+    sink: &EventSink<'_>,
+) -> Result<ToolReply, ()> {
+    if !available.contains(name) {
+        let reply = ToolReply::error(format!(
+            "The tool \"{name}\" isn't available for this conversation or model."
+        ));
+        sink.send(AgentEvent::ToolFinished {
+            conversation_id: sink.conversation_id.to_string(),
+            turn_id: sink.turn_id,
+            call_id: call_id.to_string(),
+            name: name.to_string(),
+            summary: summarize_result(&reply),
+            is_error: true,
+        });
+        return Ok(reply);
+    }
+    let arguments_json: Value = match serde_json::from_str::<Value>(arguments) {
+        Ok(value) if value.is_object() => value,
+        Ok(_) | Err(_) => {
+            let reply = ToolReply::error(format!(
+                "The tool call \"{name}\" had invalid JSON arguments."
+            ));
+            sink.send(AgentEvent::ToolFinished {
+                conversation_id: sink.conversation_id.to_string(),
+                turn_id: sink.turn_id,
+                call_id: call_id.to_string(),
+                name: name.to_string(),
+                summary: summarize_result(&reply),
+                is_error: true,
+            });
+            return Ok(reply);
+        }
+    };
+    let (reply_tx, reply_rx) = mpsc::channel::<ToolReply>();
+    if !sink.send(AgentEvent::ToolRequest {
+        conversation_id: sink.conversation_id.to_string(),
+        turn_id: sink.turn_id,
+        call_id: call_id.to_string(),
+        name: name.to_string(),
+        arguments: arguments_json,
+        reply: reply_tx,
+    }) {
+        return Err(());
+    }
+    let reply = loop {
+        if cancel.is_cancelled() {
+            return Err(());
+        }
+        match reply_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(reply) => break reply,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                if cancel.is_cancelled() {
+                    return Err(());
+                }
+                break ToolReply::error(format!("The tool \"{name}\" was cancelled."));
+            }
+        }
+    };
+    if !reply.overlays.is_empty() {
+        sink.send(AgentEvent::Overlays {
+            conversation_id: sink.conversation_id.to_string(),
+            marks: reply.overlays.clone(),
+        });
+    }
+    sink.send(AgentEvent::ToolFinished {
+        conversation_id: sink.conversation_id.to_string(),
+        turn_id: sink.turn_id,
+        call_id: call_id.to_string(),
+        name: name.to_string(),
+        summary: summarize_result(&reply),
+        is_error: reply.result.is_error,
+    });
+    Ok(reply)
+}
+
+/// Run one user turn to completion on a background thread.
+pub fn run(job: AgentJob) {
+    let AgentJob {
+        turn_id,
+        conversation_id,
+        backend,
+        session_id,
+        instructions,
+        supports_images,
+        mut history,
+        user_input,
+        cancel,
+        events,
+        wake,
+    } = job;
+    let sink = EventSink {
+        conversation_id: &conversation_id,
+        turn_id,
+        events: &events,
+        wake: &wake,
+    };
+
+    if let Some(input) = user_input {
+        history.push(responses::user_input_item(&input.text, &input.images));
+        if !sink.history(&history) {
+            return;
+        }
+    }
+
+    let tool_specs = tools::tool_specs(supports_images);
+    let available: HashSet<&'static str> = tool_specs.iter().map(|tool| tool.name).collect();
+    let mut tool_rounds = 0usize;
+
+    loop {
+        if cancel.is_cancelled() {
+            sink.cancelled();
+            return;
+        }
+        let offer_tools = tool_rounds < MAX_TOOL_STEPS;
+        let offered: &[ToolSpec] = if offer_tools { &tool_specs } else { &[] };
+        let config = match resolve_request(&backend, &session_id) {
+            Ok(config) => config,
+            Err(error) => {
+                sink.failed(&error);
+                return;
+            }
+        };
+        let input_for_request = responses::prepare_input(&history, supports_images);
+        let body = responses::build_request_body(
+            backend.provider,
+            &backend.model,
+            &instructions,
+            &input_for_request,
+            offered,
+        );
+        let mut text_acc = String::new();
+        let mut reasoning_acc = String::new();
+        let mut send_failed = false;
+        let response = responses::stream_response(
+            backend.provider,
+            &config,
+            &body,
+            &cancel,
+            &mut |event| {
+                if send_failed {
+                    return;
+                }
+                match event {
+                    StreamEvent::TextDelta(delta) => {
+                        text_acc.push_str(&delta);
+                        send_failed |= !sink.send(AgentEvent::TextDelta {
+                            conversation_id: conversation_id.clone(),
+                            turn_id,
+                            delta,
+                        });
+                    }
+                    StreamEvent::ReasoningDelta(delta) => {
+                        reasoning_acc.push_str(&delta);
+                        send_failed |= !sink.send(AgentEvent::ReasoningDelta {
+                            conversation_id: conversation_id.clone(),
+                            turn_id,
+                            delta,
+                        });
+                    }
+                    StreamEvent::ToolCallStarted { call_id, name } => {
+                        send_failed |= !sink.send(AgentEvent::ToolStarted {
+                            conversation_id: conversation_id.clone(),
+                            turn_id,
+                            call_id,
+                            name,
+                        });
+                    }
+                    StreamEvent::ToolCallArgsDelta { call_id, delta } => {
+                        send_failed |= !sink.send(AgentEvent::ToolArgsDelta {
+                            conversation_id: conversation_id.clone(),
+                            turn_id,
+                            call_id,
+                            delta,
+                        });
+                    }
+                    StreamEvent::Completed { .. } => {}
+                }
+            },
+        );
+        if send_failed {
+            return;
+        }
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                let cancelled = error.kind == ProviderErrorKind::Cancelled || cancel.is_cancelled();
+                if !text_acc.is_empty() {
+                    history.push(responses::assistant_partial_item(&text_acc));
+                    if !sink.history(&history) {
+                        return;
+                    }
+                }
+                if cancelled {
+                    sink.cancelled();
+                } else {
+                    sink.failed(&error);
+                }
+                return;
+            }
+        };
+
+        let mut output_items = responses::response_output_items(&response);
+        if output_items.is_empty() {
+            let text = responses::response_text(&response);
+            if !text.is_empty() {
+                output_items.push(responses::assistant_partial_item(&text));
+            }
+        }
+        history.extend(output_items);
+        if !sink.history(&history) {
+            return;
+        }
+        let tool_calls = responses::response_tool_calls(&response);
+        if tool_calls.is_empty() {
+            sink.completed();
+            return;
+        }
+        if !offer_tools {
+            // The model still asked for tools on the final answer-only request:
+            // answer every call so history stays replayable, then stop.
+            for call in &tool_calls {
+                let reply = ToolReply::error(
+                    "Stopped: the tool step limit was reached. Answer with what you already have.",
+                );
+                history.push(responses::function_call_output_item(&call.call_id, &reply.result));
+            }
+            let _ = sink.history(&history);
+            let error = ProviderError {
+                kind: ProviderErrorKind::Incomplete,
+                message: "Stopped after too many tool calls without a final answer.".to_string(),
+                code: None,
+                retryable: false,
+            };
+            sink.failed(&error);
+            return;
+        }
+
+        let mut cancelled_during_tools = false;
+        for (index, call) in tool_calls.iter().enumerate() {
+            if cancel.is_cancelled() {
+                cancelled_during_tools = true;
+            }
+            let reply = if cancelled_during_tools {
+                ToolReply::error("Cancelled by the user.")
+            } else {
+                match execute_tool_call(
+                    &call.call_id,
+                    &call.name,
+                    &call.arguments,
+                    &available,
+                    &cancel,
+                    &sink,
+                ) {
+                    Ok(reply) => reply,
+                    Err(()) => {
+                        cancelled_during_tools = true;
+                        ToolReply::error("Cancelled by the user.")
+                    }
+                }
+            };
+            history.push(responses::function_call_output_item(&call.call_id, &reply.result));
+            // If cancel arrived while the tool was running, answer the remaining calls too.
+            if cancel.is_cancelled() {
+                cancelled_during_tools = true;
+                for remaining in &tool_calls[index + 1..] {
+                    let cancelled = ToolReply::error("Cancelled by the user.");
+                    history.push(responses::function_call_output_item(
+                        &remaining.call_id,
+                        &cancelled.result,
+                    ));
+                }
+                break;
+            }
+        }
+        if !sink.history(&history) {
+            return;
+        }
+        if cancelled_during_tools || cancel.is_cancelled() {
+            sink.cancelled();
+            return;
+        }
+        tool_rounds += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai::store::{ChatGptProfile, ProfileStatus};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    struct MockServer {
+        url: String,
+        bodies: Arc<std::sync::Mutex<Vec<String>>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockServer {
+        fn start(responses: Vec<String>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock provider");
+            let addr = listener.local_addr().unwrap();
+            let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&bodies);
+            let handle = std::thread::spawn(move || {
+                for response in responses {
+                    let Ok((mut stream, _)) = listener.accept() else { break };
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&raw).to_string();
+                    let content_length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let header_end = raw
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .map(|i| i + 4)
+                        .unwrap_or(raw.len());
+                    while raw.len() < header_end + content_length {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let body = String::from_utf8_lossy(&raw[header_end..]).to_string();
+                    recorded.lock().unwrap().push(body);
+                    let response_head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        response.len()
+                    );
+                    let _ = stream.write_all(response_head.as_bytes());
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            Self {
+                url: format!("http://{addr}/responses"),
+                bodies,
+                handle: Some(handle),
+            }
+        }
+
+        fn finish(mut self) -> Vec<String> {
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+            let bodies = self.bodies.lock().unwrap().clone();
+            bodies
+        }
+    }
+
+    fn sse_completed(response: Value) -> String {
+        let events = [
+            serde_json::json!({"type":"response.created","response":{"id":"resp","status":"in_progress","output":[]}}),
+            serde_json::json!({"type":"response.completed","response":response}),
+        ];
+        let mut text = String::new();
+        for event in events {
+            text.push_str(&format!(
+                "event: {}\ndata: {}\n\n",
+                event["type"].as_str().unwrap(),
+                event
+            ));
+        }
+        text
+    }
+
+    fn temp_store(name: &str) -> (CredentialStore, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "jpdf-agent-{name}-{}-{}",
+            std::process::id(),
+            crate::ai::util::now_unix_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = CredentialStore::new(&dir);
+        store
+            .update(|secrets| {
+                secrets.go_api_key = Some("oc_sk_test".to_string());
+                Ok(())
+            })
+            .unwrap();
+        (store, dir)
+    }
+
+    #[test]
+    fn tool_call_round_trips_and_completes_go_responses() {
+        let first = sse_completed(serde_json::json!({
+            "id": "resp_1",
+            "status": "completed",
+            "output": [
+                {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "get_page_text", "arguments": "{\"page\":2}"}
+            ],
+            "usage": {"total_tokens": 10}
+        }));
+        let second = sse_completed(serde_json::json!({
+            "id": "resp_2",
+            "status": "completed",
+            "output": [
+                {"type": "message", "id": "msg_1", "role": "assistant", "content": [{"type": "output_text", "text": "Page 2 explains it."}]}
+            ],
+            "usage": {"total_tokens": 20}
+        }));
+        let server = MockServer::start(vec![first, second]);
+        let (store, dir) = temp_store("roundtrip");
+        let (tx, rx) = mpsc::channel();
+        let cancel = CancelToken::new();
+        let job = AgentJob {
+            turn_id: 1,
+            conversation_id: "conv".to_string(),
+            backend: AgentBackend {
+                provider: ProviderId::OpenCodeGo,
+                model: "test-model".to_string(),
+                store,
+                chatgpt_endpoints: None,
+                go_url_override: Some(server.url.clone()),
+            },
+            session_id: "ses_test".to_string(),
+            instructions: "Be helpful.".to_string(),
+            supports_images: true,
+            history: Vec::new(),
+            user_input: Some(UserInput {
+                text: "Explain page 2".to_string(),
+                images: Vec::new(),
+            }),
+            cancel,
+            events: tx,
+            wake: Arc::new(|| {}),
+        };
+        let worker = std::thread::spawn(move || run(job));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut requested = false;
+        let mut completed = false;
+        let mut last_history: Vec<Value> = Vec::new();
+        while Instant::now() < deadline && !completed {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(AgentEvent::ToolRequest {
+                    call_id,
+                    name,
+                    arguments,
+                    reply,
+                    ..
+                }) => {
+                    assert_eq!(call_id, "call_1");
+                    assert_eq!(name, "get_page_text");
+                    assert_eq!(arguments["page"], 2);
+                    requested = true;
+                    reply.send(ToolReply::text("Page 2 text: nested fractions.")).unwrap();
+                }
+                Ok(AgentEvent::HistoryUpdated { history, .. }) => {
+                    last_history = history;
+                }
+                Ok(AgentEvent::Completed { .. }) => completed = true,
+                Ok(AgentEvent::Failed { message, .. }) => panic!("agent failed: {message}"),
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        worker.join().unwrap();
+        assert!(requested, "agent should request the PDF tool");
+        assert!(completed, "agent should complete its answer");
+        assert!(
+            last_history.iter().any(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output")
+                && item.get("output").and_then(Value::as_str) == Some("Page 2 text: nested fractions.")),
+            "history: {last_history:?}"
+        );
+        let bodies = server.finish();
+        assert_eq!(bodies.len(), 2);
+        let first_body: Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert!(first_body["tools"].is_array());
+        assert_eq!(first_body["store"], false);
+        assert_eq!(first_body["stream"], true);
+        assert_eq!(first_body["input"][0]["role"], "user");
+        let second_body: Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert_eq!(second_body["input"].as_array().unwrap().len(), 3);
+        assert_eq!(second_body["input"][2]["type"], "function_call_output");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancelled_turn_persists_synthetic_tool_outputs() {
+        let first = sse_completed(serde_json::json!({
+            "id": "resp_1",
+            "status": "completed",
+            "output": [
+                {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "get_outline", "arguments": "{}"}
+            ]
+        }));
+        let server = MockServer::start(vec![first]);
+        let (store, dir) = temp_store("cancel");
+        let (tx, rx) = mpsc::channel();
+        let cancel = CancelToken::new();
+        let job = AgentJob {
+            turn_id: 2,
+            conversation_id: "conv2".to_string(),
+            backend: AgentBackend {
+                provider: ProviderId::OpenCodeGo,
+                model: "test-model".to_string(),
+                store,
+                chatgpt_endpoints: None,
+                go_url_override: Some(server.url.clone()),
+            },
+            session_id: "ses_test".to_string(),
+            instructions: "Be helpful.".to_string(),
+            supports_images: false,
+            history: Vec::new(),
+            user_input: Some(UserInput {
+                text: "Outline?".to_string(),
+                images: Vec::new(),
+            }),
+            cancel: cancel.clone(),
+            events: tx,
+            wake: Arc::new(|| {}),
+        };
+        let worker = std::thread::spawn(move || run(job));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut last_history = Vec::new();
+        let mut cancelled = false;
+        let mut replied = false;
+        while Instant::now() < deadline && !cancelled {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(AgentEvent::ToolRequest { reply, .. }) => {
+                    if !replied {
+                        replied = true;
+                        // Leave the tool unanswered and cancel the turn.
+                        cancel.cancel();
+                        drop(reply);
+                    }
+                }
+                Ok(AgentEvent::HistoryUpdated { history, .. }) => last_history = history,
+                Ok(AgentEvent::Cancelled { .. }) => cancelled = true,
+                Ok(AgentEvent::Failed { message, .. }) => panic!("unexpected failure: {message}"),
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        worker.join().unwrap();
+        assert!(cancelled, "turn should cancel");
+        assert!(replied);
+        assert!(
+            last_history.iter().any(|item| {
+                item.get("type").and_then(Value::as_str) == Some("function_call_output")
+                    && (item.get("output").and_then(Value::as_str) == Some("Error: Cancelled by the user.")
+                        || item.get("output").and_then(Value::as_str) == Some("Cancelled by the user."))
+            }),
+            "history: {last_history:?}"
+        );
+        // No follow-up request should have been made after cancelling.
+        let bodies = server.finish();
+        assert_eq!(bodies.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn auth_errors_surface_before_any_request() {
+        let (store, dir) = temp_store("nokey");
+        store
+            .update(|secrets| {
+                secrets.go_api_key = None;
+                Ok(())
+            })
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let job = AgentJob {
+            turn_id: 3,
+            conversation_id: "conv3".to_string(),
+            backend: AgentBackend {
+                provider: ProviderId::OpenCodeGo,
+                model: "test-model".to_string(),
+                store,
+                chatgpt_endpoints: None,
+                go_url_override: None,
+            },
+            session_id: "ses_test".to_string(),
+            instructions: "Be helpful.".to_string(),
+            supports_images: false,
+            history: Vec::new(),
+            user_input: Some(UserInput {
+                text: "Hi".to_string(),
+                images: Vec::new(),
+            }),
+            cancel: CancelToken::new(),
+            events: tx,
+            wake: Arc::new(|| {}),
+        };
+        run(job);
+        let mut failed = None;
+        while let Ok(event) = rx.try_recv() {
+            if let AgentEvent::Failed { message, kind, .. } = event {
+                failed = Some((message, kind));
+            }
+        }
+        let (message, kind) = failed.expect("missing auth failure");
+        assert_eq!(kind, ProviderErrorKind::Auth);
+        assert!(message.contains("Settings → AI"), "{message}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn chatgpt_requests_place_tools_in_additional_tools_and_skip_unsupported_fields() {
+        // Build a connected fake ChatGPT profile and capture the request body.
+        let first = sse_completed(serde_json::json!({
+            "id": "resp_1",
+            "status": "completed",
+            "output": [
+                {"type": "message", "id": "msg_1", "role": "assistant", "content": [{"type": "output_text", "text": "Hello!"}]}
+            ]
+        }));
+        let server = MockServer::start(vec![first]);
+        let dir = std::env::temp_dir().join(format!(
+            "jpdf-agent-chatgpt-{}-{}",
+            std::process::id(),
+            crate::ai::util::now_unix_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = CredentialStore::new(&dir);
+        store
+            .update(|secrets| {
+                let future = crate::ai::util::now_unix_secs() + 7200;
+                secrets.profiles.push(ChatGptProfile {
+                    id: "p1".to_string(),
+                    label: "ChatGPT".to_string(),
+                    client_id: "oaiapp_test".to_string(),
+                    status: ProfileStatus::Connected,
+                    subject: Some("sub".to_string()),
+                    name: None,
+                    email: Some("user@example.com".to_string()),
+                    profile_id_token: Some("id".to_string()),
+                    access_token: Some("access".to_string()),
+                    refresh_token: Some("refresh".to_string()),
+                    expires_at: future,
+                    earliest_refresh_at: None,
+                    scopes: vec![
+                        "chatgpt.tokens.use.direct".to_string(),
+                        "offline_access".to_string(),
+                    ],
+                    saved_at: 1,
+                    pending_refresh: None,
+                });
+                secrets.active_profile = Some("p1".to_string());
+                Ok(())
+            })
+            .unwrap();
+        let endpoints = ChatGptEndpoints {
+            issuer: chatgpt::ISSUER.to_string(),
+            authorize: format!("{}/authorize", chatgpt::ISSUER),
+            token: format!("{}/token", chatgpt::ISSUER),
+            revoke: None,
+            jwks: format!("{}/jwks", chatgpt::ISSUER),
+            models: format!("{}/models", chatgpt::ISSUER),
+            responses: server.url.clone(),
+        };
+        let (tx, rx) = mpsc::channel();
+        let job = AgentJob {
+            turn_id: 4,
+            conversation_id: "conv4".to_string(),
+            backend: AgentBackend {
+                provider: ProviderId::ChatGpt,
+                model: "gpt-6.2-sol".to_string(),
+                store,
+                chatgpt_endpoints: Some(endpoints),
+                go_url_override: None,
+            },
+            session_id: "ses_test".to_string(),
+            instructions: "Be helpful.".to_string(),
+            supports_images: true,
+            history: Vec::new(),
+            user_input: Some(UserInput {
+                text: "Hi".to_string(),
+                images: Vec::new(),
+            }),
+            cancel: CancelToken::new(),
+            events: tx,
+            wake: Arc::new(|| {}),
+        };
+        run(job);
+        let mut completed = false;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AgentEvent::Completed { .. } => completed = true,
+                AgentEvent::Failed { message, .. } => panic!("chatgpt run failed: {message}"),
+                _ => {}
+            }
+        }
+        assert!(completed);
+        let bodies = server.finish();
+        assert_eq!(bodies.len(), 1);
+        let body: Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert!(body.get("tools").is_none());
+        assert_eq!(body["input"][0]["type"], "additional_tools");
+        assert_eq!(body["input"][0]["role"], "developer");
+        assert_eq!(body["input"][1]["role"], "user");
+        for unsupported in ["temperature", "top_p", "max_output_tokens", "previous_response_id", "metadata", "truncation", "background", "conversation"] {
+            assert!(body.get(unsupported).is_none(), "unexpected field {unsupported}");
+        }
+        assert_eq!(body["store"], false);
+        assert_eq!(body["stream"], true);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tool_availability_respects_image_capability() {
+        let with_images: HashSet<&str> = tools::tool_specs(true).iter().map(|t| t.name).collect();
+        let without_images: HashSet<&str> = tools::tool_specs(false).iter().map(|t| t.name).collect();
+        assert!(with_images.contains("render_page"));
+        assert!(without_images.contains("get_page_text"));
+        assert!(!without_images.contains("render_page"));
+        assert!(!without_images.contains("render_region"));
+    }
+}

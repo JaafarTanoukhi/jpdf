@@ -4,6 +4,8 @@
 //! and the egui-based desktop application (`app`, `viewer`, `theme`, `icons`,
 //! `widgets`).
 
+pub mod ai;
+pub mod ai_ui;
 pub mod app;
 pub mod covers;
 pub mod document;

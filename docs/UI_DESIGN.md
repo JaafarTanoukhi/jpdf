@@ -258,8 +258,8 @@ Rules enforced by `theme::tests`:
   labels, screen titles, book/card titles, drawer & modal headings; `fonts::ui_bold`
   = the lowercase `jpdf` wordmark and heavy emphasis.
 - **Mono**: Consolas (`consola.ttf`) loaded from `%WINDIR%\Fonts` when present,
-  falling back to egui's bundled monospace — only for keyboard shortcut hints
-  (e.g. `F11`), never for body copy.
+  falling back to egui's bundled monospace — for keyboard shortcut hints
+  (e.g. `F11`), AI code blocks and expanded tool-call JSON, never for body copy.
 - **Source**: `theme::install_fonts` registers the bundled faces with egui's
   bundled fonts as glyph fallback; `system_font_fallback` stays `false` (no
   fontique scan).
@@ -691,6 +691,20 @@ all-caps); concrete numerals for page counts.
   - Marks: Group marks by segmented (By mark / By page; default By mark; shared
     with the Marks drawer toggle) and a Multiple bookmarks switch (default off;
     keeps more than one bookmark per book).
+  - AI: `ChatGPT plan` row (connected email — "ChatGPT plan usage enabled" plus
+    Secondary "Disconnect" and Ghost "Manage usage"; or "Continue with ChatGPT" /
+    Primary "Enable plan usage" when re-consent is needed; "Waiting for browser
+    sign-in." + Cancel while the loopback OAuth flow runs; inline danger error
+    line when it fails), `OpenCode Go` row (Disconnected: caption "Use your Go
+    subscription with a personal API key from the OpenCode Console.", Secondary
+    "Connect" + masked `input_bg` field; Connected: "Connected with a personal
+    API key. Usage counts toward your Go allowance.", Disconnect, then three
+    thin accent/danger usage meters for 5-hour, weekly and monthly limits with
+    "N% used" / "N% used · limit reached"), and `Default model` (236 px
+    secondary-style dropdown opening a 292 px scrollable model popover grouped
+    by provider with `Name` + `Images` / `Text` caption and a Ghost "Refresh
+    models" action). Connecting Go verifies the key against models + usage
+    before saving.
   - Appearance: Theme segmented (System / Light / Dark) — changes apply and persist
     immediately.
   - Memory: Page cache log slider (64–2048 MB, step 16, readout box "N MB").
@@ -707,6 +721,53 @@ all-caps); concrete numerals for page counts.
     11.5 px (truncated; full path on hover).
   - The Settings page is reachable from the home sidebar (the wordmark returns to
     the library, where Settings lives).
+- **AI tab**: a workspace tab like any PDF tab (per-pane 32 px tab strip, drag to
+  reorder/move/split/pop out, closable, restored from `workspace.json` with its
+  conversation id). Its chrome swaps the PDF top bar, rail and status bar for a
+  48 px `surface` top bar (wordmark back to library when not popped out, 14 px
+  `ui_medium` conversation title truncated, right cluster: 30 px Clock
+  "Conversations" icon button, 30 px Plus "New chat" (disabled while a turn
+  runs), and a 216 × 30 model dropdown showing the selected model name +
+  `ChevronDown`; popovers are `popover_frame` with 292 px width, max 360 px
+  scrolling model list grouped by provider with `Images` / `Text` captions).
+  The stage is `desk` with a 780 px content column (up to 240 px side padding):
+  user turns are right-aligned `surface_alt` + `hairline` cards with 4 px radius
+  and 10 px padding (text via Markdown, attached-image thumbnails up to 220 ×
+  180); assistant turns are full-width `surface` + `hairline` 4 px cards with a
+  collapsible `Reasoning` section (muted 12 px, closed by default) and Markdown
+  body; tool calls are collapsible rows (`Tool name · Done/Failed/Running…`,
+  danger header on errors) whose body shows pretty JSON `mono` arguments and
+  the result summary (or "Waiting for the tool result…"). Markdown: 13 px body,
+  `ui_medium` headings, `input_bg` code blocks/wells with `mono` 12 px, inline
+  code in `input_bg` 4 px radius, block quotes with a 2 px `hairline` left rule,
+  lists with muted bullets, tables from the same tokens; links are
+  `accent_text`. Live turns stream the same shapes for reasoning/text/tool
+  arguments. Errors sit in a `danger_bg` + `danger_border` 4 px card with
+  "Manage usage" (plan limit) and/or "Open AI settings" (auth/model) buttons.
+  The composer is a `surface` bottom panel with a 1 px top hairline, attachment
+  chips (`surface_alt`, 42 px thumbnails, X button), a multiline `input_bg`
+  text box (1 px `hairline_soft`, `accent` when focused, 4 px radius, 13 px),
+  and a footer with provider context on the left ("Using ChatGPT plan" +
+  `accent_text` underlined "Manage usage" link; "OpenCode Go · uses your Go
+  allowance"; "No provider connected"; red "This model doesn't accept images."
+  when an image is attached to a text-only model) and Secondary Stop / Primary
+  Send with icons on the right. Empty/unconnected states use a flat `surface`
+  setup card with "Open AI settings". First ChatGPT sign-in shows a 430 px
+  `egui::Modal` ("You're using your ChatGPT plan", "Got it" Primary + "Manage
+  usage" Ghost); rename/delete conversations use 430 px modals with 24 px
+  padding, 6 px radius, `popover_shadow`. No pills, gradients, spinners or
+  entrance animations.
+- **AI overlays & Ask tool**: temporary conversation overlays are painted on
+  the shared stage after marks using only tokens — rectangles use 2 px `accent`
+  stroke + 8% accent fill with an optional `surface` label chip
+  (`ui_medium` 11.5, `accent_soft_border`), highlights use 20% accent fills,
+  notes use `surface` cards with `ui` 12 px `ink` and an `accent` hairline.
+  They live only in the conversation's stage view and never enter the PDF or
+  saved marks. The rail adds a 36 px `Scan` button "Ask AI about a region (R)"
+  after Bookmark and a 36 px `Chat` button "AI chat (A)"; the selection bar
+  adds a Ghost "Ask AI" button with `Chat`; dragging with the Ask tool paints a
+  1.5 px `accent` marquee with 10% fill, and the finished crop is rendered at
+  up to 1400 px and attached to the composer with a page/region prompt.
 - **Update modal** (`egui::Modal`): backdrop `pal.scrim`; surface panel at the
   window centre, 560 px wide, surface fill, 1 px hairline, 6 px radius, 24 px
   inner margin, single popover shadow. Header: `ui_medium` 22 px title left, 30 px close

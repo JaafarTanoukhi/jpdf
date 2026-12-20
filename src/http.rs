@@ -5,25 +5,73 @@
 //! or TLS crates. Other platforms return a clear error: jpdf releases and the
 //! updater are Windows-only.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-/// A buffered HTTP response (for the small GitHub API payload).
+/// A buffered HTTP response.
 pub struct Response {
     pub status: u32,
     pub body: Vec<u8>,
 }
 
-/// Buffered GET request. Any HTTP status is returned as `Ok`; callers interpret it.
-pub fn get(url: &str, headers: &[(&str, &str)], timeout: Duration) -> Result<Response, String> {
-    let mut body = Vec::new();
-    let (status, _total) = perform(url, headers, timeout, &mut |_| Ok(()), &mut |chunk| {
-        body.extend_from_slice(chunk);
-        Ok(())
-    })?;
-    Ok(Response { status, body })
+/// A flag a worker thread can poll to stop a streaming request. Cancellation is
+/// checked between socket reads; the transfer also aborts as soon as the sink
+/// returns an error.
+#[derive(Clone, Default)]
+pub struct CancelToken {
+    cancelled: Arc<AtomicBool>,
 }
 
-/// Streaming GET request. `on_status` sees the HTTP status before the body is
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+/// Buffered GET request. Any HTTP status is returned as `Ok`; callers interpret it.
+pub fn get(url: &str, headers: &[(&str, &str)], timeout: Duration) -> Result<Response, String> {
+    request("GET", url, headers, None, timeout)
+}
+
+/// Buffered request with an optional body (JSON, form data, or raw bytes).
+/// Any HTTP status is returned as `Ok`; callers interpret it.
+pub fn request(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Response, String> {
+    let mut response_body = Vec::new();
+    let (status, _total) = perform(
+        method,
+        url,
+        headers,
+        body,
+        timeout,
+        None,
+        &mut |_| Ok(()),
+        &mut |chunk| {
+            response_body.extend_from_slice(chunk);
+            Ok(())
+        },
+    )?;
+    Ok(Response {
+        status,
+        body: response_body,
+    })
+}
+
+/// Streaming request. `on_status` sees the HTTP status before the body is
 /// read (returning `Err` aborts the transfer, e.g. for non-2xx responses).
 /// Each 64 KiB block read from the network is passed to `sink`; returns
 /// `(http_status, bytes_read)`. A sink error aborts the transfer too.
@@ -34,7 +82,30 @@ pub fn download(
     on_status: &mut dyn FnMut(u32) -> Result<(), String>,
     sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<(u32, u64), String> {
-    perform(url, headers, timeout, on_status, sink)
+    perform(
+        "GET",
+        url,
+        headers,
+        None,
+        timeout,
+        None,
+        on_status,
+        sink,
+    )
+}
+
+/// Streaming request with an optional body and cancellation token.
+pub fn stream_request(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    timeout: Duration,
+    cancel: Option<&CancelToken>,
+    on_status: &mut dyn FnMut(u32) -> Result<(), String>,
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(u32, u64), String> {
+    perform(method, url, headers, body, timeout, cancel, on_status, sink)
 }
 
 #[cfg(target_os = "windows")]
@@ -104,9 +175,12 @@ impl ParsedUrl {
 
 #[cfg(not(target_os = "windows"))]
 fn perform(
+    _method: &str,
     _url: &str,
     _headers: &[(&str, &str)],
+    _body: Option<&[u8]>,
     _timeout: Duration,
+    _cancel: Option<&CancelToken>,
     _on_status: &mut dyn FnMut(u32) -> Result<(), String>,
     _sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<(u32, u64), String> {
@@ -235,9 +309,12 @@ mod windows {
     }
 
     pub fn perform(
+        method: &str,
         url: &str,
         headers: &[(&str, &str)],
+        body: Option<&[u8]>,
         timeout: Duration,
+        cancel: Option<&super::CancelToken>,
         on_status: &mut dyn FnMut(u32) -> Result<(), String>,
         sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
     ) -> Result<(u32, u64), String> {
@@ -284,7 +361,7 @@ mod windows {
             return Err(win_error("Couldn't prepare the connection"));
         }
 
-        let verb_w = wide("GET");
+        let verb_w = wide(method);
         let path_w = wide(&parsed.path);
         let flags = if parsed.secure { WINHTTP_FLAG_SECURE } else { 0 };
         // SAFETY: all string pointers are NUL-terminated UTF-16; connect is valid.
@@ -345,16 +422,19 @@ mod windows {
             )?;
         }
 
-        // SAFETY: request is valid; no extra headers or request body for GET.
+        // SAFETY: request is valid; a non-empty body buffer stays alive for the
+        // duration of the synchronous WinHttpSendRequest call.
+        let body_len = body.map_or(0, |bytes| bytes.len() as u32);
+        let body_ptr = body.map_or(std::ptr::null_mut(), |bytes| bytes.as_ptr() as *mut c_void);
         check(
             unsafe {
                 WinHttpSendRequest(
                     request.0,
                     std::ptr::null(),
                     0,
-                    std::ptr::null_mut(),
-                    0,
-                    0,
+                    body_ptr,
+                    body_len,
+                    body_len,
                     0,
                 )
             },
@@ -387,6 +467,9 @@ mod windows {
         let mut buffer = vec![0u8; 64 * 1024];
         let mut total: u64 = 0;
         loop {
+            if cancel.is_some_and(|token| token.is_cancelled()) {
+                return Err("The request was cancelled.".to_string());
+            }
             let mut available: u32 = 0;
             // SAFETY: request is valid; available is a live out-pointer.
             check(
@@ -412,6 +495,9 @@ mod windows {
             )?;
             if read == 0 {
                 break;
+            }
+            if cancel.is_some_and(|token| token.is_cancelled()) {
+                return Err("The request was cancelled.".to_string());
             }
             sink(&buffer[..read as usize])?;
             total += read as u64;
@@ -462,6 +548,24 @@ mod tests {
                                 match stream.read(&mut chunk) {
                                     Ok(0) | Err(_) => break,
                                     Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                                }
+                            }
+                            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4) {
+                                let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                                let content_length = head
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (name, value) = line.split_once(':')?;
+                                        name.eq_ignore_ascii_case("content-length")
+                                            .then(|| value.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                while buf.len() < end + content_length {
+                                    match stream.read(&mut chunk) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                                    }
                                 }
                             }
                             let text = String::from_utf8_lossy(&buf).to_string();
@@ -637,6 +741,59 @@ mod tests {
         )
         .expect_err("sink error must abort the transfer");
         assert_eq!(error, "stop here");
+        server.finish();
+    }
+
+    #[test]
+    fn post_sends_body_and_headers() {
+        let server = Server::start(1, |_, _| {
+            response(
+                "200 OK",
+                &[("Content-Type", "application/json")],
+                br#"{"ok":true}"#,
+            )
+        });
+        let response = request(
+            "POST",
+            &format!("{}/v1/responses", server.base),
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", "Bearer token"),
+                ("User-Agent", "jpdf/0.1.2"),
+            ],
+            Some(br#"{"model":"test"}"#),
+            Duration::from_secs(5),
+        )
+        .expect("POST should succeed");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, br#"{"ok":true}"#);
+        let requests = server.finish();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(request.starts_with("POST /v1/responses "), "{request}");
+        assert!(request.to_ascii_lowercase().contains("authorization: bearer token"));
+        assert!(request.contains(r#"{"model":"test"}"#), "{request}");
+    }
+
+    #[test]
+    fn cancelled_stream_stops() {
+        let server = Server::start(1, |_, _| {
+            response("404 Not Found", &[], b"missing")
+        });
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let error = stream_request(
+            "GET",
+            &format!("{}/stream", server.base),
+            &[],
+            None,
+            Duration::from_secs(5),
+            Some(&cancel),
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+        )
+        .expect_err("a cancelled request must stop");
+        assert!(error.contains("cancelled"), "{error}");
         server.finish();
     }
 

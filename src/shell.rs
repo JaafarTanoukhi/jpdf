@@ -174,9 +174,21 @@ pub fn open_default_apps() {
     ));
 }
 
+/// Open an HTTPS URL (used for provider sign-in and usage pages) in the
+/// default browser. Non-HTTPS URLs are ignored.
+pub fn open_url(url: &str) {
+    if !url.starts_with("https://") {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    open_uri(url);
+    #[cfg(not(target_os = "windows"))]
+    let _ = url;
+}
+
 /// Hand an `ms-settings:` URI to the shell (no console window, returns at once).
 #[cfg(target_os = "windows")]
-fn open_uri(uri: &str) {
+pub fn open_uri(uri: &str) {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
 

@@ -77,6 +77,9 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   *Default PDF app → Set as default* (opens Windows Default apps for jpdf). Reading also has
   **Undo/Redo applies on** — a multi-pick of Marks, Zoom, Navigation, Layout and
   Rotation (all on by default) shown as a compact dropdown of checkbox rows.
+  **AI** connects ChatGPT with the official **Sign in with ChatGPT** flow (ChatGPT
+  Plus/Pro plan usage), connects **OpenCode Go** with a personal API key, shows Go
+  usage limits, and picks a default model.
 - Drop a PDF anywhere or use `Ctrl`+`O` (quick open adds a new tab in the active
   pane; files opened this way or via Windows double-click land in Recents).
   Context menus and buttons use plain labels without trailing ellipses.
@@ -190,12 +193,46 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 - Everything is saved locally the moment you make it, in normalized page
   coordinates so marks stay put at every zoom level and rotation
 
+**AI assistant (PDF-scoped)**
+
+- A native AI chat tab opens in its own tab (rail chat button, `A`, the selection
+  bar **Ask AI**, or the **Ask** region tool `R`); tabs split beside the PDF and
+  pop out like any other tab, and open tabs/conversations restore with the
+  workspace. The AI tab has no access to your shell, files or coding tools.
+- **Providers:** official **Sign in with ChatGPT** (ChatGPT Plus/Pro plan usage via
+  a browser loopback OAuth flow; no API key; first sign-in explains plan usage and
+  links Manage usage) and **OpenCode Go** with your personal API key, tagged with
+  jpdf's own User-Agent and a stable session id per conversation. No OpenCode
+  Desktop/CLI or Codex CLI is needed. Credentials are encrypted for the current
+  Windows user with DPAPI; tokens never live in SQLite.
+- **Per-book conversations** stored in jpdf's SQLite database: create, switch,
+  rename and delete conversations; each keeps its own model (with image/text
+  capability labels), stable session id and temporary overlays. Every model call
+  is streamed and can be stopped mid-answer.
+- **PDF tools:** the model can list open books, read document info and the outline,
+  search the book, extract page text, read your current text selection and saved
+  marks, render pages or zoomed regions (vision models only), navigate the viewer
+  without saving progress, and draw temporary rectangles, text highlights and
+  note cards. Overlays belong to the conversation and never modify the PDF or
+  your real marks. Text-only models are not offered image tools.
+- **Ask about anything on the page:** select text and click **Ask AI**, or use the
+  Ask tool (`R`) to drag a rectangle on a page; the cropped region is rendered and
+  attached to the prompt. You can also paste an image from the clipboard
+  (`Ctrl`+`V` in the composer) or drop PNG/JPEG/WebP/GIF files onto the AI tab.
+- **Chat rendering:** streaming Markdown (headings, lists, quotes, code blocks,
+  tables, inline code) with collapsible reasoning and tool calls (arguments,
+  result summary, error state), attached-image thumbnails, error cards with
+  recovery actions, and a `Using ChatGPT plan` / Go allowance line with a Manage
+  usage link on plan usage limits.
+
 ## Keyboard shortcuts
 
 | Keys | Action |
 | --- | --- |
 | `Ctrl`+`O` | Open a PDF in a new tab |
-| `V` / `N` / `P` | Select / Note / Marker tool |
+| `V` / `N` / `P` / `R` | Select / Note / Marker / Ask AI region tool |
+| `A` | Open the AI chat tab for the active book |
+| `Enter` / `Shift`+`Enter` | Send an AI message / insert a newline in the composer |
 | `Ctrl`+`Z` | Undo mark, zoom, navigation, layout, rotation or tab selection |
 | `Ctrl`+`Y` / `Ctrl`+`Shift`+`Z` | Redo |
 | `Ctrl`+wheel / pinch | Zoom at the pointer |
@@ -371,6 +408,14 @@ assertions are meaningful without a separate benchmark command:
   persistence and the generated updater script, using local loopback HTTP servers
   only (no internet needed). `tests/test_release.py` covers release version/notes
   preparation.
+- AI unit tests (in `src/ai/`) cover the loopback OAuth sign-in flow with a mock
+  discovery/token/JWKS server and real RS256 test keys, refresh-token rotation,
+  invalid-grant recovery, JWKS claim and signature checks, DPAPI/credential storage,
+  Go usage parsing, Responses request shapes and SSE decoding, the agent tool loop
+  and cancellation with mock providers, context trimming/image omitting, the
+  background PDF worker (text, search, page/region PNG renders, highlights), and
+  clipboard DIB decoding. No test contacts a real provider or the real
+  `%APPDATA%\jpdf` folder.
 
 - `tests/performance.rs` — builds synthetic PDF fixtures for the three demanding
   page types (dense two-column text, math/graph-heavy vector pages, photo/figure
@@ -427,6 +472,13 @@ other. For ad-hoc profiling on any PDF use `jpdf-cli bench <pdf> [pages] [width_
   stays interactive and cover rendering never competes with the reader's worker pool
   (it pauses while any workspace/pop-out stage is showing pages and resumes when only
   the library/settings shell is visible).
+- **AI without new runtime crates**: the AI harness uses the same WinHTTP client
+  (including streaming responses with cancellation), in-tree SHA-256, existing `png`
+  and `serde_json`, Windows CNG for random/OAuth signature verification and DPAPI
+  for credentials. PDF tool work (text, search, renders, highlights) runs on one
+  background worker thread; requests keep only the newest two images inline and
+  drop the oldest whole turns when over budget while the local transcript stays
+  complete.
 - **Compact text layers**: glyph strings are packed into one buffer per page and glyph records
   are fixed 32-byte entries (a 5,700-glyph page is ~184 KB instead of ~0.5 MB with thousands
   of tiny allocations). The text-layer cache is bounded to 64 pages, so long reading sessions
@@ -477,11 +529,15 @@ configurable cache budget in Settings.
   quick-opened PDFs. Custom folder order lives in a hidden `.jpdf-order` file in
   each reordered folder. When `JPDF_DATA_DIR` is set (tests/portable), the Library
   folder lives inside it instead.
-- Reading positions, marks, settings, remembered per-book layouts and the
-  library-migration flag: `%APPDATA%\jpdf\jpdf.db` (SQLite).
-- Open tabs/splits/pop-out window state: `%APPDATA%\jpdf\workspace.json`.
+- Reading positions, marks, settings, remembered per-book layouts, AI
+  conversations/overlays and the library-migration flag:
+  `%APPDATA%\jpdf\jpdf.db` (SQLite).
+- AI provider credentials (ChatGPT OAuth tokens and the OpenCode Go key):
+  `%APPDATA%\jpdf\ai\credentials.bin`, DPAPI-encrypted for the current Windows
+  user; `host.json` holds the installation's stable agent host id.
+- Open tabs/splits/pop-out window state (including AI tabs): `%APPDATA%\jpdf\workspace.json`.
 - Acknowledged release notes version for the updater: `%APPDATA%\jpdf\updates.json`.
-  Set `JPDF_DATA_DIR` to use a different folder for all three (handy for
+  Set `JPDF_DATA_DIR` to use a different folder for all of these (handy for
   tests/portable use).
 - The PDF files themselves are never modified.
 
@@ -507,14 +563,26 @@ src/
                      copy/group/move operations
   covers.rs          background first-page cover renderer for the library
   icon.rs            procedural app icon (one source for window, exe and .ico)
-  shell.rs           opens Windows Default apps for jpdf (ms-settings URI)
+  shell.rs           opens Windows Default apps (ms-settings URI) and HTTPS links
   update.rs          release checks, notes state, verified download, updater script
-  http.rs            WinHTTP client (TLS, proxy, redirects, streaming) without crates
-  sha256.rs          small SHA-256 for verifying update downloads
+  http.rs            WinHTTP client (TLS, proxy, redirects, POST, SSE streaming) without crates
+  sha256.rs          small SHA-256 for update verification and OAuth PKCE
+  ai/mod.rs          native AI harness module root (no OpenCode/Codex dependency)
+  ai/agent.rs        background agent turn loop: streaming, tools, cancel, errors
+  ai/chatgpt.rs      Sign in with ChatGPT OAuth (PKCE loopback, JWKS, refresh rotation)
+  ai/go_provider.rs  OpenCode Go key validation, model list and usage meters
+  ai/responses.rs    shared Responses request builder, SSE decoder, image/input helpers
+  ai/crypto.rs       Windows CNG RS256 verification/random + DPAPI secret protection
+  ai/store.rs        DPAPI-encrypted credential store and install host id
+  ai/clipboard.rs    Win32 clipboard image reader (PNG / DIB → PNG) for pasting
+  ai/pdf_worker.rs   background PDF text/search/render/highlight worker for tools
+  ai/tools.rs        PDF tool schemas, system prompt and tool reply types
+  ai/overlay.rs      conversation-scoped temporary overlay marks (rect/highlight/note)
+  ai_ui.rs           chat history parser, Markdown renderer and image thumbnail cache
   engine/mod.rs      document probing, render worker pool, job queue
   engine/text.rs     text-layer extraction through hayro's Device interface
   model.rs           annotations, colors, rotation math, normalized coordinates
-  storage.rs         SQLite storage (books, marks, settings)
+  storage.rs         SQLite storage (books, marks, settings, AI conversations/state)
   theme.rs           palette tokens, metrics, fonts, WCAG contrast tests, egui styling
   icons.rs           vector icons drawn with egui shapes (no icon font)
   widgets.rs         buttons, segmented control, switch, swatches, menus, text helpers

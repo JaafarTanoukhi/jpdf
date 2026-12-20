@@ -6,6 +6,7 @@
 //! requested from the background workers by exact pixel size, and the previous
 //! bitmap (or nearest cached one) is stretched as a preview while zooming.
 
+use crate::ai::overlay::{OverlayKind, OverlayMark};
 use crate::document::Document;
 pub use crate::document::SaveStatus;
 use crate::engine::text::{PageRect, TextSelection};
@@ -56,6 +57,7 @@ pub enum Tool {
     Select,
     Note,
     Marker,
+    Ask,
 }
 
 impl Tool {
@@ -64,6 +66,7 @@ impl Tool {
             Tool::Select => "Select",
             Tool::Note => "Note",
             Tool::Marker => "Marker",
+            Tool::Ask => "Ask",
         }
     }
 
@@ -72,6 +75,7 @@ impl Tool {
             Tool::Select => "Select text (V) · Ctrl+C copies",
             Tool::Note => "Add a sticky note (N)",
             Tool::Marker => "Marker (P)",
+            Tool::Ask => "Ask AI about a region (R)",
         }
     }
 
@@ -81,6 +85,7 @@ impl Tool {
             Tool::Select => Key::V,
             Tool::Note => Key::N,
             Tool::Marker => Key::P,
+            Tool::Ask => Key::R,
         }
     }
 
@@ -89,6 +94,7 @@ impl Tool {
             Tool::Select => Icon::Select,
             Tool::Note => Icon::StickyNote,
             Tool::Marker => Icon::PenLine,
+            Tool::Ask => Icon::Scan,
         }
     }
 }
@@ -187,6 +193,22 @@ struct InkDraft {
     points: Vec<NormPoint>,
 }
 
+#[derive(Clone, Copy)]
+struct RegionDraft {
+    /// 0-based page index.
+    page: usize,
+    anchor: NormPoint,
+    current: NormPoint,
+}
+
+/// A viewer gesture that should open or target the AI tab (taken by the app
+/// after painting).
+#[derive(Clone, Debug)]
+pub enum ViewerAiAction {
+    AskSelection { page: usize, text: String },
+    AskRegion { page: usize, rect: NormRect },
+}
+
 struct NoteDrag {
     id: String,
     press: Pos2,
@@ -260,6 +282,8 @@ pub struct Viewer {
 
     // In-progress interactions.
     selection: Option<SelectionState>,
+    region_draft: Option<RegionDraft>,
+    ai_action: Option<ViewerAiAction>,
     note_draft: Option<NoteDraft>,
     ink: Option<InkDraft>,
     popover_rect: Option<Rect>,
@@ -333,6 +357,8 @@ impl Viewer {
             notice: None,
             focus: None,
             selection: None,
+            region_draft: None,
+            ai_action: None,
             note_draft: None,
             ink: None,
             popover_rect: None,
@@ -490,6 +516,20 @@ impl Viewer {
             .and_then(|s| s.selection.as_ref())
             .map(|s| s.text.as_str())
             .filter(|t| !t.is_empty())
+    }
+
+    /// Current selection including its 1-based page, for the AI `get_selection` tool.
+    pub fn selection_info(&self) -> Option<(usize, String)> {
+        let selection = self.selection.as_ref()?;
+        let selected = selection.selection.as_ref()?;
+        if selected.text.trim().is_empty() {
+            return None;
+        }
+        Some((selection.page + 1, selected.text.clone()))
+    }
+
+    pub fn take_ai_action(&mut self) -> Option<ViewerAiAction> {
+        self.ai_action.take()
     }
 
     pub fn clear_selection(&mut self) {
@@ -708,6 +748,18 @@ impl Viewer {
         self.progress_dirty = true;
     }
 
+    /// Navigate for a temporary AI demonstration without marking the reading
+    /// position as changed or writing saved progress.
+    pub fn go_to_page_transient(&mut self, page: usize) {
+        let target = page.clamp(1, self.page_count.max(1));
+        self.page = target;
+        if self.layout == LayoutMode::Paged {
+            self.scroll = Vec2::ZERO;
+        } else {
+            self.pending_jump = Some(target);
+        }
+    }
+
     pub fn next_page(&mut self) {
         if self.page < self.page_count {
             self.go_to_page(self.page + 1);
@@ -862,6 +914,9 @@ impl Viewer {
         };
         if self.tool != Tool::Select {
             self.selection = None;
+        }
+        if self.tool != Tool::Ask {
+            self.region_draft = None;
         }
         self.selected_mark = None;
         self.mark_edit_mode = false;
@@ -1321,6 +1376,7 @@ impl Viewer {
         pal: &Palette,
         blocked: &[Rect],
         allow_zoom: bool,
+        overlays: &[OverlayMark],
     ) -> bool {
         let ctx = ui.ctx().clone();
         let doc_rc = self.doc.clone();
@@ -1884,6 +1940,18 @@ impl Viewer {
                                 self.tool = Tool::Select;
                             }
                         }
+                        Tool::Ask => {
+                            if let Some(geom) = &geom_here {
+                                claimed = true;
+                                let pt = clamp_point(screen_to_natural_norm(geom, pos));
+                                self.selection = None;
+                                self.region_draft = Some(RegionDraft {
+                                    page: geom.page,
+                                    anchor: pt,
+                                    current: pt,
+                                });
+                            }
+                        }
                         Tool::Marker => {
                             if let Some(geom) = &geom_here {
                                 claimed = true;
@@ -2016,6 +2084,34 @@ impl Viewer {
         }
         if !secondary_down {
             self.erase_history_pending = None;
+        }
+
+        // AI region drag / release.
+        if let Some(draft) = self.region_draft {
+            if primary_down {
+                if let (Some(pos), Some(geom)) = (pointer_raw, layout.geom(draft.page)) {
+                    let pt = clamp_point(screen_to_natural_norm(geom, pos));
+                    if let Some(draft) = self.region_draft.as_mut() {
+                        draft.current = pt;
+                    }
+                }
+            } else {
+                let finished = self.region_draft.take().unwrap();
+                let x0 = finished.anchor.x.min(finished.current.x);
+                let y0 = finished.anchor.y.min(finished.current.y);
+                let w = (finished.current.x - finished.anchor.x).abs();
+                let h = (finished.current.y - finished.anchor.y).abs();
+                if let Some(rect) = clamp_to_page(NormRect::new(x0, y0, w, h))
+                    && rect.w >= 0.01
+                    && rect.h >= 0.01
+                {
+                    self.ai_action = Some(ViewerAiAction::AskRegion {
+                        page: finished.page + 1,
+                        rect,
+                    });
+                    self.tool = Tool::Select;
+                }
+            }
         }
 
         // Text selection drag / release.
@@ -2202,6 +2298,25 @@ impl Viewer {
             }
         }
 
+        // Temporary AI overlays (conversation-scoped; never stored as marks).
+        paint_ai_overlays(&painter, pal, &layout, stage, overlays);
+
+        // In-progress Ask AI region rectangle.
+        if let Some(draft) = self.region_draft {
+            if let Some(geom) = layout.geom(draft.page) {
+                let a = natural_to_screen(geom, draft.anchor);
+                let b = natural_to_screen(geom, draft.current);
+                let rect = Rect::from_two_pos(a, b);
+                painter.rect_filled(rect, CornerRadius::same(1), with_alpha(pal.accent, 0.10));
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(1),
+                    Stroke::new(1.5, pal.accent),
+                    StrokeKind::Inside,
+                );
+            }
+        }
+
         // Text selection overlay.
         if let Some(sel) = &self.selection {
             if let (Some(selection), Some(geom)) = (&sel.selection, layout.geom(sel.page)) {
@@ -2307,6 +2422,7 @@ impl Viewer {
             } else {
                 match self.tool {
                     Tool::Marker => ctx.set_cursor_icon(CursorIcon::Crosshair),
+                    Tool::Ask => ctx.set_cursor_icon(CursorIcon::Crosshair),
                     Tool::Note => {
                         if over_page {
                             ctx.set_cursor_icon(CursorIcon::Copy);
@@ -2828,7 +2944,7 @@ impl Viewer {
 
         let screen = ctx.content_rect();
         // Half of the bar's width, used to keep it clear of the window edges.
-        let half_w = 118.0;
+        let half_w = 160.0;
         let min_cx = screen.min.x + half_w + 6.0;
         let max_cx = (screen.max.x - half_w - 6.0).max(min_cx);
         let cx = union.center().x.clamp(min_cx, max_cx);
@@ -2840,6 +2956,7 @@ impl Viewer {
 
         let mut picked: Option<MarkColor> = None;
         let mut copy = false;
+        let mut ask_ai = false;
         let area = egui::Area::new(Id::unique("jpdf-selection-bar"))
             .order(Order::Foreground)
             .pivot(pivot)
@@ -2863,6 +2980,11 @@ impl Viewer {
                         {
                             copy = true;
                         }
+                        if button(ui, pal, "Ask AI", Some(Icon::Chat), ButtonKind::Ghost, true, 0.0)
+                            .clicked()
+                        {
+                            ask_ai = true;
+                        }
                     });
                 });
             });
@@ -2883,6 +3005,108 @@ impl Viewer {
                 self.set_notice("Text copied to clipboard.");
             }
             self.popover_rect = None;
+        } else if ask_ai {
+            if let Some(sel) = self.selection.as_ref() {
+                if let Some(text) = sel
+                    .selection
+                    .as_ref()
+                    .map(|s| s.text.clone())
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    self.ai_action = Some(ViewerAiAction::AskSelection {
+                        page: sel.page + 1,
+                        text,
+                    });
+                }
+            }
+            self.selection = None;
+            self.popover_rect = None;
+        }
+    }
+}
+
+fn paint_ai_overlays(
+    painter: &egui::Painter,
+    pal: &Palette,
+    layout: &PageLayout,
+    stage: Rect,
+    overlays: &[OverlayMark],
+) {
+    for mark in overlays {
+        let Some(geom) = layout.geom(mark.page.saturating_sub(1)) else {
+            continue;
+        };
+        match &mark.kind {
+            OverlayKind::Rectangle { rect, label } => {
+                let screen = norm_rect_to_screen(geom, *rect);
+                if !screen.intersects(stage) {
+                    continue;
+                }
+                painter.rect_filled(screen, CornerRadius::same(2), with_alpha(pal.accent, 0.08));
+                painter.rect_stroke(
+                    screen,
+                    CornerRadius::same(2),
+                    Stroke::new(2.0, pal.accent),
+                    StrokeKind::Inside,
+                );
+                if let Some(label) = label.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
+                    let galley = painter.layout_job(LayoutJob::simple(
+                        label.to_string(),
+                        fonts::ui_medium(11.5),
+                        pal.ink,
+                        260.0,
+                    ));
+                    let size = galley.size();
+                    let chip_size = vec2(size.x + 12.0, size.y + 8.0);
+                    let mut origin = pos2(screen.min.x, screen.min.y - chip_size.y - 3.0);
+                    if origin.y < stage.min.y + 2.0 {
+                        origin.y = screen.min.y + 4.0;
+                    }
+                    let chip = Rect::from_min_size(origin, chip_size);
+                    if chip.intersects(stage) {
+                        painter.rect_filled(chip, CornerRadius::same(2), pal.surface);
+                        painter.rect_stroke(
+                            chip,
+                            CornerRadius::same(2),
+                            Stroke::new(1.0, pal.accent_soft_border),
+                            StrokeKind::Inside,
+                        );
+                        painter.galley(chip.min + vec2(6.0, 4.0), galley, pal.ink);
+                    }
+                }
+            }
+            OverlayKind::Highlight { rects } => {
+                for rect in rects {
+                    let screen = norm_rect_to_screen(geom, *rect);
+                    if !screen.intersects(stage) {
+                        continue;
+                    }
+                    painter.rect_filled(
+                        screen,
+                        CornerRadius::same(2),
+                        with_alpha(pal.accent, 0.20),
+                    );
+                }
+            }
+            OverlayKind::Note { point, text } => {
+                let origin = natural_to_screen(geom, *point);
+                let job = LayoutJob::simple(text.clone(), fonts::ui(12.0), pal.ink, 212.0);
+                let galley = painter.layout_job(job);
+                let content = galley.size();
+                let size = vec2((content.x + 20.0).max(96.0), content.y + 20.0);
+                let rect = Rect::from_min_size(origin, size);
+                if !rect.intersects(stage) {
+                    continue;
+                }
+                painter.rect_filled(rect, CornerRadius::same(4), pal.surface);
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(4),
+                    Stroke::new(1.0, pal.accent),
+                    StrokeKind::Inside,
+                );
+                painter.galley(rect.min + vec2(10.0, 10.0), galley, pal.ink);
+            }
         }
     }
 }

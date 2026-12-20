@@ -80,7 +80,7 @@ checkout.
 
 ```sh
 cargo check --all-targets          # must finish with 0 warnings
-cargo test                         # 111 tests: 95 lib + 7 engine + 6 perf + 3 real books
+cargo test                         # 164 tests: 148 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 5 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -282,6 +282,56 @@ into the app timeline, page texture LRU, text-layer cache and failed-page sets
 shared by all tabs/panes/pop-out windows showing it; opening the same PDF again
 reuses it without re-reading or re-parsing.
 
+**AI assistant (PDF-scoped, subscription auth only):** a native harness inside jpdf
+(no OpenCode CLI/Desktop and no Codex CLI dependency, no API-key-only design).
+Providers are **ChatGPT** via the official Sign in with ChatGPT loopback OAuth flow
+(dynamic client registration, PKCE S256, resource `https://api.openai.com/v1`, scopes
+`openid profile email offline_access resource.invoke chatgpt.tokens.use.direct`,
+JWKS-verified RS256 ID tokens, rotating refresh tokens with a persisted pending
+checkpoint, revoke on disconnect) and **OpenCode Go** with the user's personal API
+key validated against `/v1/models` + `/v1/usage` (overage stays disabled in Console).
+Shared Responses API layer: ChatGPT sends `store:false`, `stream:true`,
+`include:["reasoning.encrypted_content"]`, `instructions`, full input history per
+request, and tools as a developer `additional_tools` input item (never top-level
+fields that the preview route rejects: no `temperature`, `top_p`, `max_output_tokens`,
+`previous_response_id`, `metadata`, `truncation`, `background`, `conversation`);
+OpenCode Go uses standard top-level `tools`, header `User-Agent: jpdf/<version>` and
+a stable per-conversation `x-opencode-session: ses_...`. Sign-in/refresh/error copy
+stays honest: "Using ChatGPT plan" with a Manage usage link, first sign-in plan notice
+modal, plan usage errors map to recovery actions, no invented pricing. Credentials
+live only in DPAPI-encrypted `%APPDATA%\jpdf\ai\credentials.bin` (+ `host.json` host
+id); tokens and API keys never go into SQLite, logs or UI. `shell::open_url` is
+HTTPS-only. Tests use local mock servers and `JPDF_AI_GO_BASE_URL` only; never call
+real providers or the real `%APPDATA%\jpdf`.
+
+AI is a workspace tab kind (`ai_tabs`, same tab strip/splits/pop-outs/workspace
+restore; saved as `ai_tabs` in `workspace.json`, no main-tab crown): rail Chat button
+and `A` open the book's AI tab, selection bar "Ask AI" (and the Ask tool `R` region
+drag) send a crop/prompt to the composer. Multiple conversations per book live in
+SQLite (`ai_conversations` + `ai_conversation_state(history, overlays)`): create,
+reopen, rename, delete; each stores its own provider/model/session id. Streaming
+Markdown/reasoning/collapsible tool calls with stop/cancel. Tools are PDF-only:
+`list_open_documents`, `get_document_info`, `get_outline`, `search_document`,
+`get_page_text`, `get_selection`, `get_marks`, `navigate_to_page` (transient: never
+writes reading progress), `draw_rectangle`, `highlight_text`, `add_temporary_note`,
+`clear_overlays`, plus `render_page`/`render_region` only when the selected model
+`supports_images`. No shell, filesystem, web or coding tools. Temporary overlays
+(rectangles/highlights/notes) are conversation-scoped, painted with tokens only and
+never touch the PDF or saved marks; clear_overlays persists the empty list. Pasted
+clipboard images (`Ctrl`+`V` via `ai::clipboard`) and dropped PNG/JPEG/WebP/GIF files
+attach to the composer; text-only models reject images instead of sending them.
+Requests stream through `http::stream_request` with a `CancelToken`; agent turns run
+on a background thread with UI tool round-trips (max 8 tool rounds, then one
+answer-only request), cancelled/final-step tool calls get replayable synthetic
+outputs, and errors persist partial text. `responses::prepare_input` keeps only the
+newest two images inline, replaces older/user images with text placeholders, strips
+images for text-only models and drops oldest whole user turns over the ~400k-char
+request budget while the local transcript stays complete. PDF tool work uses one
+background `PdfWorker` thread (text/search/render/highlight rects); highlight outputs
+feed the same `ToolReply.overlays` path as direct overlay tools. Tool errors are
+persisted as `Error: ...` outputs so reloaded transcripts show Failed. Go is designed
+for coding agents and monitors abuse: keep jpdf's UA + stable session header intact.
+
 Marks are stored in normalized natural-page coordinates; rendering rotation is applied
 at paint time only. The Analysis Book's text layer is garbled because of the PDF's own
 Type 3 fonts — treat that as expected, not a bug in jpdf.
@@ -335,7 +385,8 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
    `fonts::ui_medium` = SemiBold for buttons, labels, screen titles, book/card titles,
    drawer and modal headings; `fonts::ui_bold` = Bold for the lowercase `jpdf`
    wordmark; `fonts::mono` = Consolas (from `%WINDIR%\Fonts` when present, bundled
-   monospace fallback) for keyboard shortcut hints only. No serif or italic face is
+   monospace fallback) for keyboard shortcut hints, AI code blocks and expanded
+   tool-call JSON only. No serif or italic face is
    shipped; no Inter, Geist, Space Grotesk, Instrument Serif, no all-caps tracked
    labels, no mono body copy. Keep `system_font_fallback: false` and never enable
    eframe's `system_fonts` feature.
@@ -380,10 +431,12 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 
 | File | Responsibility |
 | --- | --- |
-| `src/theme.rs` | `Palette` tokens, `metrics::*`, `fonts::*` (bundled Source Sans 3 + Consolas hints), `install_fonts`, egui `Visuals` + style, WCAG helpers and design-system tests. |
+| `src/theme.rs` | `Palette` tokens, `metrics::*`, `fonts::*` (bundled Source Sans 3 + Consolas hints/code), `install_fonts`, egui `Visuals` + style, WCAG helpers and design-system tests. |
 | `src/widgets.rs` | Standard components: `button`, `icon_button`, `rail_button`, `toolbar_button`, `segmented`, `scroll_layout_switch` (split Scroll button + direction dropdown), `switch`, `swatch_dot`, `menu_item`, `check_item`, `popover_frame`, `paint_truncated`, `paint_clamped`, width helpers. |
 | `src/icons.rs` | 24-unit vector icons painted with egui shapes (includes `Crown` for main tabs). Add new icons here (update `Icon::COUNT`). |
-| `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon); open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
+| `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates and AI); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon); AI tab chrome/chat UI, conversation lifecycle, agent-event and PDF-tool dispatch, modals; open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
+| `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction), `agent.rs` (background turn loop + tool round-trips), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/render/highlight worker), `tools.rs` (PDF tool schemas/prompt), `overlay.rs` (temporary overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
+| `src/ai_ui.rs` | AI transcript parser (`parse_history`), hand-rolled Markdown renderer, PNG thumbnail texture cache, model picker row, tool-name formatting. |
 | `src/history.rs` | Unified app undo/redo timeline: `HistoryEntry` (shared mark edits, scoped `ViewChange`s with `ViewSnapshot`s, `SelectionSnapshot` for active pane/tab/pop-out + `zoom_focus`), lazy coalescing (`close_pending`), `UndoCategories` ("Undo/Redo applies on") and pruning. |
 | `src/viewer.rs` | One view: stage painting, layout/anchor math, scroll engine, preview lookup, selection, markup tools, note popover, selection bar, scrollbars, per-view requests. |
 | `src/document.rs` | Shared per-PDF `Document` (`Rc<RefCell<Document>>`): book info, normalized marks, shared mark history routed into the app timeline via `attach_history` (fallback document-local undo stacks for tests), shared page texture LRU, text-layer cache, failed-page sets, save state and dirty pages; unions desired render/text sets across views. |
@@ -391,11 +444,11 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/library.rs` | Folder-backed Library: `Documents\jpdf\Library` root (`JPDF_DATA_DIR\Library` when set), scan folders/PDFs/`.lnk` shortcuts (unsupported ignored; Recents always first; `.jpdf-order` custom folder order), Shell Link COM shortcut create/resolve (no extra crates), copy/group/move/delete helpers, Recents shortcut creation. |
 | `src/covers.rs` | One background worker that renders first-page cover bitmaps for the library (keyed by normalized PDF path). |
 | `src/icon.rs` | Procedural app icon (rounded tile + red geometric J + baseline) in two colour variants: dark (charcoal tile, white baseline) and light (inverted: white tile, hairline ring, charcoal baseline; same red J). Feeds the theme-matched in-app wordmark textures, the runtime window/taskbar icon (follows the theme), `assets/jpdf.ico` (dark variant), the exe resource and the installer. |
-| `src/shell.rs` | Windows shell hand-off: opens `ms-settings:defaultapps?registeredAppUser=jpdf` via `ShellExecuteW` (no window, no console flash). `REGISTERED_APP_NAME` must match the installer's `RegisteredApplications` value name. |
+| `src/shell.rs` | Windows shell hand-off: opens `ms-settings:defaultapps?registeredAppUser=jpdf` via `ShellExecuteW` (no window, no console flash) and HTTPS-only `open_url` for links (ChatGPT usage, sign-in). `REGISTERED_APP_NAME` must match the installer's `RegisteredApplications` value name. |
 | `src/update.rs` | Update rules: GitHub release parsing, strict `vMAJOR.MINOR.PATCH` comparison, bundled release notes, `updates.json` state, verified download + staging, PowerShell updater script + hidden launch. |
-| `src/http.rs` + `src/sha256.rs` | WinHTTP FFI client (TLS, system proxy, redirects, 64 KiB streaming) and a dependency-free SHA-256 for asset digest checks. Other OSes get a clear error. |
+| `src/http.rs` + `src/sha256.rs` | WinHTTP FFI client (TLS, system proxy, redirects, buffered GET/POST, 64 KiB streaming and cancellable SSE streams) and a dependency-free SHA-256 for asset digest checks and OAuth PKCE. Other OSes get a clear error. |
 | `src/engine/` | Worker pool, generation-aware multi-document job queue (`open_document`/`close_generation`/`request_render_for`/`request_text_for`/`retain_desired_multi`), hayro wrapper, compact text layer. |
-| `src/model.rs`, `src/storage.rs` | Marks, rotations, zoom/layout types, SQLite schema/API (books/progress, marks, settings incl. import preference + Recents, per-book layouts `book_layouts`, migration meta). |
+| `src/model.rs`, `src/storage.rs` | Marks, rotations, zoom/layout types, SQLite schema/API (books/progress, marks, settings incl. import preference + Recents + AI defaults, per-book layouts `book_layouts`, AI conversations/state `ai_conversations`/`ai_conversation_state`, migration meta). |
 | `build.rs` + `assets/jpdf.ico` + `examples/gen_icon.rs` | Build-time Windows resources (icon + version info via build-only `winresource`); `cargo run --release --example gen_icon` regenerates the multi-size `.ico` from `src/icon.rs`. |
 | `assets/fonts/` | Bundled Source Sans 3 Regular / SemiBold / Bold (OFL, licence in `OFL.txt`) embedded into `jpdf.exe` by `theme::install_fonts`. |
 | `installer/jpdf.iss` + `installer/build.ps1` | Inno Setup 6 per-user installer (PDF handler registration, uninstaller, default-app prompt) and one-command build to `dist/jpdf-setup-<version>.exe`. |
@@ -781,9 +834,18 @@ Previous memory work is load-bearing; keep it intact:
   covers are only queued while no viewer is showing, so background cover reads never
   compete with page rendering; going to the library with tabs still open resumes
   cover rendering because no stage is visible.
-- Release binary budget: keep `jpdf.exe` around 17.1 MB (16.4 MB + ~0.7 MB for the
-  three bundled Source Sans 3 faces), `jpdf-cli` around 6.2 MB. Do not add runtime
-  dependencies, eframe/egui features, fonts or colours without a measured reason.
+- **AI harness footprint:** no new runtime crates (WinHTTP streaming, in-tree
+  SHA-256, existing `png`/`serde_json`, Windows CNG `bcrypt.dll`, DPAPI `crypt32.dll`,
+  `user32.dll` clipboard reads). Agent turns run on a spawned thread; PDF tool work
+  runs on one `PdfWorker` thread (its own short-lived hayro parse per job, no caches
+  retained); sign-in/model/key checks run on background threads. Requests only carry
+  the newest two images inline and drop the oldest turns over budget while SQLite
+  keeps the full transcript. Never keep rendered tool images/PDFs alive in extra
+  caches beyond the transcript/store.
+- Release binary budget: keep `jpdf.exe` around 19.5 MB (17.1 MB before AI + ~2.4 MB
+  for the native AI harness UI/agent code and strings), `jpdf-cli` around 6.5 MB. Do
+  not add runtime dependencies, eframe/egui features, fonts or colours without a
+  measured reason.
   The updater uses only system WinHTTP + an in-tree SHA-256 (no HTTP/TLS crates).
   `winresource` is a Windows-only **build** dependency (never linked into the app);
   `build.rs` must keep degrading to a warning if the Windows SDK resource compiler

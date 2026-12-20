@@ -53,11 +53,15 @@ pub enum Icon {
     FolderPlus,
     Refresh,
     Clock,
+    Chat,
+    Send,
+    Stop,
+    Scan,
 }
 
 impl Icon {
     /// Total number of icons (keeps exhaustive matches honest in tests).
-    pub const COUNT: usize = 45;
+    pub const COUNT: usize = 49;
 }
 
 /// Paint a wider bookmark outline with a numeric count centered inside it
@@ -456,6 +460,36 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
             circle(12.0, 12.0, 7.6);
             seg(12.0, 7.6, 12.0, 12.0);
             seg(12.0, 12.0, 15.4, 14.0);
+        }
+        Icon::Chat => {
+            rounded_rect(4.0, 4.5, 20.0, 17.0, 3.0);
+            line(vec![p(8.6, 17.0), p(8.6, 20.6), p(12.8, 17.0)]);
+            seg(8.0, 9.4, 16.0, 9.4);
+            seg(8.0, 12.4, 13.4, 12.4);
+        }
+        Icon::Send => {
+            line(vec![
+                p(20.5, 3.8),
+                p(3.5, 10.6),
+                p(10.6, 13.4),
+                p(13.4, 20.5),
+                p(20.5, 3.8),
+            ]);
+            seg(20.5, 3.8, 10.6, 13.4);
+        }
+        Icon::Stop => {
+            painter.rect_filled(
+                Rect::from_min_max(p(6.2, 6.2), p(17.8, 17.8)),
+                CornerRadius::same(2),
+                color,
+            );
+        }
+        Icon::Scan => {
+            line(vec![p(3.5, 8.5), p(3.5, 4.5), p(8.5, 4.5)]);
+            line(vec![p(15.5, 4.5), p(20.5, 4.5), p(20.5, 8.5)]);
+            line(vec![p(20.5, 15.5), p(20.5, 19.5), p(15.5, 19.5)]);
+            line(vec![p(8.5, 19.5), p(3.5, 19.5), p(3.5, 15.5)]);
+            seg(8.0, 12.0, 16.0, 12.0);
         }
     }
 }

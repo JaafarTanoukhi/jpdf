@@ -5,6 +5,17 @@
 //! Every colour, font, radius and measurement comes from `crate::theme` and
 //! `crate::widgets`; see `docs/UI_DESIGN.md` before adding or changing UI.
 
+use crate::ai::agent::{self, AgentBackend, AgentEvent, AgentJob, UserInput};
+use crate::ai::chatgpt;
+use crate::ai::go_provider::{self, GoUsage};
+use crate::ai::models::{ModelInfo, ModelSelection, ProviderId};
+use crate::ai::overlay::{OverlayKind, OverlayMark};
+use crate::ai::pdf_worker::{PdfJob, PdfWorker};
+use crate::ai::responses::{self, ImageAttachment};
+use crate::ai::store::{CredentialStore, ProfileStatus};
+use crate::ai::tools::{self, ToolReply};
+use crate::ai::util;
+use crate::ai_ui::{self, ChatEntry, LiveTurn};
 use crate::covers::CoverLoader;
 use crate::document::Document;
 use crate::engine::{self, RenderManager, RenderResult};
@@ -12,17 +23,21 @@ use crate::history::{
     History, HistoryEntry, HistoryHandle, SelectionSnapshot, UndoCategories, UndoCategory,
     ViewChange,
 };
+use crate::http::CancelToken;
 use crate::icon;
 use crate::icons::{Icon, paint_icon};
 use crate::library::{self, LibraryEntry};
-use crate::model::{Annotation, LayoutMode, MarkColor, Rotation, ScrollDirection, ZoomMode};
+use crate::model::{Annotation, LayoutMode, MarkColor, NormPoint, NormRect, Rotation, ScrollDirection, ZoomMode};
 use crate::shell;
 use crate::storage::{
-    BookRecord, DefaultZoom, ImportPreference, MarkGrouping, Settings, Storage, ThemePref,
+    AiConversationRecord, BookRecord, DefaultZoom, ImportPreference, MarkGrouping, Settings,
+    Storage, ThemePref,
 };
 use crate::theme::{self, Palette, fonts, metrics, popover_shadow, with_alpha};
 use crate::update::{self, DownloadProgress, LatestRelease, UpdateState};
-use crate::viewer::{EngineRequest, SaveStatus, Tool, ViewSnapshot, Viewer, ViewerConfig};
+use crate::viewer::{
+    EngineRequest, SaveStatus, Tool, ViewSnapshot, Viewer, ViewerAiAction, ViewerConfig,
+};
 use crate::widgets::{
     ButtonKind, button, button_width, check_item, icon_button, menu_divider, menu_item,
     paint_centered_clamped, paint_centered_truncated, paint_clamped, paint_truncated,
@@ -311,6 +326,7 @@ struct PopoutOutcome {
     close_requested: bool,
     actions: Vec<PopoutAction>,
     changed: bool,
+    open_ai: Option<(String, String)>,
 }
 
 enum PopoutAction {
@@ -319,7 +335,142 @@ enum PopoutAction {
     DockAll,
 }
 
-const WORKSPACE_VERSION: u32 = 1;
+const WORKSPACE_VERSION: u32 = 2;
+
+#[derive(Clone, Debug)]
+struct AiProfileSummary {
+    id: String,
+    display_label: String,
+    status: ProfileStatus,
+    sharing: bool,
+}
+
+#[derive(Default)]
+struct AiUiState {
+    secrets_loaded: bool,
+    profiles: Vec<AiProfileSummary>,
+    active_profile: Option<String>,
+    go_key_set: bool,
+    chatgpt_notice_seen: bool,
+    models: Vec<ModelInfo>,
+    models_loading: bool,
+    models_loaded: bool,
+    models_error: Option<String>,
+    go_usage: Option<GoUsage>,
+    go_usage_loading: bool,
+    go_usage_error: Option<String>,
+    sign_in_pending: Option<CancelToken>,
+    sign_in_error: Option<String>,
+    go_key_input: String,
+    go_key_busy: bool,
+    go_key_error: Option<String>,
+    disconnect_busy: bool,
+    settings_model_open: bool,
+}
+
+impl AiUiState {
+    fn active_summary(&self) -> Option<&AiProfileSummary> {
+        let id = self.active_profile.as_deref()?;
+        self.profiles.iter().find(|profile| profile.id == id)
+    }
+
+    fn chatgpt_ready(&self) -> bool {
+        self.active_summary().is_some_and(|profile| profile.sharing)
+    }
+}
+
+struct AiTab {
+    conversation_id: String,
+    book_path: String,
+    book_title: String,
+    title: String,
+    provider: ProviderId,
+    model: String,
+    session_id: String,
+    history: Vec<serde_json::Value>,
+    entries: Vec<ChatEntry>,
+    composer_text: String,
+    composer_images: Vec<ImageAttachment>,
+    composer_focused: bool,
+    focus_composer_frames: u8,
+    pending_region: Option<(usize, NormRect)>,
+    live: Option<LiveTurn>,
+    active_turn_id: Option<u64>,
+    cancel: Option<CancelToken>,
+    error: Option<String>,
+    error_usage_limit: bool,
+    tool_feedback: HashMap<String, (String, bool)>,
+    model_menu_open: bool,
+    history_menu_open: bool,
+    scroll_to_bottom: bool,
+}
+
+impl AiTab {
+    fn from_record(record: &AiConversationRecord, history: Vec<serde_json::Value>) -> Self {
+        let entries = ai_ui::parse_history(&history);
+        Self {
+            conversation_id: record.id.clone(),
+            book_path: record.book_path.clone(),
+            book_title: record.book_title.clone(),
+            title: record.title.clone(),
+            provider: ProviderId::parse(&record.provider).unwrap_or(ProviderId::ChatGpt),
+            model: record.model.clone(),
+            session_id: record.session_id.clone(),
+            history,
+            entries,
+            composer_text: String::new(),
+            composer_images: Vec::new(),
+            composer_focused: false,
+            focus_composer_frames: 0,
+            pending_region: None,
+            live: None,
+            active_turn_id: None,
+            cancel: None,
+            error: None,
+            error_usage_limit: false,
+            tool_feedback: HashMap::new(),
+            model_menu_open: false,
+            history_menu_open: false,
+            scroll_to_bottom: true,
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.cancel.is_some()
+    }
+}
+
+struct PendingCrop {
+    conversation_id: String,
+    page: usize,
+    rect: NormRect,
+    receiver: Receiver<ToolReply>,
+}
+
+enum AiUiEvent {
+    ModelsLoaded {
+        chatgpt: Result<Vec<ModelInfo>, String>,
+        go: Result<Vec<ModelInfo>, String>,
+        chatgpt_connected: bool,
+        go_connected: bool,
+        go_usage: Option<Result<GoUsage, String>>,
+    },
+    SignInFinished {
+        label: String,
+        sharing: bool,
+        error: Option<String>,
+        cancelled: bool,
+    },
+    DisconnectFinished {
+        profile_id: String,
+        warning: Option<String>,
+        error: Option<String>,
+    },
+    GoKeyChecked {
+        key: String,
+        result: Result<(Vec<ModelInfo>, GoUsage), String>,
+    },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ZoomAction {
@@ -361,6 +512,7 @@ struct TopbarResult {
 struct RailResult {
     action: Option<ViewerAction>,
     unfocus: bool,
+    open_ai: bool,
 }
 
 #[derive(Default)]
@@ -410,6 +562,12 @@ struct SavedBookLayout {
     main_tab: Option<TabId>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct SavedAiTab {
+    id: TabId,
+    conversation_id: String,
+}
+
 #[derive(Serialize, Deserialize)]
 struct SavedWorkspace {
     #[serde(default)]
@@ -418,6 +576,8 @@ struct SavedWorkspace {
     workspace: Workspace,
     #[serde(default)]
     tabs: Vec<SavedTab>,
+    #[serde(default)]
+    ai_tabs: Vec<SavedAiTab>,
     #[serde(default)]
     next_tab_id: TabId,
     #[serde(default)]
@@ -496,8 +656,27 @@ pub struct JpdfApp {
     engine: RenderManager,
     /// One shared in-memory document per open PDF, keyed by normalized path.
     documents: HashMap<String, Rc<RefCell<Document>>>,
-    /// Every open tab (main panes and pop-out windows), keyed by stable id.
+    /// Every open PDF tab (main panes and pop-out windows), keyed by stable id.
     tabs: HashMap<TabId, Tab>,
+    /// Open AI conversation tabs, keyed by the same workspace tab ids.
+    ai_tabs: HashMap<TabId, AiTab>,
+    ai_store: CredentialStore,
+    ai_state: AiUiState,
+    ai_overlays: HashMap<String, Vec<OverlayMark>>,
+    /// Conversation whose temporary overlays are shown on each book's pages.
+    ai_active_conversation: HashMap<String, String>,
+    ai_image_textures: HashMap<u64, Option<TextureHandle>>,
+    ai_pending_crops: Vec<PendingCrop>,
+    ai_next_turn_id: u64,
+    ai_tx: Sender<AgentEvent>,
+    ai_rx: Receiver<AgentEvent>,
+    ai_bg_tx: Sender<AiUiEvent>,
+    ai_bg_rx: Receiver<AiUiEvent>,
+    ai_pdf: PdfWorker,
+    ai_rename_dialog: Option<(String, String)>,
+    ai_delete_dialog: Option<AiConversationRecord>,
+    ai_disconnect_dialog: Option<String>,
+    ai_notice_modal: bool,
     workspace: Workspace,
     /// Remembered tab/split layout per normalized PDF path.
     book_layouts: HashMap<String, SavedBookLayout>,
@@ -595,6 +774,13 @@ impl JpdfApp {
         });
         let update_state = update::load_update_state();
         let (update_tx, update_rx) = mpsc::channel();
+        let ai_store = CredentialStore::default_store();
+        let (ai_tx, ai_rx) = mpsc::channel();
+        let (ai_bg_tx, ai_bg_rx) = mpsc::channel();
+        let ai_pdf = PdfWorker::new({
+            let ctx = cc.egui_ctx.clone();
+            move || ctx.request_repaint()
+        });
         let now = Instant::now();
         // Like EtherDrop: release notes once per installed version (300 ms after
         // launch), then a quiet automatic release check (500 ms after launch).
@@ -618,6 +804,23 @@ impl JpdfApp {
             engine,
             documents: HashMap::new(),
             tabs: HashMap::new(),
+            ai_tabs: HashMap::new(),
+            ai_store,
+            ai_state: AiUiState::default(),
+            ai_overlays: HashMap::new(),
+            ai_active_conversation: HashMap::new(),
+            ai_image_textures: HashMap::new(),
+            ai_pending_crops: Vec::new(),
+            ai_next_turn_id: 1,
+            ai_tx,
+            ai_rx,
+            ai_bg_tx,
+            ai_bg_rx,
+            ai_pdf,
+            ai_rename_dialog: None,
+            ai_delete_dialog: None,
+            ai_disconnect_dialog: None,
+            ai_notice_modal: false,
             workspace: Workspace::new(),
             book_layouts: HashMap::new(),
             next_tab_id: 1,
@@ -1576,6 +1779,29 @@ impl JpdfApp {
     /// the document's last tab closes, release its engine generation and
     /// shared in-memory document (textures/marks/text caches included).
     fn close_tab(&mut self, tab_id: TabId) {
+        if let Some(tab) = self.ai_tabs.remove(&tab_id) {
+            if self.zoom_focus == Some(tab_id) {
+                self.zoom_focus = None;
+            }
+            if let Some(cancel) = &tab.cancel {
+                cancel.cancel();
+            }
+            self.ai_active_conversation
+                .retain(|_, conversation| conversation != &tab.conversation_id);
+            self.workspace.remove_tab(tab_id);
+            self.workspace_dirty = true;
+            self.open_menu = None;
+            self.page_input = None;
+            if self.workspace.is_empty() {
+                self.show_library = true;
+                self.home_page = HomePage::Library;
+                self.drawer_open = false;
+            }
+            let live_popouts: HashSet<PopoutId> =
+                self.workspace.popouts.iter().map(|p| p.id).collect();
+            self.popout_ui.retain(|id, _| live_popouts.contains(id));
+            return;
+        }
         let Some(tab) = self.tabs.remove(&tab_id) else {
             return;
         };
@@ -2000,8 +2226,25 @@ impl JpdfApp {
                 Err(_) => failed += 1,
             }
         }
+        let mut restored_ai: HashMap<TabId, AiTab> = HashMap::new();
+        for saved_ai in saved.ai_tabs {
+            if restored.contains_key(&saved_ai.id) || restored_ai.contains_key(&saved_ai.id) {
+                continue;
+            }
+            let Some(record) = self.storage.ai_conversation(&saved_ai.conversation_id) else {
+                failed += 1;
+                continue;
+            };
+            let (history, overlays) = self.storage.load_ai_conversation_state(&record.id);
+            self.ai_overlays.insert(record.id.clone(), overlays);
+            restored_ai.insert(saved_ai.id, AiTab::from_record(&record, history));
+        }
         let mut workspace = saved.workspace;
-        let valid: HashSet<TabId> = restored.keys().copied().collect();
+        let valid: HashSet<TabId> = restored
+            .keys()
+            .copied()
+            .chain(restored_ai.keys().copied())
+            .collect();
         workspace.retain_tabs(&valid);
         let mut referenced = HashSet::new();
         for pane in workspace.panes.values() {
@@ -2011,6 +2254,7 @@ impl JpdfApp {
             referenced.extend(popout.tabs.iter().copied());
         }
         restored.retain(|id, _| referenced.contains(id));
+        restored_ai.retain(|id, _| referenced.contains(id));
         // The main tab of each PDF is its first-created (lowest id) tab.
         let mut restored_ids: Vec<TabId> = restored.keys().copied().collect();
         restored_ids.sort_unstable();
@@ -2022,10 +2266,13 @@ impl JpdfApp {
                 }
             }
         }
-        self.next_tab_id = saved
-            .next_tab_id
-            .max(restored.keys().copied().max().unwrap_or(0) + 1)
-            .max(1);
+        let max_restored = restored
+            .keys()
+            .chain(restored_ai.keys())
+            .copied()
+            .max()
+            .unwrap_or(0);
+        self.next_tab_id = saved.next_tab_id.max(max_restored + 1).max(1);
         self.next_pane_id = saved
             .next_pane_id
             .max(workspace.panes.keys().copied().max().unwrap_or(0) + 1)
@@ -2039,6 +2286,11 @@ impl JpdfApp {
             self.next_pane_id += 1;
         }
         self.tabs = restored;
+        self.ai_tabs = restored_ai;
+        for tab in self.ai_tabs.values() {
+            self.ai_active_conversation
+                .insert(tab.book_path.clone(), tab.conversation_id.clone());
+        }
         self.workspace = workspace;
         self.zoom_focus = None;
         self.show_library = saved.show_library || self.workspace.is_empty();
@@ -2056,6 +2308,7 @@ impl JpdfApp {
                 version: WORKSPACE_VERSION,
                 workspace: Workspace::new(),
                 tabs: Vec::new(),
+                ai_tabs: Vec::new(),
                 next_tab_id: 1,
                 next_pane_id: 1,
                 next_popout_id: 1,
@@ -2086,6 +2339,14 @@ impl JpdfApp {
             version: WORKSPACE_VERSION,
             workspace: self.workspace.clone(),
             tabs,
+            ai_tabs: self
+                .ai_tabs
+                .iter()
+                .map(|(id, tab)| SavedAiTab {
+                    id: *id,
+                    conversation_id: tab.conversation_id.clone(),
+                })
+                .collect(),
             next_tab_id: self.next_tab_id,
             next_pane_id: self.next_pane_id,
             next_popout_id: self.next_popout_id,
@@ -2153,8 +2414,15 @@ impl JpdfApp {
         let desired = if !self.show_library && !self.workspace.is_empty() {
             self.workspace
                 .active_tab()
-                .and_then(|id| self.tabs.get(&id))
-                .map(|tab| format!("{} — jpdf", tab.doc.borrow().title))
+                .and_then(|id| {
+                    if let Some(tab) = self.ai_tabs.get(&id) {
+                        Some(format!("{} — jpdf", tab.title))
+                    } else {
+                        self.tabs
+                            .get(&id)
+                            .map(|tab| format!("{} — jpdf", tab.doc.borrow().title))
+                    }
+                })
                 .unwrap_or_else(|| "jpdf".to_string())
         } else {
             "jpdf".to_string()
@@ -2182,6 +2450,13 @@ impl JpdfApp {
         while let Ok(event) = self.update_rx.try_recv() {
             self.handle_update_event(ctx, event);
         }
+        while let Ok(event) = self.ai_bg_rx.try_recv() {
+            self.ai_handle_ui_event(ctx, event);
+        }
+        while let Ok(event) = self.ai_rx.try_recv() {
+            self.ai_handle_agent_event(ctx, event);
+        }
+        self.ai_poll_pending_crops();
         if self.update_closing {
             return;
         }
@@ -2279,8 +2554,26 @@ impl JpdfApp {
                 .map(|file| file.path().to_path_buf())
                 .collect()
         });
-        if let Some(path) = dropped.into_iter().next() {
-            self.open_path(ctx, &path);
+        if !dropped.is_empty() {
+            let active_ai = self
+                .workspace
+                .active_tab()
+                .filter(|id| self.ai_tabs.contains_key(id));
+            let all_images = dropped.iter().all(|path| {
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        matches!(
+                            ext.to_ascii_lowercase().as_str(),
+                            "png" | "jpg" | "jpeg" | "webp" | "gif"
+                        )
+                    })
+            });
+            if active_ai.is_some() && all_images {
+                self.ai_attach_image_files(&dropped);
+            } else if let Some(path) = dropped.into_iter().next() {
+                self.open_path(ctx, &path);
+            }
         }
         if let Some(path) = self.initial_file.take() {
             self.open_path(ctx, &path);
@@ -2660,6 +2953,20 @@ impl JpdfApp {
             }
             return;
         }
+        if self.ai_modal_open() {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                if self.ai_notice_modal {
+                    self.ai_dismiss_notice();
+                } else if self.ai_rename_dialog.is_some() {
+                    self.ai_rename_dialog = None;
+                } else if self.ai_delete_dialog.is_some() {
+                    self.ai_delete_dialog = None;
+                } else if self.ai_disconnect_dialog.is_some() {
+                    self.ai_disconnect_dialog = None;
+                }
+            }
+            return;
+        }
         if self.library_dialog.is_some() || self.tab_picker.is_some() {
             return;
         }
@@ -2709,6 +3016,17 @@ impl JpdfApp {
         let Some(tab_id) = self.workspace.active_tab() else {
             return;
         };
+        if !wants_keyboard
+            && ctx.input(|i| i.key_pressed(Key::A))
+            && let Some(doc) = tab_doc(&self.tabs, tab_id)
+        {
+            let (path, title) = {
+                let doc = doc.borrow();
+                (doc.path.clone(), doc.title.clone())
+            };
+            self.ai_open_for_book(ctx, &path, &title, true);
+            return;
+        }
         let shortcuts = if let Some(tab) = self.tabs.get_mut(&tab_id) {
             viewer_shortcuts(ctx, &mut tab.viewer)
         } else {
@@ -3371,11 +3689,56 @@ impl JpdfApp {
             );
         }
         y += 13.0;
+        // Ask AI region tool and AI chat entry.
+        {
+            let rect = Rect::from_min_size(pos2(cx - 18.0, y), Vec2::splat(36.0));
+            if rail_button(
+                ui,
+                pal,
+                rect,
+                base.with(("tool", Tool::Ask.label())),
+                Tool::Ask.icon(),
+                Tool::Ask.tooltip(),
+                viewer.tool == Tool::Ask,
+            )
+            .clicked()
+            {
+                result.action = Some(ViewerAction::Tool(Tool::Ask));
+            }
+            y += 40.0;
+        }
+        {
+            let rect = Rect::from_min_size(pos2(cx - 18.0, y), Vec2::splat(36.0));
+            if rail_button(
+                ui,
+                pal,
+                rect,
+                base.with("ai-chat"),
+                Icon::Chat,
+                "AI chat (A)",
+                false,
+            )
+            .clicked()
+            {
+                result.open_ai = true;
+            }
+            y += 40.0;
+        }
+        y += 2.0;
+        {
+            let painter = ui.painter().with_clip_rect(ui.clip_rect());
+            painter.hline(
+                (cx - 12.0)..=(cx + 12.0),
+                y.round() + 0.5,
+                Stroke::new(1.0, pal.hairline_soft),
+            );
+        }
+        y += 13.0;
         // Colour dots for the active annotation tool only.
         let palette: Option<(&'static [MarkColor], MarkColor, &'static str)> = match viewer.tool {
             Tool::Note => Some((MarkColor::note_palette(), viewer.note_color, "note")),
             Tool::Marker => Some((MarkColor::pen_palette(), viewer.pen_color, "marker")),
-            Tool::Select => None,
+            Tool::Select | Tool::Ask => None,
         };
         if let Some((colors, current, noun)) = palette {
             for color in colors {
@@ -3390,7 +3753,7 @@ impl JpdfApp {
                     match viewer.tool {
                         Tool::Note => result.action = Some(ViewerAction::NoteColor(*color)),
                         Tool::Marker => result.action = Some(ViewerAction::PenColor(*color)),
-                        Tool::Select => {}
+                        Tool::Select | Tool::Ask => {}
                     }
                 }
                 y += 28.0;
@@ -4651,13 +5014,16 @@ impl JpdfApp {
     }
 
     fn settings_ui(&mut self, ctx: &egui::Context, ui: &mut Ui, pal: &Palette) {
+        self.ai_ensure_loaded(ctx);
         let before = self.settings.clone();
         let history = self.history.clone();
         let db_display = self.storage.path().display().to_string();
         let mut reset = false;
         let mut check_updates = false;
+        let mut ai_actions: Vec<AiSettingsAction> = Vec::new();
         let update_busy = self.update_busy;
         let undo_open = &mut self.settings_undo_open;
+        let ai_state = &mut self.ai_state;
         let settings = &mut self.settings;
 
         ScrollArea::vertical()
@@ -4691,6 +5057,15 @@ impl JpdfApp {
                     ui.vertical(|ui| {
                         ui.set_width(content_w);
                         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+
+                        // ---- AI ----
+                        JpdfApp::ai_settings_group_ui(
+                            ui,
+                            pal,
+                            ai_state,
+                            settings,
+                            &mut ai_actions,
+                        );
 
                         // ---- Reading ----
                         group_label(ui, pal, "Reading");
@@ -5039,6 +5414,7 @@ impl JpdfApp {
             self.settings = Settings::default();
         }
         self.settings = self.settings.clone().sanitized();
+        self.ai_handle_settings_actions(ctx, ai_actions);
         if self.settings != before {
             if let Err(error) = self.storage.save_settings(&self.settings) {
                 self.set_toast(format!("Couldn't save settings: {error}"));
@@ -5151,46 +5527,59 @@ impl JpdfApp {
     }
 
     fn main_rail_ui(&mut self, ui: &mut Ui, pal: &Palette) {
-        let JpdfApp {
-            tabs,
-            workspace,
-            settings,
-            bookmark_drag,
-            zoom_focus,
-            history,
-            ..
-        } = self;
-        let Some(tab_id) = workspace.active_tab() else {
-            return;
-        };
-        let nav_doc = tab_doc(tabs, tab_id);
-        let result = {
-            let Some(tab) = tabs.get_mut(&tab_id) else {
+        let ctx = ui.ctx().clone();
+        let mut open_ai_book: Option<(String, String)> = None;
+        {
+            let JpdfApp {
+                tabs,
+                workspace,
+                settings,
+                bookmark_drag,
+                zoom_focus,
+                history,
+                ..
+            } = self;
+            let Some(tab_id) = workspace.active_tab() else {
                 return;
             };
-            JpdfApp::rail_ui(
-                ui,
-                pal,
-                &mut tab.viewer,
-                settings.multiple_bookmarks,
-                bookmark_drag,
-            )
-        };
-        if result.unfocus {
-            let before = SelectionSnapshot::capture(workspace, *zoom_focus, None);
-            *zoom_focus = None;
-            let after = SelectionSnapshot::capture(workspace, *zoom_focus, None);
-            history.borrow_mut().record_selection(before, after);
+            let nav_doc = tab_doc(tabs, tab_id);
+            let result = {
+                let Some(tab) = tabs.get_mut(&tab_id) else {
+                    return;
+                };
+                JpdfApp::rail_ui(
+                    ui,
+                    pal,
+                    &mut tab.viewer,
+                    settings.multiple_bookmarks,
+                    bookmark_drag,
+                )
+            };
+            if result.unfocus {
+                let before = SelectionSnapshot::capture(workspace, *zoom_focus, None);
+                *zoom_focus = None;
+                let after = SelectionSnapshot::capture(workspace, *zoom_focus, None);
+                history.borrow_mut().record_selection(before, after);
+            }
+            if let Some(action) = result.action {
+                let focus = main_action_focus(workspace, *zoom_focus);
+                apply_viewer_action_to_tabs_scoped(
+                    tabs,
+                    focus,
+                    action,
+                    nav_doc.as_ref(),
+                    Some(history),
+                );
+            }
+            if result.open_ai
+                && let Some(doc) = nav_doc
+            {
+                let doc = doc.borrow();
+                open_ai_book = Some((doc.path.clone(), doc.title.clone()));
+            }
         }
-        if let Some(action) = result.action {
-            let focus = main_action_focus(workspace, *zoom_focus);
-            apply_viewer_action_to_tabs_scoped(
-                tabs,
-                focus,
-                action,
-                nav_doc.as_ref(),
-                Some(history),
-            );
+        if let Some((path, title)) = open_ai_book {
+            self.ai_open_for_book(&ctx, &path, &title, true);
         }
     }
 
@@ -5264,7 +5653,16 @@ impl JpdfApp {
     }
 
     fn tab_entries(&self, ids: &[TabId]) -> Vec<(TabId, String, bool)> {
-        tab_entries_for(&self.tabs, ids)
+        tab_entries_for(&self.tabs, &self.ai_tabs, ids)
+    }
+
+    fn tab_title(&self, id: TabId) -> Option<String> {
+        if let Some(tab) = self.ai_tabs.get(&id) {
+            return Some(tab.title.clone());
+        }
+        self.tabs
+            .get(&id)
+            .map(|tab| tab.doc.borrow().title.clone())
     }
 
     fn after_tab_focus_change(&mut self) {
@@ -5354,6 +5752,7 @@ impl JpdfApp {
         let rect = ui.max_rect();
         let layout = self.workspace.layout(rect, metrics::SPLIT_GAP);
         let zoom_input = ui.input(|i| i.zoom_delta());
+        let overlays_by_book = self.ai_current_overlays_by_book();
         let history = self.history.clone();
         let selection_before =
             SelectionSnapshot::capture(&self.workspace, self.zoom_focus, None);
@@ -5466,6 +5865,10 @@ impl JpdfApp {
             if let Some(tab) = out.activate {
                 self.workspace.set_active_tab(pane_id, tab);
                 self.zoom_focus = Some(tab);
+                if let Some(ai_tab) = self.ai_tabs.get(&tab) {
+                    self.ai_active_conversation
+                        .insert(ai_tab.book_path.clone(), ai_tab.conversation_id.clone());
+                }
                 self.after_tab_focus_change();
                 self.workspace_dirty = true;
                 selection_interaction = true;
@@ -5501,7 +5904,16 @@ impl JpdfApp {
             }
             if stage_rect.width() >= 1.0 && stage_rect.height() >= 1.0 {
                 let mut zoom_handled = false;
-                if let Some(tab) = self.tabs.get_mut(&active_tab_id) {
+                if self.ai_tabs.contains_key(&active_tab_id) {
+                    let mut child = ui.new_child(
+                        UiBuilder::new()
+                            .id_salt(("jpdf-ai-stage", pane_id))
+                            .max_rect(stage_rect)
+                            .layout(Layout::top_down(Align::Min)),
+                    );
+                    child.set_clip_rect(stage_rect);
+                    self.ai_stage_ui(&mut child, pal, active_tab_id);
+                } else if let Some(tab) = self.tabs.get_mut(&active_tab_id) {
                     let before_zoom = tab.viewer.zoom;
                     let before_view = (allow_local_zoom && (zoom_input - 1.0).abs() > 0.0005)
                         .then(|| tab.viewer.view_snapshot());
@@ -5512,9 +5924,14 @@ impl JpdfApp {
                             .layout(Layout::top_down(Align::Min)),
                     );
                     child.set_clip_rect(stage_rect);
-                    zoom_handled =
-                        tab.viewer
-                            .stage_ui(&mut child, pal, blocked, allow_local_zoom);
+                    let path = tab.doc.borrow().path.clone();
+                    let overlays = overlays_by_book
+                        .get(&path)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    zoom_handled = tab
+                        .viewer
+                        .stage_ui(&mut child, pal, blocked, allow_local_zoom, overlays);
                     if allow_local_zoom
                         && let Some(before_view) = before_view
                         && tab.viewer.zoom != before_zoom
@@ -5632,11 +6049,7 @@ impl JpdfApp {
         }
         if let Some(drag) = &self.tab_drag {
             if matches!(drag.origin, DragOrigin::Pane(_)) {
-                if let Some(title) = self
-                    .tabs
-                    .get(&drag.tab)
-                    .map(|tab| tab.doc.borrow().title.clone())
-                {
+                if let Some(title) = self.tab_title(drag.tab) {
                     paint_tab_ghost(&ctx, pal, &title, drag.pointer, drag.grab_x);
                 }
             }
@@ -5671,8 +6084,7 @@ impl JpdfApp {
             let mut pui = self.popout_ui.remove(&id).unwrap_or_default();
             let title = popout
                 .active
-                .and_then(|tab| self.tabs.get(&tab))
-                .map(|tab| tab.doc.borrow().title.clone())
+                .and_then(|tab| self.tab_title(tab))
                 .unwrap_or_else(|| "jpdf".to_string());
             let builder = ViewportBuilder::default()
                 .with_title(format!("{title} — jpdf"))
@@ -5684,9 +6096,19 @@ impl JpdfApp {
             let mut outcome = PopoutOutcome::default();
             {
                 let popout_ref = &mut popout;
+                let active_is_ai = popout_ref
+                    .active
+                    .is_some_and(|tab| self.ai_tabs.contains_key(&tab));
                 ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
-                    self.popout_window_ui(ui, pal, popout_ref, &mut pui, &mut outcome);
+                    if active_is_ai {
+                        self.ai_popout_window_ui(ui, pal, popout_ref, &mut pui, &mut outcome);
+                    } else {
+                        self.popout_window_ui(ui, pal, popout_ref, &mut pui, &mut outcome);
+                    }
                 });
+            }
+            if let Some((path, title)) = outcome.open_ai.take() {
+                self.ai_open_for_book(ctx, &path, &title, true);
             }
             if is_new_window {
                 // New top-level windows need the big (taskbar) icon applied
@@ -5741,8 +6163,10 @@ impl JpdfApp {
         let ctx = ui.ctx().clone();
         self.close_pending_history(&ctx);
         let screen_rect = ui.max_rect();
+        let overlays_by_book = self.ai_current_overlays_by_book();
         let JpdfApp {
             tabs,
+            ai_tabs,
             workspace,
             settings,
             logo_dark,
@@ -5766,7 +6190,9 @@ impl JpdfApp {
             popout.width = inner.width();
             popout.height = inner.height();
         }
-        popout.tabs.retain(|tab| tabs.contains_key(tab));
+        popout
+            .tabs
+            .retain(|tab| tabs.contains_key(tab) || ai_tabs.contains_key(tab));
         popout.normalize();
         if popout.tabs.is_empty() {
             outcome.close_requested = true;
@@ -5786,7 +6212,7 @@ impl JpdfApp {
             .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
                 let rect = ui.max_rect();
-                let entries = tab_entries_for(tabs, &popout.tabs);
+                let entries = tab_entries_for(tabs, ai_tabs, &popout.tabs);
                 let accent_active = zoom_focus.is_some_and(|focus| popout.active == Some(focus));
                 let out = tabstrip_paint(
                     ui,
@@ -5923,9 +6349,11 @@ impl JpdfApp {
                 }
                 if let Some(drag) = tab_drag.as_ref() {
                     if drag.origin == DragOrigin::Popout(popout.id) {
-                        if let Some(title) =
-                            tabs.get(&drag.tab).map(|tab| tab.doc.borrow().title.clone())
-                        {
+                        let title = tabs
+                            .get(&drag.tab)
+                            .map(|tab| tab.doc.borrow().title.clone())
+                            .or_else(|| ai_tabs.get(&drag.tab).map(|tab| tab.title.clone()));
+                        if let Some(title) = title {
                             paint_tab_ghost(&ctx, pal, &title, drag.pointer, drag.grab_x);
                         }
                     }
@@ -6170,6 +6598,12 @@ impl JpdfApp {
                     selection_interaction = true;
                 }
             }
+            if result.open_ai
+                && let Some(doc) = popout.active.and_then(|id| tab_doc(tabs, id))
+            {
+                let doc = doc.borrow();
+                outcome.open_ai = Some((doc.path.clone(), doc.title.clone()));
+            }
             if let Some(action) = result.action {
                 let focus = popout_action_focus(popout, *zoom_focus);
                 let nav_doc = popout.active.and_then(|id| tab_doc(tabs, id));
@@ -6237,7 +6671,12 @@ impl JpdfApp {
                     let before_zoom = tab.viewer.zoom;
                     let before_view = (allow && (zoom_input - 1.0).abs() > 0.0005)
                         .then(|| tab.viewer.view_snapshot());
-                    let handled = tab.viewer.stage_ui(ui, pal, &[], allow);
+                    let path = tab.doc.borrow().path.clone();
+                    let overlays = overlays_by_book
+                        .get(&path)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let handled = tab.viewer.stage_ui(ui, pal, &[], allow, overlays);
                     if allow
                         && let Some(before_view) = before_view
                         && tab.viewer.zoom != before_zoom
@@ -6324,6 +6763,3811 @@ impl JpdfApp {
     }
 }
 
+impl JpdfApp {
+    fn ai_popout_window_ui(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        popout: &mut Popout,
+        _pui: &mut PopoutUi,
+        outcome: &mut PopoutOutcome,
+    ) {
+        let ctx = ui.ctx().clone();
+        let info = ctx.input(|i| i.viewport().clone());
+        if info.close_requested() {
+            outcome.close_requested = true;
+        }
+        if let Some(inner) = info.inner_rect {
+            let outer = info.outer_rect.unwrap_or(inner);
+            popout.x = outer.min.x;
+            popout.y = outer.min.y;
+            popout.width = inner.width();
+            popout.height = inner.height();
+        }
+        popout
+            .tabs
+            .retain(|tab| self.tabs.contains_key(tab) || self.ai_tabs.contains_key(tab));
+        popout.normalize();
+        if popout.tabs.is_empty() {
+            outcome.close_requested = true;
+            return;
+        }
+        let selection_before =
+            SelectionSnapshot::capture(&self.workspace, self.zoom_focus, Some((popout.id, popout.active)));
+        let mut selection_interaction = false;
+        let mut activate = None;
+        let mut close = None;
+        let mut empty_clicked = false;
+        egui::Panel::top(Id::unique(("jpdf-ai-popout-tabs", popout.id)))
+            .exact_size(metrics::TABSTRIP_HEIGHT)
+            .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
+            .show(ui, |ui| {
+                let rect = ui.max_rect();
+                let entries = self.tab_entries(&popout.tabs);
+                let accent_active = self.zoom_focus.is_some_and(|focus| popout.active == Some(focus));
+                let out = tabstrip_paint(
+                    ui,
+                    pal,
+                    rect,
+                    &entries,
+                    popout.active,
+                    accent_active,
+                    false,
+                    None,
+                    true,
+                    Id::unique(("jpdf-ai-popout-strip", popout.id)),
+                );
+                activate = out.activate;
+                close = out.close;
+                empty_clicked = out.empty_clicked;
+            });
+        if empty_clicked {
+            let before = self.zoom_focus;
+            self.zoom_focus = popout.active.or(self.zoom_focus);
+            if self.zoom_focus != before {
+                selection_interaction = true;
+            }
+        }
+        if let Some(tab) = activate {
+            popout.active = Some(tab);
+            self.zoom_focus = Some(tab);
+            outcome.changed = true;
+            if let Some(ai_tab) = self.ai_tabs.get(&tab) {
+                self.ai_active_conversation
+                    .insert(ai_tab.book_path.clone(), ai_tab.conversation_id.clone());
+            }
+            selection_interaction = true;
+        }
+        if selection_interaction {
+            let after = SelectionSnapshot::capture(
+                &self.workspace,
+                self.zoom_focus,
+                Some((popout.id, popout.active)),
+            );
+            self.history
+                .borrow_mut()
+                .record_selection(selection_before, after);
+        }
+        if let Some(tab) = close
+            && !self.is_main_tab_id(tab)
+        {
+            self.close_tab(tab);
+            outcome.changed = true;
+            popout
+                .tabs
+                .retain(|tab| self.tabs.contains_key(tab) || self.ai_tabs.contains_key(tab));
+            popout.normalize();
+            if popout.tabs.is_empty() {
+                outcome.close_requested = true;
+                return;
+            }
+        }
+        let Some(active) = popout.active else {
+            outcome.close_requested = true;
+            return;
+        };
+        if !self.ai_tabs.contains_key(&active) {
+            return;
+        }
+        let top = egui::Panel::top(Id::unique(("jpdf-ai-popout-topbar", popout.id)))
+            .exact_size(metrics::TOPBAR_HEIGHT)
+            .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
+            .show(ui, |ui| self.ai_topbar_ui(ui, pal, active, true));
+        ui.painter().hline(
+            top.response.rect.x_range(),
+            top.response.rect.max.y - 0.5,
+            Stroke::new(1.0, pal.hairline),
+        );
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(pal.desk).inner_margin(Margin::same(0)))
+            .show(ui, |ui| {
+                self.ai_stage_ui(ui, pal, active);
+            });
+    }
+
+    // ---------------------------------------------------------------------
+    // AI state, providers and conversations
+    // ---------------------------------------------------------------------
+
+    fn ai_refresh_state_from_store(&mut self) {
+        match self.ai_store.load() {
+            Ok(secrets) => {
+                self.ai_state.secrets_loaded = true;
+                self.ai_state.profiles = secrets
+                    .profiles
+                    .iter()
+                    .map(|profile| AiProfileSummary {
+                        id: profile.id.clone(),
+                        display_label: profile.display_label(),
+                        status: profile.status,
+                        sharing: profile.sharing_enabled(),
+                    })
+                    .collect();
+                self.ai_state.active_profile = secrets.active_profile.clone();
+                self.ai_state.go_key_set = secrets
+                    .go_api_key
+                    .as_deref()
+                    .is_some_and(|key| !key.trim().is_empty());
+                self.ai_state.chatgpt_notice_seen = secrets.chatgpt_plan_notice_seen;
+            }
+            Err(error) => {
+                self.ai_state.secrets_loaded = true;
+                self.ai_state.profiles.clear();
+                self.ai_state.active_profile = None;
+                self.ai_state.go_key_set = false;
+                self.ai_state.models_error = Some(error);
+            }
+        }
+    }
+
+    fn ai_ensure_loaded(&mut self, ctx: &egui::Context) {
+        if !self.ai_state.secrets_loaded {
+            self.ai_refresh_state_from_store();
+        }
+        if !self.ai_state.models_loaded && !self.ai_state.models_loading {
+            self.ai_refresh_models(ctx);
+        }
+    }
+
+    fn ai_refresh_models(&mut self, ctx: &egui::Context) {
+        if self.ai_state.models_loading {
+            return;
+        }
+        self.ai_state.models_loading = true;
+        self.ai_state.models_loaded = false;
+        self.ai_state.models_error = None;
+        self.ai_state.go_usage_loading = true;
+        self.ai_state.go_usage_error = None;
+        let store = self.ai_store.clone();
+        let tx = self.ai_bg_tx.clone();
+        let wake = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("jpdf-ai-models".to_string())
+            .spawn(move || {
+                let secrets = match store.load() {
+                    Ok(secrets) => secrets,
+                    Err(error) => {
+                        let _ = tx.send(AiUiEvent::ModelsLoaded {
+                            chatgpt: Err(error.clone()),
+                            go: Err(error),
+                            chatgpt_connected: false,
+                            go_connected: false,
+                            go_usage: None,
+                        });
+                        wake.request_repaint();
+                        return;
+                    }
+                };
+                let mut chatgpt_connected = false;
+                let mut chatgpt = Ok(Vec::new());
+                if let Some(profile) = secrets.active_profile()
+                    && profile.sharing_enabled()
+                {
+                    chatgpt_connected = true;
+                    chatgpt = (|| -> Result<Vec<ModelInfo>, String> {
+                        let endpoints = chatgpt::ChatGptEndpoints::production()?;
+                        let token = chatgpt::access_token(&store)?;
+                        chatgpt::list_models(&endpoints, &token)
+                    })();
+                }
+                let mut go_connected = false;
+                let mut go = Ok(Vec::new());
+                let mut go_usage = None;
+                if let Some(key) = secrets
+                    .go_api_key
+                    .as_deref()
+                    .filter(|key| !key.trim().is_empty())
+                {
+                    go_connected = true;
+                    go = go_provider::list_models(key);
+                    go_usage = Some(go_provider::usage(key));
+                }
+                let _ = tx.send(AiUiEvent::ModelsLoaded {
+                    chatgpt,
+                    go,
+                    chatgpt_connected,
+                    go_connected,
+                    go_usage,
+                });
+                wake.request_repaint();
+            });
+    }
+
+    fn ai_provider_ready(&self, provider: ProviderId) -> bool {
+        match provider {
+            ProviderId::ChatGpt => self
+                .ai_state
+                .active_summary()
+                .is_some_and(|profile| profile.sharing),
+            ProviderId::OpenCodeGo => self.ai_state.go_key_set,
+        }
+    }
+
+    fn ai_model_info(&self, provider: ProviderId, model: &str) -> Option<&ModelInfo> {
+        self.ai_state
+            .models
+            .iter()
+            .find(|info| info.provider == provider && info.id == model)
+    }
+
+    fn ai_default_selection(&self) -> ModelSelection {
+        let settings_provider = ProviderId::parse(&self.settings.ai_default_provider);
+        if let Some(provider) = settings_provider
+            && self.ai_provider_ready(provider)
+        {
+            let configured = &self.settings.ai_default_model;
+            if !configured.is_empty()
+                && (self.ai_state.models.is_empty()
+                    || self
+                        .ai_state
+                        .models
+                        .iter()
+                        .any(|info| info.provider == provider && info.id == *configured))
+            {
+                return ModelSelection {
+                    provider,
+                    model: configured.clone(),
+                };
+            }
+            if let Some(info) = self
+                .ai_state
+                .models
+                .iter()
+                .find(|info| info.provider == provider)
+            {
+                return info.selection();
+            }
+        }
+        if let Some(info) = self
+            .ai_state
+            .models
+            .iter()
+            .find(|info| self.ai_provider_ready(info.provider))
+        {
+            return info.selection();
+        }
+        ModelSelection {
+            provider: settings_provider.unwrap_or(ProviderId::ChatGpt),
+            model: self.settings.ai_default_model.clone(),
+        }
+    }
+
+    fn ai_pick_models_for_empty_tabs(&mut self) {
+        let default = self.ai_default_selection();
+        let chatgpt_ready = self.ai_provider_ready(ProviderId::ChatGpt);
+        let go_ready = self.ai_provider_ready(ProviderId::OpenCodeGo);
+        let provider_ready = |provider: ProviderId| match provider {
+            ProviderId::ChatGpt => chatgpt_ready,
+            ProviderId::OpenCodeGo => go_ready,
+        };
+        let fallback = self
+            .ai_state
+            .models
+            .iter()
+            .find(|info| provider_ready(info.provider))
+            .map(ModelInfo::selection);
+        let mut updates = Vec::new();
+        for (tab_id, tab) in self.ai_tabs.iter_mut() {
+            if !tab.model.is_empty() {
+                continue;
+            }
+            let choice = if provider_ready(default.provider)
+                && !default.model.is_empty()
+                && (self.ai_state.models.is_empty()
+                    || self
+                        .ai_state
+                        .models
+                        .iter()
+                        .any(|info| info.provider == default.provider && info.id == default.model))
+            {
+                Some(default.clone())
+            } else {
+                fallback.clone()
+            };
+            if let Some(choice) = choice {
+                tab.provider = choice.provider;
+                tab.model = choice.model.clone();
+                updates.push((*tab_id, tab.conversation_id.clone(), choice));
+            }
+        }
+        for (_, conversation_id, choice) in updates {
+            let _ = self.storage.set_ai_conversation_model(
+                &conversation_id,
+                choice.provider.as_str(),
+                &choice.model,
+                util::now_unix_secs(),
+            );
+        }
+    }
+
+    fn ai_handle_ui_event(&mut self, ctx: &egui::Context, event: AiUiEvent) {
+        match event {
+            AiUiEvent::ModelsLoaded {
+                chatgpt,
+                go,
+                chatgpt_connected,
+                go_connected,
+                go_usage,
+            } => {
+                self.ai_state.models_loading = false;
+                self.ai_state.models_loaded = true;
+                let mut models = Vec::new();
+                let mut errors = Vec::new();
+                match chatgpt {
+                    Ok(list) => models.extend(list),
+                    Err(error) => {
+                        if chatgpt_connected {
+                            errors.push(format!("ChatGPT models: {error}"));
+                        }
+                    }
+                }
+                match go {
+                    Ok(list) => models.extend(list),
+                    Err(error) => {
+                        if go_connected {
+                            errors.push(format!("OpenCode Go models: {error}"));
+                        }
+                    }
+                }
+                self.ai_state.models = models;
+                self.ai_state.models_error = if errors.is_empty() {
+                    None
+                } else {
+                    Some(errors.join(" "))
+                };
+                self.ai_state.go_usage_loading = false;
+                if go_connected {
+                    match go_usage {
+                        Some(Ok(usage)) => {
+                            self.ai_state.go_usage = Some(usage);
+                            self.ai_state.go_usage_error = None;
+                        }
+                        Some(Err(error)) => {
+                            self.ai_state.go_usage_error = Some(error);
+                        }
+                        None => {}
+                    }
+                } else {
+                    self.ai_state.go_usage = None;
+                    self.ai_state.go_usage_error = None;
+                }
+                self.ai_pick_models_for_empty_tabs();
+            }
+            AiUiEvent::SignInFinished {
+                label,
+                sharing,
+                error,
+                cancelled,
+            } => {
+                self.ai_state.sign_in_pending = None;
+                if cancelled {
+                    self.ai_state.sign_in_error = None;
+                } else if let Some(error) = error {
+                    self.ai_state.sign_in_error = Some(error);
+                } else {
+                    self.ai_state.sign_in_error = None;
+                    let notice_seen = self.ai_state.chatgpt_notice_seen;
+                    self.ai_refresh_state_from_store();
+                    if sharing && !notice_seen {
+                        self.ai_notice_modal = true;
+                    }
+                    self.ai_state.models_loaded = false;
+                    self.ai_refresh_models(ctx);
+                    if !label.is_empty() {
+                        self.set_toast(format!("Connected {label}"));
+                    }
+                }
+            }
+            AiUiEvent::DisconnectFinished {
+                profile_id,
+                warning,
+                error,
+            } => {
+                self.ai_state.disconnect_busy = false;
+                self.ai_disconnect_dialog = None;
+                if let Some(error) = error {
+                    self.set_toast(error);
+                } else if let Some(warning) = warning {
+                    self.set_toast(warning);
+                }
+                let _ = profile_id;
+                self.ai_refresh_state_from_store();
+                self.ai_state.models_loaded = false;
+                self.ai_refresh_models(ctx);
+            }
+            AiUiEvent::GoKeyChecked { key, result } => {
+                self.ai_state.go_key_busy = false;
+                match result {
+                    Ok(_) => {
+                        let saved = self.ai_store.update(|secrets| {
+                            secrets.go_api_key = Some(key.clone());
+                            Ok(())
+                        });
+                        if let Err(error) = saved {
+                            self.ai_state.go_key_error = Some(error);
+                        } else {
+                            self.ai_state.go_key_error = None;
+                            self.ai_state.go_key_input.clear();
+                            self.ai_refresh_state_from_store();
+                            self.ai_state.models_loaded = false;
+                            self.ai_refresh_models(ctx);
+                        }
+                    }
+                    Err(error) => {
+                        self.ai_state.go_key_error = Some(error);
+                    }
+                }
+            }
+        }
+    }
+
+    fn ai_start_chatgpt_sign_in(
+        &mut self,
+        ctx: &egui::Context,
+        profile_id: Option<String>,
+        new_profile: bool,
+        reconsent: bool,
+    ) {
+        if self.ai_state.sign_in_pending.is_some() {
+            return;
+        }
+        let cancel = CancelToken::new();
+        self.ai_state.sign_in_pending = Some(cancel.clone());
+        self.ai_state.sign_in_error = None;
+        let store = self.ai_store.clone();
+        let tx = self.ai_bg_tx.clone();
+        let wake = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("jpdf-ai-signin".to_string())
+            .spawn(move || {
+                let options = chatgpt::SignInOptions {
+                    profile_id,
+                    new_profile,
+                    reconsent,
+                };
+                let event = match chatgpt::sign_in(&store, options, &cancel) {
+                    Ok(profile) => AiUiEvent::SignInFinished {
+                        label: profile.display_label(),
+                        sharing: profile.sharing_enabled(),
+                        error: None,
+                        cancelled: false,
+                    },
+                    Err(error) => {
+                        let cancelled = error.to_ascii_lowercase().contains("cancelled");
+                        AiUiEvent::SignInFinished {
+                            label: String::new(),
+                            sharing: false,
+                            error: if cancelled { None } else { Some(error) },
+                            cancelled,
+                        }
+                    }
+                };
+                let _ = tx.send(event);
+                wake.request_repaint();
+            });
+    }
+
+    fn ai_disconnect_chatgpt(&mut self, ctx: &egui::Context, profile_id: Option<String>) {
+        if self.ai_state.disconnect_busy {
+            return;
+        }
+        self.ai_state.disconnect_busy = true;
+        self.ai_disconnect_dialog = None;
+        let store = self.ai_store.clone();
+        let tx = self.ai_bg_tx.clone();
+        let wake = ctx.clone();
+        let id = profile_id.or_else(|| self.ai_state.active_profile.clone());
+        let _ = std::thread::Builder::new()
+            .name("jpdf-ai-disconnect".to_string())
+            .spawn(move || {
+                let profile_id = id.clone().unwrap_or_default();
+                let event = match chatgpt::disconnect(&store, id.as_deref()) {
+                    Ok(warning) => AiUiEvent::DisconnectFinished {
+                        profile_id,
+                        warning,
+                        error: None,
+                    },
+                    Err(error) => AiUiEvent::DisconnectFinished {
+                        profile_id,
+                        warning: None,
+                        error: Some(error),
+                    },
+                };
+                let _ = tx.send(event);
+                wake.request_repaint();
+            });
+    }
+
+    fn ai_disconnect_go(&mut self, ctx: &egui::Context) {
+        self.ai_state.go_key_error = None;
+        let cleared = self.ai_store.update(|secrets| {
+            secrets.go_api_key = None;
+            Ok(())
+        });
+        if let Err(error) = cleared {
+            self.ai_state.go_key_error = Some(error);
+            return;
+        }
+        self.ai_state.go_key_input.clear();
+        self.ai_refresh_state_from_store();
+        self.ai_state.models_loaded = false;
+        self.ai_refresh_models(ctx);
+    }
+
+    fn ai_connect_go(&mut self, ctx: &egui::Context, key: String) {
+        let key = key.trim().to_string();
+        if key.is_empty() {
+            self.ai_state.go_key_error = Some("Enter an OpenCode Go API key.".to_string());
+            return;
+        }
+        if self.ai_state.go_key_busy {
+            return;
+        }
+        self.ai_state.go_key_busy = true;
+        self.ai_state.go_key_error = None;
+        let tx = self.ai_bg_tx.clone();
+        let wake = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("jpdf-ai-go-key".to_string())
+            .spawn(move || {
+                let result = (|| -> Result<(Vec<ModelInfo>, GoUsage), String> {
+                    let models = go_provider::list_models(&key)?;
+                    let usage = go_provider::usage(&key)?;
+                    Ok((models, usage))
+                })();
+                let _ = tx.send(AiUiEvent::GoKeyChecked { key, result });
+                wake.request_repaint();
+            });
+    }
+
+    fn ai_title_from_text(text: &str) -> String {
+        let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            return "New chat".to_string();
+        }
+        let mut title: String = collapsed.chars().take(48).collect();
+        if collapsed.chars().count() > 48 {
+            title.push('…');
+        }
+        title
+    }
+
+    fn ai_create_conversation_record(
+        &mut self,
+        book_path: &str,
+        book_title: &str,
+    ) -> Option<AiConversationRecord> {
+        let id = format!("conv-{}", util::random_uuid_v4().ok()?);
+        let session_id = responses::generate_session_id().unwrap_or_else(|_| format!("ses_{}", id));
+        let selection = self.ai_default_selection();
+        let now = util::now_unix_secs();
+        let record = AiConversationRecord {
+            id,
+            book_path: book_path.to_string(),
+            book_title: book_title.to_string(),
+            title: "New chat".to_string(),
+            provider: selection.provider.as_str().to_string(),
+            model: selection.model,
+            session_id,
+            created_at: now,
+            updated_at: now,
+        };
+        if let Err(error) = self.storage.insert_ai_conversation(&record) {
+            self.set_toast(format!("Couldn't create the conversation: {error}"));
+            return None;
+        }
+        Some(record)
+    }
+
+    fn ai_insert_tab(&mut self, tab: AiTab) -> TabId {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.ai_tabs.insert(id, tab);
+        let placed = if self.workspace.is_empty() {
+            false
+        } else if let Some(active) = self.workspace.active_pane() {
+            self.workspace.add_tab(active, id, None)
+        } else {
+            false
+        };
+        if !placed {
+            let pane = self.next_pane_id;
+            self.next_pane_id += 1;
+            self.workspace.set_root_pane(pane, id);
+        }
+        self.zoom_focus = Some(id);
+        self.workspace_dirty = true;
+        if let Some(tab) = self.ai_tabs.get(&id) {
+            self.ai_active_conversation
+                .insert(tab.book_path.clone(), tab.conversation_id.clone());
+        }
+        id
+    }
+
+    fn ai_activate_tab(&mut self, tab_id: TabId) {
+        match self.workspace.locate_tab(tab_id) {
+            Some(crate::workspace::TabLocation::Pane(pane)) => {
+                self.workspace.set_active_pane(pane);
+                self.workspace.set_active_tab(pane, tab_id);
+            }
+            Some(crate::workspace::TabLocation::Popout(popout_id)) => {
+                if let Some(popout) = self
+                    .workspace
+                    .popouts
+                    .iter_mut()
+                    .find(|popout| popout.id == popout_id)
+                {
+                    popout.active = Some(tab_id);
+                }
+            }
+            None => return,
+        }
+        self.zoom_focus = Some(tab_id);
+        self.show_library = false;
+        self.home_page = HomePage::Library;
+        self.after_tab_focus_change();
+        self.workspace_dirty = true;
+        if let Some(tab) = self.ai_tabs.get(&tab_id) {
+            self.ai_active_conversation
+                .insert(tab.book_path.clone(), tab.conversation_id.clone());
+        }
+    }
+
+    fn ai_open_for_book(
+        &mut self,
+        ctx: &egui::Context,
+        book_path: &str,
+        book_title: &str,
+        focus_composer: bool,
+    ) -> Option<TabId> {
+        self.ai_ensure_loaded(ctx);
+        if let Some(existing) = self
+            .ai_tabs
+            .iter()
+            .find(|(_, tab)| tab.book_path == book_path)
+            .map(|(id, _)| *id)
+        {
+            self.ai_activate_tab(existing);
+            if let Some(tab) = self.ai_tabs.get_mut(&existing) {
+                if focus_composer {
+                    tab.focus_composer_frames = 2;
+                }
+                tab.scroll_to_bottom = true;
+                let conversation_id = tab.conversation_id.clone();
+                self.ai_active_conversation
+                    .insert(book_path.to_string(), conversation_id);
+            }
+            return Some(existing);
+        }
+        let record = self.ai_create_conversation_record(book_path, book_title)?;
+        let (history, overlays) = self.storage.load_ai_conversation_state(&record.id);
+        let tab = AiTab::from_record(&record, history);
+        let id = self.ai_insert_tab(tab);
+        self.ai_overlays.insert(record.id.clone(), overlays);
+        self.ai_active_conversation
+            .insert(book_path.to_string(), record.id.clone());
+        self.show_library = false;
+        self.home_page = HomePage::Library;
+        if let Some(tab) = self.ai_tabs.get_mut(&id) {
+            if focus_composer {
+                tab.focus_composer_frames = 2;
+            }
+            tab.scroll_to_bottom = true;
+        }
+        Some(id)
+    }
+
+    fn ai_open_conversation_in_tab(
+        &mut self,
+        ctx: &egui::Context,
+        target_tab: Option<TabId>,
+        conversation_id: &str,
+    ) {
+        self.ai_ensure_loaded(ctx);
+        if let Some(existing) = self
+            .ai_tabs
+            .iter()
+            .find(|(_, tab)| tab.conversation_id == conversation_id)
+            .map(|(id, _)| *id)
+        {
+            if Some(existing) != target_tab {
+                self.ai_activate_tab(existing);
+                return;
+            }
+            self.ai_activate_tab(existing);
+            if let Some(tab) = self.ai_tabs.get_mut(&existing) {
+                tab.focus_composer_frames = 2;
+            }
+            return;
+        }
+        let Some(record) = self.storage.ai_conversation(conversation_id) else {
+            self.set_toast("That conversation could not be found.".to_string());
+            return;
+        };
+        let (history, overlays) = self.storage.load_ai_conversation_state(conversation_id);
+        let tab = AiTab::from_record(&record, history);
+        if let Some(tab_id) = target_tab {
+            let Some(existing) = self.ai_tabs.get(&tab_id) else {
+                return;
+            };
+            if existing.running() {
+                self.set_toast("Finish or stop the current response first.".to_string());
+                return;
+            }
+            self.ai_tabs.insert(tab_id, tab);
+            self.ai_overlays
+                .insert(conversation_id.to_string(), overlays);
+            self.ai_active_conversation
+                .insert(record.book_path.clone(), conversation_id.to_string());
+            self.zoom_focus = Some(tab_id);
+            self.workspace_dirty = true;
+            if let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
+                tab.focus_composer_frames = 2;
+            }
+        } else {
+            let id = self.ai_insert_tab(tab);
+            self.ai_overlays
+                .insert(conversation_id.to_string(), overlays);
+            self.ai_active_conversation
+                .insert(record.book_path.clone(), conversation_id.to_string());
+            if let Some(tab) = self.ai_tabs.get_mut(&id) {
+                tab.focus_composer_frames = 2;
+            }
+        }
+    }
+
+    fn ai_new_chat_in_tab(&mut self, ctx: &egui::Context, tab_id: TabId) {
+        let Some(tab) = self.ai_tabs.get(&tab_id) else {
+            return;
+        };
+        if tab.running() {
+            return;
+        }
+        if tab.history.is_empty() {
+            if let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
+                tab.focus_composer_frames = 2;
+                tab.error = None;
+                tab.error_usage_limit = false;
+            }
+            return;
+        }
+        let book_path = tab.book_path.clone();
+        let book_title = tab.book_title.clone();
+        let Some(record) = self.ai_create_conversation_record(&book_path, &book_title) else {
+            return;
+        };
+        self.ai_open_conversation_in_tab(ctx, Some(tab_id), &record.id);
+    }
+
+    fn ai_rename_conversation(&mut self, id: &str, title: &str) {
+        let title = title.trim();
+        if title.is_empty() {
+            return;
+        }
+        let title: String = title.chars().take(100).collect();
+        let now = util::now_unix_secs();
+        if let Err(error) = self.storage.rename_ai_conversation(id, &title, now) {
+            self.set_toast(format!("Couldn't rename the conversation: {error}"));
+            return;
+        }
+        for tab in self.ai_tabs.values_mut() {
+            if tab.conversation_id == id {
+                tab.title = title.clone();
+            }
+        }
+        self.workspace_dirty = true;
+    }
+
+    fn ai_delete_conversation(&mut self, id: &str) {
+        if let Err(error) = self.storage.delete_ai_conversation(id) {
+            self.set_toast(format!("Couldn't delete the conversation: {error}"));
+            return;
+        }
+        self.ai_overlays.remove(id);
+        self.ai_active_conversation.retain(|_, conversation| conversation != id);
+        let tab_ids: Vec<TabId> = self
+            .ai_tabs
+            .iter()
+            .filter(|(_, tab)| tab.conversation_id == id)
+            .map(|(tab_id, _)| *tab_id)
+            .collect();
+        for tab_id in tab_ids {
+            self.close_tab(tab_id);
+        }
+        if self
+            .ai_rename_dialog
+            .as_ref()
+            .is_some_and(|(dialog_id, _)| dialog_id == id)
+        {
+            self.ai_rename_dialog = None;
+        }
+        if self
+            .ai_delete_dialog
+            .as_ref()
+            .is_some_and(|record| record.id == id)
+        {
+            self.ai_delete_dialog = None;
+        }
+        self.workspace_dirty = true;
+    }
+
+    fn ai_set_tab_model(&mut self, _ctx: &egui::Context, tab_id: TabId, selection: ModelSelection) {
+        let Some(tab) = self.ai_tabs.get_mut(&tab_id) else {
+            return;
+        };
+        if tab.running() {
+            return;
+        }
+        tab.provider = selection.provider;
+        tab.model = selection.model.clone();
+        tab.error = None;
+        tab.error_usage_limit = false;
+        let conversation_id = tab.conversation_id.clone();
+        let _ = self.storage.set_ai_conversation_model(
+            &conversation_id,
+            selection.provider.as_str(),
+            &selection.model,
+            util::now_unix_secs(),
+        );
+    }
+
+    fn ai_persist_conversation(&self, conversation_id: &str) {
+        let history = match self
+            .ai_tabs
+            .values()
+            .find(|tab| tab.conversation_id == conversation_id)
+        {
+            Some(tab) => tab.history.clone(),
+            None => self.storage.load_ai_conversation_state(conversation_id).0,
+        };
+        let overlays = match self.ai_overlays.get(conversation_id) {
+            Some(overlays) => overlays.clone(),
+            None => self.storage.load_ai_conversation_state(conversation_id).1,
+        };
+        let _ = self.storage.save_ai_conversation_state(
+            conversation_id,
+            &history,
+            &overlays,
+            util::now_unix_secs(),
+        );
+    }
+
+    fn ai_current_page_for_path(&self, path: &str) -> Option<usize> {
+        let mut fallback = None;
+        for (id, tab) in &self.tabs {
+            let doc = tab.doc.borrow();
+            if doc.path == path {
+                if doc.main_tab == Some(*id) {
+                    return Some(tab.viewer.page);
+                }
+                fallback.get_or_insert(tab.viewer.page);
+            }
+        }
+        fallback
+    }
+
+    fn ai_current_overlays_by_book(&self) -> HashMap<String, Vec<OverlayMark>> {
+        let mut out = HashMap::new();
+        for (book_path, conversation_id) in &self.ai_active_conversation {
+            if let Some(overlays) = self.ai_overlays.get(conversation_id)
+                && !overlays.is_empty()
+            {
+                out.insert(book_path.clone(), overlays.clone());
+            }
+        }
+        out
+    }
+}
+
+impl JpdfApp {
+    // ---------------------------------------------------------------------
+    // AI turns, tool execution and viewer requests
+    // ---------------------------------------------------------------------
+
+    fn ai_arg_str<'a>(args: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+        args.get(key).and_then(serde_json::Value::as_str)
+    }
+
+    fn ai_arg_usize(args: &serde_json::Value, key: &str) -> Option<usize> {
+        let value = args.get(key)?;
+        value
+            .as_u64()
+            .map(|v| v as usize)
+            .or_else(|| value.as_str().and_then(|v| v.trim().parse::<usize>().ok()))
+    }
+
+    fn ai_arg_f32(args: &serde_json::Value, key: &str) -> Option<f32> {
+        let value = args.get(key)?;
+        value
+            .as_f64()
+            .map(|v| v as f32)
+            .or_else(|| value.as_str().and_then(|v| v.trim().parse::<f32>().ok()))
+            .filter(|v| v.is_finite())
+    }
+
+    fn ai_send_message(&mut self, ctx: &egui::Context, tab_id: TabId) {
+        let Some(snapshot) = self.ai_tabs.get(&tab_id) else {
+            return;
+        };
+        if snapshot.running() || snapshot.pending_region.is_some() {
+            return;
+        }
+        let provider = snapshot.provider;
+        let model = snapshot.model.clone();
+        let supports_images = self
+            .ai_model_info(provider, &model)
+            .map(|info| info.supports_images)
+            .unwrap_or(true);
+        let provider_ready = self.ai_provider_ready(provider);
+        let turn_id = self.ai_next_turn_id;
+        let job_info = {
+            let Some(tab) = self.ai_tabs.get_mut(&tab_id) else {
+                return;
+            };
+            if !provider_ready {
+                tab.error = Some("Connect a provider in Settings → AI.".to_string());
+                tab.error_usage_limit = false;
+                return;
+            }
+            if tab.model.is_empty() {
+                tab.error = Some("Choose a model in the top bar or Settings → AI.".to_string());
+                tab.error_usage_limit = false;
+                return;
+            }
+            let text = tab.composer_text.trim().to_string();
+            let images = std::mem::take(&mut tab.composer_images);
+            if text.is_empty() && images.is_empty() {
+                tab.composer_images = images;
+                return;
+            }
+            if !images.is_empty() && !supports_images {
+                tab.composer_images = images;
+                tab.error = Some(
+                    "The selected model doesn't accept images. Choose a vision-capable model or remove the image."
+                        .to_string(),
+                );
+                tab.error_usage_limit = false;
+                return;
+            }
+            tab.composer_text.clear();
+            tab.error = None;
+            tab.error_usage_limit = false;
+            tab.tool_feedback.clear();
+            let cancel = CancelToken::new();
+            tab.active_turn_id = Some(turn_id);
+            tab.cancel = Some(cancel.clone());
+            tab.live = Some(LiveTurn::new(turn_id));
+            tab.scroll_to_bottom = true;
+            let new_title = if tab.title == "New chat" || tab.title.trim().is_empty() {
+                Some(Self::ai_title_from_text(if !text.is_empty() {
+                    &text
+                } else {
+                    "Image question"
+                }))
+            } else {
+                None
+            };
+            if let Some(title) = &new_title {
+                tab.title = title.clone();
+            }
+            (
+                tab.conversation_id.clone(),
+                tab.book_path.clone(),
+                tab.book_title.clone(),
+                tab.session_id.clone(),
+                tab.history.clone(),
+                new_title,
+                cancel,
+                text,
+                images,
+            )
+        };
+        self.ai_next_turn_id += 1;
+        let (
+            conversation_id,
+            book_path,
+            book_title,
+            session_id,
+            history,
+            new_title,
+            cancel,
+            text,
+            images,
+        ) = job_info;
+        if let Some(title) = new_title {
+            let _ = self.storage.rename_ai_conversation(
+                &conversation_id,
+                &title,
+                util::now_unix_secs(),
+            );
+            self.workspace_dirty = true;
+        }
+        self.ai_active_conversation
+            .insert(book_path, conversation_id.clone());
+        let instructions = tools::system_prompt(&book_title, supports_images);
+        let wake_ctx = ctx.clone();
+        let job = AgentJob {
+            turn_id,
+            conversation_id,
+            backend: AgentBackend {
+                provider,
+                model,
+                store: self.ai_store.clone(),
+                chatgpt_endpoints: None,
+                go_url_override: None,
+            },
+            session_id,
+            instructions,
+            supports_images,
+            history,
+            user_input: Some(UserInput { text, images }),
+            cancel,
+            events: self.ai_tx.clone(),
+            wake: Arc::new(move || wake_ctx.request_repaint()),
+        };
+        let _ = std::thread::Builder::new()
+            .name("jpdf-ai-agent".to_string())
+            .spawn(move || agent::run(job));
+    }
+
+    fn ai_attach_image_files(&mut self, paths: &[PathBuf]) {
+        let Some(tab_id) = self
+            .workspace
+            .active_tab()
+            .filter(|id| self.ai_tabs.contains_key(id))
+        else {
+            return;
+        };
+        let mut attachments = Vec::new();
+        let mut error = None;
+        for path in paths {
+            let extension = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            let media_type = match extension.as_str() {
+                "png" => "image/png",
+                "jpg" | "jpeg" => "image/jpeg",
+                "webp" => "image/webp",
+                "gif" => "image/gif",
+                _ => continue,
+            };
+            match std::fs::read(path) {
+                Ok(bytes) if bytes.len() <= 20 * 1024 * 1024 => {
+                    attachments.push(ImageAttachment {
+                        name: path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("Image")
+                            .to_string(),
+                        media_type: media_type.to_string(),
+                        base64: util::base64_encode(&bytes),
+                    });
+                }
+                Ok(_) => {
+                    error = Some(format!(
+                        "\"{}\" is larger than 20 MB and couldn't be attached.",
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("Image")
+                    ));
+                }
+                Err(_) => {
+                    error = Some("Couldn't read the dropped image.".to_string());
+                }
+            }
+        }
+        if let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
+            if !attachments.is_empty() {
+                tab.composer_images.extend(attachments);
+                tab.focus_composer_frames = 2;
+                tab.error = None;
+                tab.error_usage_limit = false;
+            }
+            if let Some(error) = error {
+                tab.error = Some(error);
+                tab.error_usage_limit = false;
+            }
+        }
+    }
+
+    fn ai_stop_turn(&mut self, tab_id: TabId) {
+        if let Some(tab) = self.ai_tabs.get_mut(&tab_id)
+            && let Some(cancel) = &tab.cancel
+        {
+            cancel.cancel();
+        }
+    }
+
+    fn ai_handle_agent_event(&mut self, ctx: &egui::Context, event: AgentEvent) {
+        match event {
+            AgentEvent::HistoryUpdated {
+                conversation_id,
+                turn_id,
+                history,
+            } => {
+                {
+                    let Some(tab) = self
+                        .ai_tabs
+                        .values_mut()
+                        .find(|tab| tab.conversation_id == conversation_id)
+                    else {
+                        return;
+                    };
+                    if tab.active_turn_id.is_some() && tab.active_turn_id != Some(turn_id) {
+                        return;
+                    }
+                    tab.history = history;
+                    tab.entries = ai_ui::parse_history(&tab.history);
+                    if let Some(live) = tab.live.as_mut() {
+                        live.text.clear();
+                        live.reasoning.clear();
+                        live.tools.clear();
+                    }
+                    tab.scroll_to_bottom = true;
+                }
+                self.ai_persist_conversation(&conversation_id);
+            }
+            AgentEvent::TextDelta {
+                conversation_id,
+                turn_id,
+                delta,
+            } => {
+                if let Some(tab) = self
+                    .ai_tabs
+                    .values_mut()
+                    .find(|tab| tab.conversation_id == conversation_id)
+                    && tab.active_turn_id == Some(turn_id)
+                    && let Some(live) = tab.live.as_mut()
+                {
+                    live.text.push_str(&delta);
+                    tab.scroll_to_bottom = true;
+                }
+            }
+            AgentEvent::ReasoningDelta {
+                conversation_id,
+                turn_id,
+                delta,
+            } => {
+                if let Some(tab) = self
+                    .ai_tabs
+                    .values_mut()
+                    .find(|tab| tab.conversation_id == conversation_id)
+                    && tab.active_turn_id == Some(turn_id)
+                    && let Some(live) = tab.live.as_mut()
+                {
+                    live.reasoning.push_str(&delta);
+                }
+            }
+            AgentEvent::ToolStarted {
+                conversation_id,
+                turn_id,
+                call_id,
+                name,
+            } => {
+                if let Some(tab) = self
+                    .ai_tabs
+                    .values_mut()
+                    .find(|tab| tab.conversation_id == conversation_id)
+                    && tab.active_turn_id == Some(turn_id)
+                    && let Some(live) = tab.live.as_mut()
+                    && !live.tools.iter().any(|tool| tool.call_id == call_id)
+                {
+                    live.tools.push(ai_ui::LiveTool {
+                        call_id,
+                        name,
+                        arguments: String::new(),
+                    });
+                }
+            }
+            AgentEvent::ToolArgsDelta {
+                conversation_id,
+                turn_id,
+                call_id,
+                delta,
+            } => {
+                if let Some(tab) = self
+                    .ai_tabs
+                    .values_mut()
+                    .find(|tab| tab.conversation_id == conversation_id)
+                    && tab.active_turn_id == Some(turn_id)
+                    && let Some(live) = tab.live.as_mut()
+                {
+                    if let Some(tool) = live.tools.iter_mut().find(|tool| tool.call_id == call_id) {
+                        tool.arguments.push_str(&delta);
+                    } else {
+                        live.tools.push(ai_ui::LiveTool {
+                            call_id,
+                            name: String::new(),
+                            arguments: delta,
+                        });
+                    }
+                }
+            }
+            AgentEvent::ToolRequest {
+                conversation_id,
+                turn_id,
+                call_id,
+                name,
+                arguments,
+                reply,
+            } => {
+                let Some(tab_id) = self
+                    .ai_tabs
+                    .iter()
+                    .find(|(_, tab)| {
+                        tab.conversation_id == conversation_id
+                            && tab.active_turn_id == Some(turn_id)
+                    })
+                    .map(|(id, _)| *id)
+                else {
+                    let _ = reply.send(ToolReply::error("The AI conversation is no longer open."));
+                    return;
+                };
+                self.ai_handle_tool_request(ctx, tab_id, call_id, name, arguments, reply);
+            }
+            AgentEvent::ToolFinished {
+                conversation_id,
+                call_id,
+                summary,
+                is_error,
+                ..
+            } => {
+                if let Some(tab) = self
+                    .ai_tabs
+                    .values_mut()
+                    .find(|tab| tab.conversation_id == conversation_id)
+                {
+                    tab.tool_feedback.insert(call_id, (summary, is_error));
+                }
+            }
+            AgentEvent::Overlays {
+                conversation_id,
+                marks,
+            } => {
+                let book_path = {
+                    let Some(tab) = self
+                        .ai_tabs
+                        .values()
+                        .find(|tab| tab.conversation_id == conversation_id)
+                    else {
+                        return;
+                    };
+                    tab.book_path.clone()
+                };
+                self.ai_overlays
+                    .entry(conversation_id.clone())
+                    .or_default()
+                    .extend(marks);
+                self.ai_active_conversation
+                    .insert(book_path, conversation_id.clone());
+                self.ai_persist_conversation(&conversation_id);
+            }
+            AgentEvent::Completed {
+                conversation_id,
+                turn_id,
+            } => {
+                if let Some(tab) = self
+                    .ai_tabs
+                    .values_mut()
+                    .find(|tab| tab.conversation_id == conversation_id)
+                    && tab.active_turn_id == Some(turn_id)
+                {
+                    tab.cancel = None;
+                    tab.active_turn_id = None;
+                    tab.live = None;
+                    tab.scroll_to_bottom = true;
+                    tab.focus_composer_frames = 1;
+                }
+            }
+            AgentEvent::Failed {
+                conversation_id,
+                turn_id,
+                message,
+                kind,
+                ..
+            } => {
+                let _ = ctx;
+                if let Some(tab) = self
+                    .ai_tabs
+                    .values_mut()
+                    .find(|tab| tab.conversation_id == conversation_id)
+                    && tab.active_turn_id == Some(turn_id)
+                {
+                    tab.cancel = None;
+                    tab.active_turn_id = None;
+                    tab.live = None;
+                    tab.error = Some(message);
+                    tab.error_usage_limit = kind == responses::ProviderErrorKind::UsageLimit;
+                    tab.scroll_to_bottom = true;
+                    tab.focus_composer_frames = 1;
+                }
+            }
+            AgentEvent::Cancelled {
+                conversation_id,
+                turn_id,
+            } => {
+                if let Some(tab) = self
+                    .ai_tabs
+                    .values_mut()
+                    .find(|tab| tab.conversation_id == conversation_id)
+                    && tab.active_turn_id == Some(turn_id)
+                {
+                    tab.cancel = None;
+                    tab.active_turn_id = None;
+                    tab.live = None;
+                    tab.focus_composer_frames = 1;
+                }
+            }
+        }
+    }
+
+    fn ai_resolve_document(
+        &self,
+        book_path: &str,
+        book_title: &str,
+        args: &serde_json::Value,
+    ) -> Result<(String, String, Option<usize>, bool), String> {
+        let requested = Self::ai_arg_str(args, "document")
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        if let Some(name) = requested {
+            let lower = name.to_ascii_lowercase();
+            let mut exact = None;
+            let mut partial = None;
+            for doc_rc in self.documents.values() {
+                let doc = doc_rc.borrow();
+                if doc.title.eq_ignore_ascii_case(name) {
+                    exact = Some((doc.path.clone(), doc.title.clone(), Some(doc.page_count()), true));
+                    break;
+                }
+                if doc.title.to_ascii_lowercase().contains(&lower) && partial.is_none() {
+                    partial = Some((doc.path.clone(), doc.title.clone(), Some(doc.page_count()), true));
+                }
+            }
+            if let Some(found) = exact.or(partial) {
+                return Ok(found);
+            }
+            if book_title.eq_ignore_ascii_case(name) || book_path.eq_ignore_ascii_case(name) {
+                let pages = self
+                    .documents
+                    .get(book_path)
+                    .map(|doc| doc.borrow().page_count())
+                    .or_else(|| self.storage.book_by_path(book_path).map(|book| book.page_count));
+                return Ok((
+                    book_path.to_string(),
+                    book_title.to_string(),
+                    pages,
+                    self.documents.contains_key(book_path),
+                ));
+            }
+            let titles: Vec<String> = self
+                .documents
+                .values()
+                .map(|doc| doc.borrow().title.clone())
+                .collect();
+            return Err(format!(
+                "No open PDF matches \"{name}\". Open PDFs: {}.",
+                if titles.is_empty() {
+                    "none".to_string()
+                } else {
+                    titles.join(", ")
+                }
+            ));
+        }
+        let pages = self
+            .documents
+            .get(book_path)
+            .map(|doc| doc.borrow().page_count())
+            .or_else(|| self.storage.book_by_path(book_path).map(|book| book.page_count));
+        Ok((
+            book_path.to_string(),
+            book_title.to_string(),
+            pages,
+            self.documents.contains_key(book_path),
+        ))
+    }
+
+    fn ai_handle_tool_request(
+        &mut self,
+        _ctx: &egui::Context,
+        tab_id: TabId,
+        _call_id: String,
+        name: String,
+        arguments: serde_json::Value,
+        reply: Sender<ToolReply>,
+    ) {
+        let Some(tab) = self.ai_tabs.get(&tab_id) else {
+            let _ = reply.send(ToolReply::error("The AI conversation is no longer open."));
+            return;
+        };
+        let book_path = tab.book_path.clone();
+        let book_title = tab.book_title.clone();
+        let conversation_id = tab.conversation_id.clone();
+        match name.as_str() {
+            "list_open_documents" => {
+                let mut lines = Vec::new();
+                let mut saw_book = false;
+                for doc_rc in self.documents.values() {
+                    let doc = doc_rc.borrow();
+                    if doc.path == book_path {
+                        saw_book = true;
+                    }
+                    let current = self.ai_current_page_for_path(&doc.path).unwrap_or(1);
+                    lines.push(format!(
+                        "- \"{}\" ({} pages, current page {}){}",
+                        doc.title,
+                        doc.page_count(),
+                        current,
+                        if doc.path == book_path {
+                            " — this conversation's book"
+                        } else {
+                            ""
+                        }
+                    ));
+                }
+                if !saw_book {
+                    lines.push(format!(
+                        "- \"{book_title}\" — this conversation's book (not open in a viewer)"
+                    ));
+                }
+                let _ = reply.send(ToolReply::text(format!(
+                    "Open documents:\n{}",
+                    lines.join("\n")
+                )));
+            }
+            "get_document_info" => {
+                let result = self.ai_resolve_document(&book_path, &book_title, &arguments);
+                let _ = reply.send(match result {
+                    Ok((path, title, pages, open)) => {
+                        let mut text = format!("Title: {title}\n");
+                        if let Some(pages) = pages {
+                            text.push_str(&format!("Pages: {pages}\n"));
+                        }
+                        if open {
+                            if let Some(page) = self.ai_current_page_for_path(&path) {
+                                text.push_str(&format!("Current page: {page}\n"));
+                            }
+                            let page_size = self
+                                .documents
+                                .get(&path)
+                                .and_then(|doc| doc.borrow().info.pages.first().copied());
+                            if let Some(size) = page_size {
+                                text.push_str(&format!(
+                                    "Page 1 size: {:.0} x {:.0} pt\n",
+                                    size.width, size.height
+                                ));
+                            }
+                            text.push_str("Open in a viewer: yes");
+                        } else {
+                            text.push_str("Open in a viewer: no");
+                        }
+                        ToolReply::text(text)
+                    }
+                    Err(message) => ToolReply::error(message),
+                });
+            }
+            "get_outline" | "search_document" | "get_page_text" | "render_page" | "render_region"
+            | "highlight_text" => {
+                let resolved = self.ai_resolve_document(&book_path, &book_title, &arguments);
+                let (path, _title, _pages, _open) = match resolved {
+                    Ok(value) => value,
+                    Err(message) => {
+                        let _ = reply.send(ToolReply::error(message));
+                        return;
+                    }
+                };
+                let job = match name.as_str() {
+                    "get_outline" => Some(PdfJob::Outline { path, reply }),
+                    "search_document" => {
+                        let Some(query) = Self::ai_arg_str(&arguments, "query")
+                            .map(str::trim)
+                            .filter(|query| !query.is_empty())
+                        else {
+                            let _ = reply.send(ToolReply::error("Search query is missing."));
+                            return;
+                        };
+                        let max_results = Self::ai_arg_usize(&arguments, "max_results").unwrap_or(8);
+                        Some(PdfJob::Search {
+                            path,
+                            query: query.to_string(),
+                            max_results,
+                            reply,
+                        })
+                    }
+                    "get_page_text" => {
+                        let Some(page) = Self::ai_arg_usize(&arguments, "page") else {
+                            let _ = reply.send(ToolReply::error("Page number is missing."));
+                            return;
+                        };
+                        Some(PdfJob::PageText { path, page, reply })
+                    }
+                    "render_page" => {
+                        let Some(page) = Self::ai_arg_usize(&arguments, "page") else {
+                            let _ = reply.send(ToolReply::error("Page number is missing."));
+                            return;
+                        };
+                        let max_width = Self::ai_arg_usize(&arguments, "max_width").map(|v| v as u32);
+                        Some(PdfJob::RenderPage {
+                            path,
+                            page,
+                            max_width,
+                            reply,
+                        })
+                    }
+                    "render_region" => {
+                        let Some(page) = Self::ai_arg_usize(&arguments, "page") else {
+                            let _ = reply.send(ToolReply::error("Page number is missing."));
+                            return;
+                        };
+                        let (Some(x), Some(y), Some(width), Some(height)) = (
+                            Self::ai_arg_f32(&arguments, "x"),
+                            Self::ai_arg_f32(&arguments, "y"),
+                            Self::ai_arg_f32(&arguments, "width"),
+                            Self::ai_arg_f32(&arguments, "height"),
+                        ) else {
+                            let _ = reply.send(ToolReply::error(
+                                "Region coordinates x, y, width and height are required.",
+                            ));
+                            return;
+                        };
+                        let max_width = Self::ai_arg_usize(&arguments, "max_width").map(|v| v as u32);
+                        Some(PdfJob::RenderRegion {
+                            path,
+                            page,
+                            rect: NormRect::new(x, y, width, height),
+                            max_width,
+                            reply,
+                        })
+                    }
+                    "highlight_text" => {
+                        let Some(page) = Self::ai_arg_usize(&arguments, "page") else {
+                            let _ = reply.send(ToolReply::error("Page number is missing."));
+                            return;
+                        };
+                        let Some(text) = Self::ai_arg_str(&arguments, "text")
+                            .map(str::trim)
+                            .filter(|text| !text.is_empty())
+                        else {
+                            let _ = reply.send(ToolReply::error("Text to highlight is missing."));
+                            return;
+                        };
+                        if self.documents.get(&path).is_some() {
+                            self.ai_active_conversation
+                                .insert(book_path.clone(), conversation_id.clone());
+                        }
+                        Some(PdfJob::HighlightText {
+                            path,
+                            page,
+                            text: text.to_string(),
+                            reply,
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(job) = job {
+                    self.ai_pdf.request(job);
+                }
+            }
+            "get_selection" => {
+                let mut best: Option<(usize, String)> = None;
+                for (id, tab) in &self.tabs {
+                    let doc = tab.doc.borrow();
+                    if doc.path != book_path {
+                        continue;
+                    }
+                    if let Some(info) = tab.viewer.selection_info() {
+                        if self.zoom_focus == Some(*id) || doc.main_tab == Some(*id) {
+                            best = Some(info);
+                            break;
+                        }
+                        if best.is_none() {
+                            best = Some(info);
+                        }
+                    }
+                }
+                let _ = reply.send(match best {
+                    Some((page, text)) => ToolReply::text(format!(
+                        "Selected text on page {page}:\n{text}"
+                    )),
+                    None => ToolReply::text(
+                        "No text is currently selected in the PDF viewer.".to_string(),
+                    ),
+                });
+            }
+            "get_marks" => {
+                let resolved = self.ai_resolve_document(&book_path, &book_title, &arguments);
+                let (path, _title, _pages, _open) = match resolved {
+                    Ok(value) => value,
+                    Err(message) => {
+                        let _ = reply.send(ToolReply::error(message));
+                        return;
+                    }
+                };
+                let Some(doc_rc) = self.documents.get(&path) else {
+                    let _ = reply
+                        .send(ToolReply::error("This book isn't open in a viewer right now."));
+                    return;
+                };
+                let page_filter = Self::ai_arg_usize(&arguments, "page");
+                let doc = doc_rc.borrow();
+                let mut lines = Vec::new();
+                for annotation in &doc.annotations {
+                    if let Some(page) = page_filter
+                        && annotation.page != page
+                    {
+                        continue;
+                    }
+                    let snippet = annotation.snippet().split_whitespace().collect::<Vec<_>>().join(" ");
+                    let snippet: String = if snippet.chars().count() > 140 {
+                        let mut text: String = snippet.chars().take(140).collect();
+                        text.push('…');
+                        text
+                    } else {
+                        snippet
+                    };
+                    lines.push(format!(
+                        "- Page {} — {}: {}",
+                        annotation.page,
+                        annotation.label(),
+                        snippet
+                    ));
+                    if lines.len() >= 60 {
+                        lines.push("- …more marks omitted…".to_string());
+                        break;
+                    }
+                }
+                let _ = reply.send(if lines.is_empty() {
+                    ToolReply::text("No marks found.".to_string())
+                } else {
+                    ToolReply::text(format!("Marks:\n{}", lines.join("\n")))
+                });
+            }
+            "navigate_to_page" => {
+                let Some(page) = Self::ai_arg_usize(&arguments, "page") else {
+                    let _ = reply.send(ToolReply::error("Page number is missing."));
+                    return;
+                };
+                let resolved = self.ai_resolve_document(&book_path, &book_title, &arguments);
+                let (path, _title, pages, _open) = match resolved {
+                    Ok(value) => value,
+                    Err(message) => {
+                        let _ = reply.send(ToolReply::error(message));
+                        return;
+                    }
+                };
+                if let Some(count) = pages
+                    && (page == 0 || page > count)
+                {
+                    let _ = reply.send(ToolReply::error(format!(
+                        "Page {page} is out of range (the document has {count} pages)."
+                    )));
+                    return;
+                }
+                let mut moved = 0usize;
+                for tab in self.tabs.values_mut() {
+                    if tab.doc.borrow().path == path {
+                        tab.viewer.go_to_page_transient(page);
+                        moved += 1;
+                    }
+                }
+                if moved == 0 {
+                    let _ = reply.send(ToolReply::error(
+                        "This document isn't open in a viewer, so it can't be navigated.",
+                    ));
+                    return;
+                }
+                self.ai_active_conversation
+                    .insert(book_path.clone(), conversation_id.clone());
+                let _ = reply.send(ToolReply::text(format!("Moved the viewer to page {page}.")));
+            }
+            "draw_rectangle" => {
+                let (Some(page), Some(x), Some(y), Some(width), Some(height)) = (
+                    Self::ai_arg_usize(&arguments, "page"),
+                    Self::ai_arg_f32(&arguments, "x"),
+                    Self::ai_arg_f32(&arguments, "y"),
+                    Self::ai_arg_f32(&arguments, "width"),
+                    Self::ai_arg_f32(&arguments, "height"),
+                ) else {
+                    let _ = reply.send(ToolReply::error(
+                        "Rectangle needs page, x, y, width and height.",
+                    ));
+                    return;
+                };
+                let label = Self::ai_arg_str(&arguments, "label").map(str::to_string);
+                let Some(mark) = OverlayMark::from_input(page, NormRect::new(x, y, width, height), label)
+                else {
+                    let _ = reply.send(ToolReply::error(
+                        "The rectangle coordinates are outside the page.",
+                    ));
+                    return;
+                };
+                self.ai_overlays
+                    .entry(conversation_id.clone())
+                    .or_default()
+                    .push(mark);
+                self.ai_active_conversation
+                    .insert(book_path.clone(), conversation_id.clone());
+                self.ai_persist_conversation(&conversation_id);
+                let _ = reply.send(ToolReply::text(format!(
+                    "Drew a temporary rectangle on page {page}."
+                )));
+            }
+            "add_temporary_note" => {
+                let (Some(page), Some(x), Some(y), Some(text)) = (
+                    Self::ai_arg_usize(&arguments, "page"),
+                    Self::ai_arg_f32(&arguments, "x"),
+                    Self::ai_arg_f32(&arguments, "y"),
+                    Self::ai_arg_str(&arguments, "text")
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty()),
+                ) else {
+                    let _ = reply.send(ToolReply::error(
+                        "A temporary note needs page, x, y and text.",
+                    ));
+                    return;
+                };
+                let text: String = text.chars().take(600).collect();
+                let mark = OverlayMark {
+                    page,
+                    kind: OverlayKind::Note {
+                        point: NormPoint {
+                            x: x.clamp(0.0, 0.98),
+                            y: y.clamp(0.0, 0.98),
+                        },
+                        text,
+                    },
+                };
+                self.ai_overlays
+                    .entry(conversation_id.clone())
+                    .or_default()
+                    .push(mark);
+                self.ai_active_conversation
+                    .insert(book_path.clone(), conversation_id.clone());
+                self.ai_persist_conversation(&conversation_id);
+                let _ = reply.send(ToolReply::text(format!(
+                    "Added a temporary note on page {page}."
+                )));
+            }
+            "clear_overlays" => {
+                self.ai_overlays
+                    .insert(conversation_id.clone(), Vec::new());
+                self.ai_persist_conversation(&conversation_id);
+                let _ = reply.send(ToolReply::text("Cleared the temporary AI overlays."));
+            }
+            other => {
+                let _ = reply.send(ToolReply::error(format!(
+                    "Unknown tool \"{other}\"."
+                )));
+            }
+        }
+    }
+
+    fn ai_handle_ask_region(
+        &mut self,
+        ctx: &egui::Context,
+        book_path: &str,
+        book_title: &str,
+        page: usize,
+        rect: NormRect,
+    ) {
+        let Some(tab_id) = self.ai_open_for_book(ctx, book_path, book_title, true) else {
+            return;
+        };
+        let conversation_id = match self.ai_tabs.get(&tab_id) {
+            Some(tab) => {
+                if tab.running() {
+                    self.set_toast(
+                        "Finish or stop the current response before asking about a region."
+                            .to_string(),
+                    );
+                    return;
+                }
+                tab.conversation_id.clone()
+            }
+            None => return,
+        };
+        if !self.ai_provider_ready(self.ai_tabs[&tab_id].provider) {
+            if let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
+                tab.error = Some("Connect a provider in Settings → AI.".to_string());
+                tab.error_usage_limit = false;
+            }
+            return;
+        }
+        if let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
+            tab.pending_region = Some((page, rect));
+            tab.error = None;
+            tab.error_usage_limit = false;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.ai_pending_crops.push(PendingCrop {
+            conversation_id,
+            page,
+            rect,
+            receiver: rx,
+        });
+        self.ai_pdf.request(PdfJob::RenderRegion {
+            path: book_path.to_string(),
+            page,
+            rect,
+            max_width: Some(1400),
+            reply: tx,
+        });
+    }
+
+    fn ai_handle_ask_selection(
+        &mut self,
+        ctx: &egui::Context,
+        book_path: &str,
+        book_title: &str,
+        page: usize,
+        text: String,
+    ) {
+        let Some(tab_id) = self.ai_open_for_book(ctx, book_path, book_title, true) else {
+            return;
+        };
+        let Some(tab) = self.ai_tabs.get_mut(&tab_id) else {
+            return;
+        };
+        if tab.running() {
+            self.set_toast(
+                "Finish or stop the current response before asking about a passage."
+                    .to_string(),
+            );
+            return;
+        }
+        let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let snippet: String = collapsed.chars().take(1500).collect();
+        let prompt = format!("Explain this passage from page {page}:\n\"{snippet}\"");
+        if tab.composer_text.trim().is_empty() {
+            tab.composer_text = prompt;
+        } else {
+            tab.composer_text.push_str("\n\n");
+            tab.composer_text.push_str(&prompt);
+        }
+        tab.focus_composer_frames = 2;
+        tab.error = None;
+        tab.error_usage_limit = false;
+    }
+
+    fn ai_poll_pending_crops(&mut self) {
+        let mut finished = Vec::new();
+        let mut index = 0;
+        while index < self.ai_pending_crops.len() {
+            match self.ai_pending_crops[index].receiver.try_recv() {
+                Ok(reply) => {
+                    let crop = self.ai_pending_crops.remove(index);
+                    finished.push((crop, reply));
+                }
+                Err(mpsc::TryRecvError::Empty) => index += 1,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let crop = self.ai_pending_crops.remove(index);
+                    finished.push((
+                        crop,
+                        ToolReply::error("Couldn't render the selected region."),
+                    ));
+                }
+            }
+        }
+        for (crop, reply) in finished {
+            let Some(tab) = self
+                .ai_tabs
+                .values_mut()
+                .find(|tab| tab.conversation_id == crop.conversation_id)
+            else {
+                continue;
+            };
+            tab.pending_region = None;
+            if reply.result.is_error || reply.result.images.is_empty() {
+                tab.error = Some(if reply.result.text.trim().is_empty() {
+                    "Couldn't render the selected region.".to_string()
+                } else {
+                    reply.result.text
+                });
+                tab.error_usage_limit = false;
+                continue;
+            }
+            tab.composer_images.extend(reply.result.images);
+            let region = format!(
+                "page {} (x={:.2}, y={:.2}, width={:.2}, height={:.2} of the page)",
+                crop.page, crop.rect.x, crop.rect.y, crop.rect.w, crop.rect.h
+            );
+            if tab.composer_text.trim().is_empty() {
+                tab.composer_text = format!("Explain this region on {region}.");
+            } else {
+                tab.composer_text
+                    .push_str(&format!("\n\n[Selected region: {region}]"));
+            }
+            tab.focus_composer_frames = 2;
+        }
+    }
+
+    fn ai_handle_view_actions(&mut self, ctx: &egui::Context) {
+        let actions: Vec<(TabId, ViewerAiAction)> = self
+            .tabs
+            .iter_mut()
+            .filter_map(|(id, tab)| tab.viewer.take_ai_action().map(|action| (*id, action)))
+            .collect();
+        for (tab_id, action) in actions {
+            let (book_path, book_title) = match self.tabs.get(&tab_id) {
+                Some(tab) => {
+                    let doc = tab.doc.borrow();
+                    (doc.path.clone(), doc.title.clone())
+                }
+                None => continue,
+            };
+            match action {
+                ViewerAiAction::AskRegion { page, rect } => {
+                    self.ai_handle_ask_region(ctx, &book_path, &book_title, page, rect);
+                }
+                ViewerAiAction::AskSelection { page, text } => {
+                    self.ai_handle_ask_selection(ctx, &book_path, &book_title, page, text);
+                }
+            }
+        }
+    }
+}
+
+impl JpdfApp {
+    // ---------------------------------------------------------------------
+    // AI tab chrome and chat UI
+    // ---------------------------------------------------------------------
+
+    fn open_ai_settings(&mut self, ctx: &egui::Context) {
+        self.show_library = true;
+        self.home_page = HomePage::Settings;
+        self.zoom_focus = None;
+        self.drawer_open = false;
+        self.open_menu = None;
+        self.page_input = None;
+        self.workspace_dirty = true;
+        self.ai_ensure_loaded(ctx);
+    }
+
+    fn ai_topbar_ui(&mut self, ui: &mut Ui, pal: &Palette, tab_id: TabId, popout: bool) {
+        self.ai_ensure_loaded(ui.ctx());
+        let Some(snapshot) = self.ai_tabs.get(&tab_id) else {
+            return;
+        };
+        let title = snapshot.title.clone();
+        let conversation_id = snapshot.conversation_id.clone();
+        let book_path = snapshot.book_path.clone();
+        let provider = snapshot.provider;
+        let model = snapshot.model.clone();
+        let running = snapshot.running();
+        let mut model_open = snapshot.model_menu_open;
+        let mut history_open = snapshot.history_menu_open;
+        let model_name = self
+            .ai_model_info(provider, &model)
+            .map(|info| info.name.clone())
+            .unwrap_or_else(|| {
+                if model.is_empty() {
+                    "Choose model".to_string()
+                } else {
+                    model.clone()
+                }
+            });
+        let chatgpt_ready = self.ai_provider_ready(ProviderId::ChatGpt);
+        let go_ready = self.ai_provider_ready(ProviderId::OpenCodeGo);
+        let models_loading = self.ai_state.models_loading;
+        let models_error = self.ai_state.models_error.clone();
+        let models_snapshot = self.ai_state.models.clone();
+        let conversations = if history_open {
+            self.storage.ai_conversations_for_book(&book_path)
+        } else {
+            Vec::new()
+        };
+
+        enum Action {
+            Home,
+            NewChat,
+            SelectConversation(String),
+            RenameConversation(String, String),
+            DeleteConversation(String),
+            SetModel(ModelSelection),
+            OpenSettings,
+        }
+        let mut actions: Vec<Action> = Vec::new();
+        let rect = ui.max_rect();
+        let mut left_x = rect.min.x + 14.0;
+        if !popout {
+            let logo = if pal.dark { &self.logo_dark } else { &self.logo_light };
+            let wm_icon = 20.0;
+            let wm_text_w = text_width(ui, "jpdf", fonts::ui_bold(20.0));
+            let wm_rect = Rect::from_min_size(
+                pos2(left_x, rect.center().y - 16.0),
+                vec2(6.0 + wm_icon + 7.0 + wm_text_w + 8.0, 32.0),
+            );
+            let wm = ui.interact(
+                wm_rect,
+                ui.scope_id().with(("jpdf-ai-wordmark", tab_id)),
+                Sense::click(),
+            );
+            {
+                let painter = ui.painter().with_clip_rect(rect);
+                if wm.hovered() {
+                    painter.rect_filled(wm_rect, CornerRadius::same(4), pal.hover);
+                }
+                paint_wordmark(
+                    &painter,
+                    logo,
+                    wm_rect.min.x + 6.0,
+                    rect.center().y,
+                    wm_icon,
+                    20.0,
+                    pal.ink,
+                );
+            }
+            if wm.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if wm.on_hover_text("Back to library").clicked() {
+                actions.push(Action::Home);
+            }
+            left_x = wm_rect.max.x + 16.0;
+        }
+        let right_w = 216.0 + 4.0 + 30.0 + 4.0 + 30.0;
+        let right_rect = Rect::from_min_max(
+            pos2(rect.max.x - 12.0 - right_w, rect.min.y),
+            pos2(rect.max.x - 12.0, rect.max.y),
+        );
+        let title_max = (right_rect.min.x - 16.0 - left_x).max(40.0);
+        {
+            let painter = ui.painter().with_clip_rect(rect);
+            paint_truncated(
+                &painter,
+                pos2(left_x, rect.center().y - 9.0),
+                title_max,
+                &title,
+                fonts::ui_medium(14.0),
+                pal.ink,
+            );
+        }
+        let mut right_ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(right_rect)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        right_ui.spacing_mut().item_spacing.x = 4.0;
+        let history_resp = icon_button(
+            &mut right_ui,
+            pal,
+            Icon::Clock,
+            "Conversations",
+            history_open,
+            true,
+        );
+        if history_resp.clicked() {
+            history_open = !history_open;
+            model_open = false;
+        }
+        if icon_button(
+            &mut right_ui,
+            pal,
+            Icon::Plus,
+            "New chat",
+            false,
+            !running,
+        )
+        .clicked()
+        {
+            actions.push(Action::NewChat);
+        }
+        let model_label = if model.is_empty() {
+            "Choose model".to_string()
+        } else {
+            model_name
+        };
+        let (model_rect, model_resp) =
+            right_ui.allocate_exact_size(vec2(216.0, 30.0), Sense::click());
+        {
+            let painter = right_ui.painter().with_clip_rect(right_ui.clip_rect());
+            let hovered = model_resp.hovered();
+            let radius = CornerRadius::same(4);
+            painter.rect_filled(
+                model_rect,
+                radius,
+                if hovered { pal.hover } else { pal.surface },
+            );
+            painter.rect_stroke(
+                model_rect.shrink(0.5),
+                radius,
+                Stroke::new(1.0, pal.hairline),
+                StrokeKind::Inside,
+            );
+            paint_truncated(
+                &painter,
+                pos2(model_rect.min.x + 10.0, model_rect.center().y - 8.5),
+                (model_rect.width() - 20.0 - 18.0 - 4.0).max(0.0),
+                &model_label,
+                fonts::ui_medium(12.5),
+                if model.is_empty() { pal.muted } else { pal.ink },
+            );
+            paint_icon(
+                &painter,
+                Rect::from_center_size(
+                    pos2(model_rect.max.x - 14.0, model_rect.center().y),
+                    Vec2::splat(13.0),
+                ),
+                Icon::ChevronDown,
+                pal.muted,
+                1.6,
+            );
+        }
+        if model_resp.hovered() {
+            right_ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if model_resp.clicked() {
+            model_open = !model_open;
+            history_open = false;
+        }
+        let mut is_model_open = model_open;
+        Popup::from_response(&model_resp)
+            .open_bool(&mut is_model_open)
+            .kind(PopupKind::Menu)
+            .layout(Layout::top_down_justified(Align::Min))
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .align(RectAlign::BOTTOM_END)
+            .gap(6.0)
+            .width(292.0)
+            .frame(popover_frame(pal))
+            .show(|ui| {
+                ui.set_width(280.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if models_loading {
+                    ui.label(
+                        RichText::new("Loading models…")
+                            .font(fonts::ui(12.5))
+                            .color(pal.muted),
+                    );
+                }
+                if let Some(error) = &models_error {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(error).font(fonts::ui(11.5)).color(pal.danger),
+                        )
+                        .wrap(),
+                    );
+                }
+                let any = ScrollArea::vertical()
+                    .id_salt("jpdf-ai-topbar-models")
+                    .max_height(360.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        let mut any = false;
+                        for provider in [ProviderId::ChatGpt, ProviderId::OpenCodeGo] {
+                            let ready = match provider {
+                                ProviderId::ChatGpt => chatgpt_ready,
+                                ProviderId::OpenCodeGo => go_ready,
+                            };
+                            if !ready {
+                                continue;
+                            }
+                            let list: Vec<&ModelInfo> = models_snapshot
+                                .iter()
+                                .filter(|info| info.provider == provider)
+                                .collect();
+                            if list.is_empty() {
+                                continue;
+                            }
+                            any = true;
+                            ui.label(
+                                RichText::new(provider.label())
+                                    .font(fonts::ui_medium(11.5))
+                                    .color(pal.muted),
+                            );
+                            for info in list {
+                                let capability = if info.supports_images { "Images" } else { "Text" };
+                                let selected = info.provider == provider && info.id == model;
+                                if ai_ui::model_picker_row(ui, pal, &info.name, capability, selected)
+                                    .clicked()
+                                {
+                                    actions.push(Action::SetModel(info.selection()));
+                                }
+                            }
+                            ui.add_space(6.0);
+                        }
+                        any
+                    })
+                    .inner;
+                if !any && !models_loading {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("No models are available. Connect a provider in Settings → AI.")
+                                .font(fonts::ui(12.0))
+                                .color(pal.muted),
+                        )
+                        .wrap(),
+                    );
+                    if button(
+                        ui,
+                        pal,
+                        "Open AI settings",
+                        None,
+                        ButtonKind::Secondary,
+                        true,
+                        0.0,
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::OpenSettings);
+                    }
+                }
+            });
+        model_open = is_model_open;
+
+        let mut is_history_open = history_open;
+        Popup::from_response(&history_resp)
+            .open_bool(&mut is_history_open)
+            .kind(PopupKind::Menu)
+            .layout(Layout::top_down_justified(Align::Min))
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .align(RectAlign::BOTTOM_END)
+            .gap(6.0)
+            .width(300.0)
+            .frame(popover_frame(pal))
+            .show(|ui| {
+                ui.set_width(288.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if conversations.is_empty() {
+                    ui.label(
+                        RichText::new("No conversations yet.")
+                            .font(fonts::ui(12.5))
+                            .color(pal.muted),
+                    );
+                }
+                for record in &conversations {
+                    let current = record.id == conversation_id;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let width = (ui.available_width() - 64.0).max(80.0);
+                        let title_color = if current { pal.accent_text } else { pal.ink };
+                        let title_font = if current {
+                            fonts::ui_medium(12.5)
+                        } else {
+                            fonts::ui(12.5)
+                        };
+                        if ui
+                            .add_sized(
+                                [width, 26.0],
+                                egui::Button::new(
+                                    RichText::new(&record.title)
+                                        .font(title_font)
+                                        .color(title_color),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("Open conversation")
+                            .clicked()
+                        {
+                            actions.push(Action::SelectConversation(record.id.clone()));
+                        }
+                        if icon_button(ui, pal, Icon::PenLine, "Rename conversation", false, true)
+                            .clicked()
+                        {
+                            actions.push(Action::RenameConversation(
+                                record.id.clone(),
+                                record.title.clone(),
+                            ));
+                        }
+                        if icon_button(ui, pal, Icon::Trash, "Delete conversation", false, true)
+                            .clicked()
+                        {
+                            actions.push(Action::DeleteConversation(record.id.clone()));
+                        }
+                    });
+                }
+            });
+        history_open = is_history_open;
+
+        if let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
+            tab.model_menu_open = model_open;
+            tab.history_menu_open = history_open;
+        }
+        let ctx = ui.ctx().clone();
+        for action in actions {
+            match action {
+                Action::Home => {
+                    let _ = self.handle_cmd(&ctx, AppCmd::Home);
+                }
+                Action::NewChat => self.ai_new_chat_in_tab(&ctx, tab_id),
+                Action::SelectConversation(id) => {
+                    self.ai_open_conversation_in_tab(&ctx, Some(tab_id), &id)
+                }
+                Action::RenameConversation(id, title) => {
+                    self.ai_rename_dialog = Some((id, title));
+                }
+                Action::DeleteConversation(id) => {
+                    if let Some(record) = self.storage.ai_conversation(&id) {
+                        self.ai_delete_dialog = Some(record);
+                    }
+                }
+                Action::SetModel(selection) => {
+                    self.ai_set_tab_model(&ctx, tab_id, selection);
+                    if let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
+                        tab.model_menu_open = false;
+                    }
+                }
+                Action::OpenSettings => self.open_ai_settings(&ctx),
+            }
+        }
+    }
+
+    fn ai_stage_ui(&mut self, ui: &mut Ui, pal: &Palette, tab_id: TabId) {
+        let Some(snapshot) = self.ai_tabs.get(&tab_id) else {
+            ui.allocate_space(ui.available_size());
+            return;
+        };
+        let provider = snapshot.provider;
+        let model = snapshot.model.clone();
+        let model_info = self.ai_model_info(provider, &model).cloned();
+        let provider_ready = self.ai_provider_ready(provider);
+        let models_loading = self.ai_state.models_loading;
+
+        enum Action {
+            Send,
+            Stop,
+            RemoveImage(usize),
+            OpenSettings,
+            OpenUsage,
+        }
+        let mut actions: Vec<Action> = Vec::new();
+
+        let composer_side = (((ui.available_width() - 780.0) * 0.5).max(16.0)).min(240.0) as i8;
+        let composer = egui::Panel::bottom(Id::unique(("jpdf-ai-composer-panel", tab_id)))
+            .frame(
+                Frame::NONE
+                    .fill(pal.surface)
+                    .inner_margin(Margin::symmetric(composer_side, 12)),
+            )
+            .show(ui, |ui| {
+                let Some(tab) = self.ai_tabs.get_mut(&tab_id) else {
+                    return;
+                };
+                let textures = &mut self.ai_image_textures;
+                let ctx = ui.ctx().clone();
+                let ready = provider_ready && !tab.model.is_empty();
+                let running = tab.running();
+                let model_accepts_images = model_info.as_ref().map(|i| i.supports_images).unwrap_or(true);
+                if !tab.composer_images.is_empty() || tab.pending_region.is_some() {
+                    let mut remove = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                        for (index, image) in tab.composer_images.iter().enumerate() {
+                            Frame::NONE
+                                .fill(pal.surface_alt)
+                                .stroke(Stroke::new(1.0, pal.hairline_soft))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::same(6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ai_ui::paint_image_thumbnail(
+                                            ui, &ctx, textures, image, 42.0, 42.0,
+                                        );
+                                        if icon_button(ui, pal, Icon::X, "Remove image", false, true)
+                                            .clicked()
+                                        {
+                                            remove = Some(index);
+                                        }
+                                    });
+                                });
+                        }
+                        if tab.pending_region.is_some() {
+                            ui.label(
+                                RichText::new("Rendering selected region…")
+                                    .font(fonts::ui(11.5))
+                                    .color(pal.muted),
+                            );
+                        }
+                    });
+                    if let Some(index) = remove {
+                        actions.push(Action::RemoveImage(index));
+                    }
+                    ui.add_space(8.0);
+                }
+
+                let composer_id = Id::unique(("jpdf-ai-composer", tab_id));
+                let was_focused = ui.memory(|memory| memory.has_focus(composer_id));
+                // egui-winit turns Ctrl+V into Event::Paste (text) or
+                // Event::PasteImage (image only) and consumes the key event, so
+                // handle both plus a raw Ctrl+V signal as a fallback.
+                let (paste_image, paste_text) = if was_focused {
+                    ui.input(|input| {
+                        let mut image = None;
+                        let mut text = false;
+                        for event in &input.events {
+                            match event {
+                                egui::Event::PasteImage(image_event) => {
+                                    if image.is_none() {
+                                        image = Some(image_event.clone());
+                                    }
+                                }
+                                egui::Event::Paste(_) => text = true,
+                                _ => {}
+                            }
+                        }
+                        (image, text)
+                    })
+                } else {
+                    (None, false)
+                };
+                let pasted_png = if let Some(image) = paste_image {
+                    let [width, height] = image.resolution();
+                    crate::ai::clipboard::encode_color_image(width, height, image.pixels())
+                } else if paste_text
+                    || ui.input(|input| {
+                        input.key_pressed(Key::V) && input.modifiers.command
+                    })
+                {
+                    crate::ai::clipboard::read_image().map(|image| image.bytes)
+                } else {
+                    None
+                };
+                if let Some(png) = pasted_png {
+                    let attachment = ImageAttachment {
+                        name: "Pasted image.png".to_string(),
+                        media_type: "image/png".to_string(),
+                        base64: util::base64_encode(&png),
+                    };
+                    if attachment.approx_bytes() > 20 * 1024 * 1024 {
+                        tab.error = Some("That pasted image is larger than 20 MB.".to_string());
+                        tab.error_usage_limit = false;
+                    } else {
+                        tab.composer_images.push(attachment);
+                    }
+                }
+                let has_images = !tab.composer_images.is_empty() || tab.pending_region.is_some();
+                let images_ok = model_accepts_images || !has_images;
+                let has_content =
+                    !tab.composer_text.trim().is_empty() || !tab.composer_images.is_empty();
+                let can_send = ready
+                    && !running
+                    && tab.pending_region.is_none()
+                    && images_ok
+                    && has_content;
+                let chatgpt_plan = provider == ProviderId::ChatGpt && provider_ready;
+                let send_enter = was_focused
+                    && can_send
+                    && ui.input_mut(|input| {
+                        if input.key_pressed(Key::Enter) && !input.modifiers.shift {
+                            input.consume_key(Modifiers::NONE, Key::Enter);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                let frame = Frame::NONE
+                    .fill(pal.input_bg)
+                    .stroke(Stroke::new(
+                        1.0,
+                        if was_focused { pal.accent } else { pal.hairline_soft },
+                    ))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        let response = ui.add(
+                            egui::TextEdit::multiline(&mut tab.composer_text)
+                                .id(composer_id)
+                                .font(fonts::ui(13.0))
+                                .text_color(pal.ink)
+                                .hint_text(
+                                    RichText::new("Ask about this book").color(pal.muted),
+                                )
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(2)
+                                .frame(Frame::NONE),
+                        );
+                        response
+                    });
+                let response = frame.inner;
+                if tab.focus_composer_frames > 0 {
+                    response.request_focus();
+                    tab.focus_composer_frames -= 1;
+                }
+                tab.composer_focused = response.has_focus();
+                if send_enter {
+                    actions.push(Action::Send);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if chatgpt_plan {
+                        ui.label(
+                            RichText::new("Using ChatGPT plan")
+                                .font(fonts::ui(11.5))
+                                .color(pal.muted),
+                        );
+                        let link = ui.add(
+                            egui::Label::new(
+                                RichText::new("Manage usage")
+                                    .font(fonts::ui(11.5))
+                                    .color(pal.accent_text)
+                                    .underline(),
+                            )
+                            .sense(Sense::click()),
+                        );
+                        if link.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            actions.push(Action::OpenUsage);
+                        }
+                    } else if provider == ProviderId::OpenCodeGo && provider_ready {
+                        ui.label(
+                            RichText::new("OpenCode Go · uses your Go allowance")
+                                .font(fonts::ui(11.5))
+                                .color(pal.muted),
+                        );
+                    } else if !provider_ready {
+                        ui.label(
+                            RichText::new("No provider connected")
+                                .font(fonts::ui(11.5))
+                                .color(pal.muted),
+                        );
+                    }
+                    if !images_ok && provider_ready {
+                        ui.label(
+                            RichText::new("This model doesn't accept images.")
+                                .font(fonts::ui(11.5))
+                                .color(pal.danger),
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if running {
+                            if button(
+                                ui,
+                                pal,
+                                "Stop",
+                                Some(Icon::Stop),
+                                ButtonKind::Secondary,
+                                true,
+                                0.0,
+                            )
+                            .clicked()
+                            {
+                                actions.push(Action::Stop);
+                            }
+                        } else if button(
+                            ui,
+                            pal,
+                            "Send",
+                            Some(Icon::Send),
+                            ButtonKind::Primary,
+                            can_send,
+                            0.0,
+                        )
+                        .clicked()
+                        {
+                            actions.push(Action::Send);
+                        }
+                    });
+                });
+            });
+        ui.painter().hline(
+            composer.response.rect.x_range(),
+            composer.response.rect.min.y + 0.5,
+            Stroke::new(1.0, pal.hairline),
+        );
+
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(pal.desk).inner_margin(Margin::same(0)))
+            .show(ui, |ui| {
+                let Some(tab) = self.ai_tabs.get_mut(&tab_id) else {
+                    return;
+                };
+                let textures = &mut self.ai_image_textures;
+                let ctx = ui.ctx().clone();
+                let show_setup = !provider_ready || tab.model.is_empty();
+                ScrollArea::vertical()
+                    .id_salt(("jpdf-ai-chat", tab_id))
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.add_space(16.0);
+                        let avail_w = ui.available_width();
+                        let content_w = (avail_w - 32.0).clamp(200.0, 780.0);
+                        let pad = ((avail_w - content_w) * 0.5).max(16.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(pad);
+                            ui.vertical(|ui| {
+                                ui.set_width(content_w);
+                                if show_setup {
+                                    Frame::NONE
+                                        .fill(pal.surface)
+                                        .stroke(Stroke::new(1.0, pal.hairline))
+                                        .corner_radius(CornerRadius::same(4))
+                                        .inner_margin(Margin::same(18))
+                                        .show(ui, |ui| {
+                                            ui.set_width((content_w - 36.0).max(100.0));
+                                            let heading = if !provider_ready {
+                                                "Connect an AI provider"
+                                            } else {
+                                                "Choose a model"
+                                            };
+                                            ui.label(
+                                                RichText::new(heading)
+                                                    .font(fonts::ui_medium(16.0))
+                                                    .color(pal.ink),
+                                            );
+                                            ui.add_space(4.0);
+                                            let caption = if !provider_ready {
+                                                "Use your ChatGPT Plus or Pro plan or an OpenCode Go API key. Connect providers in Settings → AI."
+                                            } else if models_loading {
+                                                "Loading available models…"
+                                            } else {
+                                                "Pick a model in the top bar, or set a default model in Settings → AI."
+                                            };
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(caption)
+                                                        .font(fonts::ui(12.5))
+                                                        .color(pal.muted),
+                                                )
+                                                .wrap(),
+                                            );
+                                            if let Some(error) = &tab.error {
+                                                ui.add_space(6.0);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(error)
+                                                            .font(fonts::ui(12.0))
+                                                            .color(pal.danger),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
+                                            if !provider_ready {
+                                                ui.add_space(10.0);
+                                                if button(
+                                                    ui,
+                                                    pal,
+                                                    "Open AI settings",
+                                                    Some(Icon::Settings),
+                                                    ButtonKind::Secondary,
+                                                    true,
+                                                    0.0,
+                                                )
+                                                .clicked()
+                                                {
+                                                    actions.push(Action::OpenSettings);
+                                                }
+                                            }
+                                        });
+                                    ui.add_space(12.0);
+                                }
+                                for (index, entry) in tab.entries.iter().enumerate() {
+                                    match entry {
+                                        ChatEntry::User { text, images } => {
+                                            ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                                                Frame::NONE
+                                                    .fill(pal.surface_alt)
+                                                    .stroke(Stroke::new(1.0, pal.hairline))
+                                                    .corner_radius(CornerRadius::same(4))
+                                                    .inner_margin(Margin::same(10))
+                                                    .show(ui, |ui| {
+                                                        ui.set_max_width((content_w * 0.78).max(200.0));
+                                                        if !images.is_empty() {
+                                                            ui.horizontal_wrapped(|ui| {
+                                                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                                                for image in images {
+                                                                    ai_ui::paint_image_thumbnail(
+                                                                        ui, &ctx, textures, image,
+                                                                        220.0, 180.0,
+                                                                    );
+                                                                }
+                                                            });
+                                                            if !text.is_empty() {
+                                                                ui.add_space(4.0);
+                                                            }
+                                                        }
+                                                        if !text.is_empty() {
+                                                            ai_ui::markdown_ui(ui, pal, text);
+                                                        }
+                                                    });
+                                            });
+                                            ui.add_space(8.0);
+                                        }
+                                        ChatEntry::Assistant { text, reasoning } => {
+                                            Frame::NONE
+                                                .fill(pal.surface)
+                                                .stroke(Stroke::new(1.0, pal.hairline))
+                                                .corner_radius(CornerRadius::same(4))
+                                                .inner_margin(Margin::same(12))
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width((content_w - 26.0).max(100.0));
+                                                    ui.set_max_width(content_w);
+                                                    if !reasoning.trim().is_empty() {
+                                                        egui::CollapsingHeader::new(
+                                                            RichText::new("Reasoning")
+                                                                .font(fonts::ui_medium(12.0))
+                                                                .color(pal.muted),
+                                                        )
+                                                        .id_salt(("jpdf-ai-reasoning", index))
+                                                        .default_open(false)
+                                                        .show(ui, |ui| {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(reasoning)
+                                                                        .font(fonts::ui(12.0))
+                                                                        .color(pal.muted),
+                                                                )
+                                                                .selectable(true)
+                                                                .wrap(),
+                                                            );
+                                                        });
+                                                        ui.add_space(4.0);
+                                                    }
+                                                    ai_ui::markdown_ui(ui, pal, text);
+                                                });
+                                            ui.add_space(8.0);
+                                        }
+                                        ChatEntry::ToolCall {
+                                            call_id,
+                                            name,
+                                            arguments,
+                                            output_text,
+                                            output_images,
+                                            is_error,
+                                        } => {
+                                            let feedback = tab.tool_feedback.get(call_id);
+                                            let feedback_error = feedback.is_some_and(|(_, err)| *err);
+                                            let failed = *is_error || feedback_error;
+                                            let summary = output_text.clone().or_else(|| {
+                                                feedback.map(|(summary, _)| summary.clone())
+                                            });
+                                            let status = if summary.is_some() {
+                                                if failed { "Failed" } else { "Done" }
+                                            } else {
+                                                "Running…"
+                                            };
+                                            let header = format!(
+                                                "{} · {}",
+                                                ai_ui::humanize_tool_name(name),
+                                                status
+                                            );
+                                            let header_color = if failed { pal.danger } else { pal.text };
+                                            ui.push_id(("jpdf-ai-tool", index), |ui| {
+                                                egui::CollapsingHeader::new(
+                                                    RichText::new(header)
+                                                        .font(fonts::ui_medium(12.5))
+                                                        .color(header_color),
+                                                )
+                                                .id_salt(("jpdf-ai-tool-header", call_id))
+                                                .default_open(false)
+                                                .show(ui, |ui| {
+                                                    if !arguments.trim().is_empty() {
+                                                        ui.label(
+                                                            RichText::new("Arguments")
+                                                                .font(fonts::ui_medium(11.5))
+                                                                .color(pal.muted),
+                                                        );
+                                                        Frame::NONE
+                                                            .fill(pal.input_bg)
+                                                            .stroke(Stroke::new(1.0, pal.hairline_soft))
+                                                            .corner_radius(CornerRadius::same(4))
+                                                            .inner_margin(Margin::same(8))
+                                                            .show(ui, |ui| {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(ai_ui::format_json_pretty(arguments))
+                                                                            .font(fonts::mono(11.5))
+                                                                            .color(pal.text),
+                                                                    )
+                                                                    .selectable(true)
+                                                                    .wrap(),
+                                                                );
+                                                            });
+                                                        ui.add_space(4.0);
+                                                    }
+                                                    if let Some(summary) = summary {
+                                                        ui.label(
+                                                            RichText::new("Result")
+                                                                .font(fonts::ui_medium(11.5))
+                                                                .color(pal.muted),
+                                                        );
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(summary)
+                                                                    .font(fonts::ui(12.0))
+                                                                    .color(if failed { pal.danger } else { pal.text }),
+                                                            )
+                                                            .selectable(true)
+                                                            .wrap(),
+                                                        );
+                                                        if *output_images > 0 {
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "{} image{} returned to the model",
+                                                                    output_images,
+                                                                    if *output_images == 1 { "" } else { "s" }
+                                                                ))
+                                                                .font(fonts::ui(11.5))
+                                                                .color(pal.muted),
+                                                            );
+                                                        }
+                                                    } else {
+                                                        ui.label(
+                                                            RichText::new("Waiting for the tool result…")
+                                                                .font(fonts::ui(12.0))
+                                                                .color(pal.muted),
+                                                        );
+                                                    }
+                                                });
+                                            });
+                                            ui.add_space(4.0);
+                                        }
+                                    }
+                                }
+                                if let Some(live) = tab.live.as_ref() {
+                                    if !live.reasoning.trim().is_empty() {
+                                        egui::CollapsingHeader::new(
+                                            RichText::new("Reasoning")
+                                                .font(fonts::ui_medium(12.0))
+                                                .color(pal.muted),
+                                        )
+                                        .id_salt(("jpdf-ai-live-reasoning", tab_id))
+                                        .default_open(true)
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&live.reasoning)
+                                                        .font(fonts::ui(12.0))
+                                                        .color(pal.muted),
+                                                )
+                                                .selectable(true)
+                                                .wrap(),
+                                            );
+                                        });
+                                        ui.add_space(4.0);
+                                    }
+                                    if !live.text.trim().is_empty() {
+                                        Frame::NONE
+                                            .fill(pal.surface)
+                                            .stroke(Stroke::new(1.0, pal.hairline))
+                                            .corner_radius(CornerRadius::same(4))
+                                            .inner_margin(Margin::same(12))
+                                            .show(ui, |ui| {
+                                                ui.set_min_width((content_w - 26.0).max(100.0));
+                                                ui.set_max_width(content_w);
+                                                ai_ui::markdown_ui(ui, pal, &live.text);
+                                            });
+                                        ui.add_space(8.0);
+                                    }
+                                    for tool in &live.tools {
+                                        let label = format!(
+                                            "{} · Running…",
+                                            ai_ui::humanize_tool_name(&tool.name)
+                                        );
+                                        Frame::NONE
+                                            .fill(pal.surface)
+                                            .stroke(Stroke::new(1.0, pal.hairline_soft))
+                                            .corner_radius(CornerRadius::same(4))
+                                            .inner_margin(Margin::symmetric(10, 6))
+                                            .show(ui, |ui| {
+                                                ui.set_width(content_w - 20.0);
+                                                ui.label(
+                                                    RichText::new(label)
+                                                        .font(fonts::ui_medium(12.0))
+                                                        .color(pal.text),
+                                                );
+                                                if !tool.arguments.trim().is_empty() {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(ai_ui::format_json_pretty(&tool.arguments))
+                                                                .font(fonts::mono(11.0))
+                                                                .color(pal.muted),
+                                                        )
+                                                        .selectable(true)
+                                                        .wrap(),
+                                                    );
+                                                }
+                                            });
+                                        ui.add_space(4.0);
+                                    }
+                                }
+                                if let Some(error) = &tab.error {
+                                    let usage_limit = tab.error_usage_limit;
+                                    let settings_hint = error.contains("Settings → AI");
+                                    Frame::NONE
+                                        .fill(pal.danger_bg)
+                                        .stroke(Stroke::new(1.0, pal.danger_border))
+                                        .corner_radius(CornerRadius::same(4))
+                                        .inner_margin(Margin::same(10))
+                                        .show(ui, |ui| {
+                                            ui.set_width((content_w - 20.0).max(100.0));
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(error)
+                                                        .font(fonts::ui(12.5))
+                                                        .color(pal.danger),
+                                                )
+                                                .wrap(),
+                                            );
+                                            if usage_limit || settings_hint {
+                                                ui.add_space(6.0);
+                                                ui.horizontal(|ui| {
+                                                    if usage_limit
+                                                        && button(
+                                                            ui,
+                                                            pal,
+                                                            "Manage usage",
+                                                            None,
+                                                            ButtonKind::Secondary,
+                                                            true,
+                                                            0.0,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        actions.push(Action::OpenUsage);
+                                                    }
+                                                    if settings_hint
+                                                        && button(
+                                                            ui,
+                                                            pal,
+                                                            "Open AI settings",
+                                                            None,
+                                                            ButtonKind::Secondary,
+                                                            true,
+                                                            0.0,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        actions.push(Action::OpenSettings);
+                                                    }
+                                                });
+                                            }
+                                        });
+                                    ui.add_space(8.0);
+                                }
+                                if tab.entries.is_empty() && !show_setup && tab.live.is_none() {
+                                    ui.label(
+                                        RichText::new(
+                                            "Ask questions about this PDF, or drag the Ask tool on a page to ask about a region.",
+                                        )
+                                        .font(fonts::ui(12.5))
+                                        .color(pal.muted),
+                                    );
+                                }
+                                tab.scroll_to_bottom = false;
+                                ui.add_space(16.0);
+                            });
+                        });
+                    });
+            });
+
+        let ctx = ui.ctx().clone();
+        for action in actions {
+            match action {
+                Action::Send => self.ai_send_message(&ctx, tab_id),
+                Action::Stop => self.ai_stop_turn(tab_id),
+                Action::RemoveImage(index) => {
+                    if let Some(tab) = self.ai_tabs.get_mut(&tab_id)
+                        && index < tab.composer_images.len()
+                    {
+                        tab.composer_images.remove(index);
+                    }
+                }
+                Action::OpenSettings => self.open_ai_settings(&ctx),
+                Action::OpenUsage => crate::shell::open_url(chatgpt::USAGE_URL),
+            }
+        }
+    }
+}
+
+enum AiSettingsAction {
+    ContinueChatGpt {
+        profile_id: Option<String>,
+        new_profile: bool,
+        reconsent: bool,
+    },
+    CancelSignIn,
+    RequestDisconnectChatGpt(String),
+    ConnectGo,
+    DisconnectGo,
+    OpenUsage,
+    RetryModels,
+}
+
+fn ai_settings_error_line(ui: &mut Ui, pal: &Palette, text: &str) {
+    ui.horizontal(|ui| {
+        ui.add_space(14.0);
+        ui.add(
+            egui::Label::new(RichText::new(text).font(fonts::ui(11.5)).color(pal.danger)).wrap(),
+        );
+    });
+    ui.add_space(8.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().hline(
+        (rect.min.x + 14.0)..=(rect.max.x - 14.0),
+        rect.center().y,
+        Stroke::new(1.0, pal.hairline_soft),
+    );
+}
+
+impl JpdfApp {
+    fn ai_settings_group_ui(
+        ui: &mut Ui,
+        pal: &Palette,
+        ai_state: &mut AiUiState,
+        settings: &mut Settings,
+        actions: &mut Vec<AiSettingsAction>,
+    ) {
+        group_label(ui, pal, "AI");
+        settings_panel(ui, pal, |ui| {
+            let active = ai_state
+                .active_profile
+                .clone()
+                .and_then(|id| ai_state.profiles.iter().find(|p| p.id == id).cloned());
+            let pending = ai_state.sign_in_pending.is_some();
+            let busy = ai_state.disconnect_busy;
+            let sign_in_error = ai_state.sign_in_error.clone();
+
+            let (caption, control_w): (String, f32) = if pending {
+                ("Waiting for browser sign-in. Finish in your browser.".to_string(), 110.0)
+            } else if let Some(profile) = &active {
+                if profile.sharing {
+                    (
+                        format!("{} — ChatGPT plan usage enabled", profile.display_label),
+                        250.0,
+                    )
+                } else if profile.status == ProfileStatus::Connected {
+                    (
+                        format!("{} — plan usage disabled", profile.display_label),
+                        290.0,
+                    )
+                } else {
+                    ("Sign in to use your ChatGPT Plus or Pro plan.".to_string(), 210.0)
+                }
+            } else {
+                ("Use your ChatGPT Plus or Pro plan in jpdf.".to_string(), 210.0)
+            };
+            setting_row(
+                ui,
+                pal,
+                "ChatGPT plan",
+                &caption,
+                false,
+                control_w,
+                |ui| {
+                    if pending {
+                        if button(ui, pal, "Cancel", None, ButtonKind::Secondary, true, 0.0)
+                            .clicked()
+                        {
+                            actions.push(AiSettingsAction::CancelSignIn);
+                        }
+                        return;
+                    }
+                    if let Some(profile) = &active {
+                        if profile.sharing {
+                            if button(
+                                ui,
+                                pal,
+                                "Disconnect",
+                                None,
+                                ButtonKind::Secondary,
+                                !busy,
+                                0.0,
+                            )
+                            .clicked()
+                            {
+                                actions.push(AiSettingsAction::RequestDisconnectChatGpt(
+                                    profile.id.clone(),
+                                ));
+                            }
+                            ui.add_space(6.0);
+                            if button(ui, pal, "Manage usage", None, ButtonKind::Ghost, true, 0.0)
+                                .clicked()
+                            {
+                                actions.push(AiSettingsAction::OpenUsage);
+                            }
+                        } else if profile.status == ProfileStatus::Connected {
+                            if button(
+                                ui,
+                                pal,
+                                "Disconnect",
+                                None,
+                                ButtonKind::Secondary,
+                                !busy,
+                                0.0,
+                            )
+                            .clicked()
+                            {
+                                actions.push(AiSettingsAction::RequestDisconnectChatGpt(
+                                    profile.id.clone(),
+                                ));
+                            }
+                            ui.add_space(6.0);
+                            if button(
+                                ui,
+                                pal,
+                                "Enable plan usage",
+                                None,
+                                ButtonKind::Primary,
+                                true,
+                                0.0,
+                            )
+                            .clicked()
+                            {
+                                actions.push(AiSettingsAction::ContinueChatGpt {
+                                    profile_id: Some(profile.id.clone()),
+                                    new_profile: false,
+                                    reconsent: true,
+                                });
+                            }
+                        } else if button(
+                            ui,
+                            pal,
+                            "Continue with ChatGPT",
+                            None,
+                            ButtonKind::Primary,
+                            true,
+                            0.0,
+                        )
+                        .clicked()
+                        {
+                            actions.push(AiSettingsAction::ContinueChatGpt {
+                                profile_id: Some(profile.id.clone()),
+                                new_profile: false,
+                                reconsent: false,
+                            });
+                        }
+                    } else if button(
+                        ui,
+                        pal,
+                        "Continue with ChatGPT",
+                        None,
+                        ButtonKind::Primary,
+                        true,
+                        0.0,
+                    )
+                    .clicked()
+                    {
+                        actions.push(AiSettingsAction::ContinueChatGpt {
+                            profile_id: None,
+                            new_profile: false,
+                            reconsent: false,
+                        });
+                    }
+                },
+            );
+            if let Some(error) = &sign_in_error {
+                ai_settings_error_line(ui, pal, error);
+            }
+
+            if ai_state.go_key_set {
+                setting_row(
+                    ui,
+                    pal,
+                    "OpenCode Go",
+                    "Connected with a personal API key. Usage counts toward your Go allowance.",
+                    false,
+                    150.0,
+                    |ui| {
+                        if button(ui, pal, "Disconnect", None, ButtonKind::Secondary, true, 0.0)
+                            .clicked()
+                        {
+                            actions.push(AiSettingsAction::DisconnectGo);
+                        }
+                    },
+                );
+                if ai_state.go_usage_loading {
+                    ui.horizontal(|ui| {
+                        ui.add_space(14.0);
+                        ui.label(
+                            RichText::new("Loading usage…")
+                                .font(fonts::ui(11.5))
+                                .color(pal.muted),
+                        );
+                    });
+                    ui.add_space(8.0);
+                } else if let Some(error) = &ai_state.go_usage_error {
+                    let error = error.clone();
+                    ai_settings_error_line(ui, pal, &error);
+                } else if let Some(usage) = ai_state.go_usage.clone() {
+                    Frame::NONE
+                        .inner_margin(Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.set_width((ui.available_width() - 28.0).max(120.0));
+                            let meters = [
+                                ("5-hour limit", &usage.rolling),
+                                ("Weekly limit", &usage.weekly),
+                                ("Monthly limit", &usage.monthly),
+                            ];
+                            for (index, (label, meter)) in meters.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(*label)
+                                            .font(fonts::ui(12.0))
+                                            .color(pal.text),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let text = if meter.limited() {
+                                            format!("{}% used · limit reached", meter.percent)
+                                        } else {
+                                            format!("{}% used", meter.percent)
+                                        };
+                                        ui.label(
+                                            RichText::new(text)
+                                                .font(fonts::ui(11.5))
+                                                .color(if meter.limited() {
+                                                    pal.danger
+                                                } else {
+                                                    pal.muted
+                                                }),
+                                        );
+                                    });
+                                });
+                                let (rect, _) = ui.allocate_exact_size(
+                                    vec2(ui.available_width(), 5.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter()
+                                    .rect_filled(rect, CornerRadius::same(2), pal.hairline);
+                                let fraction = (meter.percent as f32 / 100.0).clamp(0.0, 1.0);
+                                if fraction > 0.0 {
+                                    let fill = Rect::from_min_size(
+                                        rect.min,
+                                        vec2(rect.width() * fraction, rect.height()),
+                                    );
+                                    ui.painter().rect_filled(
+                                        fill,
+                                        CornerRadius::same(2),
+                                        if meter.limited() { pal.danger } else { pal.accent },
+                                    );
+                                }
+                                if index + 1 < meters.len() {
+                                    ui.add_space(8.0);
+                                }
+                            }
+                        });
+                    let (line, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                    ui.painter().hline(
+                        (line.min.x + 14.0)..=(line.max.x - 14.0),
+                        line.center().y,
+                        Stroke::new(1.0, pal.hairline_soft),
+                    );
+                }
+            } else {
+                let busy = ai_state.go_key_busy;
+                setting_row(
+                    ui,
+                    pal,
+                    "OpenCode Go",
+                    "Use your Go subscription with a personal API key from the OpenCode Console.",
+                    false,
+                    332.0,
+                    |ui| {
+                        if button(
+                            ui,
+                            pal,
+                            if busy { "Checking…" } else { "Connect" },
+                            None,
+                            ButtonKind::Secondary,
+                            !busy,
+                            0.0,
+                        )
+                        .clicked()
+                        {
+                            actions.push(AiSettingsAction::ConnectGo);
+                        }
+                        ui.add_space(6.0);
+                        Frame::NONE
+                            .fill(pal.input_bg)
+                            .stroke(Stroke::new(1.0, pal.hairline_soft))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut ai_state.go_key_input)
+                                        .password(true)
+                                        .hint_text("oc_sk_...")
+                                        .font(fonts::ui(12.5))
+                                        .text_color(pal.ink)
+                                        .frame(Frame::NONE)
+                                        .desired_width(210.0),
+                                );
+                            });
+                    },
+                );
+                if let Some(error) = &ai_state.go_key_error {
+                    let error = error.clone();
+                    ai_settings_error_line(ui, pal, &error);
+                }
+            }
+
+            let chatgpt_ready = ai_state.chatgpt_ready();
+            let go_ready = ai_state.go_key_set;
+            let models = ai_state.models.clone();
+            let loading = ai_state.models_loading;
+            let models_error = ai_state.models_error.clone();
+            let current_label = if settings.ai_default_model.is_empty() {
+                "First available model".to_string()
+            } else {
+                models
+                    .iter()
+                    .find(|info| {
+                        info.id == settings.ai_default_model
+                            && ProviderId::parse(&settings.ai_default_provider)
+                                == Some(info.provider)
+                    })
+                    .map(|info| info.name.clone())
+                    .unwrap_or_else(|| settings.ai_default_model.clone())
+            };
+            let mut open = ai_state.settings_model_open;
+            let mut picked_default: Option<ModelSelection> = None;
+            setting_row(
+                ui,
+                pal,
+                "Default model",
+                "Used for new AI conversations.",
+                true,
+                236.0,
+                |ui| {
+                    let (rect, response) =
+                        ui.allocate_exact_size(vec2(236.0, 30.0), Sense::click());
+                    {
+                        let painter = ui.painter().with_clip_rect(ui.clip_rect());
+                        let hovered = response.hovered();
+                        let radius = CornerRadius::same(4);
+                        painter.rect_filled(
+                            rect,
+                            radius,
+                            if hovered { pal.hover } else { pal.surface },
+                        );
+                        painter.rect_stroke(
+                            rect.shrink(0.5),
+                            radius,
+                            Stroke::new(1.0, pal.hairline),
+                            StrokeKind::Inside,
+                        );
+                        paint_truncated(
+                            &painter,
+                            pos2(rect.min.x + 10.0, rect.center().y - 8.5),
+                            (rect.width() - 20.0 - 18.0 - 4.0).max(0.0),
+                            &current_label,
+                            fonts::ui_medium(12.5),
+                            pal.ink,
+                        );
+                        paint_icon(
+                            &painter,
+                            Rect::from_center_size(
+                                pos2(rect.max.x - 14.0, rect.center().y),
+                                Vec2::splat(13.0),
+                            ),
+                            Icon::ChevronDown,
+                            pal.muted,
+                            1.6,
+                        );
+                    }
+                    if response.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if response.clicked() {
+                        open = !open;
+                    }
+                    let mut is_open = open;
+                    Popup::from_response(&response)
+                        .open_bool(&mut is_open)
+                        .kind(PopupKind::Menu)
+                        .layout(Layout::top_down_justified(Align::Min))
+                        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                        .align(RectAlign::BOTTOM_END)
+                        .gap(6.0)
+                        .width(292.0)
+                        .frame(popover_frame(pal))
+                        .show(|ui| {
+                            ui.set_width(280.0);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            if loading {
+                                ui.label(
+                                    RichText::new("Loading models…")
+                                        .font(fonts::ui(12.5))
+                                        .color(pal.muted),
+                                );
+                            }
+                            if let Some(error) = &models_error {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(error)
+                                            .font(fonts::ui(11.5))
+                                            .color(pal.danger),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            let any = ScrollArea::vertical()
+                                .id_salt("jpdf-ai-settings-models")
+                                .max_height(360.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    let mut any = false;
+                                    for provider in [ProviderId::ChatGpt, ProviderId::OpenCodeGo] {
+                                        let ready = match provider {
+                                            ProviderId::ChatGpt => chatgpt_ready,
+                                            ProviderId::OpenCodeGo => go_ready,
+                                        };
+                                        if !ready {
+                                            continue;
+                                        }
+                                        let list: Vec<&ModelInfo> = models
+                                            .iter()
+                                            .filter(|info| info.provider == provider)
+                                            .collect();
+                                        if list.is_empty() {
+                                            continue;
+                                        }
+                                        any = true;
+                                        ui.label(
+                                            RichText::new(provider.label())
+                                                .font(fonts::ui_medium(11.5))
+                                                .color(pal.muted),
+                                        );
+                                        for info in list {
+                                            let selected = settings.ai_default_provider
+                                                == provider.as_str()
+                                                && settings.ai_default_model == info.id;
+                                            let capability = if info.supports_images {
+                                                "Images"
+                                            } else {
+                                                "Text"
+                                            };
+                                            if ai_ui::model_picker_row(
+                                                ui, pal, &info.name, capability, selected,
+                                            )
+                                            .clicked()
+                                            {
+                                                picked_default = Some(info.selection());
+                                            }
+                                        }
+                                        ui.add_space(6.0);
+                                    }
+                                    any
+                                })
+                                .inner;
+                            if !any && !loading {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "No models available. Connect a provider first.",
+                                        )
+                                        .font(fonts::ui(12.0))
+                                        .color(pal.muted),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            if button(
+                                ui,
+                                pal,
+                                "Refresh models",
+                                Some(Icon::Refresh),
+                                ButtonKind::Ghost,
+                                true,
+                                0.0,
+                            )
+                            .clicked()
+                            {
+                                actions.push(AiSettingsAction::RetryModels);
+                            }
+                        });
+                    if picked_default.is_some() {
+                        is_open = false;
+                    }
+                    open = is_open;
+                },
+            );
+            ai_state.settings_model_open = open;
+            if let Some(selection) = picked_default {
+                settings.ai_default_provider = selection.provider.as_str().to_string();
+                settings.ai_default_model = selection.model;
+            }
+        });
+    }
+
+    fn ai_handle_settings_actions(
+        &mut self,
+        ctx: &egui::Context,
+        actions: Vec<AiSettingsAction>,
+    ) {
+        for action in actions {
+            match action {
+                AiSettingsAction::ContinueChatGpt {
+                    profile_id,
+                    new_profile,
+                    reconsent,
+                } => self.ai_start_chatgpt_sign_in(ctx, profile_id, new_profile, reconsent),
+                AiSettingsAction::CancelSignIn => {
+                    if let Some(cancel) = &self.ai_state.sign_in_pending {
+                        cancel.cancel();
+                    }
+                }
+                AiSettingsAction::RequestDisconnectChatGpt(profile_id) => {
+                    self.ai_disconnect_dialog = Some(profile_id);
+                }
+                AiSettingsAction::ConnectGo => {
+                    let key = self.ai_state.go_key_input.clone();
+                    self.ai_connect_go(ctx, key);
+                }
+                AiSettingsAction::DisconnectGo => self.ai_disconnect_go(ctx),
+                AiSettingsAction::OpenUsage => crate::shell::open_url(chatgpt::USAGE_URL),
+                AiSettingsAction::RetryModels => {
+                    self.ai_state.models_loaded = false;
+                    self.ai_refresh_models(ctx);
+                }
+            }
+        }
+    }
+
+    fn ai_modal_open(&self) -> bool {
+        self.ai_notice_modal
+            || self.ai_rename_dialog.is_some()
+            || self.ai_delete_dialog.is_some()
+            || self.ai_disconnect_dialog.is_some()
+    }
+
+    fn ai_dismiss_notice(&mut self) {
+        self.ai_notice_modal = false;
+        self.ai_state.chatgpt_notice_seen = true;
+        let _ = self.ai_store.update(|secrets| {
+            secrets.chatgpt_plan_notice_seen = true;
+            Ok(())
+        });
+    }
+
+    fn ai_modals_ui(&mut self, ctx: &egui::Context, pal: &Palette) {
+        if self.ai_notice_modal {
+            let mut dismiss = false;
+            let mut open_usage = false;
+            let modal = egui::Modal::new(Id::unique("jpdf-ai-notice-modal"))
+                .backdrop_color(pal.scrim)
+                .frame(
+                    Frame::NONE
+                        .fill(pal.surface)
+                        .stroke(Stroke::new(1.0, pal.hairline))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(24))
+                        .shadow(popover_shadow(pal)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_width(430.0);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    ui.label(
+                        RichText::new("You're using your ChatGPT plan")
+                            .font(fonts::ui_medium(20.0))
+                            .color(pal.ink),
+                    );
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Eligible AI requests in jpdf now use your ChatGPT plan or available credits. You can review usage and manage this app in ChatGPT settings.",
+                            )
+                            .font(fonts::ui(12.5))
+                            .color(pal.muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(18.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(ui, pal, "Got it", None, ButtonKind::Primary, true, 0.0)
+                            .clicked()
+                        {
+                            dismiss = true;
+                        }
+                        ui.add_space(8.0);
+                        if button(ui, pal, "Manage usage", None, ButtonKind::Ghost, true, 0.0)
+                            .clicked()
+                        {
+                            open_usage = true;
+                        }
+                    });
+                });
+            if open_usage {
+                crate::shell::open_url(chatgpt::USAGE_URL);
+            }
+            if dismiss || modal.should_close() {
+                self.ai_dismiss_notice();
+            }
+        }
+
+        if let Some((id, title)) = self.ai_rename_dialog.clone() {
+            let mut apply = false;
+            let mut cancel = false;
+            let modal = egui::Modal::new(Id::unique("jpdf-ai-rename-modal"))
+                .backdrop_color(pal.scrim)
+                .frame(
+                    Frame::NONE
+                        .fill(pal.surface)
+                        .stroke(Stroke::new(1.0, pal.hairline))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(24))
+                        .shadow(popover_shadow(pal)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_width(430.0);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    ui.label(
+                        RichText::new("Rename conversation")
+                            .font(fonts::ui_medium(20.0))
+                            .color(pal.ink),
+                    );
+                    ui.add_space(12.0);
+                    let edit_id = Id::unique(("jpdf-ai-rename-input", id.as_str()));
+                    Frame::NONE
+                        .fill(pal.input_bg)
+                        .stroke(Stroke::new(1.0, pal.hairline_soft))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            if let Some((_, text)) = self.ai_rename_dialog.as_mut() {
+                                let response = ui.add(
+                                    egui::TextEdit::singleline(text)
+                                        .id(edit_id)
+                                        .font(fonts::ui(13.0))
+                                        .text_color(pal.ink)
+                                        .frame(Frame::NONE)
+                                        .desired_width(f32::INFINITY),
+                                );
+                                if !response.has_focus() {
+                                    response.request_focus();
+                                }
+                            }
+                        });
+                    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                        cancel = true;
+                    }
+                    if ctx.input(|i| i.key_pressed(Key::Enter)) {
+                        apply = true;
+                    }
+                    ui.add_space(18.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(ui, pal, "Rename", None, ButtonKind::Primary, true, 0.0)
+                            .clicked()
+                        {
+                            apply = true;
+                        }
+                        ui.add_space(8.0);
+                        if button(ui, pal, "Cancel", None, ButtonKind::Ghost, true, 0.0).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if apply {
+                if let Some((id, text)) = self.ai_rename_dialog.take() {
+                    self.ai_rename_conversation(&id, &text);
+                }
+            } else if cancel || modal.should_close() {
+                self.ai_rename_dialog = None;
+            }
+            let _ = title;
+        }
+
+        if let Some(record) = self.ai_delete_dialog.clone() {
+            let mut delete = false;
+            let mut cancel = false;
+            let modal = egui::Modal::new(Id::unique("jpdf-ai-delete-modal"))
+                .backdrop_color(pal.scrim)
+                .frame(
+                    Frame::NONE
+                        .fill(pal.surface)
+                        .stroke(Stroke::new(1.0, pal.hairline))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(24))
+                        .shadow(popover_shadow(pal)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_width(430.0);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    ui.label(
+                        RichText::new("Delete conversation?")
+                            .font(fonts::ui_medium(20.0))
+                            .color(pal.ink),
+                    );
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "Delete \"{}\" and its messages? This can't be undone.",
+                                record.title
+                            ))
+                            .font(fonts::ui(12.5))
+                            .color(pal.muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(18.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(ui, pal, "Delete", None, ButtonKind::Danger, true, 0.0).clicked()
+                        {
+                            delete = true;
+                        }
+                        ui.add_space(8.0);
+                        if button(ui, pal, "Cancel", None, ButtonKind::Ghost, true, 0.0).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if delete {
+                self.ai_delete_dialog = None;
+                self.ai_delete_conversation(&record.id);
+            } else if cancel || modal.should_close() {
+                self.ai_delete_dialog = None;
+            }
+        }
+
+        if let Some(profile_id) = self.ai_disconnect_dialog.clone() {
+            let mut confirm = false;
+            let mut cancel = false;
+            let modal = egui::Modal::new(Id::unique("jpdf-ai-disconnect-modal"))
+                .backdrop_color(pal.scrim)
+                .frame(
+                    Frame::NONE
+                        .fill(pal.surface)
+                        .stroke(Stroke::new(1.0, pal.hairline))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(24))
+                        .shadow(popover_shadow(pal)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_width(430.0);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    ui.label(
+                        RichText::new("Disconnect ChatGPT?")
+                            .font(fonts::ui_medium(20.0))
+                            .color(pal.ink),
+                    );
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Remove the saved ChatGPT sign-in from jpdf. Your ChatGPT account and plan stay unchanged.",
+                            )
+                            .font(fonts::ui(12.5))
+                            .color(pal.muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(18.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(ui, pal, "Disconnect", None, ButtonKind::Danger, true, 0.0)
+                            .clicked()
+                        {
+                            confirm = true;
+                        }
+                        ui.add_space(8.0);
+                        if button(ui, pal, "Cancel", None, ButtonKind::Ghost, true, 0.0).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if confirm {
+                self.ai_disconnect_chatgpt(ctx, Some(profile_id));
+            } else if cancel || modal.should_close() {
+                self.ai_disconnect_dialog = None;
+            }
+        }
+    }
+}
+
 impl eframe::App for JpdfApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -6366,75 +10610,105 @@ impl eframe::App for JpdfApp {
         }
 
         let workspace_visible = !self.show_library && !self.workspace.is_empty();
+        let active_tab_id = self.workspace.active_tab();
+        let active_ai_tab = active_tab_id.filter(|id| self.ai_tabs.contains_key(id));
+        if let Some(ai_id) = active_ai_tab
+            && let Some(tab) = self.ai_tabs.get(&ai_id)
+        {
+            self.ai_active_conversation
+                .insert(tab.book_path.clone(), tab.conversation_id.clone());
+        }
         if !workspace_visible {
             self.scroll_menu_open = false;
         }
         let mut cmd: Option<AppCmd> = None;
         if workspace_visible {
-            let top = egui::Panel::top("jpdf-topbar")
-                .exact_size(metrics::TOPBAR_HEIGHT)
-                .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
-                .show(ui, |ui| self.main_topbar_ui(ui, &pal));
-            if let Some(c) = top.inner {
-                cmd = Some(c);
-            }
-
-            let bottom = egui::Panel::bottom("jpdf-statusbar")
-                .exact_size(metrics::STATUSBAR_HEIGHT)
-                .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
-                .show(ui, |ui| self.main_statusbar_ui(ui, &pal));
-
-            let rail = egui::Panel::left("jpdf-rail")
-                .exact_size(metrics::RAIL_WIDTH)
-                .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
-                .show(ui, |ui| self.main_rail_ui(ui, &pal));
-
-            let mut drawer_rect: Option<Rect> = None;
-            if self.drawer_open {
-                let drawer = egui::Panel::right("jpdf-marks")
-                    .exact_size(metrics::DRAWER_WIDTH)
+            if let Some(ai_id) = active_ai_tab {
+                let top = egui::Panel::top("jpdf-ai-topbar")
+                    .exact_size(metrics::TOPBAR_HEIGHT)
                     .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
-                    .show(ui, |ui| self.main_drawer_ui(ui, &pal));
-                drawer_rect = Some(drawer.response.rect);
-                if let Some(c) = drawer.inner {
-                    cmd = Some(c);
-                }
-            }
-
-            // Hairlines between the flat chrome planes (separation without shadows).
-            {
-                let painter = ui.painter();
-                painter.hline(
+                    .show(ui, |ui| self.ai_topbar_ui(ui, &pal, ai_id, false));
+                ui.painter().hline(
                     top.response.rect.x_range(),
                     top.response.rect.max.y - 0.5,
                     Stroke::new(1.0, pal.hairline),
                 );
-                painter.hline(
-                    bottom.response.rect.x_range(),
-                    bottom.response.rect.min.y + 0.5,
-                    Stroke::new(1.0, pal.hairline),
-                );
-                painter.vline(
-                    rail.response.rect.max.x - 0.5,
-                    rail.response.rect.y_range(),
-                    Stroke::new(1.0, pal.hairline),
-                );
-                if let Some(rect) = drawer_rect {
-                    painter.vline(rect.min.x + 0.5, rect.y_range(), Stroke::new(1.0, pal.hairline));
+                let mut blocked = Vec::new();
+                if self.update_dialog.is_some() || self.ai_modal_open() {
+                    blocked.push(ctx.content_rect());
                 }
-            }
+                let central = egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(pal.desk).inner_margin(Margin::same(0)))
+                    .show(ui, |ui| self.workspace_ui(ui, &pal, &blocked));
+                if let Some(c) = central.inner {
+                    cmd = Some(c);
+                }
+            } else {
+                let top = egui::Panel::top("jpdf-topbar")
+                    .exact_size(metrics::TOPBAR_HEIGHT)
+                    .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
+                    .show(ui, |ui| self.main_topbar_ui(ui, &pal));
+                if let Some(c) = top.inner {
+                    cmd = Some(c);
+                }
 
-            // Overlays that sit above the stage must not let pointer events
-            // fall through to the document.
-            let mut blocked: Vec<Rect> = drawer_rect.into_iter().collect();
-            if self.update_dialog.is_some() {
-                blocked.push(ctx.content_rect());
-            }
-            let central = egui::CentralPanel::default()
-                .frame(Frame::NONE.fill(pal.desk).inner_margin(Margin::same(0)))
-                .show(ui, |ui| self.workspace_ui(ui, &pal, &blocked));
-            if let Some(c) = central.inner {
-                cmd = Some(c);
+                let bottom = egui::Panel::bottom("jpdf-statusbar")
+                    .exact_size(metrics::STATUSBAR_HEIGHT)
+                    .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
+                    .show(ui, |ui| self.main_statusbar_ui(ui, &pal));
+
+                let rail = egui::Panel::left("jpdf-rail")
+                    .exact_size(metrics::RAIL_WIDTH)
+                    .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
+                    .show(ui, |ui| self.main_rail_ui(ui, &pal));
+
+                let mut drawer_rect: Option<Rect> = None;
+                if self.drawer_open {
+                    let drawer = egui::Panel::right("jpdf-marks")
+                        .exact_size(metrics::DRAWER_WIDTH)
+                        .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
+                        .show(ui, |ui| self.main_drawer_ui(ui, &pal));
+                    drawer_rect = Some(drawer.response.rect);
+                    if let Some(c) = drawer.inner {
+                        cmd = Some(c);
+                    }
+                }
+
+                // Hairlines between the flat chrome planes (separation without shadows).
+                {
+                    let painter = ui.painter();
+                    painter.hline(
+                        top.response.rect.x_range(),
+                        top.response.rect.max.y - 0.5,
+                        Stroke::new(1.0, pal.hairline),
+                    );
+                    painter.hline(
+                        bottom.response.rect.x_range(),
+                        bottom.response.rect.min.y + 0.5,
+                        Stroke::new(1.0, pal.hairline),
+                    );
+                    painter.vline(
+                        rail.response.rect.max.x - 0.5,
+                        rail.response.rect.y_range(),
+                        Stroke::new(1.0, pal.hairline),
+                    );
+                    if let Some(rect) = drawer_rect {
+                        painter.vline(rect.min.x + 0.5, rect.y_range(), Stroke::new(1.0, pal.hairline));
+                    }
+                }
+
+                // Overlays that sit above the stage must not let pointer events
+                // fall through to the document.
+                let mut blocked: Vec<Rect> = drawer_rect.into_iter().collect();
+                if self.update_dialog.is_some() || self.ai_modal_open() {
+                    blocked.push(ctx.content_rect());
+                }
+                let central = egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(pal.desk).inner_margin(Margin::same(0)))
+                    .show(ui, |ui| self.workspace_ui(ui, &pal, &blocked));
+                if let Some(c) = central.inner {
+                    cmd = Some(c);
+                }
             }
         } else {
             let home_logo = if pal.dark { &self.logo_dark } else { &self.logo_light };
@@ -6470,6 +10744,7 @@ impl eframe::App for JpdfApp {
         // main workspace and stay alive even while the main window shows the
         // library.
         self.show_popouts(&ctx, &pal);
+        self.ai_handle_view_actions(&ctx);
 
         if self.bookmark_drag {
             if let Some(pos) = ctx.pointer_latest_pos() {
@@ -6494,6 +10769,7 @@ impl eframe::App for JpdfApp {
         self.tab_picker_ui(&ctx, &pal);
         self.library_dialog_ui(&ctx, &pal);
         self.update_dialog_ui(&ctx, &pal);
+        self.ai_modals_ui(&ctx, &pal);
 
         self.dispatch_requests();
         self.sync_data();
@@ -7058,8 +11334,8 @@ fn viewer_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) -> ViewerShortcutR
         result.redo = true;
     }
     let mut actions = Vec::new();
-    // Tools: V select, N note, P marker.
-    for tool in [Tool::Select, Tool::Note, Tool::Marker] {
+    // Tools: V select, N note, P marker, R ask AI about a region.
+    for tool in [Tool::Select, Tool::Note, Tool::Marker, Tool::Ask] {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, tool.key())) {
             actions.push(ViewerAction::Tool(tool));
         }
@@ -9461,12 +13737,20 @@ fn remap_workspace(
     workspace
 }
 
-fn tab_entries_for(tabs: &HashMap<TabId, Tab>, ids: &[TabId]) -> Vec<(TabId, String, bool)> {
+fn tab_entries_for(
+    tabs: &HashMap<TabId, Tab>,
+    ai_tabs: &HashMap<TabId, AiTab>,
+    ids: &[TabId],
+) -> Vec<(TabId, String, bool)> {
     ids.iter()
         .filter_map(|id| {
-            let tab = tabs.get(id)?;
-            let doc = tab.doc.borrow();
-            Some((*id, doc.title.clone(), doc.main_tab == Some(*id)))
+            if let Some(tab) = tabs.get(id) {
+                let doc = tab.doc.borrow();
+                return Some((*id, doc.title.clone(), doc.main_tab == Some(*id)));
+            }
+            ai_tabs
+                .get(id)
+                .map(|tab| (*id, tab.title.clone(), false))
         })
         .collect()
 }
@@ -11399,5 +15683,65 @@ mod tests {
             missing: false,
         };
         assert!(!library_entry_can_drag(&recents_entry, false));
+    }
+
+    fn make_ai_tab(id: &str, book_path: &str, title: &str) -> AiTab {
+        let record = AiConversationRecord {
+            id: id.to_string(),
+            book_path: book_path.to_string(),
+            book_title: "Book".to_string(),
+            title: title.to_string(),
+            provider: "chatgpt".to_string(),
+            model: "gpt-6.2-sol".to_string(),
+            session_id: "ses_test".to_string(),
+            created_at: 1,
+            updated_at: 2,
+        };
+        AiTab::from_record(&record, Vec::new())
+    }
+
+    #[test]
+    fn tab_entries_include_ai_tabs_without_main_crown() {
+        let mut tabs = HashMap::new();
+        let pdf_tab = make_tab(ZoomMode::Width, 1.0);
+        pdf_tab.doc.borrow_mut().main_tab = Some(1);
+        tabs.insert(1, pdf_tab);
+        let mut ai_tabs = HashMap::new();
+        ai_tabs.insert(2, make_ai_tab("conv_1", r"C:\Books\Math.pdf", "Explain chapter 2"));
+        let entries = tab_entries_for(&tabs, &ai_tabs, &[1, 2, 99]);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0], (1, "Test".to_string(), true));
+        assert_eq!(entries[1], (2, "Explain chapter 2".to_string(), false));
+    }
+
+    #[test]
+    fn saved_workspace_round_trips_ai_tabs_and_accepts_legacy_files() {
+        let mut workspace = Workspace::new();
+        workspace.set_root_pane(5, 3);
+        let saved = SavedWorkspace {
+            version: WORKSPACE_VERSION,
+            workspace,
+            tabs: Vec::new(),
+            ai_tabs: vec![SavedAiTab {
+                id: 3,
+                conversation_id: "conv_abc".to_string(),
+            }],
+            next_tab_id: 4,
+            next_pane_id: 6,
+            next_popout_id: 2,
+            show_library: false,
+        };
+        let json = serde_json::to_string(&saved).unwrap();
+        let decoded: SavedWorkspace = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.ai_tabs.len(), 1);
+        assert_eq!(decoded.ai_tabs[0].id, 3);
+        assert_eq!(decoded.ai_tabs[0].conversation_id, "conv_abc");
+        assert_eq!(decoded.workspace.active_tab(), Some(3));
+
+        // Version 1 workspace files written before AI tabs still load.
+        let legacy: SavedWorkspace = serde_json::from_str(r#"{"version":1}"#).unwrap();
+        assert_eq!(legacy.version, 1);
+        assert!(legacy.ai_tabs.is_empty());
+        assert_eq!(WORKSPACE_VERSION, 2);
     }
 }
