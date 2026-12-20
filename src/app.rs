@@ -12,6 +12,7 @@ use crate::icon;
 use crate::icons::{Icon, paint_icon};
 use crate::library::{self, LibraryEntry};
 use crate::model::{Annotation, LayoutMode, MarkColor, Rotation, ZoomMode};
+use crate::shell;
 use crate::storage::{
     BookRecord, DefaultZoom, ImportPreference, MarkGrouping, Settings, Storage, ThemePref,
 };
@@ -72,11 +73,56 @@ enum AppCmd {
     ToggleFullscreen,
 }
 
-/// One breadcrumb segment in the folder-backed Library.
+/// One breadcrumb/navigation segment in the folder-backed Library.
 #[derive(Clone, Debug)]
 struct LibrarySegment {
-    name: String,
     path: PathBuf,
+}
+
+/// Library presentation: the real folder browser or every book in one grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum LibraryView {
+    #[default]
+    Folders,
+    AllBooks,
+}
+
+/// One book in the All books view with the folder path that contains it.
+#[derive(Clone, Debug)]
+struct LibraryBookItem {
+    entry: LibraryEntry,
+    nav: Vec<LibrarySegment>,
+    key: String,
+}
+
+/// Inline rename editor on a folder card (Windows-style: Enter or click
+/// outside commits, Esc cancels).
+#[derive(Clone, Debug)]
+struct InlineFolderEdit {
+    path: PathBuf,
+    name: String,
+    shortcut: bool,
+    focus: bool,
+}
+
+#[derive(Clone, Debug)]
+struct InlineRename {
+    path: PathBuf,
+    name: String,
+    shortcut: bool,
+}
+
+/// Shared folder-browser state used by both the Library page and the tab
+/// open-panel popup.
+#[derive(Default)]
+struct LibraryBrowserState {
+    nav: Vec<LibrarySegment>,
+    entries: Vec<LibraryEntry>,
+    view: LibraryView,
+    all_books: Vec<LibraryBookItem>,
+    folder_previews: HashMap<PathBuf, Vec<PathBuf>>,
+    drag: Option<LibraryDrag>,
+    inline_edit: Option<InlineFolderEdit>,
 }
 
 /// A PDF card being dragged inside the Library grid.
@@ -89,22 +135,31 @@ struct LibraryDrag {
 
 /// State of the Mac-style open panel shown by the tab strip "+" button.
 struct TabPickerState {
-    nav: Vec<LibrarySegment>,
-    entries: Vec<LibraryEntry>,
-    selected: Option<PathBuf>,
+    browser: LibraryBrowserState,
+}
+
+/// Intents collected while rendering the shared Library browser (used by the
+/// main Library page and the tab open-panel popup).
+#[derive(Default)]
+struct LibraryUiActions {
+    open_book: Option<PathBuf>,
+    go_root: bool,
+    switch_view: Option<LibraryView>,
+    enter_folder: Option<LibrarySegment>,
+    show_in_folder: Option<Vec<LibrarySegment>>,
+    refresh: bool,
+    import_pdf: bool,
+    import_folder: bool,
+    new_folder: bool,
+    show_in_explorer: Option<PathBuf>,
+    dialog: Option<LibraryDialog>,
+    move_entry: Option<(PathBuf, PathBuf)>,
+    group_pdfs: Option<(PathBuf, PathBuf)>,
+    rename_inline: Option<InlineRename>,
 }
 
 /// Small task dialogs for the folder-backed Library.
 enum LibraryDialog {
-    NewFolder {
-        name: String,
-        focus: bool,
-    },
-    RenameFolder {
-        path: PathBuf,
-        name: String,
-        focus: bool,
-    },
     ImportChoice {
         source: PathBuf,
         is_dir: bool,
@@ -113,6 +168,16 @@ enum LibraryDialog {
     },
     ConfirmDeleteFolder {
         path: PathBuf,
+        name: String,
+        shortcut: bool,
+    },
+    ConfirmDeleteBook {
+        path: PathBuf,
+        name: String,
+        shortcut: bool,
+    },
+    ConfirmResetProgress {
+        path: String,
         name: String,
     },
 }
@@ -332,12 +397,10 @@ pub struct JpdfApp {
     /// zoom actions apply to every open tab.
     zoom_focus: Option<TabId>,
     popout_ui: HashMap<PopoutId, PopoutUi>,
-    /// Folder-backed Library navigation (root is always index 0).
-    library_nav: Vec<LibrarySegment>,
-    library_entries: Vec<LibraryEntry>,
+    /// Folder-backed Library browser state (main Library page).
+    library: LibraryBrowserState,
     library_dialog: Option<LibraryDialog>,
     library_scan_at: Option<Instant>,
-    library_drag: Option<LibraryDrag>,
     tab_picker: Option<TabPickerState>,
     last_tab_picker_nav: Option<Vec<LibrarySegment>>,
     covers: CoverLoader,
@@ -443,11 +506,9 @@ impl JpdfApp {
             tab_drag: None,
             zoom_focus: None,
             popout_ui: HashMap::new(),
-            library_nav: Vec::new(),
-            library_entries: Vec::new(),
+            library: LibraryBrowserState::default(),
             library_dialog: None,
             library_scan_at: None,
-            library_drag: None,
             tab_picker: None,
             last_tab_picker_nav: None,
             covers,
@@ -508,10 +569,7 @@ impl JpdfApp {
         if self.settings.recents_enabled {
             let _ = library::ensure_recents();
         }
-        self.library_nav = vec![LibrarySegment {
-            name: "Library".to_string(),
-            path: root.clone(),
-        }];
+        self.library.nav = vec![LibrarySegment { path: root.clone() }];
         if self.storage.meta("library_fs_v1").is_none() {
             for book in self.storage.books() {
                 let path = PathBuf::from(&book.path);
@@ -525,7 +583,8 @@ impl JpdfApp {
     }
 
     fn library_current_dir(&self) -> &Path {
-        self.library_nav
+        self.library
+            .nav
             .last()
             .map(|segment| segment.path.as_path())
             .unwrap_or_else(|| Path::new(""))
@@ -536,28 +595,60 @@ impl JpdfApp {
     }
 
     fn scan_library_dir(&self, nav: &[LibrarySegment]) -> Vec<LibraryEntry> {
-        let dir = nav
-            .last()
-            .map(|segment| segment.path.as_path())
-            .unwrap_or_else(|| Path::new(""));
-        let mut entries = library::scan_dir(dir);
-        if nav.len() == 1 && !self.settings.recents_enabled {
-            entries.retain(|entry| {
-                !(entry.is_dir && !entry.shortcut && library::is_recents_dir(&entry.path))
-            });
-        }
-        entries
+        library_scanned_entries(nav, self.settings.recents_enabled)
     }
 
     fn refresh_library(&mut self) {
-        self.library_entries = self.scan_library_dir(&self.library_nav);
+        refresh_library_browser(&mut self.library, self.settings.recents_enabled);
     }
 
-    fn library_back(&mut self) {
-        if self.library_nav.len() > 1 {
-            self.library_nav.pop();
-            self.refresh_library();
+    fn invalidate_library_previews(&mut self) {
+        self.library.folder_previews.clear();
+        if let Some(picker) = self.tab_picker.as_mut() {
+            picker.browser.folder_previews.clear();
         }
+    }
+
+    fn refresh_all_library_browsers(&mut self) {
+        let recents_enabled = self.settings.recents_enabled;
+        refresh_library_browser(&mut self.library, recents_enabled);
+        if let Some(picker) = self.tab_picker.as_mut() {
+            refresh_library_browser(&mut picker.browser, recents_enabled);
+        }
+    }
+
+    fn manual_refresh_library(&mut self) {
+        self.invalidate_library_previews();
+        self.refresh_all_library_browsers();
+    }
+
+    fn reset_book_progress(&mut self, key: &str) {
+        if let Err(error) = self.storage.reset_progress(key) {
+            self.set_toast(format!("Couldn't reset progress: {error}"));
+            return;
+        }
+        if let Some(layout) = self.book_layouts.get_mut(key) {
+            for tab in &mut layout.tabs {
+                tab.page = 1;
+            }
+            if let Ok(json) = serde_json::to_string(layout) {
+                let _ = self.storage.save_book_layout(key, &json);
+            }
+        }
+        let tab_ids: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter(|(_, tab)| tab.doc.borrow().path == key)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in tab_ids {
+            if let Some(tab) = self.tabs.get_mut(&id) {
+                tab.viewer.go_to_page(1);
+            }
+        }
+        self.workspace_dirty = true;
+        self.refresh_all_library_browsers();
+        self.set_toast("Reading progress reset.");
     }
 
     fn begin_import(
@@ -632,7 +723,8 @@ impl JpdfApp {
         };
         match result {
             Ok(path) => {
-                self.refresh_library();
+                self.invalidate_library_previews();
+                self.refresh_all_library_browsers();
                 self.set_toast(if copy {
                     "Copied into Library."
                 } else {
@@ -647,41 +739,65 @@ impl JpdfApp {
         }
     }
 
-    fn create_library_folder(&mut self, name: &str) -> Result<(), String> {
-        if self.library_in_recents() {
-            return Err("Recents only contains shortcuts to recently opened PDFs.".to_string());
+    fn create_new_folder_inline(&mut self, dest_dir: &Path, picker: bool) {
+        if library::is_recents_dir(dest_dir) {
+            self.set_toast("Recents only contains shortcuts to recently opened PDFs.");
+            return;
         }
-        let name = valid_folder_name(name)?;
-        let dest = self.library_current_dir().join(name);
-        if dest.exists() {
-            return Err("A file or folder with that name already exists.".to_string());
+        match library::create_unique_folder(dest_dir, "New folder") {
+            Ok(folder) => {
+                let name = folder
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "New folder".to_string());
+                self.invalidate_library_previews();
+                self.refresh_all_library_browsers();
+                let edit = InlineFolderEdit {
+                    path: folder,
+                    name,
+                    shortcut: false,
+                    focus: true,
+                };
+                if picker {
+                    if let Some(picker) = self.tab_picker.as_mut() {
+                        picker.browser.inline_edit = Some(edit);
+                    }
+                } else {
+                    self.library.inline_edit = Some(edit);
+                }
+            }
+            Err(error) => self.set_toast(error),
         }
-        std::fs::create_dir(&dest).map_err(|error| format!("Couldn't create folder: {error}"))?;
-        self.refresh_library();
-        Ok(())
     }
 
-    fn rename_library_folder(&mut self, path: &Path, name: &str) -> Result<PathBuf, String> {
-        let new_name = valid_folder_name(name)?;
+    fn rename_library_folder_entry(
+        &mut self,
+        path: &Path,
+        name: &str,
+        shortcut: bool,
+    ) -> Result<PathBuf, String> {
         if library::is_recents_dir(path) {
             return Err("The Recents folder name is fixed.".to_string());
         }
-        let old_name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_default();
-        if new_name == old_name {
+        let new_name = valid_folder_name(name)?;
+        let file_name = if shortcut {
+            format!("{new_name}.lnk")
+        } else {
+            new_name.to_string()
+        };
+        if path.file_name().and_then(|n| n.to_str()) == Some(file_name.as_str()) {
             return Ok(path.to_path_buf());
         }
         let parent = path
             .parent()
             .ok_or_else(|| "The folder has no parent.".to_string())?;
-        let dest = parent.join(new_name);
+        let dest = parent.join(&file_name);
         if dest.exists() {
             return Err("A file or folder with that name already exists.".to_string());
         }
         std::fs::rename(path, &dest).map_err(|error| format!("Couldn't rename folder: {error}"))?;
-        self.refresh_library();
+        self.invalidate_library_previews();
+        self.refresh_all_library_browsers();
         Ok(dest)
     }
 
@@ -695,7 +811,8 @@ impl JpdfApp {
         }
         match library::delete_entry(path) {
             Ok(()) => {
-                self.refresh_library();
+                self.invalidate_library_previews();
+                self.refresh_all_library_browsers();
                 self.set_toast("Removed from Library.");
             }
             Err(error) => self.set_toast(error),
@@ -709,25 +826,30 @@ impl JpdfApp {
         }
         match library::move_entry_into(src, dest_dir) {
             Ok(_) => {
-                self.refresh_library();
+                self.invalidate_library_previews();
+                self.refresh_all_library_browsers();
                 self.set_toast("Moved.");
             }
             Err(error) => self.set_toast(error),
         }
     }
 
-    fn group_library_pdfs(&mut self, first: &Path, second: &Path) {
-        let parent = self.library_current_dir().to_path_buf();
-        match library::group_files_into_new_folder(&parent, first, second) {
+    fn group_library_pdfs_in(
+        &mut self,
+        parent: &Path,
+        first: &Path,
+        second: &Path,
+    ) -> Option<PathBuf> {
+        match library::group_files_into_new_folder(parent, first, second) {
             Ok(folder) => {
-                self.refresh_library();
-                self.library_dialog = Some(LibraryDialog::RenameFolder {
-                    path: folder,
-                    name: String::new(),
-                    focus: true,
-                });
+                self.invalidate_library_previews();
+                self.refresh_all_library_browsers();
+                Some(folder)
             }
-            Err(error) => self.set_toast(error),
+            Err(error) => {
+                self.set_toast(error);
+                None
+            }
         }
     }
 
@@ -806,22 +928,19 @@ impl JpdfApp {
             Some(nav) if nav.last().is_some_and(|segment| segment.path.is_dir()) => nav.clone(),
             _ => self.initial_tab_picker_nav(),
         };
-        let entries = self.scan_library_dir(&nav);
-        self.tab_picker = Some(TabPickerState {
+        let mut browser = LibraryBrowserState {
             nav,
-            entries,
-            selected: None,
-        });
+            ..LibraryBrowserState::default()
+        };
+        refresh_library_browser(&mut browser, self.settings.recents_enabled);
+        self.tab_picker = Some(TabPickerState { browser });
     }
 
     /// First tab-picker location: the Library folder holding the active book,
     /// or the Library root when it isn't in the Library.
     fn initial_tab_picker_nav(&self) -> Vec<LibrarySegment> {
         let root = library::library_root();
-        let root_nav = vec![LibrarySegment {
-            name: "Library".to_string(),
-            path: root.clone(),
-        }];
+        let root_nav = vec![LibrarySegment { path: root.clone() }];
         let Some(target) = self
             .workspace
             .active_tab()
@@ -846,7 +965,6 @@ impl JpdfApp {
                     }
                     let mut next = current.to_vec();
                     next.push(LibrarySegment {
-                        name: entry.name.clone(),
                         path: entry.path.clone(),
                     });
                     let children = library::scan_dir(&entry.path);
@@ -863,6 +981,29 @@ impl JpdfApp {
         }
         let root_entries = self.scan_library_dir(&root_nav);
         search(&root_entries, &root_nav, &target, 0).unwrap_or(root_nav)
+    }
+
+    /// Refresh from external file writes while the Library page or the tab
+    /// picker popup is visible. Returns true if entries changed.
+    fn poll_library_external(&mut self) -> bool {
+        let mut changed = false;
+        if self.show_library && self.home_page == HomePage::Library && self.library_dialog.is_none() {
+            let before = self.library.entries.clone();
+            refresh_library_browser(&mut self.library, self.settings.recents_enabled);
+            changed = before != self.library.entries;
+        }
+        if self.tab_picker.is_some() && self.library_dialog.is_none() {
+            let recents_enabled = self.settings.recents_enabled;
+            if let Some(picker) = self.tab_picker.as_mut() {
+                let before = picker.browser.entries.clone();
+                let before_all = picker.browser.all_books.len();
+                refresh_library_browser(&mut picker.browser, recents_enabled);
+                changed = changed
+                    || before != picker.browser.entries
+                    || before_all != picker.browser.all_books.len();
+            }
+        }
+        changed
     }
 
     /// Opening a book from the library switches the workspace to that book's
@@ -1731,8 +1872,10 @@ impl JpdfApp {
 
     /// Pause background cover rendering while any viewer is showing pages.
     fn sync_covers(&mut self) {
-        let reading = (!self.show_library && !self.workspace.is_empty())
-            || !self.workspace.popouts.is_empty();
+        let reading = (((!self.show_library && !self.workspace.is_empty())
+            || !self.workspace.popouts.is_empty())
+            && self.tab_picker.is_none())
+            || self.library_dialog.is_some();
         if reading != self.covers_paused {
             self.covers_paused = reading;
             self.covers.set_paused(reading);
@@ -1741,17 +1884,21 @@ impl JpdfApp {
             }
         }
         if !reading {
-            let requests: Vec<(String, String)> = self
-                .library_entries
-                .iter()
-                .filter(|entry| !entry.is_dir && !entry.missing)
-                .map(|entry| {
-                    (
-                        crate::storage::normalize_path(&entry.target),
-                        entry.target.to_string_lossy().to_string(),
-                    )
-                })
-                .collect();
+            let mut requests: Vec<(String, String)> = Vec::new();
+            collect_cover_requests(
+                &self.library.entries,
+                &self.library.folder_previews,
+                &self.library.all_books,
+                &mut requests,
+            );
+            if let Some(picker) = &self.tab_picker {
+                collect_cover_requests(
+                    &picker.browser.entries,
+                    &picker.browser.folder_previews,
+                    &picker.browser.all_books,
+                    &mut requests,
+                );
+            }
             for (key, path) in requests {
                 if self.covers_requested.insert(key.clone()) {
                     self.covers.request(&key, &path);
@@ -1860,18 +2007,25 @@ impl JpdfApp {
             self.cover_textures.insert(cover.key, (handle, aspect));
         }
 
-        // Keep the Library page in sync with manual Explorer changes without
-        // rescanning while reading or while a dialog is open.
-        if self.show_library && self.home_page == HomePage::Library && self.library_dialog.is_none() {
+        let delay = if self.tab_picker.is_some()
+            || (self.library.view == LibraryView::AllBooks && self.show_library)
+        {
+            Duration::from_millis(1400)
+        } else {
+            Duration::from_millis(800)
+        };
+        let library_visible = (self.show_library
+            && self.home_page == HomePage::Library
+            && self.library_dialog.is_none())
+            || (self.tab_picker.is_some() && self.library_dialog.is_none());
+        if library_visible {
             if self.library_scan_at.is_none_or(|at| now >= at) {
-                self.library_scan_at = Some(now + Duration::from_millis(800));
-                let before = self.library_entries.clone();
-                self.refresh_library();
-                if before != self.library_entries {
+                self.library_scan_at = Some(now + delay);
+                if self.poll_library_external() {
                     ctx.request_repaint();
                 }
             }
-            ctx.request_repaint_after(Duration::from_millis(800));
+            ctx.request_repaint_after(delay);
         }
 
         // Files dropped onto the window open directly.
@@ -3399,850 +3553,121 @@ impl JpdfApp {
     }
 
     fn library_ui(&mut self, ui: &mut Ui, pal: &Palette) -> Option<AppCmd> {
-        let mut cmd: Option<AppCmd> = None;
-        let mut navigate: Option<LibrarySegment> = None;
-        let mut delete_now: Option<PathBuf> = None;
-        let mut dialog: Option<LibraryDialog> = None;
-        let mut go_back = false;
-        let mut prune_breadcrumb: Option<usize> = None;
-        let mut refresh_clicked = false;
-        let mut open_new_folder = false;
-        let mut import_pdf = false;
-        let mut import_folder = false;
-
-        let entries = self.library_entries.clone();
-        let nav = self.library_nav.clone();
-        let in_recents = self.library_in_recents();
-        let mut drag_previous = self.library_drag.clone();
-        if let Some(drag) = drag_previous.as_mut()
-            && let Some(pointer) = ui.ctx().pointer_latest_pos()
-        {
-            drag.pointer = pointer;
+        let logo = self.logo(pal.dark).clone();
+        let actions = library_browser_ui(
+            ui,
+            pal,
+            &mut self.library,
+            &self.storage,
+            &self.cover_textures,
+            &logo,
+        );
+        let LibraryUiActions {
+            open_book,
+            go_root,
+            switch_view,
+            enter_folder,
+            show_in_folder,
+            refresh,
+            import_pdf,
+            import_folder,
+            new_folder,
+            show_in_explorer,
+            dialog,
+            move_entry,
+            group_pdfs,
+            rename_inline,
+        } = actions;
+        let mut cmd = None;
+        if go_root {
+            self.library.view = LibraryView::Folders;
+            self.library.nav.truncate(1);
+            self.library.drag = None;
+            self.refresh_library();
         }
-        let mut drag_start: Option<LibraryDrag> = None;
-        let mut card_rects: Vec<(PathBuf, Rect, bool, PathBuf)> = Vec::new();
-        let records: HashMap<String, BookRecord> = entries
-            .iter()
-            .filter(|entry| !entry.is_dir && !entry.missing)
-            .filter_map(|entry| {
-                let key = crate::storage::normalize_path(&entry.target);
-                self.storage.book_by_path(&key).map(|record| (key, record))
-            })
-            .collect();
-        let cover_textures = &self.cover_textures;
-
-        ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let avail_w = ui.available_width();
-                let margin = ((avail_w - 980.0) * 0.5).clamp(28.0, 160.0);
-                let content_w = (avail_w - 2.0 * margin).max(200.0);
-
-                // ---- Header: title, quiet count and folder actions ----
-                let (header, _) = ui.allocate_exact_size(vec2(avail_w, 76.0), Sense::hover());
-                let left = header.min.x + margin;
-                let right = header.max.x - margin;
-                {
-                    let painter = ui.painter().with_clip_rect(ui.clip_rect());
-                    let galley =
-                        painter.layout_no_wrap("Library".to_string(), fonts::ui_medium(24.0), pal.ink);
-                    let size = galley.size();
-                    let title_pos = pos2(left, header.min.y + 22.0);
-                    painter.galley(title_pos, galley, pal.ink);
-                    let count = match entries.len() {
-                        0 => "Empty folder".to_string(),
-                        1 => "1 item".to_string(),
-                        n => format!("{n} items"),
-                    };
-                    painter.text(
-                        pos2(left + size.x + 12.0, title_pos.y + size.y - 3.0),
-                        Align2::LEFT_BOTTOM,
-                        count,
-                        fonts::ui(12.0),
-                        pal.muted,
-                    );
-                }
-
-                let btn_h = 30.0;
-                let btn_y = header.min.y + 24.0;
-                if in_recents {
-                    let painter = ui.painter().with_clip_rect(ui.clip_rect());
-                    painter.text(
-                        pos2(right, header.min.y + 39.0),
-                        Align2::RIGHT_CENTER,
-                        "Shortcuts are added automatically",
-                        fonts::ui(12.0),
-                        pal.muted,
-                    );
-                } else {
-                let new_folder_w = button_width(ui, "New folder", Some(Icon::FolderPlus), 0.0);
-                let import_pdf_w = button_width(ui, "Import PDF…", Some(Icon::BookOpen), 0.0);
-                let import_folder_w = button_width(ui, "Import folder…", Some(Icon::FolderOpen), 0.0);
-                let mut ax = right;
-                ax -= new_folder_w;
-                let new_folder_rect = Rect::from_min_size(pos2(ax, btn_y), vec2(new_folder_w, btn_h));
-                ax -= 8.0 + import_pdf_w;
-                let import_pdf_rect = Rect::from_min_size(pos2(ax, btn_y), vec2(import_pdf_w, btn_h));
-                ax -= 8.0 + import_folder_w;
-                let import_folder_rect =
-                    Rect::from_min_size(pos2(ax, btn_y), vec2(import_folder_w, btn_h));
-                {
-                    let mut child = ui.new_child(
-                        UiBuilder::new()
-                            .max_rect(new_folder_rect)
-                            .layout(Layout::left_to_right(Align::Center)),
-                    );
-                    if button(
-                        &mut child,
-                        pal,
-                        "New folder",
-                        Some(Icon::FolderPlus),
-                        ButtonKind::Secondary,
-                        true,
-                        0.0,
-                    )
-                    .clicked()
-                    {
-                        open_new_folder = true;
-                    }
-                }
-                {
-                    let mut child = ui.new_child(
-                        UiBuilder::new()
-                            .max_rect(import_pdf_rect)
-                            .layout(Layout::left_to_right(Align::Center)),
-                    );
-                    if button(
-                        &mut child,
-                        pal,
-                        "Import PDF…",
-                        Some(Icon::BookOpen),
-                        ButtonKind::Secondary,
-                        true,
-                        0.0,
-                    )
-                    .clicked()
-                    {
-                        import_pdf = true;
-                    }
-                }
-                {
-                    let mut child = ui.new_child(
-                        UiBuilder::new()
-                            .max_rect(import_folder_rect)
-                            .layout(Layout::left_to_right(Align::Center)),
-                    );
-                    if button(
-                        &mut child,
-                        pal,
-                        "Import folder…",
-                        Some(Icon::FolderOpen),
-                        ButtonKind::Secondary,
-                        true,
-                        0.0,
-                    )
-                    .clicked()
-                    {
-                        import_folder = true;
-                    }
-                }
-                }
-
-                // ---- Navigation: back, breadcrumb, refresh ----
-                let (nav_row, _) = ui.allocate_exact_size(vec2(avail_w, 36.0), Sense::hover());
-                let nav_left = nav_row.min.x + margin;
-                let nav_right = nav_row.max.x - margin;
-                let back_rect = Rect::from_min_size(
-                    pos2(nav_left, nav_row.center().y - 14.0),
-                    vec2(28.0, 28.0),
-                );
-                {
-                    let mut child = ui.new_child(
-                        UiBuilder::new()
-                            .max_rect(back_rect)
-                            .layout(Layout::left_to_right(Align::Center)),
-                    );
-                    if icon_button(&mut child, pal, Icon::ChevronLeft, "Back", false, nav.len() > 1)
-                        .clicked()
-                        && nav.len() > 1
-                    {
-                        go_back = true;
-                    }
-                }
-                let refresh_rect = Rect::from_min_size(
-                    pos2(nav_right - 28.0, nav_row.center().y - 14.0),
-                    vec2(28.0, 28.0),
-                );
-                {
-                    let mut child = ui.new_child(
-                        UiBuilder::new()
-                            .max_rect(refresh_rect)
-                            .layout(Layout::left_to_right(Align::Center)),
-                    );
-                    if icon_button(&mut child, pal, Icon::Refresh, "Refresh folder", false, true)
-                        .clicked()
-                    {
-                        refresh_clicked = true;
-                    }
-                }
-                {
-                    let crumb_left = nav_left + 34.0;
-                    let crumb_right = refresh_rect.min.x - 8.0;
-                    let max_w = (crumb_right - crumb_left).max(0.0);
-                    let sep_w = 15.0;
-                    let widths: Vec<f32> = nav
-                        .iter()
-                        .enumerate()
-                        .map(|(index, segment)| {
-                            let font = if index + 1 == nav.len() {
-                                fonts::ui_medium(12.5)
-                            } else {
-                                fonts::ui(12.5)
-                            };
-                            text_width(ui, &segment.name, font)
-                        })
-                        .collect();
-                    let total: f32 = widths.iter().sum::<f32>()
-                        + sep_w * (nav.len().saturating_sub(1)) as f32;
-                    let mut start_idx = 0usize;
-                    if total > max_w && max_w > 40.0 {
-                        let budget = (max_w - 18.0).max(24.0);
-                        let mut visible = 0.0;
-                        let mut idx = nav.len();
-                        while idx > 1 {
-                            let w = widths[idx - 1]
-                                + if idx < nav.len() { sep_w } else { 0.0 };
-                            if visible + w > budget {
-                                break;
-                            }
-                            visible += w;
-                            idx -= 1;
-                        }
-                        start_idx = idx.min(nav.len().saturating_sub(1));
-                    }
-                    let painter = ui.painter().with_clip_rect(ui.clip_rect());
-                    let mut x = crumb_left;
-                    if start_idx > 0 {
-                        painter.text(
-                            pos2(x, nav_row.center().y),
-                            Align2::LEFT_CENTER,
-                            "…",
-                            fonts::ui(12.5),
-                            pal.muted,
-                        );
-                        paint_icon(
-                            &painter,
-                            Rect::from_center_size(
-                                pos2(x + 19.0, nav_row.center().y),
-                                Vec2::splat(10.0),
-                            ),
-                            Icon::ChevronRight,
-                            pal.muted,
-                            1.4,
-                        );
-                        x += 14.0 + sep_w;
-                    }
-                    for index in start_idx..nav.len() {
-                        if index > start_idx {
-                            paint_icon(
-                                &painter,
-                                Rect::from_center_size(
-                                    pos2(x + 7.5, nav_row.center().y),
-                                    Vec2::splat(10.0),
-                                ),
-                                Icon::ChevronRight,
-                                pal.muted,
-                                1.4,
-                            );
-                            x += sep_w;
-                        }
-                        let is_last = index + 1 == nav.len();
-                        let font = if is_last {
-                            fonts::ui_medium(12.5)
-                        } else {
-                            fonts::ui(12.5)
-                        };
-                        let w = widths[index];
-                        let rect = Rect::from_min_size(
-                            pos2(x, nav_row.center().y - 12.0),
-                            vec2(w.max(4.0), 24.0),
-                        );
-                        let response =
-                            ui.interact(rect, ui.scope_id().with(("jpdf-crumb", index)), Sense::click());
-                        let color = if is_last {
-                            pal.ink
-                        } else if response.hovered() {
-                            pal.accent_text
-                        } else {
-                            pal.muted
-                        };
-                        painter.text(
-                            pos2(x, nav_row.center().y),
-                            Align2::LEFT_CENTER,
-                            &nav[index].name,
-                            font,
-                            color,
-                        );
-                        if response.clicked() && !is_last {
-                            prune_breadcrumb = Some(index);
-                        }
-                        if response.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            let path = nav[index].path.display().to_string();
-                            let _ = response.on_hover_text(path);
-                        }
-                        x += w;
-                    }
-                }
-                ui.add_space(10.0);
-
-                // ---- Empty folder state ----
-                if entries.is_empty() {
-                    let (rect, _) = ui.allocate_exact_size(vec2(avail_w, 300.0), Sense::hover());
-                    let cx = rect.center().x;
-                    let top = rect.min.y + 46.0;
-                    let at_root = nav.len() == 1;
-                    let bw = button_width(ui, "Import PDF…", Some(Icon::FolderOpen), 0.0);
-                    let btn_rect = Rect::from_center_size(pos2(cx, top + 132.0), vec2(bw, 30.0));
-                    {
-                        let painter = ui.painter().with_clip_rect(ui.clip_rect());
-                        if in_recents {
-                            paint_icon(
-                                &painter,
-                                Rect::from_center_size(pos2(cx, top + 22.0), Vec2::splat(40.0)),
-                                Icon::Clock,
-                                pal.muted,
-                                1.7,
-                            );
-                            painter.text(
-                                pos2(cx, top + 56.0),
-                                Align2::CENTER_TOP,
-                                "No recent files yet",
-                                fonts::ui_medium(21.0),
-                                pal.ink,
-                            );
-                            painter.text(
-                                pos2(cx, top + 92.0),
-                                Align2::CENTER_TOP,
-                                "PDFs opened from outside the Library appear here as shortcuts.",
-                                fonts::ui(13.0),
-                                pal.muted,
-                            );
-                        } else if at_root {
-                            painter.image(
-                                self.logo(pal.dark).id(),
-                                Rect::from_center_size(pos2(cx, top + 22.0), Vec2::splat(44.0)),
-                                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                            painter.text(
-                                pos2(cx, top + 56.0),
-                                Align2::CENTER_TOP,
-                                "Your library is empty",
-                                fonts::ui_medium(21.0),
-                                pal.ink,
-                            );
-                            painter.text(
-                                pos2(cx, top + 92.0),
-                                Align2::CENTER_TOP,
-                                "Add PDFs as shortcuts or copies. The Library folder mirrors this page.",
-                                fonts::ui(13.0),
-                                pal.muted,
-                            );
-                        } else {
-                            paint_icon(
-                                &painter,
-                                Rect::from_center_size(pos2(cx, top + 22.0), Vec2::splat(40.0)),
-                                Icon::Folder,
-                                pal.muted,
-                                1.7,
-                            );
-                            painter.text(
-                                pos2(cx, top + 56.0),
-                                Align2::CENTER_TOP,
-                                "This folder is empty",
-                                fonts::ui_medium(21.0),
-                                pal.ink,
-                            );
-                            painter.text(
-                                pos2(cx, top + 92.0),
-                                Align2::CENTER_TOP,
-                                "Import a PDF or create a folder here.",
-                                fonts::ui(13.0),
-                                pal.muted,
-                            );
-                        }
-                    }
-                    if !in_recents {
-                        let mut child = ui.new_child(
-                            UiBuilder::new()
-                                .max_rect(btn_rect)
-                                .layout(Layout::left_to_right(Align::Center)),
-                        );
-                        if button(
-                            &mut child,
-                            pal,
-                            "Import PDF…",
-                            Some(Icon::FolderOpen),
-                            ButtonKind::Primary,
-                            true,
-                            0.0,
-                        )
-                        .clicked()
-                        {
-                            import_pdf = true;
-                        }
-                    }
-                    ui.add_space(36.0);
-                    return;
-                }
-
-                // ---- Cover grid: folders first, then PDF cards ----
-                let gap_x = 28.0_f32;
-                let gap_y = 28.0_f32;
-                let min_card_w = 168.0_f32;
-                let capacity = (((content_w + gap_x) / (min_card_w + gap_x)).floor() as usize).clamp(1, 5);
-                let cols = capacity.min(entries.len()).max(1);
-                let card_w = ((content_w - gap_x * (cols - 1) as f32) / cols as f32).min(214.0);
-                let grid_left = left;
-                let cover_h = (card_w * 4.0 / 3.0).round();
-                let text_h = 82.0_f32;
-                let cell_h = cover_h + text_h;
-                let rows = entries.len().div_ceil(cols);
-                let grid_h = rows as f32 * cell_h + rows.saturating_sub(1) as f32 * gap_y + 36.0;
-                let (grid, _) = ui.allocate_exact_size(vec2(avail_w, grid_h), Sense::hover());
-                let clip = ui.clip_rect();
-                let painter = ui.painter().with_clip_rect(clip);
-
-                for (index, entry) in entries.iter().enumerate() {
-                    let col = index % cols;
-                    let row = index / cols;
-                    let cell = Rect::from_min_size(
-                        pos2(
-                            grid_left + col as f32 * (card_w + gap_x),
-                            grid.min.y + row as f32 * (cell_h + gap_y),
-                        ),
-                        vec2(card_w, cell_h),
-                    );
-                    if !cell.intersects(clip) {
-                        continue;
-                    }
-                    let cover = Rect::from_min_size(cell.min, vec2(card_w, cover_h));
-                    let is_folder = entry.is_dir;
-                    let shortcut = entry.shortcut;
-                    let missing = entry.missing;
-                    let managed = library::is_recents_dir(&entry.path);
-                    let can_drag = !is_folder && !missing && !in_recents;
-                    let key = crate::storage::normalize_path(&entry.target);
-                    let record = if is_folder { None } else { records.get(&key) };
-                    let sense = if missing {
-                        Sense::hover()
-                    } else if can_drag {
-                        Sense::click_and_drag()
-                    } else {
-                        Sense::click()
-                    };
-                    let response = ui.interact(
-                        cell,
-                        ui.scope_id().with(("jpdf-entry", index)),
-                        sense,
-                    );
-                    card_rects.push((
-                        entry.path.clone(),
-                        cell,
-                        is_folder,
-                        if is_folder {
-                            if shortcut {
-                                entry.target.clone()
-                            } else {
-                                entry.path.clone()
-                            }
-                        } else {
-                            PathBuf::new()
-                        },
-                    ));
-                    if can_drag && response.drag_started() {
-                        drag_start = Some(LibraryDrag {
-                            path: entry.path.clone(),
-                            name: entry.name.clone(),
-                            pointer: ui.ctx().pointer_latest_pos().unwrap_or(cell.center()),
-                        });
-                    }
-                    // Registered unconditionally so the revealed delete button
-                    // never cancels the card's hover state.
-                    let del_rect = Rect::from_center_size(
-                        pos2(cover.max.x - 17.0, cover.min.y + 17.0),
-                        Vec2::splat(26.0),
-                    );
-                    let del = ui.interact(
-                        del_rect,
-                        ui.scope_id().with(("jpdf-entry-remove", index)),
-                        Sense::click(),
-                    );
-                    let del_hover = del.hovered();
-                    let delete_clicked = del.clicked() && !managed;
-                    let hovered = response.hovered() || (del_hover && !managed);
-
-                    if is_folder {
-                        painter.rect_filled(cover, CornerRadius::same(4), pal.surface);
-                        if hovered {
-                            painter.rect_filled(cover, CornerRadius::same(4), pal.hover);
-                        }
-                        painter.rect_stroke(
-                            cover.shrink(0.5),
-                            CornerRadius::same(4),
-                            Stroke::new(1.0, pal.hairline),
-                            StrokeKind::Inside,
-                        );
-                        paint_icon(
-                            &painter,
-                            Rect::from_center_size(cover.center(), Vec2::splat(54.0)),
-                            Icon::Folder,
-                            if missing {
-                                pal.faint
-                            } else if hovered {
-                                pal.ink
-                            } else {
-                                pal.muted
-                            },
-                            1.7,
-                        );
-                        if shortcut {
-                            paint_shortcut_badge(&painter, pal, cover);
-                        }
-                    } else {
-                        let strength = if hovered { 1.35 } else { 1.0 };
-                        let base_alpha = pal.page_shadow.a() as f32 / 255.0;
-                        for (expand, dy, mul) in [
-                            (5.0_f32, 2.5_f32, 0.12_f32),
-                            (2.6, 1.3, 0.24),
-                            (1.0, 0.5, 0.46),
-                        ] {
-                            let alpha = (base_alpha * mul * strength).clamp(0.0, 0.7);
-                            painter.rect_filled(
-                                cover.expand(expand).translate(vec2(0.0, dy)),
-                                CornerRadius::same(4),
-                                with_alpha(pal.page_shadow, alpha),
-                            );
-                        }
-                        painter.rect_filled(
-                            cover,
-                            CornerRadius::same(4),
-                            if missing { pal.surface_alt } else { pal.paper },
-                        );
-                        if missing {
-                            painter.text(
-                                cover.center(),
-                                Align2::CENTER_CENTER,
-                                "File not found",
-                                fonts::ui(12.5),
-                                pal.danger,
-                            );
-                        } else if let Some((texture, aspect)) = cover_textures.get(&key) {
-                            let card_aspect = cover.width() / cover.height();
-                            let image = if *aspect > card_aspect {
-                                Rect::from_center_size(
-                                    cover.center(),
-                                    vec2(cover.width(), cover.width() / aspect),
-                                )
-                            } else {
-                                Rect::from_center_size(
-                                    cover.center(),
-                                    vec2(cover.height() * aspect, cover.height()),
-                                )
-                            };
-                            painter.image(
-                                texture.id(),
-                                image,
-                                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                        } else {
-                            let px = cover.min.x + 16.0;
-                            let rule_y = cover.min.y + cover.height() * 0.24;
-                            painter.rect_filled(
-                                Rect::from_min_size(pos2(px, rule_y), vec2(22.0, 2.0)),
-                                CornerRadius::same(1),
-                                pal.accent,
-                            );
-                            paint_clamped(
-                                &painter,
-                                pos2(px, rule_y + 14.0),
-                                cover.width() - 32.0,
-                                5,
-                                &entry.name,
-                                fonts::ui_medium(15.0),
-                                pal.ink,
-                            );
-                        }
-                        painter.rect_stroke(
-                            cover.shrink(0.5),
-                            CornerRadius::same(4),
-                            Stroke::new(1.0, if hovered { pal.hairline } else { pal.page_border }),
-                            StrokeKind::Inside,
-                        );
-                        if shortcut {
-                            paint_shortcut_badge(&painter, pal, cover);
-                        }
-                    }
-
-                    let title_size = paint_clamped(
-                        &painter,
-                        pos2(cover.min.x, cover.max.y + 10.0),
-                        card_w,
-                        2,
-                        &entry.name,
-                        fonts::ui_medium(14.0),
-                        if missing { pal.muted } else { pal.ink },
-                    );
-                    let (meta, meta_color) = if missing {
-                        (
-                            if is_folder {
-                                "Folder missing".to_string()
-                            } else {
-                                "File missing".to_string()
-                            },
-                            pal.danger,
-                        )
-                    } else if is_folder {
-                        (
-                            if shortcut {
-                                "Shortcut folder".to_string()
-                            } else {
-                                "Folder".to_string()
-                            },
-                            pal.muted,
-                        )
-                    } else if let Some(book) = record {
-                        if book.last_page > 1 {
-                            (
-                                format!("Page {} of {}", book.last_page, book.page_count),
-                                pal.muted,
-                            )
-                        } else if book.page_count == 1 {
-                            ("1 page".to_string(), pal.muted)
-                        } else {
-                            (format!("{} pages", book.page_count), pal.muted)
-                        }
-                    } else {
-                        ("PDF".to_string(), pal.muted)
-                    };
-                    let meta_y = cover.max.y + 10.0 + title_size.y + 1.0;
-                    paint_truncated(
-                        &painter,
-                        pos2(cover.min.x, meta_y),
-                        card_w,
-                        &meta,
-                        fonts::ui(11.5),
-                        meta_color,
-                    );
-
-                    if !missing
-                        && !is_folder
-                        && let Some(book) = record
-                        && book.last_page > 1
-                    {
-                        let progress =
-                            (book.last_page as f32 / book.page_count.max(1) as f32).clamp(0.0, 1.0);
-                        let bar_y = meta_y + 19.0;
-                        let track = Rect::from_min_max(
-                            pos2(cover.min.x, bar_y),
-                            pos2(cover.max.x, bar_y + 3.0),
-                        );
-                        painter.rect_filled(track, CornerRadius::same(2), with_alpha(pal.accent, 0.20));
-                        if progress > 0.0 {
-                            let filled = Rect::from_min_max(
-                                track.min,
-                                pos2(track.min.x + track.width() * progress, track.max.y),
-                            );
-                            painter.rect_filled(filled, CornerRadius::same(2), pal.accent);
-                        }
-                    }
-
-                    let drop_hover = drag_previous.as_ref().is_some_and(|drag| {
-                        !in_recents
-                            && drag.path != entry.path
-                            && cell.contains(drag.pointer)
-                    });
-                    if drop_hover {
-                        painter.rect_stroke(
-                            cover.expand(2.0),
-                            CornerRadius::same(5),
-                            Stroke::new(2.0, pal.accent),
-                            StrokeKind::Inside,
-                        );
-                    }
-
-                    if hovered && !managed {
-                        if del_hover {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                        }
-                        let painter = ui.painter().with_clip_rect(ui.clip_rect());
-                        painter.circle_filled(
-                            del_rect.center(),
-                            13.0,
-                            if del_hover { pal.danger_bg } else { pal.surface },
-                        );
-                        painter.circle_stroke(
-                            del_rect.center(),
-                            12.5,
-                            Stroke::new(
-                                1.0,
-                                if del_hover { pal.danger_border } else { pal.hairline },
-                            ),
-                        );
-                        paint_icon(
-                            &painter,
-                            Rect::from_center_size(del_rect.center(), Vec2::splat(14.0)),
-                            Icon::Trash,
-                            if del_hover { pal.danger } else { pal.muted },
-                            1.6,
-                        );
-                    }
-                    if !managed {
-                        let delete_tooltip = if is_folder && shortcut {
-                            "Remove shortcut (keeps folder)"
-                        } else if is_folder {
-                            "Delete folder"
-                        } else if shortcut {
-                            "Remove shortcut (keeps file)"
-                        } else {
-                            "Delete from Library"
-                        };
-                        let _ = del.on_hover_text(delete_tooltip);
-                    }
-                    if delete_clicked {
-                        if is_folder && !shortcut {
-                            dialog = Some(LibraryDialog::ConfirmDeleteFolder {
-                                path: entry.path.clone(),
-                                name: entry.name.clone(),
-                            });
-                        } else {
-                            delete_now = Some(entry.path.clone());
-                        }
-                    } else if response.clicked() && !missing {
-                        if is_folder {
-                            navigate = Some(LibrarySegment {
-                                name: entry.name.clone(),
-                                path: if shortcut {
-                                    entry.target.clone()
-                                } else {
-                                    entry.path.clone()
-                                },
-                            });
-                        } else {
-                            cmd = Some(AppCmd::OpenBook(entry.target.clone()));
-                        }
-                    }
-                    if missing {
-                        let _ = response.on_hover_text(format!("Not found: {}", entry.target.display()));
-                    } else if shortcut {
-                        let _ = response.on_hover_text(format!("Shortcut to {}", entry.target.display()));
-                    }
-                    if hovered {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                }
-                ui.add_space(32.0);
-            });
-
-        // Finish or update a Library card drag (PDF onto PDF groups them in a
-        // new folder and prompts for a name; PDF onto folder moves it inside).
-        if let Some(start) = drag_start {
-            self.library_drag = Some(start);
-        } else if let Some(drag) = &mut self.library_drag
-            && let Some(pointer) = ui.ctx().pointer_latest_pos()
+        if let Some(view) = switch_view
+            && self.library.view != view
         {
-            drag.pointer = pointer;
+            self.library.view = view;
+            self.library.drag = None;
+            self.refresh_library();
         }
-        if !ui.ctx().input(|input| input.pointer.primary_down())
-            && let Some(drag) = self.library_drag.take()
-        {
-            if let Some((target_path, _, is_dir, folder_target)) = card_rects
-                .iter()
-                .find(|(path, rect, ..)| *path != drag.path && rect.contains(drag.pointer))
+        if let Some(nav) = show_in_folder {
+            self.library.view = LibraryView::Folders;
+            self.library.nav = nav;
+            self.library.drag = None;
+            self.refresh_library();
+        }
+        if let Some(segment) = enter_folder {
+            self.library.nav.push(segment);
+            self.library.drag = None;
+            self.refresh_library();
+        }
+        if refresh {
+            self.manual_refresh_library();
+        }
+        if let Some(path) = show_in_explorer {
+            shell::show_in_explorer(&path);
+        }
+        if let Some(dialog) = dialog {
+            self.library_dialog = Some(dialog);
+        }
+        if let Some(rename) = rename_inline {
+            if let Err(error) =
+                self.rename_library_folder_entry(&rename.path, &rename.name, rename.shortcut)
             {
-                if *is_dir {
-                    self.move_library_entry(&drag.path, folder_target);
-                } else {
-                    self.group_library_pdfs(&drag.path, target_path);
-                }
+                self.set_toast(error);
+                self.library.inline_edit = Some(InlineFolderEdit {
+                    path: rename.path,
+                    name: rename.name,
+                    shortcut: rename.shortcut,
+                    focus: true,
+                });
             }
         }
-        if let Some(drag) = &self.library_drag {
-            let painter = ui.ctx().layer_painter(egui::LayerId::new(
-                Order::Foreground,
-                Id::unique("jpdf-library-drag"),
-            ));
-            let size = vec2(190.0, 28.0);
-            let rect = Rect::from_min_size(
-                pos2(drag.pointer.x + 10.0, drag.pointer.y + 12.0),
-                size,
-            );
-            painter.rect_filled(rect, CornerRadius::same(4), pal.surface);
-            painter.rect_stroke(
-                rect.shrink(0.5),
-                CornerRadius::same(4),
-                Stroke::new(1.0, pal.hairline),
-                StrokeKind::Inside,
-            );
-            paint_truncated(
-                &painter,
-                pos2(rect.min.x + 10.0, rect.center().y - 8.5),
-                rect.width() - 20.0,
-                &drag.name,
-                fonts::ui_medium(12.5),
-                pal.ink,
-            );
+        if let Some((src, dest)) = move_entry {
+            self.move_library_entry(&src, &dest);
         }
-
-        if let Some(index) = prune_breadcrumb
-            && index + 1 < self.library_nav.len()
-        {
-            self.library_nav.truncate(index + 1);
-            self.library_drag = None;
-            self.refresh_library();
+        if let Some((first, second)) = group_pdfs {
+            let parent = self.library_current_dir().to_path_buf();
+            if let Some(folder) = self.group_library_pdfs_in(&parent, &first, &second) {
+                let name = folder
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "New folder".to_string());
+                self.library.inline_edit = Some(InlineFolderEdit {
+                    path: folder,
+                    name,
+                    shortcut: false,
+                    focus: true,
+                });
+            }
         }
-        if go_back {
-            self.library_drag = None;
-            self.library_back();
+        if new_folder {
+            let dest_dir = self.library_current_dir().to_path_buf();
+            self.create_new_folder_inline(&dest_dir, false);
         }
-        if let Some(segment) = navigate {
-            self.library_nav.push(segment);
-            self.library_drag = None;
-            self.refresh_library();
+        if let Some(path) = open_book {
+            cmd = Some(AppCmd::OpenBook(path));
         }
-        if refresh_clicked {
-            self.refresh_library();
-        }
-        if let Some(path) = delete_now {
-            self.delete_library_path(&path);
-        }
-        if open_new_folder {
-            self.library_dialog = Some(LibraryDialog::NewFolder {
-                name: String::new(),
-                focus: true,
-            });
-        }
-        if let Some(pending) = dialog {
-            self.library_dialog = Some(pending);
-        }
-        if import_pdf
-            && let Some(path) = rfd::FileDialog::new()
+        if import_pdf {
+            let dest_dir = self.library_current_dir().to_path_buf();
+            if let Some(path) = rfd::FileDialog::new()
                 .add_filter("PDF documents", &["pdf"])
-                .set_title("Import PDF")
+                .set_title("Import file")
                 .pick_file()
-        {
-            let dest = self.library_current_dir().to_path_buf();
-            self.begin_import(ui.ctx(), path, false, false, dest);
+            {
+                self.begin_import(ui.ctx(), path, false, false, dest_dir);
+            }
         }
-        if import_folder
-            && let Some(path) = rfd::FileDialog::new()
+        if import_folder {
+            let dest_dir = self.library_current_dir().to_path_buf();
+            if let Some(path) = rfd::FileDialog::new()
                 .set_title("Import folder")
                 .pick_folder()
-        {
-            let dest = self.library_current_dir().to_path_buf();
-            self.begin_import(ui.ctx(), path, true, false, dest);
+            {
+                self.begin_import(ui.ctx(), path, true, false, dest_dir);
+            }
         }
         cmd
     }
@@ -4251,18 +3676,17 @@ impl JpdfApp {
         let Some(mut picker) = self.tab_picker.take() else {
             return;
         };
-        let in_recents = picker
-            .nav
-            .last()
-            .is_some_and(|segment| library::is_recents_dir(&segment.path));
-        let mut enter_dir: Option<LibrarySegment> = None;
-        let mut go_back = false;
-        let mut prune: Option<usize> = None;
-        let mut pick_pdf: Option<PathBuf> = None;
+        let dialog_on_top = self.library_dialog.is_some();
+        let screen = ctx.content_rect();
+        let content_w = (screen.width() - 96.0).clamp(480.0, 1040.0);
+        let content_h = (screen.height() - 96.0).clamp(320.0, 720.0);
+        let recents_enabled = self.settings.recents_enabled;
+        let logo = self.logo(pal.dark).clone();
+        let storage = &self.storage;
+        let cover_textures = &self.cover_textures;
+        let mut actions: Option<LibraryUiActions> = None;
         let mut quick_open = false;
-        let mut import_pdf = false;
         let mut cancel = false;
-        let mut refresh = false;
 
         let modal = egui::Modal::new(Id::unique("jpdf-tab-picker"))
             .backdrop_color(pal.scrim)
@@ -4275,398 +3699,49 @@ impl JpdfApp {
                     .shadow(popover_shadow(pal)),
             )
             .show(ctx, |ui| {
-                ui.set_width(720.0);
+                ui.set_width(content_w);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 ui.label(
                     RichText::new("Open PDF in new tab")
                         .font(fonts::ui_medium(20.0))
                         .color(pal.ink),
                 );
-                ui.add_space(12.0);
-                let TabPickerState {
-                    nav,
-                    entries,
-                    selected,
-                } = &mut picker;
-
-                // Navigation row: back, breadcrumb, refresh.
-                let (nav_row, _) = ui.allocate_exact_size(vec2(720.0, 32.0), Sense::hover());
-                let back_rect = Rect::from_min_size(
-                    pos2(nav_row.min.x, nav_row.center().y - 14.0),
-                    vec2(28.0, 28.0),
-                );
-                {
-                    let mut child = ui.new_child(
-                        UiBuilder::new()
-                            .max_rect(back_rect)
-                            .layout(Layout::left_to_right(Align::Center)),
-                    );
-                    if icon_button(&mut child, pal, Icon::ChevronLeft, "Back", false, nav.len() > 1)
-                        .clicked()
-                        && nav.len() > 1
-                    {
-                        go_back = true;
-                    }
-                }
-                let refresh_rect = Rect::from_min_size(
-                    pos2(nav_row.max.x - 28.0, nav_row.center().y - 14.0),
-                    vec2(28.0, 28.0),
-                );
-                {
-                    let mut child = ui.new_child(
-                        UiBuilder::new()
-                            .max_rect(refresh_rect)
-                            .layout(Layout::left_to_right(Align::Center)),
-                    );
-                    if icon_button(&mut child, pal, Icon::Refresh, "Refresh folder", false, true)
-                        .clicked()
-                    {
-                        refresh = true;
-                    }
-                }
-                {
-                    let crumb_left = nav_row.min.x + 34.0;
-                    let crumb_right = refresh_rect.min.x - 8.0;
-                    let max_w = (crumb_right - crumb_left).max(0.0);
-                    let sep_w = 15.0;
-                    let widths: Vec<f32> = nav
-                        .iter()
-                        .enumerate()
-                        .map(|(index, segment)| {
-                            let font = if index + 1 == nav.len() {
-                                fonts::ui_medium(12.5)
-                            } else {
-                                fonts::ui(12.5)
-                            };
-                            text_width(ui, &segment.name, font)
-                        })
-                        .collect();
-                    let total: f32 = widths.iter().sum::<f32>()
-                        + sep_w * (nav.len().saturating_sub(1)) as f32;
-                    let mut start_idx = 0usize;
-                    if total > max_w && max_w > 40.0 {
-                        let budget = (max_w - 18.0).max(24.0);
-                        let mut visible = 0.0;
-                        let mut idx = nav.len();
-                        while idx > 1 {
-                            let w = widths[idx - 1]
-                                + if idx < nav.len() { sep_w } else { 0.0 };
-                            if visible + w > budget {
-                                break;
-                            }
-                            visible += w;
-                            idx -= 1;
-                        }
-                        start_idx = idx.min(nav.len().saturating_sub(1));
-                    }
-                    let painter = ui.painter().with_clip_rect(ui.clip_rect());
-                    let mut x = crumb_left;
-                    if start_idx > 0 {
-                        painter.text(
-                            pos2(x, nav_row.center().y),
-                            Align2::LEFT_CENTER,
-                            "…",
-                            fonts::ui(12.5),
-                            pal.muted,
-                        );
-                        paint_icon(
-                            &painter,
-                            Rect::from_center_size(
-                                pos2(x + 19.0, nav_row.center().y),
-                                Vec2::splat(10.0),
-                            ),
-                            Icon::ChevronRight,
-                            pal.muted,
-                            1.4,
-                        );
-                        x += 14.0 + sep_w;
-                    }
-                    for index in start_idx..nav.len() {
-                        if index > start_idx {
-                            paint_icon(
-                                &painter,
-                                Rect::from_center_size(
-                                    pos2(x + 7.5, nav_row.center().y),
-                                    Vec2::splat(10.0),
-                                ),
-                                Icon::ChevronRight,
-                                pal.muted,
-                                1.4,
-                            );
-                            x += sep_w;
-                        }
-                        let is_last = index + 1 == nav.len();
-                        let font = if is_last {
-                            fonts::ui_medium(12.5)
-                        } else {
-                            fonts::ui(12.5)
-                        };
-                        let w = widths[index];
-                        let rect = Rect::from_min_size(
-                            pos2(x, nav_row.center().y - 12.0),
-                            vec2(w.max(4.0), 24.0),
-                        );
-                        let response = ui.interact(
-                            rect,
-                            ui.scope_id().with(("jpdf-picker-crumb", index)),
-                            Sense::click(),
-                        );
-                        let color = if is_last {
-                            pal.ink
-                        } else if response.hovered() {
-                            pal.accent_text
-                        } else {
-                            pal.muted
-                        };
-                        painter.text(
-                            pos2(x, nav_row.center().y),
-                            Align2::LEFT_CENTER,
-                            &nav[index].name,
-                            font,
-                            color,
-                        );
-                        if response.clicked() && !is_last {
-                            prune = Some(index);
-                        }
-                        if response.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                        }
-                        x += w;
-                    }
-                }
-                ui.add_space(8.0);
-
-                // File/folder list (Mac-style open panel column).
+                ui.add_space(10.0);
+                let browser_h = (content_h - 28.0 - 10.0 - 34.0 - 12.0).max(160.0);
                 ui.allocate_ui_with_layout(
-                    vec2(720.0, 340.0),
+                    vec2(content_w, browser_h),
                     Layout::top_down(Align::Min),
                     |ui| {
-                        ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                                if entries.is_empty() {
-                                    let width = ui.available_width().max(100.0);
-                                    let (rect, _) =
-                                        ui.allocate_exact_size(vec2(width, 300.0), Sense::hover());
-                                    let painter = ui.painter().with_clip_rect(ui.clip_rect());
-                                    let cx = rect.center().x;
-                                    let cy = rect.min.y + 110.0;
-                                    if in_recents {
-                                        paint_icon(
-                                            &painter,
-                                            Rect::from_center_size(pos2(cx, cy), Vec2::splat(38.0)),
-                                            Icon::Clock,
-                                            pal.muted,
-                                            1.7,
-                                        );
-                                        painter.text(
-                                            pos2(cx, cy + 34.0),
-                                            Align2::CENTER_TOP,
-                                            "No recent files yet",
-                                            fonts::ui_medium(17.0),
-                                            pal.ink,
-                                        );
-                                        painter.text(
-                                            pos2(cx, cy + 62.0),
-                                            Align2::CENTER_TOP,
-                                            "PDFs opened with Quick open appear here.",
-                                            fonts::ui(12.5),
-                                            pal.muted,
-                                        );
-                                    } else {
-                                        paint_icon(
-                                            &painter,
-                                            Rect::from_center_size(pos2(cx, cy), Vec2::splat(38.0)),
-                                            Icon::Folder,
-                                            pal.muted,
-                                            1.7,
-                                        );
-                                        painter.text(
-                                            pos2(cx, cy + 34.0),
-                                            Align2::CENTER_TOP,
-                                            "This folder is empty",
-                                            fonts::ui_medium(17.0),
-                                            pal.ink,
-                                        );
-                                        painter.text(
-                                            pos2(cx, cy + 62.0),
-                                            Align2::CENTER_TOP,
-                                            "Import a PDF or use Quick open.",
-                                            fonts::ui(12.5),
-                                            pal.muted,
-                                        );
-                                    }
-                                    return;
-                                }
-                                for entry in entries.iter() {
-                                    let width = ui.available_width().max(100.0);
-                                    let sense = if entry.missing {
-                                        Sense::hover()
-                                    } else {
-                                        Sense::click()
-                                    };
-                                    let (rect, response) = ui.allocate_exact_size(
-                                        vec2(width, 34.0),
-                                        sense,
-                                    );
-                                    let is_selected = selected
-                                        .as_deref()
-                                        .is_some_and(|path| path == entry.path.as_path());
-                                    let hovered = response.hovered();
-                                    let painter = ui.painter().with_clip_rect(ui.clip_rect());
-                                    if is_selected {
-                                        painter.rect_filled(
-                                            rect,
-                                            CornerRadius::same(4),
-                                            pal.accent_soft,
-                                        );
-                                    } else if hovered && !entry.missing {
-                                        painter.rect_filled(
-                                            rect,
-                                            CornerRadius::same(4),
-                                            pal.hover,
-                                        );
-                                    }
-                                    let icon = if entry.is_dir {
-                                        Icon::Folder
-                                    } else {
-                                        Icon::BookOpen
-                                    };
-                                    paint_icon(
-                                        &painter,
-                                        Rect::from_center_size(
-                                            pos2(rect.min.x + 18.0, rect.center().y),
-                                            Vec2::splat(16.0),
-                                        ),
-                                        icon,
-                                        if entry.missing {
-                                            pal.faint
-                                        } else if is_selected {
-                                            pal.accent_text
-                                        } else {
-                                            pal.muted
-                                        },
-                                        1.5,
-                                    );
-                                    let text_left = rect.min.x + 36.0;
-                                    let text_right = if entry.shortcut {
-                                        rect.max.x - 34.0
-                                    } else {
-                                        rect.max.x - 12.0
-                                    };
-                                    paint_truncated(
-                                        &painter,
-                                        pos2(text_left, rect.center().y - 8.5),
-                                        (text_right - text_left).max(0.0),
-                                        &entry.name,
-                                        fonts::ui(13.0),
-                                        if entry.missing {
-                                            pal.muted
-                                        } else if is_selected {
-                                            pal.accent_text
-                                        } else {
-                                            pal.ink
-                                        },
-                                    );
-                                    if entry.shortcut {
-                                        paint_icon(
-                                            &painter,
-                                            Rect::from_center_size(
-                                                pos2(rect.max.x - 18.0, rect.center().y),
-                                                Vec2::splat(12.0),
-                                            ),
-                                            Icon::ArrowUpRight,
-                                            pal.muted,
-                                            1.5,
-                                        );
-                                    }
-                                    if entry.is_dir {
-                                        paint_icon(
-                                            &painter,
-                                            Rect::from_center_size(
-                                                pos2(
-                                                    rect.max.x
-                                                        - if entry.shortcut { 36.0 } else { 18.0 },
-                                                    rect.center().y,
-                                                ),
-                                                Vec2::splat(11.0),
-                                            ),
-                                            Icon::ChevronRight,
-                                            pal.muted,
-                                            1.4,
-                                        );
-                                    }
-                                    if response.clicked() && !entry.missing {
-                                        *selected = Some(entry.path.clone());
-                                    }
-                                    if response.double_clicked() && !entry.missing {
-                                        if entry.is_dir {
-                                            enter_dir = Some(LibrarySegment {
-                                                name: entry.name.clone(),
-                                                path: if entry.shortcut {
-                                                    entry.target.clone()
-                                                } else {
-                                                    entry.path.clone()
-                                                },
-                                            });
-                                        } else {
-                                            pick_pdf = Some(entry.target.clone());
-                                        }
-                                    }
-                                    if !entry.missing && (hovered || is_selected) {
-                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                    }
-                                }
-                            });
+                        actions = Some(library_browser_ui(
+                            ui,
+                            pal,
+                            &mut picker.browser,
+                            storage,
+                            cover_textures,
+                            &logo,
+                        ));
                     },
                 );
-                let selected_entry: Option<LibraryEntry> = selected
-                    .as_ref()
-                    .and_then(|path| entries.iter().find(|entry| &entry.path == path && !entry.missing))
-                    .cloned();
                 ui.add_space(12.0);
-
-                // Footer: import/quick open on the left, Cancel/Open on the right.
-                let (footer, _) = ui.allocate_exact_size(vec2(720.0, 32.0), Sense::hover());
-                let import_w = button_width(ui, "Import PDF…", Some(Icon::Plus), 0.0);
-                let quick_w = button_width(ui, "Quick open…", Some(Icon::FolderOpen), 0.0);
-                let open_w = button_width(ui, "Open", None, 0.0);
+                let (footer, _) = ui.allocate_exact_size(vec2(content_w, 34.0), Sense::hover());
+                let quick_w = button_width(ui, "Quick open", Some(Icon::FolderOpen), 0.0);
                 let cancel_w = button_width(ui, "Cancel", None, 0.0);
-                let mut lx = footer.min.x;
-                if !in_recents {
-                    let rect = Rect::from_min_size(pos2(lx, footer.min.y + 1.0), vec2(import_w, 30.0));
-                    let mut child = ui.new_child(
-                        UiBuilder::new()
-                            .max_rect(rect)
-                            .layout(Layout::left_to_right(Align::Center)),
-                    );
-                    if button(
-                        &mut child,
-                        pal,
-                        "Import PDF…",
-                        Some(Icon::Plus),
-                        ButtonKind::Secondary,
-                        true,
-                        0.0,
-                    )
-                    .clicked()
-                    {
-                        import_pdf = true;
-                    }
-                    lx += import_w + 8.0;
-                }
+                let quick_rect =
+                    Rect::from_min_size(pos2(footer.min.x, footer.min.y + 2.0), vec2(quick_w, 30.0));
+                let cancel_rect = Rect::from_min_size(
+                    pos2(footer.max.x - cancel_w, footer.min.y + 2.0),
+                    vec2(cancel_w, 30.0),
+                );
                 {
-                    let rect = Rect::from_min_size(pos2(lx, footer.min.y + 1.0), vec2(quick_w, 30.0));
                     let mut child = ui.new_child(
                         UiBuilder::new()
-                            .max_rect(rect)
+                            .max_rect(quick_rect)
                             .layout(Layout::left_to_right(Align::Center)),
                     );
                     if button(
                         &mut child,
                         pal,
-                        "Quick open…",
+                        "Quick open",
                         Some(Icon::FolderOpen),
                         ButtonKind::Secondary,
                         true,
@@ -4677,60 +3752,13 @@ impl JpdfApp {
                         quick_open = true;
                     }
                 }
-                let mut rx = footer.max.x;
-                rx -= open_w;
-                let open_rect = Rect::from_min_size(pos2(rx, footer.min.y + 1.0), vec2(open_w, 30.0));
-                rx -= 8.0 + cancel_w;
-                let cancel_rect =
-                    Rect::from_min_size(pos2(rx, footer.min.y + 1.0), vec2(cancel_w, 30.0));
-                {
-                    let mut child = ui.new_child(
-                        UiBuilder::new()
-                            .max_rect(open_rect)
-                            .layout(Layout::left_to_right(Align::Center)),
-                    );
-                    if button(
-                        &mut child,
-                        pal,
-                        "Open",
-                        None,
-                        ButtonKind::Primary,
-                        selected_entry.is_some(),
-                        open_w,
-                    )
-                    .clicked()
-                        && let Some(entry) = &selected_entry
-                    {
-                        if entry.is_dir {
-                            enter_dir = Some(LibrarySegment {
-                                name: entry.name.clone(),
-                                path: if entry.shortcut {
-                                    entry.target.clone()
-                                } else {
-                                    entry.path.clone()
-                                },
-                            });
-                        } else {
-                            pick_pdf = Some(entry.target.clone());
-                        }
-                    }
-                }
                 {
                     let mut child = ui.new_child(
                         UiBuilder::new()
                             .max_rect(cancel_rect)
                             .layout(Layout::left_to_right(Align::Center)),
                     );
-                    if button(
-                        &mut child,
-                        pal,
-                        "Cancel",
-                        None,
-                        ButtonKind::Ghost,
-                        true,
-                        cancel_w,
-                    )
-                    .clicked()
+                    if button(&mut child, pal, "Cancel", None, ButtonKind::Ghost, true, 0.0).clicked()
                     {
                         cancel = true;
                     }
@@ -4738,53 +3766,53 @@ impl JpdfApp {
                 if ui.input(|input| input.key_pressed(Key::Escape)) {
                     cancel = true;
                 }
-                if ui.input(|input| input.key_pressed(Key::Enter))
-                    && let Some(entry) = &selected_entry
-                {
-                    if entry.is_dir {
-                        enter_dir = Some(LibrarySegment {
-                            name: entry.name.clone(),
-                            path: if entry.shortcut {
-                                entry.target.clone()
-                            } else {
-                                entry.path.clone()
-                            },
-                        });
-                    } else {
-                        pick_pdf = Some(entry.target.clone());
-                    }
-                }
             });
 
         let should_close = modal.should_close();
+        if dialog_on_top {
+            self.tab_picker = Some(picker);
+            return;
+        }
         if cancel || should_close {
-            self.last_tab_picker_nav = Some(picker.nav.clone());
+            self.last_tab_picker_nav = Some(picker.browser.nav.clone());
             self.tab_picker = None;
             return;
         }
+        let mut actions = actions.unwrap_or_default();
         let mut nav_changed = false;
-        if let Some(index) = prune
-            && index + 1 < picker.nav.len()
+        if actions.go_root {
+            picker.browser.view = LibraryView::Folders;
+            picker.browser.nav.truncate(1);
+            picker.browser.drag = None;
+            nav_changed = true;
+        }
+        if let Some(view) = actions.switch_view
+            && picker.browser.view != view
         {
-            picker.nav.truncate(index + 1);
-            picker.selected = None;
+            picker.browser.view = view;
+            picker.browser.drag = None;
             nav_changed = true;
         }
-        if go_back && picker.nav.len() > 1 {
-            picker.nav.pop();
-            picker.selected = None;
+        if let Some(nav) = actions.show_in_folder.take() {
+            picker.browser.view = LibraryView::Folders;
+            picker.browser.nav = nav;
+            picker.browser.drag = None;
             nav_changed = true;
         }
-        if let Some(segment) = enter_dir {
-            picker.nav.push(segment);
-            picker.selected = None;
+        if let Some(segment) = actions.enter_folder.take() {
+            picker.browser.nav.push(segment);
+            picker.browser.drag = None;
             nav_changed = true;
         }
-        if refresh || nav_changed {
-            picker.entries = self.scan_library_dir(&picker.nav);
+        if actions.refresh {
+            picker.browser.folder_previews.clear();
+            nav_changed = true;
         }
-        self.last_tab_picker_nav = Some(picker.nav.clone());
-        if let Some(path) = pick_pdf {
+        if nav_changed {
+            refresh_library_browser(&mut picker.browser, recents_enabled);
+        }
+        self.last_tab_picker_nav = Some(picker.browser.nav.clone());
+        if let Some(path) = actions.open_book.take() {
             self.tab_picker = None;
             self.open_path_inner(ctx, &path, false);
             return;
@@ -4800,35 +3828,86 @@ impl JpdfApp {
             }
             return;
         }
-        if import_pdf {
-            let dest = picker
-                .nav
-                .last()
+        let current_dir = picker
+            .browser
+            .nav
+            .last()
+            .map(|segment| segment.path.clone())
+            .unwrap_or_else(library::library_root);
+        self.tab_picker = Some(picker);
+        if let Some(path) = actions.show_in_explorer {
+            shell::show_in_explorer(&path);
+        }
+        if let Some(dialog) = actions.dialog {
+            self.library_dialog = Some(dialog);
+        }
+        if let Some(rename) = actions.rename_inline {
+            match self.rename_library_folder_entry(&rename.path, &rename.name, rename.shortcut) {
+                Ok(_) => {}
+                Err(error) => {
+                    self.set_toast(error);
+                    if let Some(picker) = self.tab_picker.as_mut() {
+                        picker.browser.inline_edit = Some(InlineFolderEdit {
+                            path: rename.path,
+                            name: rename.name,
+                            shortcut: rename.shortcut,
+                            focus: true,
+                        });
+                    }
+                }
+            }
+        }
+        if let Some((src, dest)) = actions.move_entry {
+            self.move_library_entry(&src, &dest);
+        }
+        if let Some((first, second)) = actions.group_pdfs {
+            let parent = self
+                .tab_picker
+                .as_ref()
+                .and_then(|picker| picker.browser.nav.last())
                 .map(|segment| segment.path.clone())
-                .unwrap_or_else(library::library_root);
-            self.tab_picker = None;
-            if let Some(source) = rfd::FileDialog::new()
+                .unwrap_or_else(|| current_dir.clone());
+            if let Some(folder) = self.group_library_pdfs_in(&parent, &first, &second) {
+                let name = folder
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "New folder".to_string());
+                if let Some(picker) = self.tab_picker.as_mut() {
+                    picker.browser.inline_edit = Some(InlineFolderEdit {
+                        path: folder,
+                        name,
+                        shortcut: false,
+                        focus: true,
+                    });
+                }
+            }
+        }
+        if actions.new_folder {
+            self.create_new_folder_inline(&current_dir, true);
+        }
+        if actions.import_pdf {
+            if let Some(path) = rfd::FileDialog::new()
                 .add_filter("PDF documents", &["pdf"])
-                .set_title("Import PDF")
+                .set_title("Import file")
                 .pick_file()
             {
-                self.begin_import(ctx, source, false, true, dest);
+                self.begin_import(ctx, path, false, true, current_dir.clone());
             }
-            return;
         }
-        self.tab_picker = Some(picker);
+        if actions.import_folder {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("Import folder")
+                .pick_folder()
+            {
+                self.begin_import(ctx, path, true, false, current_dir.clone());
+            }
+        }
     }
 
     fn library_dialog_ui(&mut self, ctx: &egui::Context, pal: &Palette) {
         let Some(mut dialog) = self.library_dialog.take() else {
             return;
         };
-        let folder_name = self
-            .library_nav
-            .last()
-            .map(|segment| segment.name.clone())
-            .unwrap_or_else(|| "Library".to_string());
-        let mut submit_folder: Option<String> = None;
         let mut import_shortcut = false;
         let mut import_copy = false;
         let mut confirm_delete = false;
@@ -4848,120 +3927,6 @@ impl JpdfApp {
                 ui.set_width(430.0);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 match &mut dialog {
-                    LibraryDialog::NewFolder { name, focus } => {
-                        ui.label(
-                            RichText::new("New folder")
-                                .font(fonts::ui_medium(20.0))
-                                .color(pal.ink),
-                        );
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(format!("Create a folder in {folder_name}."))
-                                .font(fonts::ui(12.5))
-                                .color(pal.muted),
-                        );
-                        ui.add_space(16.0);
-                        let field = Frame::NONE
-                            .fill(pal.input_bg)
-                            .stroke(Stroke::new(1.0, pal.hairline))
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(10, 8));
-                        let response = field
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(name)
-                                        .frame(Frame::NONE)
-                                        .hint_text("Folder name")
-                                        .font(fonts::ui(13.5))
-                                        .text_color(pal.ink)
-                                        .margin(Margin::same(0))
-                                        .desired_width(f32::INFINITY),
-                                )
-                            })
-                            .inner;
-                        if *focus {
-                            response.request_focus();
-                            *focus = false;
-                        }
-                        let enter = (response.lost_focus() || response.has_focus())
-                            && ui.input(|input| input.key_pressed(Key::Enter));
-                        if enter && !name.trim().is_empty() {
-                            submit_folder = Some(name.trim().to_string());
-                        }
-                        ui.add_space(20.0);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let valid = !name.trim().is_empty();
-                            if button(ui, pal, "Create", None, ButtonKind::Primary, valid, 0.0)
-                                .clicked()
-                                && valid
-                            {
-                                submit_folder = Some(name.trim().to_string());
-                            }
-                            ui.add_space(8.0);
-                            if button(ui, pal, "Cancel", None, ButtonKind::Ghost, true, 0.0)
-                                .clicked()
-                            {
-                                cancel = true;
-                            }
-                        });
-                    }
-                    LibraryDialog::RenameFolder { name, focus, .. } => {
-                        ui.label(
-                            RichText::new("Rename folder")
-                                .font(fonts::ui_medium(20.0))
-                                .color(pal.ink),
-                        );
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new("Choose a name for the new folder.")
-                                .font(fonts::ui(12.5))
-                                .color(pal.muted),
-                        );
-                        ui.add_space(16.0);
-                        let field = Frame::NONE
-                            .fill(pal.input_bg)
-                            .stroke(Stroke::new(1.0, pal.hairline))
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(10, 8));
-                        let response = field
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(name)
-                                        .frame(Frame::NONE)
-                                        .hint_text("New folder")
-                                        .font(fonts::ui(13.5))
-                                        .text_color(pal.ink)
-                                        .margin(Margin::same(0))
-                                        .desired_width(f32::INFINITY),
-                                )
-                            })
-                            .inner;
-                        if *focus {
-                            response.request_focus();
-                            *focus = false;
-                        }
-                        let enter = (response.lost_focus() || response.has_focus())
-                            && ui.input(|input| input.key_pressed(Key::Enter));
-                        if enter && !name.trim().is_empty() {
-                            submit_folder = Some(name.trim().to_string());
-                        }
-                        ui.add_space(20.0);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let valid = !name.trim().is_empty();
-                            if button(ui, pal, "Rename", None, ButtonKind::Primary, valid, 0.0)
-                                .clicked()
-                                && valid
-                            {
-                                submit_folder = Some(name.trim().to_string());
-                            }
-                            ui.add_space(8.0);
-                            if button(ui, pal, "Cancel", None, ButtonKind::Ghost, true, 0.0)
-                                .clicked()
-                            {
-                                cancel = true;
-                            }
-                        });
-                    }
                     LibraryDialog::ImportChoice {
                         source,
                         is_dir,
@@ -5024,19 +3989,34 @@ impl JpdfApp {
                             }
                         });
                     }
-                    LibraryDialog::ConfirmDeleteFolder { path, name } => {
+                    LibraryDialog::ConfirmDeleteFolder {
+                        path,
+                        name,
+                        shortcut,
+                    } => {
+                        let title = if *shortcut {
+                            "Remove shortcut?"
+                        } else {
+                            "Delete folder?"
+                        };
                         ui.label(
-                            RichText::new("Delete folder?")
+                            RichText::new(title)
                                 .font(fonts::ui_medium(20.0))
                                 .color(pal.ink),
                         );
                         ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(format!(
+                        let caption = if *shortcut {
+                            "Remove this folder shortcut from the Library folder? The original folder stays on this PC."
+                                .to_string()
+                        } else {
+                            format!(
                                 "This removes “{name}” and everything inside it from the Library folder."
-                            ))
-                            .font(fonts::ui(12.5))
-                            .color(pal.muted),
+                            )
+                        };
+                        ui.label(
+                            RichText::new(caption)
+                                .font(fonts::ui(12.5))
+                                .color(pal.muted),
                         );
                         ui.add_space(8.0);
                         let path_text = path.display().to_string();
@@ -5063,6 +4043,83 @@ impl JpdfApp {
                             }
                         });
                     }
+                    LibraryDialog::ConfirmDeleteBook {
+                        path,
+                        name,
+                        shortcut,
+                    } => {
+                        ui.label(
+                            RichText::new("Delete book?")
+                                .font(fonts::ui_medium(20.0))
+                                .color(pal.ink),
+                        );
+                        ui.add_space(6.0);
+                        let caption = if *shortcut {
+                            format!(
+                                "Remove “{name}” shortcut from the Library folder? The original PDF stays on this PC."
+                            )
+                        } else {
+                            format!("Delete “{name}” from the Library folder?")
+                        };
+                        ui.label(
+                            RichText::new(caption)
+                                .font(fonts::ui(12.5))
+                                .color(pal.muted),
+                        );
+                        ui.add_space(8.0);
+                        let path_text = path.display().to_string();
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(path_text)
+                                    .font(fonts::ui(11.5))
+                                    .color(pal.muted),
+                            )
+                            .truncate(),
+                        );
+                        ui.add_space(20.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if button(ui, pal, "Delete", None, ButtonKind::Danger, true, 0.0)
+                                .clicked()
+                            {
+                                confirm_delete = true;
+                            }
+                            ui.add_space(8.0);
+                            if button(ui, pal, "Cancel", None, ButtonKind::Ghost, true, 0.0)
+                                .clicked()
+                            {
+                                cancel = true;
+                            }
+                        });
+                    }
+                    LibraryDialog::ConfirmResetProgress { name, .. } => {
+                        ui.label(
+                            RichText::new("Reset reading progress?")
+                                .font(fonts::ui_medium(20.0))
+                                .color(pal.ink),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Return “{name}” to page 1 next time it opens. Highlights, notes and bookmarks stay saved."
+                            ))
+                            .font(fonts::ui(12.5))
+                            .color(pal.muted),
+                        );
+                        ui.add_space(20.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if button(ui, pal, "Reset", None, ButtonKind::Primary, true, 0.0)
+                                .clicked()
+                            {
+                                confirm_delete = true;
+                            }
+                            ui.add_space(8.0);
+                            if button(ui, pal, "Cancel", None, ButtonKind::Ghost, true, 0.0)
+                                .clicked()
+                            {
+                                cancel = true;
+                            }
+                        });
+                    }
                 }
             });
 
@@ -5071,43 +4128,6 @@ impl JpdfApp {
             return;
         }
         match dialog {
-            LibraryDialog::NewFolder { name, .. } => {
-                if let Some(submit) = submit_folder {
-                    match self.create_library_folder(&submit) {
-                        Ok(()) => self.set_toast("Folder created."),
-                        Err(error) => {
-                            self.set_toast(error);
-                            self.library_dialog = Some(LibraryDialog::NewFolder {
-                                name: submit,
-                                focus: true,
-                            });
-                        }
-                    }
-                } else {
-                    self.library_dialog = Some(LibraryDialog::NewFolder { name, focus: false });
-                }
-            }
-            LibraryDialog::RenameFolder { path, name, .. } => {
-                if let Some(submit) = submit_folder {
-                    match self.rename_library_folder(&path, &submit) {
-                        Ok(_) => self.set_toast("Folder renamed."),
-                        Err(error) => {
-                            self.set_toast(error);
-                            self.library_dialog = Some(LibraryDialog::RenameFolder {
-                                path,
-                                name: submit,
-                                focus: true,
-                            });
-                        }
-                    }
-                } else {
-                    self.library_dialog = Some(LibraryDialog::RenameFolder {
-                        path,
-                        name,
-                        focus: false,
-                    });
-                }
-            }
             LibraryDialog::ImportChoice {
                 source,
                 is_dir,
@@ -5127,11 +4147,41 @@ impl JpdfApp {
                     });
                 }
             }
-            LibraryDialog::ConfirmDeleteFolder { path, name } => {
+            LibraryDialog::ConfirmDeleteFolder {
+                path,
+                name,
+                shortcut,
+            } => {
                 if confirm_delete {
                     self.delete_library_path(&path);
                 } else {
-                    self.library_dialog = Some(LibraryDialog::ConfirmDeleteFolder { path, name });
+                    self.library_dialog = Some(LibraryDialog::ConfirmDeleteFolder {
+                        path,
+                        name,
+                        shortcut,
+                    });
+                }
+            }
+            LibraryDialog::ConfirmDeleteBook {
+                path,
+                name,
+                shortcut,
+            } => {
+                if confirm_delete {
+                    self.delete_library_path(&path);
+                } else {
+                    self.library_dialog = Some(LibraryDialog::ConfirmDeleteBook {
+                        path,
+                        name,
+                        shortcut,
+                    });
+                }
+            }
+            LibraryDialog::ConfirmResetProgress { path, name } => {
+                if confirm_delete {
+                    self.reset_book_progress(&path);
+                } else {
+                    self.library_dialog = Some(LibraryDialog::ConfirmResetProgress { path, name });
                 }
             }
         }
@@ -5395,7 +4445,7 @@ impl JpdfApp {
                                         button(
                                             ui,
                                             pal,
-                                            "Set as default…",
+                                            "Set as default",
                                             Some(Icon::ArrowUpRight),
                                             ButtonKind::Secondary,
                                             true,
@@ -5428,7 +4478,7 @@ impl JpdfApp {
                                         ui,
                                         pal,
                                         if update_busy {
-                                            "Checking…"
+                                            "Checking"
                                         } else {
                                             "Check for updates"
                                         },
@@ -5511,9 +4561,10 @@ impl JpdfApp {
                 if self.settings.recents_enabled {
                     let _ = library::ensure_recents();
                 } else if self.library_in_recents() {
-                    self.library_nav.truncate(1);
+                    self.library.nav.truncate(1);
                 }
                 self.tab_picker = None;
+                self.invalidate_library_previews();
                 self.refresh_library();
             }
             ctx.request_repaint();
@@ -6586,8 +5637,8 @@ impl eframe::App for JpdfApp {
             self.handle_cmd(&ctx, cmd);
         }
         self.toast_ui(&ctx, &pal);
-        self.library_dialog_ui(&ctx, &pal);
         self.tab_picker_ui(&ctx, &pal);
+        self.library_dialog_ui(&ctx, &pal);
         self.update_dialog_ui(&ctx, &pal);
 
         self.dispatch_requests();
@@ -6750,6 +5801,1041 @@ fn viewer_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) {
     }
 }
 
+fn collect_cover_requests(
+    entries: &[LibraryEntry],
+    previews: &HashMap<PathBuf, Vec<PathBuf>>,
+    all_books: &[LibraryBookItem],
+    out: &mut Vec<(String, String)>,
+) {
+    let mut push_target = |target: &Path| {
+        out.push((
+            crate::storage::normalize_path(target),
+            target.to_string_lossy().to_string(),
+        ));
+    };
+    for entry in entries {
+        if !entry.is_dir && !entry.missing {
+            push_target(&entry.target);
+        }
+    }
+    for preview_list in previews.values() {
+        for target in preview_list {
+            push_target(target);
+        }
+    }
+    for book in all_books {
+        if !book.entry.is_dir && !book.entry.missing {
+            push_target(&book.entry.target);
+        }
+    }
+}
+
+fn library_scanned_entries(nav: &[LibrarySegment], recents_enabled: bool) -> Vec<LibraryEntry> {
+    let dir = nav
+        .last()
+        .map(|segment| segment.path.as_path())
+        .unwrap_or_else(|| Path::new(""));
+    let mut entries = library::scan_dir(dir);
+    if nav.len() == 1 && !recents_enabled {
+        entries.retain(|entry| {
+            !(entry.is_dir && !entry.shortcut && library::is_recents_dir(&entry.path))
+        });
+    }
+    entries
+}
+
+fn refresh_library_browser(browser: &mut LibraryBrowserState, recents_enabled: bool) {
+    let entries = library_scanned_entries(&browser.nav, recents_enabled);
+    let folder_paths: HashSet<PathBuf> = entries
+        .iter()
+        .filter(|entry| entry.is_dir && !entry.missing)
+        .map(|entry| entry.path.clone())
+        .collect();
+    for entry in &entries {
+        if entry.is_dir && !entry.missing && !browser.folder_previews.contains_key(&entry.path) {
+            let previews = library::preview_pdfs(&entry.target, 3);
+            browser.folder_previews.insert(entry.path.clone(), previews);
+        }
+    }
+    browser
+        .folder_previews
+        .retain(|path, _| folder_paths.contains(path));
+    browser.entries = entries;
+    if browser.view == LibraryView::AllBooks {
+        browser.all_books = build_all_books_list(recents_enabled);
+    }
+}
+
+fn build_all_books_list(recents_enabled: bool) -> Vec<LibraryBookItem> {
+    let root = library::library_root();
+    let root_segment = LibrarySegment { path: root.clone() };
+    let nested = library::walk_books(&root, recents_enabled);
+    let mut dedup: HashMap<String, LibraryBookItem> = HashMap::new();
+    for nested_book in nested {
+        let key = crate::storage::normalize_path(&nested_book.entry.target);
+        let mut nav = Vec::with_capacity(1 + nested_book.folders.len());
+        nav.push(root_segment.clone());
+        for (_name, path) in nested_book.folders {
+            nav.push(LibrarySegment { path });
+        }
+        let is_recents = nav
+            .last()
+            .is_some_and(|segment| library::is_recents_dir(&segment.path));
+        let item = LibraryBookItem {
+            entry: nested_book.entry,
+            nav,
+            key: key.clone(),
+        };
+        match dedup.get(&key) {
+            Some(existing) => {
+                let existing_recents = existing
+                    .nav
+                    .last()
+                    .is_some_and(|segment| library::is_recents_dir(&segment.path));
+                if existing_recents && !is_recents {
+                    dedup.insert(key, item);
+                }
+            }
+            None => {
+                dedup.insert(key, item);
+            }
+        }
+    }
+    let mut books: Vec<LibraryBookItem> = dedup.into_values().collect();
+    books.sort_by(|a, b| {
+        a.entry
+            .name
+            .to_lowercase()
+            .cmp(&b.entry.name.to_lowercase())
+            .then_with(|| a.entry.name.cmp(&b.entry.name))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    books
+}
+
+/// Shared Library browser used by the main Library page and by the tab "+"
+/// open-panel popup: header with clickable Library title and Folders / All
+/// books toggle, folder illustration/cover grid, drag/drop and context menus.
+fn library_browser_ui(
+    ui: &mut Ui,
+    pal: &Palette,
+    browser: &mut LibraryBrowserState,
+    storage: &Storage,
+    cover_textures: &HashMap<String, (TextureHandle, f32)>,
+    logo: &TextureHandle,
+) -> LibraryUiActions {
+    let mut actions = LibraryUiActions::default();
+    let ctx = ui.ctx().clone();
+    let bg_response = ui.interact(
+        ui.max_rect(),
+        ui.scope_id().with("jpdf-library-bg"),
+        Sense::click(),
+    );
+    let max_scroll_h = ui.available_height().max(120.0);
+    let entries = browser.entries.clone();
+    let nav = browser.nav.clone();
+    let view = browser.view;
+    let all_books = browser.all_books.clone();
+    let folder_previews = browser.folder_previews.clone();
+    let in_recents = nav
+        .last()
+        .is_some_and(|segment| library::is_recents_dir(&segment.path));
+    let mut drag_previous = browser.drag.clone();
+    if let Some(drag) = drag_previous.as_mut()
+        && let Some(pointer) = ctx.pointer_latest_pos()
+    {
+        drag.pointer = pointer;
+    }
+    let mut drag_start: Option<LibraryDrag> = None;
+    let mut inline_edit = browser.inline_edit.take();
+    let had_inline_edit = inline_edit.is_some();
+    let mut pending_edit: Option<InlineFolderEdit> = None;
+    let mut inline_commit = false;
+    let mut inline_cancel = false;
+    let mut card_rects: Vec<(PathBuf, Rect, bool, PathBuf)> = Vec::new();
+    let mut records: HashMap<String, BookRecord> = HashMap::new();
+    for entry in entries.iter().filter(|entry| !entry.is_dir && !entry.missing) {
+        let key = crate::storage::normalize_path(&entry.target);
+        if let Some(record) = storage.book_by_path(&key) {
+            records.insert(key, record);
+        }
+    }
+    for book in &all_books {
+        if !records.contains_key(&book.key) {
+            if let Some(record) = storage.book_by_path(&book.key) {
+                records.insert(book.key.clone(), record);
+            }
+        }
+    }
+
+    ScrollArea::vertical()
+        .max_height(max_scroll_h)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let avail_w = ui.available_width();
+            let margin = ((avail_w - 980.0) * 0.5).clamp(28.0, 160.0);
+            let content_w = (avail_w - 2.0 * margin).max(200.0);
+
+            // ---- Header: clickable Library title, count and view toggle ----
+            let (header, _) = ui.allocate_exact_size(vec2(avail_w, 72.0), Sense::hover());
+            let left = header.min.x + margin;
+            let right = header.max.x - margin;
+            let can_go_root = nav.len() > 1 || view != LibraryView::Folders;
+            let title_w = text_width(ui, "Library", fonts::ui_medium(24.0));
+            let title_rect = Rect::from_min_size(
+                pos2(left - 4.0, header.min.y + 12.0),
+                vec2(title_w + 8.0, 40.0),
+            );
+            let title_resp =
+                ui.interact(title_rect, ui.scope_id().with("jpdf-library-title"), Sense::click());
+            if title_resp.clicked() && can_go_root && !had_inline_edit {
+                actions.go_root = true;
+            }
+            if title_resp.hovered() && can_go_root {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let title_color = if title_resp.hovered() && can_go_root {
+                pal.accent_text
+            } else {
+                pal.ink
+            };
+            let count = if view == LibraryView::AllBooks {
+                match all_books.len() {
+                    0 => "No books".to_string(),
+                    1 => "1 book".to_string(),
+                    n => format!("{n} books"),
+                }
+            } else {
+                match entries.len() {
+                    0 => "Empty folder".to_string(),
+                    1 => "1 item".to_string(),
+                    n => format!("{n} items"),
+                }
+            };
+            {
+                let painter = ui.painter().with_clip_rect(ui.clip_rect());
+                let galley = painter.layout_no_wrap("Library".to_string(), fonts::ui_medium(24.0), title_color);
+                let size = galley.size();
+                let title_pos = pos2(left, header.min.y + 18.0);
+                painter.galley(title_pos, galley, title_color);
+                painter.text(
+                    pos2(left + size.x + 12.0, title_pos.y + size.y - 3.0),
+                    Align2::LEFT_BOTTOM,
+                    count,
+                    fonts::ui(12.0),
+                    pal.muted,
+                );
+            }
+            let view_options = [
+                (LibraryView::Folders, "Folders"),
+                (LibraryView::AllBooks, "All books"),
+            ];
+            let seg_w = segmented_width(ui, &view_options);
+            let seg_rect = Rect::from_min_size(
+                pos2(right - seg_w, header.min.y + 24.0),
+                vec2(seg_w, 26.0),
+            );
+            {
+                let mut child = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(seg_rect)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                if let Some(picked) = segmented(&mut child, pal, &view_options, view)
+                    && !had_inline_edit
+                {
+                    actions.switch_view = Some(picked);
+                }
+            }
+            ui.add_space(8.0);
+
+            if view == LibraryView::Folders {
+                if entries.is_empty() {
+                    let (rect, _) = ui.allocate_exact_size(vec2(avail_w, 320.0), Sense::hover());
+                    let cx = rect.center().x;
+                    let top = rect.min.y + 64.0;
+                    {
+                        let painter = ui.painter().with_clip_rect(ui.clip_rect());
+                        if in_recents {
+                            paint_icon(
+                                &painter,
+                                Rect::from_center_size(pos2(cx, top + 20.0), Vec2::splat(40.0)),
+                                Icon::Clock,
+                                pal.muted,
+                                1.7,
+                            );
+                            painter.text(
+                                pos2(cx, top + 54.0),
+                                Align2::CENTER_TOP,
+                                "No recent files yet",
+                                fonts::ui_medium(21.0),
+                                pal.ink,
+                            );
+                            painter.text(
+                                pos2(cx, top + 90.0),
+                                Align2::CENTER_TOP,
+                                "PDFs opened from outside the Library appear here as shortcuts.",
+                                fonts::ui(13.0),
+                                pal.muted,
+                            );
+                        } else if nav.len() == 1 {
+                            painter.image(
+                                logo.id(),
+                                Rect::from_center_size(pos2(cx, top + 20.0), Vec2::splat(44.0)),
+                                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                            painter.text(
+                                pos2(cx, top + 54.0),
+                                Align2::CENTER_TOP,
+                                "Your library is empty",
+                                fonts::ui_medium(21.0),
+                                pal.ink,
+                            );
+                            painter.text(
+                                pos2(cx, top + 90.0),
+                                Align2::CENTER_TOP,
+                                "Right-click to import a PDF or create a folder.",
+                                fonts::ui(13.0),
+                                pal.muted,
+                            );
+                        } else {
+                            paint_icon(
+                                &painter,
+                                Rect::from_center_size(pos2(cx, top + 20.0), Vec2::splat(40.0)),
+                                Icon::Folder,
+                                pal.muted,
+                                1.7,
+                            );
+                            painter.text(
+                                pos2(cx, top + 54.0),
+                                Align2::CENTER_TOP,
+                                "This folder is empty",
+                                fonts::ui_medium(21.0),
+                                pal.ink,
+                            );
+                            painter.text(
+                                pos2(cx, top + 90.0),
+                                Align2::CENTER_TOP,
+                                "Right-click to import a PDF or create a folder.",
+                                fonts::ui(13.0),
+                                pal.muted,
+                            );
+                        }
+                    }
+                    ui.add_space(24.0);
+                    return;
+                }
+
+                let gap_x = 28.0_f32;
+                let gap_y = 28.0_f32;
+                let min_card_w = 168.0_f32;
+                let capacity = (((content_w + gap_x) / (min_card_w + gap_x)).floor() as usize)
+                    .clamp(1, 5);
+                let cols = capacity.min(entries.len()).max(1);
+                let card_w =
+                    ((content_w - gap_x * (cols - 1) as f32) / cols as f32).min(214.0);
+                let grid_left = left;
+                let cover_h = (card_w * 4.0 / 3.0).round();
+                let text_h = 82.0_f32;
+                let cell_h = cover_h + text_h;
+                let rows = entries.len().div_ceil(cols);
+                let grid_h =
+                    rows as f32 * cell_h + rows.saturating_sub(1) as f32 * gap_y + 36.0;
+                let (grid, _) = ui.allocate_exact_size(vec2(avail_w, grid_h), Sense::hover());
+                let clip = ui.clip_rect();
+                let painter = ui.painter().with_clip_rect(clip);
+
+                for (index, entry) in entries.iter().enumerate() {
+                    let col = index % cols;
+                    let row = index / cols;
+                    let cell = Rect::from_min_size(
+                        pos2(
+                            grid_left + col as f32 * (card_w + gap_x),
+                            grid.min.y + row as f32 * (cell_h + gap_y),
+                        ),
+                        vec2(card_w, cell_h),
+                    );
+                    if !cell.intersects(clip) {
+                        continue;
+                    }
+                    let cover = Rect::from_min_size(cell.min, vec2(card_w, cover_h));
+                    let is_folder = entry.is_dir;
+                    let shortcut = entry.shortcut;
+                    let missing = entry.missing;
+                    let managed = library::is_recents_dir(&entry.path);
+                    let can_drag = !is_folder && !missing && !in_recents;
+                    let key = crate::storage::normalize_path(&entry.target);
+                    let record = if is_folder { None } else { records.get(&key) };
+                    let sense = if can_drag {
+                        Sense::click_and_drag()
+                    } else {
+                        Sense::click()
+                    };
+                    let response =
+                        ui.interact(cell, ui.scope_id().with(("jpdf-entry", index)), sense);
+                    let editing_this = inline_edit
+                        .as_ref()
+                        .is_some_and(|edit| edit.path == entry.path);
+                    card_rects.push((
+                        entry.path.clone(),
+                        cell,
+                        is_folder,
+                        if is_folder {
+                            if shortcut {
+                                entry.target.clone()
+                            } else {
+                                entry.path.clone()
+                            }
+                        } else {
+                            PathBuf::new()
+                        },
+                    ));
+                    if can_drag && !had_inline_edit && response.drag_started() {
+                        drag_start = Some(LibraryDrag {
+                            path: entry.path.clone(),
+                            name: entry.name.clone(),
+                            pointer: ctx.pointer_latest_pos().unwrap_or(cell.center()),
+                        });
+                    }
+                    let hovered = response.hovered() || response.dragged();
+                    if is_folder {
+                        let previews = folder_previews
+                            .get(&entry.path)
+                            .cloned()
+                            .unwrap_or_default();
+                        let slots: Vec<Option<&(TextureHandle, f32)>> = previews
+                            .iter()
+                            .map(|target| {
+                                let preview_key = crate::storage::normalize_path(target);
+                                cover_textures.get(&preview_key)
+                            })
+                            .collect();
+                        paint_library_folder(&painter, pal, cover, &slots, hovered, shortcut);
+                        if missing {
+                            painter.text(
+                                cover.center(),
+                                Align2::CENTER_CENTER,
+                                "Folder not found",
+                                fonts::ui(12.5),
+                                pal.danger,
+                            );
+                        }
+                    } else {
+                        paint_pdf_cover(
+                            &painter,
+                            pal,
+                            cover,
+                            &entry.name,
+                            cover_textures.get(&key),
+                            missing,
+                            shortcut,
+                            hovered,
+                        );
+                    }
+                    if drag_previous.as_ref().is_some_and(|drag| {
+                        !in_recents
+                            && !managed
+                            && drag.path != entry.path
+                            && cell.contains(drag.pointer)
+                    }) {
+                        painter.rect_stroke(
+                            cover.expand(2.0),
+                            CornerRadius::same(5),
+                            Stroke::new(2.0, pal.accent),
+                            StrokeKind::Inside,
+                        );
+                    }
+
+                    let meta_y = if editing_this {
+                        let edit = inline_edit.as_mut().expect("editing folder");
+                        let field_rect = Rect::from_min_size(
+                            pos2(cover.min.x, cover.max.y + 8.0),
+                            vec2(card_w, 26.0),
+                        );
+                        {
+                            let painter = ui.painter().with_clip_rect(ui.clip_rect());
+                            painter.rect_filled(field_rect, CornerRadius::same(4), pal.input_bg);
+                            painter.rect_stroke(
+                                field_rect.shrink(0.5),
+                                CornerRadius::same(4),
+                                Stroke::new(1.0, pal.accent),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        let edit_id = ui.scope_id().with(("jpdf-inline-folder", index));
+                        let inner = field_rect.shrink2(vec2(6.0, 3.0));
+                        let mut child = ui.new_child(
+                            UiBuilder::new()
+                                .max_rect(inner)
+                                .layout(Layout::left_to_right(Align::Center)),
+                        );
+                        let resp = child.add(
+                            egui::TextEdit::singleline(&mut edit.name)
+                                .id(edit_id)
+                                .frame(Frame::NONE)
+                                .font(fonts::ui_medium(13.5))
+                                .text_color(pal.ink)
+                                .margin(Margin::same(0))
+                                .desired_width(inner.width()),
+                        );
+                        if edit.focus {
+                            resp.request_focus();
+                            if let Some(mut state) =
+                                egui::text_edit::TextEditState::load(&ctx, edit_id)
+                            {
+                                state.cursor.set_char_range(Some(
+                                    egui::text_selection::CCursorRange::select_all_str(&edit.name),
+                                ));
+                                state.store(&ctx, edit_id);
+                            }
+                            edit.focus = false;
+                        }
+                        let enter =
+                            resp.has_focus() && ctx.input(|input| input.key_pressed(Key::Enter));
+                        let escape = ctx.input(|input| input.key_pressed(Key::Escape));
+                        if escape {
+                            inline_cancel = true;
+                        } else if enter || resp.lost_focus() {
+                            inline_commit = true;
+                        }
+                        field_rect.max.y + 3.0
+                    } else {
+                        let title_size = paint_clamped(
+                            &painter,
+                            pos2(cover.min.x, cover.max.y + 10.0),
+                            card_w,
+                            2,
+                            &entry.name,
+                            fonts::ui_medium(14.0),
+                            if missing { pal.muted } else { pal.ink },
+                        );
+                        cover.max.y + 10.0 + title_size.y + 1.0
+                    };
+                    let (meta, meta_color) = if missing {
+                        (
+                            if is_folder {
+                                "Folder missing".to_string()
+                            } else {
+                                "File missing".to_string()
+                            },
+                            pal.danger,
+                        )
+                    } else if is_folder {
+                        (
+                            if shortcut {
+                                "Shortcut folder".to_string()
+                            } else {
+                                "Folder".to_string()
+                            },
+                            pal.muted,
+                        )
+                    } else if let Some(book) = record {
+                        if book.last_page > 1 {
+                            (
+                                format!("Page {} of {}", book.last_page, book.page_count),
+                                pal.muted,
+                            )
+                        } else if book.page_count == 1 {
+                            ("1 page".to_string(), pal.muted)
+                        } else {
+                            (format!("{} pages", book.page_count), pal.muted)
+                        }
+                    } else {
+                        ("PDF".to_string(), pal.muted)
+                    };
+                    paint_truncated(
+                        &painter,
+                        pos2(cover.min.x, meta_y),
+                        card_w,
+                        &meta,
+                        fonts::ui(11.5),
+                        meta_color,
+                    );
+                    if !missing
+                        && !is_folder
+                        && let Some(book) = record
+                        && book.last_page > 1
+                    {
+                        let progress = (book.last_page as f32 / book.page_count.max(1) as f32)
+                            .clamp(0.0, 1.0);
+                        let bar_y = meta_y + 19.0;
+                        let track = Rect::from_min_max(
+                            pos2(cover.min.x, bar_y),
+                            pos2(cover.max.x, bar_y + 3.0),
+                        );
+                        painter.rect_filled(
+                            track,
+                            CornerRadius::same(2),
+                            with_alpha(pal.accent, 0.20),
+                        );
+                        if progress > 0.0 {
+                            let filled = Rect::from_min_max(
+                                track.min,
+                                pos2(track.min.x + track.width() * progress, track.max.y),
+                            );
+                            painter.rect_filled(filled, CornerRadius::same(2), pal.accent);
+                        }
+                    }
+
+                    if !had_inline_edit {
+                    Popup::context_menu(&response)
+                        .frame(popover_frame(pal))
+                        .layout(Layout::top_down_justified(Align::Min))
+                        .width(220.0)
+                        .show(|ui| {
+                            ui.set_width(208.0);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            if is_folder {
+                                if menu_item(
+                                    ui,
+                                    pal,
+                                    Some(Icon::FolderOpen),
+                                    "Show in File Explorer",
+                                    None,
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    actions.show_in_explorer = Some(entry.path.clone());
+                                    ui.close();
+                                }
+                                if !managed {
+                                    if menu_item(
+                                        ui,
+                                        pal,
+                                        Some(Icon::PenLine),
+                                        "Rename folder",
+                                        None,
+                                        None,
+                                    )
+                                    .clicked()
+                                    {
+                                        pending_edit = Some(InlineFolderEdit {
+                                            path: entry.path.clone(),
+                                            name: entry.name.clone(),
+                                            shortcut,
+                                            focus: true,
+                                        });
+                                        ui.close();
+                                    }
+                                    menu_divider(ui, pal);
+                                    let label = if shortcut {
+                                        "Remove shortcut"
+                                    } else {
+                                        "Delete folder"
+                                    };
+                                    if menu_item(ui, pal, Some(Icon::Trash), label, None, None)
+                                        .clicked()
+                                    {
+                                        actions.dialog = Some(LibraryDialog::ConfirmDeleteFolder {
+                                            path: entry.path.clone(),
+                                            name: entry.name.clone(),
+                                            shortcut,
+                                        });
+                                        ui.close();
+                                    }
+                                }
+                            } else {
+                                if menu_item(
+                                    ui,
+                                    pal,
+                                    Some(Icon::FolderOpen),
+                                    "Show in File Explorer",
+                                    None,
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    actions.show_in_explorer = Some(entry.path.clone());
+                                    ui.close();
+                                }
+                                if menu_item(
+                                    ui,
+                                    pal,
+                                    Some(Icon::Undo),
+                                    "Reset book progress",
+                                    None,
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    actions.dialog =
+                                        Some(LibraryDialog::ConfirmResetProgress {
+                                            path: key.clone(),
+                                            name: entry.name.clone(),
+                                        });
+                                    ui.close();
+                                }
+                                menu_divider(ui, pal);
+                                if menu_item(ui, pal, Some(Icon::Trash), "Delete", None, None)
+                                    .clicked()
+                                {
+                                    actions.dialog = Some(LibraryDialog::ConfirmDeleteBook {
+                                        path: entry.path.clone(),
+                                        name: entry.name.clone(),
+                                        shortcut,
+                                    });
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                    if !had_inline_edit && response.clicked() && !missing {
+                        if is_folder {
+                            actions.enter_folder = Some(LibrarySegment {
+                                path: if shortcut {
+                                    entry.target.clone()
+                                } else {
+                                    entry.path.clone()
+                                },
+                            });
+                        } else {
+                            actions.open_book = Some(entry.target.clone());
+                        }
+                    }
+                    if hovered && !had_inline_edit {
+                        ctx.set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                }
+                ui.add_space(32.0);
+            } else {
+                // ---- All books view ----
+                if all_books.is_empty() {
+                    let (rect, _) = ui.allocate_exact_size(vec2(avail_w, 320.0), Sense::hover());
+                    let cx = rect.center().x;
+                    let top = rect.min.y + 64.0;
+                    let painter = ui.painter().with_clip_rect(ui.clip_rect());
+                    paint_icon(
+                        &painter,
+                        Rect::from_center_size(pos2(cx, top + 20.0), Vec2::splat(40.0)),
+                        Icon::BookOpen,
+                        pal.muted,
+                        1.7,
+                    );
+                    painter.text(
+                        pos2(cx, top + 54.0),
+                        Align2::CENTER_TOP,
+                        "No books yet",
+                        fonts::ui_medium(21.0),
+                        pal.ink,
+                    );
+                    painter.text(
+                        pos2(cx, top + 90.0),
+                        Align2::CENTER_TOP,
+                        "Right-click to switch to folder view and add PDFs.",
+                        fonts::ui(13.0),
+                        pal.muted,
+                    );
+                    ui.add_space(24.0);
+                    return;
+                }
+
+                let gap_x = 28.0_f32;
+                let gap_y = 28.0_f32;
+                let min_card_w = 168.0_f32;
+                let capacity = (((content_w + gap_x) / (min_card_w + gap_x)).floor() as usize)
+                    .clamp(1, 5);
+                let cols = capacity.min(all_books.len()).max(1);
+                let card_w =
+                    ((content_w - gap_x * (cols - 1) as f32) / cols as f32).min(214.0);
+                let grid_left = left;
+                let cover_h = (card_w * 4.0 / 3.0).round();
+                let text_h = 82.0_f32;
+                let cell_h = cover_h + text_h;
+                let rows = all_books.len().div_ceil(cols);
+                let grid_h =
+                    rows as f32 * cell_h + rows.saturating_sub(1) as f32 * gap_y + 36.0;
+                let (grid, _) = ui.allocate_exact_size(vec2(avail_w, grid_h), Sense::hover());
+                let clip = ui.clip_rect();
+                let painter = ui.painter().with_clip_rect(clip);
+
+                for (index, book) in all_books.iter().enumerate() {
+                    let col = index % cols;
+                    let row = index / cols;
+                    let cell = Rect::from_min_size(
+                        pos2(
+                            grid_left + col as f32 * (card_w + gap_x),
+                            grid.min.y + row as f32 * (cell_h + gap_y),
+                        ),
+                        vec2(card_w, cell_h),
+                    );
+                    if !cell.intersects(clip) {
+                        continue;
+                    }
+                    let cover = Rect::from_min_size(cell.min, vec2(card_w, cover_h));
+                    let entry = &book.entry;
+                    let missing = entry.missing;
+                    let shortcut = entry.shortcut;
+                    let record = records.get(&book.key);
+                    let response =
+                        ui.interact(cell, ui.scope_id().with(("jpdf-book", index)), Sense::click());
+                    let hovered = response.hovered();
+                    paint_pdf_cover(
+                        &painter,
+                        pal,
+                        cover,
+                        &entry.name,
+                        cover_textures.get(&book.key),
+                        missing,
+                        shortcut,
+                        hovered,
+                    );
+                    let title_size = paint_clamped(
+                        &painter,
+                        pos2(cover.min.x, cover.max.y + 10.0),
+                        card_w,
+                        2,
+                        &entry.name,
+                        fonts::ui_medium(14.0),
+                        if missing { pal.muted } else { pal.ink },
+                    );
+                    let (meta, meta_color) = if missing {
+                        ("File missing".to_string(), pal.danger)
+                    } else if let Some(record) = record {
+                        if record.last_page > 1 {
+                            (
+                                format!("Page {} of {}", record.last_page, record.page_count),
+                                pal.muted,
+                            )
+                        } else if record.page_count == 1 {
+                            ("1 page".to_string(), pal.muted)
+                        } else {
+                            (format!("{} pages", record.page_count), pal.muted)
+                        }
+                    } else {
+                        ("PDF".to_string(), pal.muted)
+                    };
+                    let meta_y = cover.max.y + 10.0 + title_size.y + 1.0;
+                    paint_truncated(
+                        &painter,
+                        pos2(cover.min.x, meta_y),
+                        card_w,
+                        &meta,
+                        fonts::ui(11.5),
+                        meta_color,
+                    );
+                    if !missing
+                        && let Some(record) = record
+                        && record.last_page > 1
+                    {
+                        let progress = (record.last_page as f32 / record.page_count.max(1) as f32)
+                            .clamp(0.0, 1.0);
+                        let bar_y = meta_y + 19.0;
+                        let track = Rect::from_min_max(
+                            pos2(cover.min.x, bar_y),
+                            pos2(cover.max.x, bar_y + 3.0),
+                        );
+                        painter.rect_filled(
+                            track,
+                            CornerRadius::same(2),
+                            with_alpha(pal.accent, 0.20),
+                        );
+                        if progress > 0.0 {
+                            let filled = Rect::from_min_max(
+                                track.min,
+                                pos2(track.min.x + track.width() * progress, track.max.y),
+                            );
+                            painter.rect_filled(filled, CornerRadius::same(2), pal.accent);
+                        }
+                    }
+
+                    Popup::context_menu(&response)
+                        .frame(popover_frame(pal))
+                        .layout(Layout::top_down_justified(Align::Min))
+                        .width(220.0)
+                        .show(|ui| {
+                            ui.set_width(208.0);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            if menu_item(
+                                ui,
+                                pal,
+                                Some(Icon::Folder),
+                                "Show in folder view",
+                                None,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                actions.show_in_folder = Some(book.nav.clone());
+                                ui.close();
+                            }
+                            if menu_item(
+                                ui,
+                                pal,
+                                Some(Icon::FolderOpen),
+                                "Show in File Explorer",
+                                None,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                actions.show_in_explorer = Some(entry.path.clone());
+                                ui.close();
+                            }
+                            if menu_item(
+                                ui,
+                                pal,
+                                Some(Icon::Undo),
+                                "Reset book progress",
+                                None,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                actions.dialog = Some(LibraryDialog::ConfirmResetProgress {
+                                    path: book.key.clone(),
+                                    name: entry.name.clone(),
+                                });
+                                ui.close();
+                            }
+                            menu_divider(ui, pal);
+                            if menu_item(ui, pal, Some(Icon::Trash), "Delete", None, None)
+                                .clicked()
+                            {
+                                actions.dialog = Some(LibraryDialog::ConfirmDeleteBook {
+                                    path: entry.path.clone(),
+                                    name: entry.name.clone(),
+                                    shortcut,
+                                });
+                                ui.close();
+                            }
+                        });
+                    if response.clicked() && !missing {
+                        actions.open_book = Some(entry.target.clone());
+                    }
+                    if hovered {
+                        ctx.set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                }
+                ui.add_space(32.0);
+            }
+        });
+
+    if let Some(edit) = pending_edit {
+        inline_edit = Some(edit);
+    } else if inline_cancel {
+        inline_edit = None;
+    } else if inline_commit {
+        if let Some(edit) = inline_edit.take() {
+            let trimmed = edit.name.trim().to_string();
+            if !trimmed.is_empty() {
+                actions.rename_inline = Some(InlineRename {
+                    path: edit.path,
+                    name: trimmed,
+                    shortcut: edit.shortcut,
+                });
+            }
+        }
+    }
+    browser.inline_edit = inline_edit;
+
+    // Finish/update drag (folder view): PDF onto PDF groups them; PDF onto a
+    // folder moves it inside.
+    let pointer_down = ctx.input(|input| input.pointer.primary_down());
+    if let Some(start) = drag_start {
+        browser.drag = Some(start);
+    } else if let Some(drag) = &mut browser.drag
+        && let Some(pointer) = ctx.pointer_latest_pos()
+    {
+        drag.pointer = pointer;
+    }
+    if !pointer_down
+        && let Some(drag) = browser.drag.take()
+    {
+        if let Some((target_path, _, is_dir, folder_target)) = card_rects
+            .iter()
+            .find(|(path, rect, ..)| *path != drag.path && rect.contains(drag.pointer))
+        {
+            if *is_dir {
+                if folder_target.is_dir() && !library::is_recents_dir(folder_target) {
+                    actions.move_entry = Some((drag.path, folder_target.clone()));
+                }
+            } else {
+                actions.group_pdfs = Some((drag.path, target_path.clone()));
+            }
+        }
+    }
+    if let Some(drag) = &browser.drag {
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            Order::Foreground,
+            Id::unique("jpdf-library-drag"),
+        ));
+        let rect =
+            Rect::from_min_size(pos2(drag.pointer.x + 10.0, drag.pointer.y + 12.0), vec2(190.0, 28.0));
+        painter.rect_filled(rect, CornerRadius::same(4), pal.surface);
+        painter.rect_stroke(
+            rect.shrink(0.5),
+            CornerRadius::same(4),
+            Stroke::new(1.0, pal.hairline),
+            StrokeKind::Inside,
+        );
+        paint_truncated(
+            &painter,
+            pos2(rect.min.x + 10.0, rect.center().y - 8.5),
+            rect.width() - 20.0,
+            &drag.name,
+            fonts::ui_medium(12.5),
+            pal.ink,
+        );
+    }
+
+    // Empty-space context menu.
+    if !had_inline_edit {
+        Popup::context_menu(&bg_response)
+            .frame(popover_frame(pal))
+            .layout(Layout::top_down_justified(Align::Min))
+            .width(220.0)
+            .show(|ui| {
+                ui.set_width(208.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if view == LibraryView::AllBooks {
+                    if menu_item(
+                        ui,
+                        pal,
+                        Some(Icon::Folder),
+                        "Switch to folder view",
+                        None,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        actions.switch_view = Some(LibraryView::Folders);
+                        ui.close();
+                    }
+                } else {
+                    if menu_item(ui, pal, Some(Icon::Refresh), "Refresh", None, None).clicked() {
+                        actions.refresh = true;
+                        ui.close();
+                    }
+                    if !in_recents {
+                        if menu_item(ui, pal, Some(Icon::FolderPlus), "New folder", None, None)
+                            .clicked()
+                        {
+                            actions.new_folder = true;
+                            ui.close();
+                        }
+                        menu_divider(ui, pal);
+                        if menu_item(ui, pal, Some(Icon::BookOpen), "Import file", None, None)
+                            .clicked()
+                        {
+                            actions.import_pdf = true;
+                            ui.close();
+                        }
+                        if menu_item(ui, pal, Some(Icon::FolderOpen), "Import folder", None, None)
+                            .clicked()
+                        {
+                            actions.import_folder = true;
+                            ui.close();
+                        }
+                    }
+                }
+            });
+    }
+
+    actions
+}
+
 fn valid_folder_name(name: &str) -> Result<&str, String> {
     let name = name.trim();
     if name.is_empty() {
@@ -6784,6 +6870,200 @@ fn paint_shortcut_badge(painter: &egui::Painter, pal: &Palette, cover: Rect) {
         pal.ink,
         1.6,
     );
+}
+
+/// Open-folder illustration: an empty open folder has a visible empty interior;
+/// non-empty folders show up to three paper covers peeking out behind the front
+/// flap (with texture once rendered, placeholder paper before that).
+fn paint_library_folder(
+    painter: &egui::Painter,
+    pal: &Palette,
+    cover: Rect,
+    preview_slots: &[Option<&(TextureHandle, f32)>],
+    hovered: bool,
+    shortcut: bool,
+) {
+    let fw = (cover.width() * 0.78).max(96.0);
+    let fh = fw * 0.82;
+    let x0 = cover.center().x - fw * 0.5;
+    let y0 = cover.center().y - fh * 0.5;
+    let x1 = x0 + fw;
+    let y1 = y0 + fh;
+    let tab_h = (fh * 0.14).clamp(8.0, 14.0);
+    let tab_w = fw * 0.38;
+    let body_top = y0 + tab_h;
+    let stroke = Stroke::new(1.0, if hovered { pal.muted } else { pal.hairline });
+    let hover_wash = |rect: Rect, radius: u8| {
+        if hovered {
+            painter.rect_filled(rect, CornerRadius::same(radius), pal.hover);
+        }
+    };
+
+    let body = Rect::from_min_max(pos2(x0, body_top), pos2(x1, y1));
+    painter.rect_filled(body, CornerRadius::same(4), pal.surface);
+    hover_wash(body, 4);
+    painter.rect_stroke(body, CornerRadius::same(4), stroke, StrokeKind::Inside);
+
+    let tab = Rect::from_min_max(pos2(x0, y0), pos2(x0 + tab_w, body_top + 4.0));
+    painter.rect_filled(tab, CornerRadius::same(4), pal.surface);
+    hover_wash(tab, 4);
+    painter.rect_stroke(tab, CornerRadius::same(4), stroke, StrokeKind::Inside);
+
+    // Hollow interior of the open folder.
+    let opening = Rect::from_min_max(
+        pos2(x0 + 5.0, body_top + 5.0),
+        pos2(x1 - 5.0, y1 - 6.0),
+    );
+    painter.rect_filled(opening, CornerRadius::same(2), pal.desk);
+    painter.rect_stroke(
+        opening,
+        CornerRadius::same(2),
+        Stroke::new(1.0, pal.hairline_soft),
+        StrokeKind::Inside,
+    );
+
+    let y_front = y0 + fh * 0.64;
+    if !preview_slots.is_empty() {
+        let n = preview_slots.len().min(3);
+        let gap = 3.0;
+        let max_w = (opening.width() - 8.0 - gap * (n as f32 - 1.0)) / n as f32;
+        let pw = match n {
+            1 => (opening.width() * 0.58).min(max_w),
+            2 => (opening.width() * 0.42).min(max_w),
+            _ => max_w.min(opening.width() * 0.31),
+        };
+        let ph = pw * 4.0 / 3.0;
+        let total = n as f32 * pw + (n as f32 - 1.0) * gap;
+        let start_x = cover.center().x - total * 0.5;
+        let top_y = (y_front + 8.0 - ph).max(y0 + tab_h - 4.0);
+        for (index, slot) in preview_slots.iter().take(3).enumerate() {
+            let rect = Rect::from_min_size(
+                pos2(start_x + index as f32 * (pw + gap), top_y),
+                vec2(pw, ph),
+            );
+            painter.rect_filled(rect, CornerRadius::same(2), pal.paper);
+            if let Some((texture, aspect)) = slot {
+                let card_aspect = rect.width() / rect.height();
+                let image = if *aspect > card_aspect {
+                    Rect::from_center_size(rect.center(), vec2(rect.width(), rect.width() / aspect))
+                } else {
+                    Rect::from_center_size(
+                        rect.center(),
+                        vec2(rect.height() * aspect, rect.height()),
+                    )
+                };
+                painter.image(
+                    texture.id(),
+                    image,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        pos2(rect.min.x + 3.0, rect.min.y + 6.0),
+                        vec2((rect.width() * 0.45).max(4.0), 1.5),
+                    ),
+                    CornerRadius::same(1),
+                    pal.accent,
+                );
+            }
+            painter.rect_stroke(
+                rect.shrink(0.5),
+                CornerRadius::same(2),
+                Stroke::new(1.0, pal.page_border),
+                StrokeKind::Inside,
+            );
+        }
+    }
+
+    let flap = Rect::from_min_max(pos2(x0 - 2.0, y_front), pos2(x1 + 2.0, y1 + 2.0));
+    painter.rect_filled(flap, CornerRadius::same(4), pal.surface);
+    hover_wash(flap, 4);
+    painter.rect_stroke(flap, CornerRadius::same(4), stroke, StrokeKind::Inside);
+
+    if shortcut {
+        paint_shortcut_badge(painter, pal, cover);
+    }
+}
+
+fn paint_pdf_cover(
+    painter: &egui::Painter,
+    pal: &Palette,
+    cover: Rect,
+    name: &str,
+    texture: Option<&(TextureHandle, f32)>,
+    missing: bool,
+    shortcut: bool,
+    hovered: bool,
+) {
+    let strength = if hovered { 1.35 } else { 1.0 };
+    let base_alpha = pal.page_shadow.a() as f32 / 255.0;
+    for (expand, dy, mul) in [
+        (5.0_f32, 2.5_f32, 0.12_f32),
+        (2.6, 1.3, 0.24),
+        (1.0, 0.5, 0.46),
+    ] {
+        let alpha = (base_alpha * mul * strength).clamp(0.0, 0.7);
+        painter.rect_filled(
+            cover.expand(expand).translate(vec2(0.0, dy)),
+            CornerRadius::same(4),
+            with_alpha(pal.page_shadow, alpha),
+        );
+    }
+    painter.rect_filled(
+        cover,
+        CornerRadius::same(4),
+        if missing { pal.surface_alt } else { pal.paper },
+    );
+    if missing {
+        painter.text(
+            cover.center(),
+            Align2::CENTER_CENTER,
+            "File not found",
+            fonts::ui(12.5),
+            pal.danger,
+        );
+    } else if let Some((texture, aspect)) = texture {
+        let card_aspect = cover.width() / cover.height();
+        let image = if *aspect > card_aspect {
+            Rect::from_center_size(cover.center(), vec2(cover.width(), cover.width() / aspect))
+        } else {
+            Rect::from_center_size(cover.center(), vec2(cover.height() * aspect, cover.height()))
+        };
+        painter.image(
+            texture.id(),
+            image,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        let px = cover.min.x + 16.0;
+        let rule_y = cover.min.y + cover.height() * 0.24;
+        painter.rect_filled(
+            Rect::from_min_size(pos2(px, rule_y), vec2(22.0, 2.0)),
+            CornerRadius::same(1),
+            pal.accent,
+        );
+        paint_clamped(
+            painter,
+            pos2(px, rule_y + 14.0),
+            cover.width() - 32.0,
+            5,
+            name,
+            fonts::ui_medium(15.0),
+            pal.ink,
+        );
+    }
+    painter.rect_stroke(
+        cover.shrink(0.5),
+        CornerRadius::same(4),
+        Stroke::new(1.0, if hovered { pal.hairline } else { pal.page_border }),
+        StrokeKind::Inside,
+    );
+    if shortcut {
+        paint_shortcut_badge(painter, pal, cover);
+    }
 }
 
 fn remap_layout_node(node: &LayoutNode, panes: &HashMap<PaneId, PaneId>) -> LayoutNode {
@@ -6912,7 +7192,7 @@ fn tab_widths(ui: &Ui, entries: &[(TabId, String, bool)], available: f32) -> Vec
         .iter()
         .map(|(_, title, is_main)| {
             let text = text_width(ui, title, font.clone());
-            let overhead = if *is_main { 38.0 } else { 44.0 };
+            let overhead = if *is_main { 20.0 } else { 44.0 };
             (text + overhead).clamp(metrics::TAB_MIN_WIDTH, metrics::TAB_MAX_WIDTH)
         })
         .collect();
@@ -6942,7 +7222,7 @@ fn tabstrip_paint(
     pane_active: bool,
     show_plus: bool,
     drag: Option<&TabDrag>,
-    popout_host: bool,
+    _popout_host: bool,
     id: Id,
 ) -> StripOutput {
     let mut out = StripOutput {
@@ -6976,13 +7256,6 @@ fn tabstrip_paint(
     let close_size = metrics::TAB_CLOSE_SIZE;
     let mut x = strip_rect.min.x + 4.0;
 
-    enum CtxAction {
-        Popout,
-        Dock,
-        DockAll,
-        Close,
-    }
-
     for ((tab_id, title, is_main), width) in entries.iter().zip(widths.iter()) {
         let tab_rect = Rect::from_min_size(pos2(x, tab_y), vec2(*width, tab_h));
         x += *width + 2.0;
@@ -7009,75 +7282,17 @@ fn tabstrip_paint(
         let tab_hovered = tab_resp.hovered() || close_hovered || tab_resp.dragged();
         let show_close = !*is_main && (is_active || tab_hovered);
 
-        let mut ctx_action: Option<CtxAction> = None;
-        Popup::context_menu(&tab_resp)
-            .frame(popover_frame(pal))
-            .layout(Layout::top_down_justified(Align::Min))
-            .width(188.0)
-            .show(|ui| {
-                ui.set_width(176.0);
-                ui.spacing_mut().item_spacing.y = 0.0;
-                if popout_host {
-                    if menu_item(
-                        ui,
-                        pal,
-                        Some(Icon::Columns),
-                        "Dock to main window",
-                        None,
-                        None,
-                    )
-                    .clicked()
-                    {
-                        ctx_action = Some(CtxAction::Dock);
-                        ui.close();
-                    }
-                    if entries.len() > 1
-                        && menu_item(
-                            ui,
-                            pal,
-                            Some(Icon::Columns),
-                            "Dock all tabs to main window",
-                            None,
-                            None,
-                        )
-                        .clicked()
-                    {
-                        ctx_action = Some(CtxAction::DockAll);
-                        ui.close();
-                    }
-                } else if menu_item(ui, pal, Some(Icon::Columns), "Pop out tab", None, None)
-                    .clicked()
-                {
-                    ctx_action = Some(CtxAction::Popout);
-                    ui.close();
-                }
-                if !*is_main {
-                    menu_divider(ui, pal);
-                    if menu_item(ui, pal, Some(Icon::X), "Close tab", None, None).clicked() {
-                        ctx_action = Some(CtxAction::Close);
-                        ui.close();
-                    }
-                }
-            });
-        match ctx_action {
-            Some(CtxAction::Popout) => out.popout = Some(*tab_id),
-            Some(CtxAction::Dock) => out.dock = Some(*tab_id),
-            Some(CtxAction::DockAll) => out.dock_all = true,
-            Some(CtxAction::Close) => out.close = Some(*tab_id),
-            None => {
-                if close_resp.as_ref().is_some_and(|resp| resp.clicked()) {
-                    out.close = Some(*tab_id);
-                } else if tab_resp.clicked() {
-                    out.activate = Some(*tab_id);
-                }
-                if tab_resp.drag_started() {
-                    let grab_x = tab_resp
-                        .interact_pointer_pos()
-                        .map(|p| p.x - tab_rect.min.x)
-                        .unwrap_or(width * 0.5);
-                    out.drag_started = Some((*tab_id, grab_x));
-                }
-            }
+        if close_resp.as_ref().is_some_and(|resp| resp.clicked()) {
+            out.close = Some(*tab_id);
+        } else if tab_resp.clicked() {
+            out.activate = Some(*tab_id);
+        }
+        if tab_resp.drag_started() {
+            let grab_x = tab_resp
+                .interact_pointer_pos()
+                .map(|p| p.x - tab_rect.min.x)
+                .unwrap_or(width * 0.5);
+            out.drag_started = Some((*tab_id, grab_x));
         }
 
         // Paint the tab surface/state.
@@ -7124,16 +7339,7 @@ fn tabstrip_paint(
         } else {
             fonts::ui(12.5)
         };
-        let text_left = if *is_main {
-            let icon_rect = Rect::from_center_size(
-                pos2(tab_rect.min.x + 16.0, tab_rect.center().y),
-                Vec2::splat(12.0),
-            );
-            paint_icon(&painter, icon_rect, Icon::Pin, text_color, 1.55);
-            tab_rect.min.x + 28.0
-        } else {
-            tab_rect.min.x + 10.0
-        };
+        let text_left = tab_rect.min.x + 10.0;
         let text_max = if *is_main {
             (tab_rect.max.x - 10.0 - text_left).max(0.0)
         } else {
@@ -7584,7 +7790,7 @@ fn open_pdf_button(ui: &mut Ui, pal: &Palette, rect: Rect) -> Response {
         painter.text(
             pos2(rect.min.x + 33.0, rect.center().y),
             Align2::LEFT_CENTER,
-            "Quick open…",
+            "Quick open",
             fonts::ui_medium(13.0),
             fg,
         );

@@ -433,6 +433,14 @@ impl Storage {
         Ok(())
     }
 
+    pub fn reset_progress(&self, path: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE books SET last_page = 1 WHERE path = ?1",
+            params![path],
+        )?;
+        Ok(())
+    }
+
     /// Save the per-book view state (zoom, layout, rotation).
     pub fn save_view(
         &self,
@@ -740,6 +748,10 @@ mod tests {
         assert_eq!(again.layout, LayoutMode::Paged);
         assert_eq!(again.rotation.degrees(), 90);
         assert_eq!(s.books().len(), 1);
+        s.reset_progress(r"C:\Books\Math.pdf").unwrap();
+        let reset = s.book_by_id(b.id).unwrap();
+        assert_eq!(reset.last_page, 1);
+        assert_eq!(reset.zoom, ZoomMode::Custom(1.5));
         s.remove_book(b.id).unwrap();
         assert!(s.books().is_empty());
     }

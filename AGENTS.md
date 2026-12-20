@@ -80,7 +80,7 @@ checkout.
 
 ```sh
 cargo check --all-targets          # must finish with 0 warnings
-cargo test                         # 89 tests: 73 lib + 7 engine + 6 perf + 3 real books
+cargo test                         # 90 tests: 74 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 5 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -123,41 +123,59 @@ real subfolders, PDF copies and Windows `.lnk` shortcuts (small shortcut badge;
 unsupported files ignored). External Explorer changes are picked up
 automatically (~800 ms while the Library page is visible) and via Refresh.
 Existing database books are migrated once into shortcuts in the root
-(`library_fs_v1` meta flag). Breadcrumb + Back + grid (folders first, then PDF
-cards). Header actions New folder, Import PDF…, Import folder… open a native
-picker then (unless Settings → Library → When importing is set to Shortcut or
-Copy) a quick Add shortcut / Copy prompt; folders can be copied whole or added
-as a folder shortcut. Drag a PDF onto a folder to move it, or onto another PDF
-to create a `New folder` containing both and immediately prompt to rename it.
-Deleting a real folder asks for confirmation; `.lnk` files and PDF copies are
-deleted physically from Library. The managed `Recents` folder holds shortcuts
-to PDFs opened via Quick open / `Ctrl`+`O` / drop / double-click; nothing can be
-imported, created or dragged into it, and Settings → Library → Recents folder
-can hide/disable it (folder stays intact, existing shortcuts preserved). Clicking
-a Library card opens that book's workspace (per-book layout restore) replacing
-the current workspace; `+`/Quick open/`Ctrl`+`O`/drop add tabs to the active
-pane. Multiple instances are allowed (launch the exe again).
+(`library_fs_v1` meta flag). Minimal header: clickable `Library` title (returns to
+the root) + quiet count + **Folders / All books** segmented toggle; no back
+button, breadcrumb, top-right action buttons or refresh icon. Right-click empty
+space in folder view opens a context menu (Refresh, then New folder directly
+under it, divider, Import file, Import folder; inside Recents only Refresh; no
+trailing ellipses) and in All books view shows Switch to folder view. Folder
+cards are open-folder illustrations (hollow interior when empty; up to three
+real covers peeking out behind the front flap when non-empty, sized clearly) not
+flat rectangles; books show paper covers. Both cover views support right-click
+menus with icons: books → Show in File Explorer, Reset book progress, Delete
+(plus Show in folder view in All books); folders → Show in File Explorer, Rename
+folder, Delete folder/Remove shortcut (delete hidden for Recents). New folder and
+grouping/rename use an inline Windows-style name field on the folder card (text
+selected on focus; Enter or clicking outside commits, Esc cancels, no rename
+modal) — `LibraryBrowserState.inline_edit`. All deletes and reset progress open
+confirmation dialogs (Reset/Delete + Cancel). All books lists every PDF
+recursively, deduplicated by target and sorted by name.
+Imports still go through Settings → Library → When importing Ask/Shortcut/Copy;
+folders can be copied or shortcutted. Drag a PDF onto a folder to move it, or
+onto another PDF to create a `New folder` containing both and immediately prompt
+to rename it. The managed `Recents` folder holds shortcuts to PDFs opened via
+Quick open / `Ctrl`+`O` / drop / double-click; nothing can be imported, created
+or dragged into it, and Settings → Library → Recents folder can hide/disable it
+(folder stays intact, existing shortcuts preserved). Clicking a Library card
+opens that book's workspace (per-book layout restore) replacing the current
+workspace; `+`/Quick open/`Ctrl`+`O`/drop add tabs to the active pane. Multiple
+instances are allowed (launch the exe again).
 
 **Workspace:** VS Code-style tabs and recursive splits. The first tab opened for
-each PDF is its **main tab** (pin icon, no close X, cannot be closed via menu;
-closing a pop-out docks main tabs back); it alone defines saved reading
+each PDF is its **main tab** (no close X and no pin icon, cannot be closed via
+menu; closing a pop-out docks main tabs back); it alone defines saved reading
 progress/view and the library card progress/meta, while side tabs keep their
 own pages without overwriting book records. Opening a book from the Library with
 "Remember tabs and splits" on restores that PDF's remembered tabs, splits,
 pop-outs and per-tab pages (SQLite `book_layouts`) and replaces the workspace;
 opening a PDF via `+` picker, `Ctrl`+`O`, drop or Quick open adds a tab to the
-active pane. The tab-strip `+` opens a Mac-style open panel listing the Library
-(folders/PDFs, breadcrumb/Back/Refresh, Import PDF… into the current picker
-folder and open it, Quick open… without importing); it starts in the last
-picker folder of this session, or the active main tab book's Library folder.
+active pane. The tab-strip `+` opens the **Open PDF in new tab** popup, which
+embeds the exact same Library browser (full-size folder illustrations/cover
+grid, Folders / All books toggle, clickable title, right-click menus and
+dialogs) inside a responsive modal (~1040 px content max) with a compact heading
+and Quick open / Cancel footer; a single click on a book opens it in a new tab
+in the active pane, folder clicks navigate, imports/New folder stay in the
+popup (Import file opens the imported PDF in the new tab). It starts in the
+last picker folder of this session, or the active main tab book's Library
+folder; Quick open picks any PDF natively, adds a Recents shortcut and opens it.
 Each pane has its own tab strip above the viewer stage; side tabs can be clicked,
 closed (X), reordered by dragging, moved to another pane (drop in the centre),
 or docked as a recursive side-by-side/top-bottom split (drop on a pane edge).
 Splits resize by dragging the gap divider. Tabs can be popped out into OS
-windows (context menu "Pop out tab", or drag a tab outside the window) rendered
-in-process with the same shared documents/caches; pop-out tabs can be docked back
-(context menu "Dock to main window" / "Dock all tabs to main window", or drag
-outside the window). Every tab has independent page, scroll, zoom, layout,
+windows (drag a tab outside the window) rendered in-process with the same shared
+documents/caches; dragging a pop-out tab outside its window docks it back, and
+closing a pop-out docks main tabs back while closing side tabs. Tab right-click
+context menus are removed (no Pop out / Close / Dock dropdown). Every tab has independent page, scroll, zoom, layout,
 rotation and tool state; marks/notes/bookmarks/undo history are shared live
 across every view of the same PDF. Zoom focus: clicking a tab or canvas focuses
 that pane's active tab; clicking empty chrome (tab-strip space, top bar, tool
@@ -231,7 +249,7 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 9. **Sentence case copy.** Terse, concrete, no exclamation marks, no emoji, no
    marketing ("effortless", "seamless", "unlock", "supercharge"), no em-dash cadence,
    no invented stats. Numbers and units are concrete ("Page 4 of 586", "256 MB").
-   Buttons are verb phrases. Ellipsis (…) on actions that open something.
+   Buttons and menu items use plain labels without trailing ellipses (per current product preference).
 10. **State comes from the ramp.** Rest, hover (`hover` wash), pressed (`pressed`),
     active (`accent_soft` + `accent_soft_border` + `accent_text`, plus a second
     non-colour cue such as the rail's 2 px edge bar or the nav bar), disabled
@@ -304,10 +322,10 @@ cards with aspect-fit rendered covers; settings column max 680 px, row height 60
 ### Component recipes
 
 - **Buttons:** `widgets::button` kinds `Primary` (signal red + white label, one
-  accent action per view; e.g. Save, empty-library Open PDF), `Secondary` (surface +
+  accent action per view; e.g. Save, Import PDF), `Secondary` (surface +
   hairline; e.g. Reset to defaults), `Ghost` (Copy, tertiary), `Danger` (Delete
-  note). The sidebar's "Open PDF…" button is the custom `open_pdf_button` (4 px
-  radius) with its `Ctrl O` hint in Consolas.
+  note). The sidebar's "Quick open" button (no ellipsis) is the custom
+  `open_pdf_button` (4 px radius) with its `Ctrl O` hint in Consolas.
 - **Wordmark:** the app icon tile (24 px sidebar / 20 px top bar / 44 px empty
   state) + lowercase `jpdf` in `fonts::ui_bold` (22 / 20 px), painted by
   `paint_wordmark` in `app.rs`. The tile is the dark variant in dark mode and the
@@ -315,25 +333,28 @@ cards with aspect-fit rendered covers; settings column max 680 px, row height 60
   runtime window/taskbar icon follows the theme too. In the top bar the wordmark
   returns to the library without closing tabs; the home sidebar has Library and
   Settings rows only (no Workspace row).
-- **Open panel (`+`):** `egui::Modal` with 720 px content, title "Open PDF in new
-  tab", same back/breadcrumb/refresh pattern, 340 px list area (34 px rows:
-  16 px `Icon::Folder` / `Icon::BookOpen`, 13 px title, `ArrowUpRight` for
-  shortcuts, `ChevronRight` for folders, `accent_soft` selected row), footer
-  Import PDF… / Quick open… left and Cancel / Open primary right. Double-click
-  (or select + Open/Enter) opens a folder or PDF; Esc closes; starts at last tab
-  picker folder this session else the active book's Library folder; hides Import
-  PDF… inside Recents. Import choice dialog with `open_after` opens the imported
-  PDF in a new tab.
+- **Open panel (`+`):** `egui::Modal` sizing to the window (content up to
+  1040 px wide, 720 px tall, 20 px margin, 6 px radius, popover shadow) with a
+  compact `ui_medium` 20 px heading "Open PDF in new tab", then the shared
+  Library browser (same clickable Library title/count, Folders / All books
+  segmented, folder illustrations, paper cover cards, drag/drop, context menus
+  and dialogs at full main-screen card sizes), then a footer with Quick open
+  (Secondary, FolderOpen; no ellipsis) on the left and Cancel (Ghost) on the
+  right. Single click a PDF opens it in a new tab and closes the popup; folder
+  clicks navigate; Import file/Import folder/New folder/Refresh and book/folder
+  context actions work in the popup (dialogs stack above it; Import file opens
+  the imported PDF in the tab). Esc/Cancel closes. Starts at last picker folder
+  this session else the active book's Library folder.
 - **Tabs, splits and pop-outs:** the main stage is a recursive tree of
   panes laid out with `SPLIT_GAP` between leaves (desk shows through the gap, with a
   1 px `hairline` divider from `Workspace::layout`; hovered/dragged dividers thicken
   to 2 px `accent` and resize the ratio clamped 12–88%). Every pane has a 32 px
   `surface` tab strip with a bottom hairline, 4 px-radius tabs fitted from
-  `TAB_MIN_WIDTH` to `TAB_MAX_WIDTH` and shrunk together when crowded, a pin
-  icon instead of a close X on each PDF's main tab (never closable), a close X
+  `TAB_MIN_WIDTH` to `TAB_MAX_WIDTH` and shrunk together when crowded, no
+  close X and no icon on each PDF's main tab (never closable), a close X
   registered every frame on side tabs (`TAB_CLOSE_SIZE`; painted on the active
   tab and hover/focus) and a trailing 26 px `+` icon button that opens the
-  Mac-style Library tab picker modal (not the native file dialog). Active
+  Library tab popup (not the native file dialog). Active
   pane's active tab = `accent_soft` fill, `accent_soft_border`
   hairline, `accent_text` `ui_medium` 12.5 title and a 2 px accent bottom bar;
   an inactive pane's selected tab = `surface_alt` + `hairline_soft` + `ink` (so
@@ -342,9 +363,8 @@ cards with aspect-fit rendered covers; settings column max 680 px, row height 60
   (`paint_tab_ghost`). Tab drags: drop in a strip to reorder/move, drop centre of a
   pane stage to move, drop on a stage edge (25% band, accent-soft preview with 2 px
   accent border) to split left/right/top/bottom, drop outside the window to pop out.
-  Right-click a tab for a `popover_frame` context menu: "Pop out tab" or "Close
-  tab" (in a pop-out: "Dock to main window", "Dock all tabs to main window" when
-  multiple, "Close tab"). Pop-out windows are `show_viewport_immediate` OS windows
+  Tab right-click context menus are removed (no Pop out / Close / Dock dropdown).
+  Pop-out windows are `show_viewport_immediate` OS windows
   with the same 32 px tab strip, top bar (title, page navigator, undo/redo, zoom
   cluster/menu, full screen — no wordmark or Marks toggle), tool rail, status bar
   and stage; they share the in-memory `Document` caches/marks with the main window.
@@ -413,32 +433,44 @@ cards with aspect-fit rendered covers; settings column max 680 px, row height 60
   the pointer as one undo step.
 - **Note popover:** 6 px surface frame, 12 px padding, header + close, 4 note colour
   dots, focused multiline text area, Delete (left) + Save primary (right).
-- **Library page:** real-folder browser (see Library paragraph above): header
-  24 px title + item count, New folder / Import PDF… / Import folder… secondary
-  buttons (hidden inside Recents, which says "Shortcuts are added automatically"),
-  Back / breadcrumb (clickable path segments, current folder ink) / Refresh icon,
-  3:4 grid with folder tiles (`surface`, hairline, 54 px `Icon::Folder`) first
-  then PDF cover cards; shortcuts carry a 22 px `surface` badge with
-  `Icon::ArrowUpRight` bottom-left (tooltip "Shortcut to …"), missing shortcuts
-  show "Folder missing"/"File missing" in danger. PDF cards also show a folder
-  target highlight (2 px accent) while dragging another PDF over them, and
-  dragging PDF onto PDF groups both into `New folder` + opens the Rename folder
-  modal; PDF onto folder moves it there. Modal dialogs (`egui::Modal`, 430 px):
-  New folder / Rename folder (focused input, Create/Rename + Cancel), Add PDF /
-  Add folder (Copy primary, Add shortcut secondary, Cancel ghost), Delete folder
-  confirmation (Danger Delete + Cancel). Empty folder shows a quiet centered
-  block + primary Import PDF… (except Recents). Tab picker (`egui::Modal`, 720 px
-  content): title "Open PDF in new tab", Back/breadcrumb/Refresh, scrollable list
-  rows (folder/file icon, shortcut arrow, folder chevron, selected accent_soft),
-  footer Import PDF… (+), Quick open… (FolderOpen), Cancel, Open (primary,
-  disabled until a file/folder is selected).
+- **Library page:** shared `library_browser_ui` (also embedded in the tab `+`
+  popup): minimal header with clickable 24 px `Library` title (goes root; hover
+  `accent_text`), quiet count ("Empty folder"/"1 item"/"N items" or "N books"),
+  and right-aligned `Folders` / `All books` segmented control; no back button,
+  breadcrumb, top-right action buttons or refresh icon. Body scrolls the same
+  3:4 grid (min 168, max 5 cols, cap 214). Folders first: custom open-folder
+  illustration (`paint_library_folder`) — `surface` tabbed back + `desk` hollow
+  opening + front flap; empty folders show the empty opening, non-empty folders
+  show up to 3 paper covers peeking from behind the flap (real rendered covers
+  or paper+accent placeholder). PDF cards use paper covers/shadow; shortcuts get
+  the 22 px `surface` ArrowUpRight badge. No hover delete buttons. Context
+  menus (`Popup::context_menu`, 220 px): empty space in folder view → Refresh,
+  New folder (FolderPlus), divider, Import file (BookOpen), Import folder
+  (FolderOpen); hidden import/new folder in Recents. Empty space in All books →
+  Switch to folder view (Folder). Folder cards → Show in File Explorer
+  (FolderOpen), Rename folder (PenLine), divider, Delete folder/Remove shortcut
+  (Trash; hidden for Recents). Book cards → Show in File Explorer, Reset book
+  progress (Undo), divider, Delete (Trash); in All books also Show in folder
+  view (Folder). Labels have no trailing ellipses. New folder creates `New
+  folder` (or `New folder (2)`) immediately on disk and opens the inline name
+  field on that card; drag grouping does the same for `New folder`; Rename
+  folder starts the inline field prefilled; Enter/outside click calls
+  `rename_library_folder_entry` (validates, supports `.lnk`), Esc restores the
+  original; invalid names toast and keep the editor focused with text selected.
+  Drag PDF onto folder moves it; PDF onto PDF groups into `New folder` + inline
+  rename. Empty states: centered app logo/icon + title + "Right-click to import
+  a PDF or create a folder." (Recents: "No recent files yet"; All books: "No
+  books yet"). Dialogs (`egui::Modal`, 430 px): Add PDF / Add folder, Delete
+  folder/Remove shortcut, Delete book, Reset reading progress (accent Reset +
+  Cancel). "Show in File Explorer" uses `shell::show_in_explorer`
+  (`explorer.exe /select,"path"`).
 - **Library cards:** 3:4 paper (`pal.paper`), 4 px radius, hairline, tight 3-step
   shadow that deepens on hover, semibold sans title (`ui_medium` 14 px, 2 lines max,
   word wrap), concrete meta line (`ui` 11.5 px; "Page 4 of 586" / "N pages" /
   "PDF" / "File missing"), and a thin accent progress bar under the meta line
   once a book has been read past page 1. Missing covers show "File not found" in
-  `danger` and are not clickable. Delete button appears top-right on hover
-  (registered every frame; hidden for the managed Recents folder).
+  `danger` and are not clickable. No hover delete button; book actions are in
+  the right-click menu.
 - **Settings page:** flat panels (radius 4, hairline, no shadow), 60 px rows
   with title + caption and a right-aligned control (`switch`, `segmented`,
   `cache_slider`). Group labels are sentence-case muted ui_medium, not all-caps.
@@ -447,9 +479,9 @@ cards with aspect-fit rendered covers; settings column max 680 px, row height 60
   (When importing: Ask every time default / Shortcut / Copy; Recents folder
   switch default on), Marks (Group marks by: By mark default / By page;
   Multiple bookmarks switch default off), Appearance (Theme), Memory (Page
-  cache), Windows (Default PDF app → "Set as default…"), and Updates
+  cache), Windows (Default PDF app → "Set as default"), and Updates
   ("Check for updates" / "Version X · checks GitHub at launch and from here." /
-  secondary button "Check for updates", switching to a disabled "Checking…" while
+  secondary button "Check for updates", switching to a disabled "Checking" while
   a check is in flight). Update UI lives in Settings only — do not add another
   check button to the library or sidebar.
 - **Update modal:** `egui::Modal` (backdrop `pal.scrim`), surface frame with 1 px
@@ -564,7 +596,7 @@ The installer is part of the product; keep it in sync with the app.
   `ms-settings:defaultapps?registeredAppUser=jpdf` (the value name under
   `RegisteredApplications` must stay `jpdf` == `shell::REGISTERED_APP_NAME`). On
   Win11 this lands on Apps → Default apps → jpdf with the `.pdf` row (icon included).
-  The in-app Settings → Windows → "Set as default…" button opens the same page.
+  The in-app Settings → Windows → "Set as default" button opens the same page.
 - **Uninstall:** Inno removes files, unins000.*, shortcut, registry keys and the
   Apps & Features entry (`UninstallDisplayIcon={app}\jpdf.exe`). `[Code]
   CurUninstallStepChanged` shows a Yes/No prompt (default **No**) offering to also
@@ -606,7 +638,7 @@ Keep the behaviour contract intact:
   is v0.1.0; normal releases auto-increment the patch.
 - **Check flow (EtherDrop parity):** automatic check 500 ms after launch (quiet
   when offline, up to date, or 404). Manual check only from Settings → Updates
-  ("Check for updates", disabled "Checking…" while busy); there is no button on
+  ("Check for updates", disabled "Checking" while busy); there is no button on
   the library or sidebar. While a check is busy or the dialog is open, timers /
   offers retry after 1 s. Manual check with no newer release opens "You're up to
   date" with the latest release's notes if its tag equals the current version,

@@ -3,6 +3,7 @@
 //! PDFs; unsupported entries are ignored. Shortcut targets are read and written
 //! through the Windows Shell Link COM interfaces (no extra crates).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// One visible item in a Library folder.
@@ -195,6 +196,110 @@ pub fn scan_dir(dir: &Path) -> Vec<LibraryEntry> {
     entries
 }
 
+/// A PDF entry found while walking the Library tree for the All books view.
+#[derive(Clone, Debug)]
+pub struct NestedBook {
+    pub entry: LibraryEntry,
+    /// Relative folders from the Library root (names and physical paths).
+    pub folders: Vec<(String, PathBuf)>,
+}
+
+fn path_key(path: &Path) -> String {
+    std::path::absolute(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_lowercase()
+}
+
+/// Up to `max` PDF targets inside `dir` (including nested folders) for folder
+/// cover previews. Cycles via folder shortcuts are guarded by a visited set.
+pub fn preview_pdfs(dir: &Path, max: usize) -> Vec<PathBuf> {
+    fn walk(
+        dir: &Path,
+        max: usize,
+        depth: usize,
+        visited: &mut HashSet<String>,
+        out: &mut Vec<PathBuf>,
+    ) {
+        if depth > 4 || out.len() >= max {
+            return;
+        }
+        let key = path_key(dir);
+        if !visited.insert(key) {
+            return;
+        }
+        let entries = scan_dir(dir);
+        let mut subfolders = Vec::new();
+        for entry in entries {
+            if out.len() >= max {
+                break;
+            }
+            if entry.is_dir {
+                if !entry.missing {
+                    subfolders.push(entry.target);
+                }
+            } else if !entry.missing {
+                out.push(entry.target);
+            }
+        }
+        for sub in subfolders {
+            if out.len() >= max {
+                break;
+            }
+            walk(&sub, max, depth + 1, visited, out);
+        }
+    }
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    walk(dir, max, 0, &mut visited, &mut out);
+    out
+}
+
+/// Recursively collect every PDF entry under the Library root for the
+/// All books view. When `include_recents` is false the managed Recents folder
+/// is skipped; cycles and shortcut loops are guarded by a visited set.
+pub fn walk_books(root: &Path, include_recents: bool) -> Vec<NestedBook> {
+    fn walk(
+        dir: &Path,
+        folders: &mut Vec<(String, PathBuf)>,
+        include_recents: bool,
+        depth: usize,
+        visited: &mut HashSet<String>,
+        out: &mut Vec<NestedBook>,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        let key = path_key(dir);
+        if !visited.insert(key) {
+            return;
+        }
+        for entry in scan_dir(dir) {
+            if entry.is_dir {
+                if entry.missing {
+                    continue;
+                }
+                if depth == 0 && !include_recents && is_recents_dir(&entry.path) {
+                    continue;
+                }
+                folders.push((entry.name.clone(), entry.target.clone()));
+                walk(&entry.target, folders, include_recents, depth + 1, visited, out);
+                folders.pop();
+            } else {
+                out.push(NestedBook {
+                    entry,
+                    folders: folders.clone(),
+                });
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    let mut folders = Vec::new();
+    walk(root, &mut folders, include_recents, 0, &mut visited, &mut out);
+    out
+}
+
 /// The managed Recents folder inside the Library root.
 pub fn recents_dir() -> PathBuf {
     library_root().join("Recents")
@@ -247,6 +352,13 @@ pub fn add_recent_shortcut(path: &Path) -> Result<PathBuf, String> {
 
 /// Move a file or folder into `dest_dir`, keeping its name (uniquified on
 /// conflict). Falls back to copy+remove across volumes.
+    /// Create a fresh uniquely-named folder under `parent`.
+pub fn create_unique_folder(parent: &Path, base_name: &str) -> Result<PathBuf, String> {
+    let dest = unique_child(parent, base_name, true);
+    std::fs::create_dir(&dest).map_err(|error| format!("Couldn't create folder: {error}"))?;
+    Ok(dest)
+}
+
 pub fn move_entry_into(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
     let name = src
         .file_name()
@@ -727,6 +839,22 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&target_dir).unwrap();
+    }
+
+    #[test]
+    fn preview_and_walk_cover_nested_folders() {
+        let dir = temp_dir("walk");
+        std::fs::create_dir_all(dir.join("Alpha").join("Nested")).unwrap();
+        std::fs::create_dir_all(dir.join("Empty")).unwrap();
+        std::fs::write(dir.join("Root.pdf"), b"%PDF-1.4").unwrap();
+        std::fs::write(dir.join("Alpha").join("Nested").join("Deep.pdf"), b"%PDF-1.4").unwrap();
+        let root_books = walk_books(&dir, true);
+        assert_eq!(root_books.len(), 2);
+        assert!(root_books.iter().any(|b| b.entry.name == "Deep" && b.folders.len() == 2));
+        assert!(root_books.iter().any(|b| b.entry.name == "Root" && b.folders.is_empty()));
+        assert_eq!(preview_pdfs(&dir.join("Empty"), 3).len(), 0);
+        assert_eq!(preview_pdfs(&dir, 3).len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

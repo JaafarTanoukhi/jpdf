@@ -120,6 +120,51 @@ pub fn sync_window_icon(dark: bool) {
 #[cfg(not(target_os = "windows"))]
 pub fn sync_window_icon(_dark: bool) {}
 
+/// Reveal `path` (a file or folder inside the Library) in Windows File Explorer.
+pub fn show_in_explorer(path: &std::path::Path) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut core::ffi::c_void,
+                operation: *const u16,
+                file: *const u16,
+                parameters: *const u16,
+                directory: *const u16,
+                show_cmd: i32,
+            ) -> *mut core::ffi::c_void;
+        }
+        fn wide(text: &str) -> Vec<u16> {
+            OsStr::new(text)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        }
+        let operation = wide("open");
+        let file = wide("explorer.exe");
+        let parameters = wide(&format!("/select,\"{}\"", path.display()));
+        // SAFETY: all four UTF-16 buffers are NUL-terminated and outlive the call.
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                operation.as_ptr(),
+                file.as_ptr(),
+                parameters.as_ptr(),
+                std::ptr::null(),
+                1,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+    }
+}
+
 /// Open Windows Settings → Default apps for jpdf (opens the general Default
 /// apps page as a fallback if the jpdf entry isn't registered yet).
 pub fn open_default_apps() {
