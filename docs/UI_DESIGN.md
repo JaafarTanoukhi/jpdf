@@ -342,7 +342,9 @@ all-caps); concrete numerals for page counts.
   Drawings (in that order), sorted by page within each group. Each row shows a
   type icon (bookmark ribbon, sticky note, highlighter, pen), type label and a
   2-line snippet; hover wash reveals delete (kept visible on the focused row);
-  click jumps & pulses the mark with the amber ring. Delete buttons stay
+  click jumps & pulses the mark with the amber ring (with no focused tab, every
+  open tab of that mark's document jumps and pulses; tabs on other documents
+  stay put). Delete buttons stay
   registered interactively every frame — only their painting is gated — so
   hovering the delete button cannot cancel the row's hover state (same rule on
   library cards).
@@ -421,7 +423,11 @@ all-caps); concrete numerals for page counts.
     layout Scroll/Pages, rotate left/right (same rotation step), reading-ribbon slider/ticks (same
     percentage), page prev/next, typed page jumps and Home/End, and rail tool/colour buttons. A
     pop-out window scopes commands to its own tabs if focus is in another window.
-    Undo/redo, bookmark/mark actions, drawer toggle and fullscreen stay
+    Selecting a mark row in the Marks drawer follows the same focus rule: with
+    a focused tab only that tab jumps to and pulses the mark; with no focused tab
+    every open tab showing that mark's document (main + pop-outs) jumps to and
+    pulses it, skipping tabs on other documents.
+    Undo/redo, adding/removing marks, drawer toggle and fullscreen stay
     document/global actions on the active tab/window. Clicking controls/settings
     keeps focus.
   - Inactive tab: transparent, `muted` `ui` 12.5 title; hover wash `hover` +

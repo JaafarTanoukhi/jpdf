@@ -146,7 +146,8 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   pointer (one undo step per gesture)
 - **Marks drawer**: toggle between **By mark** (Bookmarks, Notes, Highlights,
   Drawings) and **By page**; type icon (bookmark, sticky note, highlighter, pen) +
-  label + snippet, click to jump with an amber focus pulse, hover/focus delete,
+  label + snippet, click to jump with an amber focus pulse (with no focused tab,
+  every open tab of that PDF jumps to and pulses the mark), hover/focus delete,
   live count inside the top-bar bookmark toggle
 - Everything is saved locally the moment you make it, in normalized page
   coordinates so marks stay put at every zoom level and rotation

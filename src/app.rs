@@ -3202,7 +3202,7 @@ impl JpdfApp {
         settings: &mut Settings,
         storage: &Storage,
         drawer_open: &mut bool,
-    ) -> Option<AppCmd> {
+    ) -> Option<String> {
         // Header.
         let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
         {
@@ -3456,7 +3456,7 @@ impl JpdfApp {
             if delete {
                 viewer.remove_annotation(&id);
             } else {
-                viewer.focus_annotation(&id);
+                return Some(id);
             }
         }
         None
@@ -4766,18 +4766,27 @@ impl JpdfApp {
             drawer_open,
             settings,
             storage,
+            zoom_focus,
             ..
         } = self;
         let tab_id = workspace.active_tab()?;
-        let tab = tabs.get_mut(&tab_id)?;
-        JpdfApp::drawer_ui(
-            ui,
-            pal,
-            &mut tab.viewer,
-            settings,
-            storage,
-            drawer_open,
-        )
+        let (doc, selected) = {
+            let tab = tabs.get_mut(&tab_id)?;
+            let selected = JpdfApp::drawer_ui(
+                ui,
+                pal,
+                &mut tab.viewer,
+                settings,
+                storage,
+                drawer_open,
+            );
+            (tab.doc.clone(), selected)
+        };
+        if let Some(id) = selected {
+            let focus = main_action_focus(workspace, *zoom_focus);
+            apply_focus_annotation_to_tabs(tabs, &doc, focus, &id);
+        }
+        None
     }
 
     fn main_statusbar_ui(&mut self, ui: &mut Ui, pal: &Palette) {
@@ -5922,6 +5931,28 @@ fn apply_viewer_action_to_tabs(
     }
     for tab in tabs.values_mut() {
         apply_viewer_action_to_viewer(&mut tab.viewer, action);
+    }
+}
+
+/// Mark selection: with a focused tab only that tab jumps to and pulses the
+/// mark; with no focused tab every open tab showing the mark's document does
+/// (main workspace and pop-outs). Tabs on other documents are skipped.
+fn apply_focus_annotation_to_tabs(
+    tabs: &mut HashMap<TabId, Tab>,
+    doc: &Rc<RefCell<Document>>,
+    focused: Option<TabId>,
+    mark_id: &str,
+) {
+    if let Some(tab) = focused.and_then(|id| tabs.get_mut(&id)) {
+        if Rc::ptr_eq(&tab.doc, doc) {
+            tab.viewer.focus_annotation(mark_id);
+        }
+        return;
+    }
+    for tab in tabs.values_mut() {
+        if Rc::ptr_eq(&tab.doc, doc) {
+            tab.viewer.focus_annotation(mark_id);
+        }
     }
 }
 
@@ -8925,6 +8956,70 @@ mod tests {
         assert_eq!(tabs[&2].viewer.tool, Tool::Select);
         apply_viewer_action_to_tabs(&mut tabs, Some(1), ViewerAction::Tool(Tool::Marker));
         assert_eq!(tabs[&1].viewer.tool, Tool::Select);
+    }
+
+    #[test]
+    fn selecting_a_mark_moves_all_tabs_of_its_document_when_unfocused() {
+        // Focused tab: only that tab jumps to and focuses the mark.
+        let first = make_tab_with_pages(ZoomMode::Width, 1.0, 5);
+        let shared_doc = first.doc.clone();
+        shared_doc.borrow_mut().bookmark_page(3, true, false);
+        let mark_id = shared_doc.borrow().annotations[0].id.clone();
+        let second = Tab {
+            doc: shared_doc.clone(),
+            viewer: Viewer::new(
+                shared_doc.clone(),
+                ViewerConfig {
+                    zoom: ZoomMode::Width,
+                    layout: LayoutMode::Scroll,
+                    rotation: Rotation::ZERO,
+                    initial_page: 1,
+                },
+            ),
+        };
+        let other = make_tab_with_pages(ZoomMode::Width, 1.0, 5);
+        let mut tabs = HashMap::new();
+        tabs.insert(1, first);
+        tabs.insert(2, second);
+        tabs.insert(3, other);
+        apply_focus_annotation_to_tabs(&mut tabs, &shared_doc, Some(1), &mark_id);
+        assert_eq!(tabs[&1].viewer.page, 3);
+        assert_eq!(tabs[&1].viewer.focused_id(), Some(mark_id.as_str()));
+        assert_eq!(tabs[&2].viewer.page, 1);
+        assert_eq!(tabs[&2].viewer.focused_id(), None);
+        assert_eq!(tabs[&3].viewer.page, 1);
+        assert_eq!(tabs[&3].viewer.focused_id(), None);
+
+        // No focused tab: every tab of the mark's document moves to it and
+        // pulses; tabs on other documents are skipped.
+        let first = make_tab_with_pages(ZoomMode::Width, 1.0, 5);
+        let shared_doc = first.doc.clone();
+        shared_doc.borrow_mut().bookmark_page(3, true, false);
+        let mark_id = shared_doc.borrow().annotations[0].id.clone();
+        let second = Tab {
+            doc: shared_doc.clone(),
+            viewer: Viewer::new(
+                shared_doc.clone(),
+                ViewerConfig {
+                    zoom: ZoomMode::Width,
+                    layout: LayoutMode::Scroll,
+                    rotation: Rotation::ZERO,
+                    initial_page: 1,
+                },
+            ),
+        };
+        let other = make_tab_with_pages(ZoomMode::Width, 1.0, 5);
+        let mut tabs = HashMap::new();
+        tabs.insert(1, first);
+        tabs.insert(2, second);
+        tabs.insert(3, other);
+        apply_focus_annotation_to_tabs(&mut tabs, &shared_doc, None, &mark_id);
+        assert_eq!(tabs[&1].viewer.page, 3);
+        assert_eq!(tabs[&2].viewer.page, 3);
+        assert_eq!(tabs[&1].viewer.focused_id(), Some(mark_id.as_str()));
+        assert_eq!(tabs[&2].viewer.focused_id(), Some(mark_id.as_str()));
+        assert_eq!(tabs[&3].viewer.page, 1);
+        assert_eq!(tabs[&3].viewer.focused_id(), None);
     }
 
     #[test]

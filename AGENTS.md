@@ -80,7 +80,7 @@ checkout.
 
 ```sh
 cargo check --all-targets          # must finish with 0 warnings
-cargo test                         # 99 tests: 83 lib + 7 engine + 6 perf + 3 real books
+cargo test                         # 100 tests: 84 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 5 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -213,8 +213,12 @@ to every open tab where eligible: zoom (same relative step/Fit mode), layout
 Scroll/Pages (same mode), rotate left/right (same rotation step per tab),
 reading-ribbon slider and ticks (same percentage on each tab), page prev/next,
 typed page jumps and Home/End, and rail tool/colour buttons. Each window scopes commands to its
-own tabs when focus lives in another window. Document/shared actions (undo/redo, bookmarks/marks, drawer toggle,
-fullscreen) still act on the active tab/document. Open
+own tabs when focus lives in another window. Selecting a mark row in the Marks
+drawer focuses that mark: with a focused tab only that tab jumps to and pulses
+it; with no focused tab every open tab showing the mark's document (main
+workspace and pop-outs) jumps to and pulses it, while tabs on other documents
+are skipped. Other document/shared actions (undo/redo, adding bookmarks/marks,
+drawer toggle, fullscreen) still act on the active tab/document. Open
 tabs/splits/active pane/pop-outs restore on launch from `workspace.json` when
 "Remember tabs and splits" is on; with it off the app starts at the Library,
 fresh opens are single tabs, and stored layouts are discarded/not updated.
@@ -422,8 +426,10 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   clicking empty tab-strip space focuses the active tab in that strip; clicking
   empty chrome outside the strips (top bar, tool rail or status bar) clears view
   focus from all tabs (all selected tabs render neutral) while control clicks
-  keep it. Undo/redo, bookmark/mark actions, drawer toggle and fullscreen remain
-  document/global actions on the active tab/window. Bookmarked pages show an accent bookmark badge
+  keep it. Undo/redo, adding/removing marks, drawer toggle and fullscreen remain
+  document/global actions on the active tab/window; selecting a mark row in the
+  drawer jumps every tab of that mark's document when no tab is focused (see the
+  marks drawer recipe). Bookmarked pages show an accent bookmark badge
   (24 px, radius 4, white bookmark icon) pinned 10 px from the page's displayed
   top-right corner in every view, in addition to the ribbon tick. Splits/tabs empty
   collapse automatically; closing the last main tab returns to the library (tabs
@@ -461,7 +467,10 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   Bookmarks, Notes, Highlights, Drawings (sorted by page within a group); By page
   groups under `Page N`. Rows show the mark-type icon (Bookmark / StickyNote /
   Highlighter / PenLine), type label (ui_medium) and 2-line clamped snippet;
-  delete revealed on hover/focus. Reading-ribbon bookmark markers use the
+  delete revealed on hover/focus. Clicking a row focuses that mark (jump +
+  amber pulse): a focused tab alone moves; with no focused tab every open tab
+  showing the mark's document (main workspace and pop-outs) moves to it and
+  pulses, skipping tabs on other documents. Reading-ribbon bookmark markers use the
   bookmark icon on a small surface disc, not a plain dash.
 - **Selection bar:** floating `popover_frame` above a finished Select-tool selection
   with 5 highlight dots + Copy; hidden while dragging, whitespace-only, or editing a
