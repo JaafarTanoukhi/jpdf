@@ -136,12 +136,13 @@ struct BreadcrumbHit {
     drag_hover: bool,
 }
 
-/// A PDF card being dragged inside the Library grid.
+/// A card (PDF or reorderable folder) being dragged inside the Library grid.
 #[derive(Clone, Debug)]
 struct LibraryDrag {
     path: PathBuf,
     name: String,
     pointer: Pos2,
+    is_dir: bool,
 }
 
 /// State of the Mac-style open panel shown by the tab strip "+" button.
@@ -166,6 +167,7 @@ struct LibraryUiActions {
     dialog: Option<LibraryDialog>,
     move_entry: Option<(PathBuf, PathBuf)>,
     group_pdfs: Option<(PathBuf, PathBuf)>,
+    reorder_folders: Option<(PathBuf, Vec<String>)>,
     rename_inline: Option<InlineRename>,
 }
 
@@ -657,6 +659,16 @@ impl JpdfApp {
         }
     }
 
+    fn apply_folder_order(&mut self, dir: &Path, names: &[String]) {
+        match library::write_folder_order(dir, names) {
+            Ok(()) => {
+                self.invalidate_library_previews();
+                self.refresh_all_library_browsers();
+            }
+            Err(error) => self.set_toast(error),
+        }
+    }
+
     fn manual_refresh_library(&mut self) {
         self.invalidate_library_previews();
         self.refresh_all_library_browsers();
@@ -828,6 +840,9 @@ impl JpdfApp {
         if path.file_name().and_then(|n| n.to_str()) == Some(file_name.as_str()) {
             return Ok(path.to_path_buf());
         }
+        let old_file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string());
         let parent = path
             .parent()
             .ok_or_else(|| "The folder has no parent.".to_string())?;
@@ -836,6 +851,9 @@ impl JpdfApp {
             return Err("A file or folder with that name already exists.".to_string());
         }
         std::fs::rename(path, &dest).map_err(|error| format!("Couldn't rename folder: {error}"))?;
+        if let Some(old_file_name) = old_file_name {
+            library::rename_in_folder_order(parent, &old_file_name, &file_name);
+        }
         self.invalidate_library_previews();
         self.refresh_all_library_browsers();
         Ok(dest)
@@ -851,6 +869,12 @@ impl JpdfApp {
         }
         match library::delete_entry(path) {
             Ok(()) => {
+                if let (Some(parent), Some(file_name)) = (
+                    path.parent(),
+                    path.file_name().map(|name| name.to_string_lossy().to_string()),
+                ) {
+                    library::remove_from_folder_order(parent, &file_name);
+                }
                 self.invalidate_library_previews();
                 self.refresh_all_library_browsers();
                 self.set_toast("Removed from Library.");
@@ -864,8 +888,15 @@ impl JpdfApp {
             self.set_toast("Recents only contains shortcuts to recently opened PDFs.");
             return;
         }
+        let moved = !library::is_same_parent(src, dest_dir);
         match library::move_entry_into(src, dest_dir) {
             Ok(_) => {
+                if moved
+                    && let Some(parent) = src.parent()
+                    && let Some(file_name) = src.file_name()
+                {
+                    library::remove_from_folder_order(parent, &file_name.to_string_lossy());
+                }
                 self.invalidate_library_previews();
                 self.refresh_all_library_browsers();
                 self.set_toast("Moved.");
@@ -3648,6 +3679,7 @@ impl JpdfApp {
             dialog,
             move_entry,
             group_pdfs,
+            reorder_folders,
             rename_inline,
         } = actions;
         let mut cmd = None;
@@ -3699,6 +3731,9 @@ impl JpdfApp {
         }
         if let Some((src, dest)) = move_entry {
             self.move_library_entry(&src, &dest);
+        }
+        if let Some((dir, names)) = reorder_folders {
+            self.apply_folder_order(&dir, &names);
         }
         if let Some((first, second)) = group_pdfs {
             let parent = self.library_current_dir().to_path_buf();
@@ -3931,6 +3966,9 @@ impl JpdfApp {
         }
         if let Some((src, dest)) = actions.move_entry {
             self.move_library_entry(&src, &dest);
+        }
+        if let Some((dir, names)) = actions.reorder_folders {
+            self.apply_folder_order(&dir, &names);
         }
         if let Some((first, second)) = actions.group_pdfs {
             let parent = self
@@ -6072,6 +6110,54 @@ fn refresh_library_browser(browser: &mut LibraryBrowserState, recents_enabled: b
     }
 }
 
+/// Painted geometry of one folder card, used for drag-drop hit testing,
+/// insertion-line placement and rebuilding the custom folder order.
+#[derive(Clone, Debug)]
+struct FolderGeom {
+    path: PathBuf,
+    target: PathBuf,
+    cell: Rect,
+    visual: Rect,
+    band: Rect,
+    managed: bool,
+}
+
+fn folder_drop_band(cell: Rect, visual: Rect) -> Rect {
+    Rect::from_min_max(pos2(visual.min.x, visual.min.y), pos2(visual.max.x, cell.max.y))
+}
+
+fn entry_file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+/// Insertion index (in `cards`) for a pointer over the folder grid. Cards are
+/// in visible row-major order; rows share their top edge.
+fn folder_insertion_index(cards: &[&FolderGeom], pointer: Pos2) -> usize {
+    let mut base = 0usize;
+    let mut index = 0usize;
+    while index < cards.len() {
+        let row_top = cards[index].cell.min.y;
+        let mut end = index;
+        let mut row_bottom = cards[index].cell.max.y;
+        while end < cards.len() && (cards[end].cell.min.y - row_top).abs() < 0.5 {
+            row_bottom = row_bottom.max(cards[end].cell.max.y);
+            end += 1;
+        }
+        if pointer.y <= row_bottom {
+            let before = cards[index..end]
+                .iter()
+                .filter(|card| pointer.x > card.cell.center().x)
+                .count();
+            return base + before;
+        }
+        base += end - index;
+        index = end;
+    }
+    cards.len()
+}
+
 /// Pointer eligible for drag-hover breadcrumb navigation. Once a crumb fires,
 /// the latch stays held while the pointer remains in the crumb row so a
 /// reflowed truncated trail cannot navigate again without the user leaving it.
@@ -6369,6 +6455,8 @@ fn library_browser_ui(
     let mut inline_commit = false;
     let mut inline_cancel = false;
     let mut card_rects: Vec<(PathBuf, Rect, bool, PathBuf)> = Vec::new();
+    let mut folder_geoms: Vec<FolderGeom> = Vec::new();
+    let mut folder_grid_rect: Option<Rect> = None;
     let mut records: HashMap<String, BookRecord> = HashMap::new();
     for entry in entries.iter().filter(|entry| !entry.is_dir && !entry.missing) {
         let key = crate::storage::normalize_path(&entry.target);
@@ -6624,11 +6712,17 @@ fn library_browser_ui(
                 let (grid, _) = ui.allocate_exact_size(vec2(avail_w, grid_h), Sense::hover());
                 let clip = ui.clip_rect();
                 let painter = ui.painter().with_clip_rect(clip);
+                folder_grid_rect = Some(grid);
 
                 for (index, entry) in entries.iter().enumerate() {
                     let col = index % cols;
                     let row = index / cols;
                     let row_height = row_heights[row];
+                    let is_folder = entry.is_dir;
+                    let shortcut = entry.shortcut;
+                    let missing = entry.missing;
+                    let managed = library::is_recents_dir(&entry.path);
+                    let visual_h = if is_folder { folder_h } else { file_h };
                     let cell = Rect::from_min_size(
                         pos2(
                             grid_left + col as f32 * (card_w + gap_x),
@@ -6636,20 +6730,41 @@ fn library_browser_ui(
                         ),
                         vec2(card_w, row_height),
                     );
-                    if !cell.intersects(clip) {
-                        continue;
-                    }
-                    let is_folder = entry.is_dir;
-                    let visual_h = if is_folder { folder_h } else { file_h };
                     let shelf_bottom = cell.min.y + row_height - text_h;
                     let visual = Rect::from_min_size(
                         pos2(cell.center().x - visual_w * 0.5, shelf_bottom - visual_h),
                         vec2(visual_w, visual_h),
                     );
-                    let shortcut = entry.shortcut;
-                    let missing = entry.missing;
-                    let managed = library::is_recents_dir(&entry.path);
-                    let can_drag = !is_folder && !missing && !in_recents;
+                    let band = if is_folder {
+                        folder_drop_band(cell, visual)
+                    } else {
+                        cell
+                    };
+                    let folder_target = if is_folder {
+                        if shortcut {
+                            entry.target.clone()
+                        } else {
+                            entry.path.clone()
+                        }
+                    } else {
+                        PathBuf::new()
+                    };
+                    if is_folder {
+                        folder_geoms.push(FolderGeom {
+                            path: entry.path.clone(),
+                            target: folder_target.clone(),
+                            cell,
+                            visual,
+                            band,
+                            managed,
+                        });
+                    }
+                    if !cell.intersects(clip) {
+                        continue;
+                    }
+                    let can_drag = !in_recents
+                        && !missing
+                        && if is_folder { !managed } else { true };
                     let key = crate::storage::normalize_path(&entry.target);
                     let record = if is_folder { None } else { records.get(&key) };
                     let sense = if can_drag {
@@ -6662,25 +6777,13 @@ fn library_browser_ui(
                     let editing_this = inline_edit
                         .as_ref()
                         .is_some_and(|edit| edit.path == entry.path);
-                    card_rects.push((
-                        entry.path.clone(),
-                        cell,
-                        is_folder,
-                        if is_folder {
-                            if shortcut {
-                                entry.target.clone()
-                            } else {
-                                entry.path.clone()
-                            }
-                        } else {
-                            PathBuf::new()
-                        },
-                    ));
+                    card_rects.push((entry.path.clone(), cell, is_folder, folder_target));
                     if can_drag && !had_inline_edit && response.drag_started() {
                         drag_start = Some(LibraryDrag {
                             path: entry.path.clone(),
                             name: entry.name.clone(),
                             pointer: ctx.pointer_latest_pos().unwrap_or(cell.center()),
+                            is_dir: is_folder,
                         });
                     }
                     let hovered = response.hovered() || response.dragged();
@@ -6722,7 +6825,11 @@ fn library_browser_ui(
                         !in_recents
                             && !managed
                             && drag.path != entry.path
-                            && cell.contains(drag.pointer)
+                            && if drag.is_dir {
+                                is_folder && band.contains(drag.pointer)
+                            } else {
+                                cell.contains(drag.pointer)
+                            }
                     }) {
                         painter.rect_stroke(
                             visual.expand(2.0),
@@ -6986,6 +7093,50 @@ fn library_browser_ui(
                         ctx.set_cursor_icon(CursorIcon::PointingHand);
                     }
                 }
+                if let Some(drag) = drag_previous.as_ref().filter(|drag| drag.is_dir)
+                    && view == LibraryView::Folders
+                    && !in_recents
+                    && let Some(current_dir) = nav.last().map(|segment| segment.path.as_path())
+                    && library::is_same_parent(&drag.path, current_dir)
+                {
+                    let over_fixed_card = folder_geoms.iter().any(|card| {
+                        (card.path == drag.path || card.managed) && card.cell.contains(drag.pointer)
+                    });
+                    let over_folder_target = folder_geoms.iter().any(|card| {
+                        !card.managed
+                            && card.path != drag.path
+                            && card.band.contains(drag.pointer)
+                    });
+                    if !over_fixed_card && !over_folder_target && grid.contains(drag.pointer) {
+                        let remaining: Vec<&FolderGeom> = folder_geoms
+                            .iter()
+                            .filter(|card| !card.managed && card.path != drag.path)
+                            .collect();
+                        if !remaining.is_empty() {
+                            let index = folder_insertion_index(&remaining, drag.pointer);
+                            let (x, top, bottom) = if index < remaining.len() {
+                                let next = remaining[index];
+                                (
+                                    next.cell.min.x - gap_x * 0.5,
+                                    next.visual.min.y,
+                                    next.visual.max.y,
+                                )
+                            } else {
+                                let prev = remaining[remaining.len() - 1];
+                                (
+                                    prev.cell.max.x + gap_x * 0.5,
+                                    prev.visual.min.y,
+                                    prev.visual.max.y,
+                                )
+                            };
+                            let line = Rect::from_min_max(
+                                pos2(x - 1.0, top),
+                                pos2(x + 1.0, bottom),
+                            );
+                            painter.rect_filled(line, CornerRadius::same(1), pal.accent);
+                        }
+                    }
+                }
                 ui.add_space(32.0);
             } else {
                 // ---- All books view ----
@@ -7235,7 +7386,48 @@ fn library_browser_ui(
     {
         browser.drag_nav_latched = false;
         let mut dropped = false;
-        if let Some((target_path, _, is_dir, folder_target)) = card_rects
+        if drag.is_dir {
+            // Folder drag: dropping onto another folder's card moves it inside;
+            // dropping anywhere else in the grid reorders sibling folders.
+            let over_fixed_card = folder_geoms.iter().any(|card| {
+                (card.path == drag.path || card.managed) && card.cell.contains(drag.pointer)
+            });
+            if over_fixed_card {
+                dropped = true;
+            } else if let Some(card) = folder_geoms.iter().find(|card| {
+                !card.managed && card.path != drag.path && card.band.contains(drag.pointer)
+            }) {
+                dropped = true;
+                if card.target.is_dir() && !library::is_same_parent(&drag.path, &card.target) {
+                    actions.move_entry = Some((drag.path.clone(), card.target.clone()));
+                }
+            } else if view == LibraryView::Folders
+                && !in_recents
+                && folder_grid_rect.is_some_and(|rect| rect.contains(drag.pointer))
+                && let Some(current_dir) = nav.last().map(|segment| segment.path.clone())
+                && library::is_same_parent(&drag.path, &current_dir)
+            {
+                let folders: Vec<&FolderGeom> =
+                    folder_geoms.iter().filter(|card| !card.managed).collect();
+                let dragged_name = entry_file_name(&drag.path);
+                let original: Vec<String> = folders
+                    .iter()
+                    .map(|card| entry_file_name(&card.path))
+                    .collect();
+                let remaining: Vec<&FolderGeom> = folders
+                    .iter()
+                    .copied()
+                    .filter(|card| card.path != drag.path)
+                    .collect();
+                let index = folder_insertion_index(&remaining, drag.pointer);
+                let new_order =
+                    library::reordered_folder_names(&original, &dragged_name, index);
+                dropped = true;
+                if new_order != original {
+                    actions.reorder_folders = Some((current_dir, new_order));
+                }
+            }
+        } else if let Some((target_path, _, is_dir, folder_target)) = card_rects
             .iter()
             .find(|(path, rect, ..)| *path != drag.path && rect.contains(drag.pointer))
         {
@@ -7251,8 +7443,8 @@ fn library_browser_ui(
                 actions.group_pdfs = Some((drag.path.clone(), target_path.clone()));
             }
         }
-        // Releasing anywhere else in folder view drops the PDF into the open
-        // folder (e.g. after hover-navigating to an ancestor breadcrumb).
+        // Releasing anywhere else in folder view drops the dragged item into
+        // the open folder (e.g. after hover-navigating to an ancestor crumb).
         if !dropped
             && browser_area.contains(drag.pointer)
             && view == LibraryView::Folders
@@ -8747,6 +8939,35 @@ mod tests {
         assert_eq!(popout_action_focus(&popout, None), None);
         assert_eq!(popout_action_focus(&popout, Some(20)), Some(20));
         assert_eq!(popout_action_focus(&popout, Some(10)), Some(20));
+    }
+
+    #[test]
+    fn folder_insertion_index_maps_grid_gaps_and_rows() {
+        let geom = |x: f32, y: f32| {
+            let cell = Rect::from_min_size(pos2(x, y), vec2(168.0, 150.0));
+            let visual = Rect::from_min_size(pos2(x + 18.0, y + 20.0), vec2(132.0, 108.0));
+            FolderGeom {
+                path: PathBuf::from(format!("folder-{x}-{y}")),
+                target: PathBuf::new(),
+                cell,
+                visual,
+                band: folder_drop_band(cell, visual),
+                managed: false,
+            }
+        };
+        // Row 0: columns 0..3; row 1: columns 0..2.
+        let row0 = [geom(100.0, 100.0), geom(296.0, 100.0), geom(492.0, 100.0)];
+        let row1 = [geom(100.0, 280.0), geom(296.0, 280.0)];
+        let cards: Vec<&FolderGeom> = row0.iter().chain(row1.iter()).collect();
+        assert_eq!(folder_insertion_index(&cards, pos2(90.0, 150.0)), 0);
+        assert_eq!(folder_insertion_index(&cards, pos2(282.0, 150.0)), 1);
+        assert_eq!(folder_insertion_index(&cards, pos2(478.0, 150.0)), 2);
+        assert_eq!(folder_insertion_index(&cards, pos2(700.0, 150.0)), 3);
+        // Vertical gap between rows follows the next row's column.
+        assert_eq!(folder_insertion_index(&cards, pos2(90.0, 265.0)), 3);
+        assert_eq!(folder_insertion_index(&cards, pos2(282.0, 265.0)), 4);
+        assert_eq!(folder_insertion_index(&cards, pos2(600.0, 500.0)), 5);
+        assert_eq!(folder_insertion_index(&[], pos2(0.0, 0.0)), 0);
     }
 
     #[test]

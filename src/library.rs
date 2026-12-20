@@ -3,8 +3,88 @@
 //! PDFs; unsupported entries are ignored. Shortcut targets are read and written
 //! through the Windows Shell Link COM interfaces (no extra crates).
 
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+/// Hidden per-folder file storing a custom folder order: one on-disk folder
+/// entry name per line, in display order. Dot files are skipped by `scan_dir`.
+pub const ORDER_FILE: &str = ".jpdf-order";
+
+/// Read the custom folder order stored in `dir` (empty when absent).
+pub fn read_folder_order(dir: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(dir.join(ORDER_FILE)) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(|line| line.trim_start_matches('\u{feff}').trim())
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Write the custom folder order in `dir`; removes the hidden file when empty.
+pub fn write_folder_order(dir: &Path, names: &[String]) -> Result<(), String> {
+    let path = dir.join(ORDER_FILE);
+    if names.is_empty() {
+        if path.exists() {
+            std::fs::remove_file(&path)
+                .map_err(|error| format!("Couldn't update folder order: {error}"))?;
+        }
+        return Ok(());
+    }
+    let mut contents = names.join("\n");
+    contents.push('\n');
+    std::fs::write(&path, contents)
+        .map_err(|error| format!("Couldn't save folder order: {error}"))
+}
+
+/// Return the full folder order after removing `dragged` and inserting it at
+/// `insert_at` (an index in the remaining list, clamped).
+pub fn reordered_folder_names(folders: &[String], dragged: &str, insert_at: usize) -> Vec<String> {
+    let mut names: Vec<String> = folders
+        .iter()
+        .filter(|name| !name.eq_ignore_ascii_case(dragged))
+        .cloned()
+        .collect();
+    let at = insert_at.min(names.len());
+    names.insert(at, dragged.to_string());
+    names
+}
+
+/// Keep a ranked folder's slot when it is renamed inside the app.
+pub fn rename_in_folder_order(parent: &Path, old_name: &str, new_name: &str) {
+    if !parent.join(ORDER_FILE).is_file() {
+        return;
+    }
+    let mut order = read_folder_order(parent);
+    let mut changed = false;
+    for name in &mut order {
+        if name.eq_ignore_ascii_case(old_name) {
+            *name = new_name.to_string();
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = write_folder_order(parent, &order);
+    }
+}
+
+/// Drop a folder from its parent's custom order after a delete or move.
+pub fn remove_from_folder_order(parent: &Path, name: &str) {
+    if !parent.join(ORDER_FILE).is_file() {
+        return;
+    }
+    let order = read_folder_order(parent);
+    let original_len = order.len();
+    let filtered: Vec<String> = order
+        .into_iter()
+        .filter(|entry| !entry.eq_ignore_ascii_case(name))
+        .collect();
+    if filtered.len() != original_len {
+        let _ = write_folder_order(parent, &filtered);
+    }
+}
 
 /// One visible item in a Library folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,10 +200,57 @@ fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// List the supported entries of `dir`: folders first, then PDFs, each sorted
-/// by case-insensitive name. Unsupported files and broken/non-PDF shortcuts are
+fn entry_disk_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+fn order_position(order: &[String], disk_name: &str) -> Option<usize> {
+    order
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(disk_name))
+}
+
+/// Sort entries: the managed Recents folder first regardless of the order
+/// file, then folders in `.jpdf-order` order (unranked folders follow
+/// alphabetically), then PDFs alphabetically.
+fn sort_library_entries(entries: &mut [LibraryEntry], dir: &Path, recents: &Path) {
+    let order = read_folder_order(dir);
+    entries.sort_by(|a, b| {
+        let a_recents = a.is_dir && same_path(&a.path, recents);
+        let b_recents = b.is_dir && same_path(&b.path, recents);
+        b_recents
+            .cmp(&a_recents)
+            .then_with(|| b.is_dir.cmp(&a.is_dir))
+            .then_with(|| {
+                if a.is_dir && b.is_dir && !a_recents && !b_recents {
+                    let a_rank = order_position(&order, &entry_disk_name(&a.path));
+                    let b_rank = order_position(&order, &entry_disk_name(&b.path));
+                    match (a_rank, b_rank) {
+                        (Some(a_rank), Some(b_rank)) => a_rank.cmp(&b_rank),
+                        (Some(_), None) => Ordering::Less,
+                        (None, Some(_)) => Ordering::Greater,
+                        (None, None) => Ordering::Equal,
+                    }
+                } else {
+                    Ordering::Equal
+                }
+            })
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+/// List the supported entries of `dir`: the managed Recents folder first, then
+/// other folders (custom `.jpdf-order` order, remaining folders alphabetically),
+/// then PDFs alphabetically. Unsupported files and broken/non-PDF shortcuts are
 /// ignored.
 pub fn scan_dir(dir: &Path) -> Vec<LibraryEntry> {
+    scan_dir_with_recents(dir, &recents_dir())
+}
+
+fn scan_dir_with_recents(dir: &Path, recents: &Path) -> Vec<LibraryEntry> {
     let Ok(read) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -187,12 +314,7 @@ pub fn scan_dir(dir: &Path) -> Vec<LibraryEntry> {
             }
         }
     }
-    entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    sort_library_entries(&mut entries, dir, recents);
     entries
 }
 
@@ -365,6 +487,19 @@ pub fn is_same_parent(path: &Path, dest_dir: &Path) -> bool {
         .is_some_and(|parent| same_path(parent, dest_dir))
 }
 
+/// Case-insensitive containment check on absolute path components.
+fn path_is_within(path: &Path, ancestor: &Path) -> bool {
+    fn parts(path: &Path) -> Vec<String> {
+        absolute(path)
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    }
+    let path_parts = parts(path);
+    let ancestor_parts = parts(ancestor);
+    !ancestor_parts.is_empty() && path_parts.starts_with(&ancestor_parts)
+}
+
 pub fn move_entry_into(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
     let name = src
         .file_name()
@@ -375,6 +510,9 @@ pub fn move_entry_into(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
         return Ok(src.to_path_buf());
     }
     let is_dir = src.is_dir();
+    if is_dir && path_is_within(dest_dir, src) {
+        return Err("A folder can't be moved inside itself.".to_string());
+    }
     let dest = unique_child(dest_dir, &name, is_dir);
     if std::fs::rename(src, &dest).is_ok() {
         return Ok(dest);
@@ -819,6 +957,103 @@ mod tests {
         assert!(names.contains(&"bio"));
         assert!(!names.contains(&"Note"));
         assert!(!names.contains(&"ignored"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn folder_order_file_controls_folder_sort_before_pdfs() {
+        let dir = temp_dir("order-scan");
+        for name in ["Alpha", "Beta", "Zeta"] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        std::fs::write(dir.join("Math.pdf"), b"%PDF-1.4").unwrap();
+        write_folder_order(
+            &dir,
+            &["Zeta".to_string(), "Alpha".to_string(), "Gone".to_string()],
+        )
+        .unwrap();
+        // New folders not listed in the order file follow ranked folders.
+        std::fs::create_dir_all(dir.join("Gamma")).unwrap();
+
+        let entries = scan_dir(&dir);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["Zeta", "Alpha", "Beta", "Gamma", "Math"]);
+        assert!(!names.contains(&ORDER_FILE));
+        assert!(entries[4..].iter().all(|entry| !entry.is_dir));
+
+        // Rewriting an empty order removes the hidden file.
+        write_folder_order(&dir, &[]).unwrap();
+        assert!(!dir.join(ORDER_FILE).exists());
+        let alphabetical: Vec<String> = scan_dir(&dir)
+            .into_iter()
+            .filter(|entry| entry.is_dir)
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(alphabetical, vec!["Alpha", "Beta", "Gamma", "Zeta"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recents_folder_is_always_first_even_with_custom_order() {
+        let dir = temp_dir("order-recents");
+        let recents = dir.join("Recents");
+        for path in [&recents, &dir.join("Alpha"), &dir.join("Zeta")] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        write_folder_order(&dir, &["Zeta".to_string(), "Alpha".to_string()]).unwrap();
+        let entries = scan_dir_with_recents(&dir, &recents);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["Recents", "Zeta", "Alpha"]);
+
+        // Even an order file that lists Recents elsewhere keeps it pinned first.
+        write_folder_order(
+            &dir,
+            &["Alpha".to_string(), "Recents".to_string(), "Zeta".to_string()],
+        )
+        .unwrap();
+        let entries = scan_dir_with_recents(&dir, &recents);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["Recents", "Alpha", "Zeta"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn order_helpers_track_reorder_rename_remove_and_self_move() {
+        let folders = vec!["Alpha".to_string(), "Beta".to_string(), "Gamma".to_string()];
+        assert_eq!(
+            reordered_folder_names(&folders, "Gamma", 0),
+            vec!["Gamma", "Alpha", "Beta"]
+        );
+        assert_eq!(
+            reordered_folder_names(&folders, "Alpha", 99),
+            vec!["Beta", "Gamma", "Alpha"]
+        );
+        assert_eq!(
+            reordered_folder_names(&folders, "Beta", 1),
+            vec!["Alpha", "Beta", "Gamma"]
+        );
+
+        let dir = temp_dir("order-maintenance");
+        std::fs::create_dir_all(dir.join("Alpha")).unwrap();
+        std::fs::create_dir_all(dir.join("Beta")).unwrap();
+        std::fs::create_dir_all(dir.join("Beta").join("Nested")).unwrap();
+        write_folder_order(&dir, &folders).unwrap();
+        rename_in_folder_order(&dir, "Beta", "Beta 2");
+        assert_eq!(
+            read_folder_order(&dir),
+            vec!["Alpha".to_string(), "Beta 2".to_string(), "Gamma".to_string()]
+        );
+        remove_from_folder_order(&dir, "Gamma");
+        assert_eq!(
+            read_folder_order(&dir),
+            vec!["Alpha".to_string(), "Beta 2".to_string()]
+        );
+
+        // Moving a folder into itself or its own descendant is rejected.
+        let beta = dir.join("Beta");
+        assert!(move_entry_into(&beta, &beta).is_err());
+        assert!(move_entry_into(&beta, &beta.join("Nested")).is_err());
+        assert!(beta.is_dir());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

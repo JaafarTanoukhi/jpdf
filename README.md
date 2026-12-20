@@ -41,8 +41,12 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   Reset book progress (plus Show in folder view in All books) and Delete — reset
   and delete ask for confirmation. Unsupported files are ignored. Drag a PDF
   onto a folder to move it, or onto another PDF to group both into a new folder
-  and rename it inline immediately. Rename folder in the folder menu also edits
-  inline. Menu labels and buttons have no trailing dots.
+  and rename it inline immediately. Folder cards can be dragged to reorder them:
+  a 2 px red insertion bar marks the slot and the custom order is saved in a
+  hidden `.jpdf-order` file in that folder; the managed **Recents** folder is
+  always pinned first and never reordered. Dragging a folder onto another folder
+  moves it inside. Rename folder in the folder menu also edits inline. Menu
+  labels and buttons have no trailing dots.
 - All books lists every PDF recursively sorted by name; right-click there to
   switch back to folder view. Import PDFs/folders with a quick **Add shortcut /
   Copy** prompt (or pick a default in Settings → Library). Existing database
@@ -429,7 +433,8 @@ configurable cache budget in Settings.
 
 - **Library files**: `Documents\jpdf\Library` (real Windows folders, PDF copies
   and `.lnk` shortcuts); its managed `Recents` subfolder holds shortcuts to
-  quick-opened PDFs. When `JPDF_DATA_DIR` is set (tests/portable), the Library
+  quick-opened PDFs. Custom folder order lives in a hidden `.jpdf-order` file in
+  each reordered folder. When `JPDF_DATA_DIR` is set (tests/portable), the Library
   folder lives inside it instead.
 - Reading positions, marks, settings, remembered per-book layouts and the
   library-migration flag: `%APPDATA%\jpdf\jpdf.db` (SQLite).
@@ -455,7 +460,8 @@ src/
   viewer.rs          one tab's view: page layout, preview lookup, zoom/scroll, selection,
                      selection bar, markup tools, note popover, scrollbars
   library.rs         folder-backed Library: scanning folders, PDFs and .lnk
-                     shortcuts, Recents shortcuts, copy/group/move operations
+                     shortcuts, .jpdf-order custom folder order, Recents shortcuts,
+                     copy/group/move operations
   covers.rs          background first-page cover renderer for the library
   icon.rs            procedural app icon (one source for window, exe and .ico)
   shell.rs           opens Windows Default apps for jpdf (ms-settings URI)

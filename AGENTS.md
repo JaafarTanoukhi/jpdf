@@ -80,7 +80,7 @@ checkout.
 
 ```sh
 cargo check --all-targets          # must finish with 0 warnings
-cargo test                         # 95 tests: 79 lib + 7 engine + 6 perf + 3 real books
+cargo test                         # 99 tests: 83 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 5 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -160,7 +160,15 @@ recursively, deduplicated by target and sorted by name.
 Imports still go through Settings → Library → When importing Ask/Shortcut/Copy;
 folders can be copied or shortcutted. Drag a PDF onto a folder to move it, or
 onto another PDF to create a `New folder` containing both and immediately prompt
-to rename it. The managed `Recents` folder holds shortcuts to PDFs opened via
+to rename it. Folders are reorderable by dragging: dropping between/around cards
+shows a 2 px accent insertion bar and saves the folder order in a hidden
+`.jpdf-order` file inside that folder (one on-disk folder entry name per line;
+Recents is never stored and always sorts first in Folders view; unranked/new
+folders follow ranked ones alphabetically; PDFs stay alphabetical after folders;
+in-app rename/delete/move keep the order file in sync and copied folders carry
+their own `.jpdf-order`). Dragging a folder onto another folder card moves it
+inside; dragging a folder away from its folder (e.g. after crumb hover) moves it
+into the open folder. The managed `Recents` folder holds shortcuts to PDFs opened via
 Quick open / `Ctrl`+`O` / drop / double-click; nothing can be imported, created
 or dragged into it, and Settings → Library → Recents folder can hide/disable it
 (folder stays intact, existing shortcuts preserved). Clicking a Library card
@@ -320,7 +328,7 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/viewer.rs` | One view: stage painting, layout/anchor math, scroll engine, preview lookup, selection, markup tools, note popover, selection bar, scrollbars, per-view requests. |
 | `src/document.rs` | Shared per-PDF `Document` (`Rc<RefCell<Document>>`): book info, normalized marks, shared undo/redo history, shared page texture LRU, text-layer cache, failed-page sets, save state and dirty pages; unions desired render/text sets across views. |
 | `src/workspace.rs` | UI-independent workspace model: recursive split tree (`LayoutNode`), panes/tab strips, active pane/tab, drop-zone hit testing, divider layout and ratio clamping, pop-out descriptors, pane rect layout, serde round-trip and tests. |
-| `src/library.rs` | Folder-backed Library: `Documents\jpdf\Library` root (`JPDF_DATA_DIR\Library` when set), scan folders/PDFs/`.lnk` shortcuts (unsupported ignored), Shell Link COM shortcut create/resolve (no extra crates), copy/group/move/delete helpers, Recents shortcut creation. |
+| `src/library.rs` | Folder-backed Library: `Documents\jpdf\Library` root (`JPDF_DATA_DIR\Library` when set), scan folders/PDFs/`.lnk` shortcuts (unsupported ignored; Recents always first; `.jpdf-order` custom folder order), Shell Link COM shortcut create/resolve (no extra crates), copy/group/move/delete helpers, Recents shortcut creation. |
 | `src/covers.rs` | One background worker that renders first-page cover bitmaps for the library (keyed by normalized PDF path). |
 | `src/icon.rs` | Procedural app icon (rounded tile + red geometric J + baseline) in two colour variants: dark (charcoal tile, white baseline) and light (inverted: white tile, hairline ring, charcoal baseline; same red J). Feeds the theme-matched in-app wordmark textures, the runtime window/taskbar icon (follows the theme), `assets/jpdf.ico` (dark variant), the exe resource and the installer. |
 | `src/shell.rs` | Windows shell hand-off: opens `ms-settings:defaultapps?registeredAppUser=jpdf` via `ShellExecuteW` (no window, no console flash). `REGISTERED_APP_NAME` must match the installer's `RegisteredApplications` value name. |
@@ -520,7 +528,14 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   `rename_library_folder_entry` (validates, supports `.lnk`), Esc restores the
   original; invalid names toast and keep the editor focused with text selected.
   Drag PDF onto folder moves it; PDF onto PDF groups into `New folder` + inline
-  rename. Empty states: centered app logo/icon + title + "Right-click to import
+  rename. Folder cards (except Recents and missing folders) are draggable too:
+  dragging over the grid shows a 2 px accent insertion bar (`pal.accent`,
+  clamped to the folder visual height) at the nearest folder slot; dropping in
+  a gap/empty area writes the reordered on-disk folder names (excluding Recents)
+  to `.jpdf-order` in the current folder, with Recents always pinned first;
+  dropping on another folder's card band moves the folder inside. Renaming keeps
+  a ranked folder's slot, deleting/moving removes its entry from the source
+  folder's order file. Empty states: centered app logo/icon + title + "Right-click to import
   a PDF or create a folder." (Recents: "No recent files yet"; All books: "No
   books yet"). Dialogs (`egui::Modal`, 430 px): Add PDF / Add folder, Delete
   folder/Remove shortcut, Delete book, Reset reading progress (accent Reset +

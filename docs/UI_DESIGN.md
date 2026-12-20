@@ -507,8 +507,10 @@ all-caps); concrete numerals for page counts.
   The current folder is `ui_medium` `ink` (truncated to the available width
   before the count/toggle). Overlong paths keep trailing folders with a leading
   `…`. The same row is embedded in the tab `+` popup.
-- **Folder view:** grid of column slots (min 168 px, max 5 columns, cap 214 px),
-  folders first then PDFs, sorted case-insensitively. Visual items use 78% of the
+- **Folder view:** grid of column slots (min 168 px, max 5 columns, cap 214 px):
+  the managed Recents folder always first, then other folders in the current
+  folder's hidden `.jpdf-order` order (unranked/new folders follow alphabetically),
+  then PDFs alphabetically. Visual items use 78% of the
   slot width (the old folder size): folders are landscape open-folder
   illustrations (`paint_library_folder`) — tabbed `surface` back, hollow `desk`
   interior, front flap; empty folders show the hollow opening, non-empty folders
@@ -551,13 +553,19 @@ all-caps); concrete numerals for page counts.
   workspace, Show in folder view navigates folder view to its containing folder
   (including Recents when shown).
 - **Import:** native pickers then Settings → Library → **When importing** ask
-  prompt (Add shortcut / Copy) or automatic behavior. Drag & drop: PDF chip
+  prompt (Add shortcut / Copy) or automatic behavior. Drag & drop: card chip
   follows pointer; valid target gets 2 px accent border; drop PDF on folder
   moves it; drop PDF on PDF creates `New folder` containing both and starts the
-  inline rename editor on the new folder.
+  inline rename editor on the new folder. Folders are draggable too (not Recents
+  or missing folders): hovering in the grid outside folder cards shows a 2 px
+  accent insertion bar at the nearest folder slot; dropping writes the reordered
+  on-disk folder names (excluding Recents) to `.jpdf-order` in the open folder;
+  dropping a folder on another folder card band moves it inside. Rename keeps a
+  ranked folder's slot and delete/move removes it from the source order file.
 - **Recents:** managed `Recents` folder in the root holds shortcuts to PDFs
   opened outside the Library (Quick open / `Ctrl`+`O`, file drop, Windows
-  double-click, Quick open in the tab popup). Nothing can be imported, created
+  double-click, Quick open in the tab popup) and is always the first folder in
+  the root regardless of `.jpdf-order`. Nothing can be imported, created
   or dragged into it; items are shortcuts, context menus hide deletion of the
   folder itself, empty state "No recent files yet". Settings → Library → Recents
   folder hides it and stops adding shortcuts while the real folder and shortcuts
