@@ -166,6 +166,24 @@ pub struct AiConversationRecord {
     pub updated_at: i64,
 }
 
+/// One conversation matched by [`Storage::ai_search_conversations`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct AiConversationSearchResult {
+    pub record: AiConversationRecord,
+    /// Single-line excerpt around the first content match (None for title-only matches).
+    pub snippet: Option<String>,
+    /// True when the query matched the conversation title (exact or substring).
+    pub title_match: bool,
+    /// Number of non-overlapping content matches (0 for title-only matches).
+    pub match_count: usize,
+}
+
+/// Maximum characters kept in one conversation's local search index, and the
+/// maximum number of history parts kept for its `search_text` column.
+pub const MAX_AI_SEARCH_TEXT_CHARS: usize = 400_000;
+/// Maximum number of results returned by a non-empty conversation search.
+pub const MAX_AI_SEARCH_RESULTS: usize = 50;
+
 fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -245,7 +263,8 @@ CREATE TABLE IF NOT EXISTS ai_conversations (
     model TEXT NOT NULL,
     session_id TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    search_text TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_ai_conversations_book ON ai_conversations(book_path, updated_at DESC);
 CREATE TABLE IF NOT EXISTS ai_conversation_state (
@@ -253,7 +272,7 @@ CREATE TABLE IF NOT EXISTS ai_conversation_state (
     history TEXT NOT NULL,
     overlays TEXT NOT NULL DEFAULT '[]'
 );
-PRAGMA user_version = 3;
+PRAGMA user_version = 4;
 ";
 
 pub struct Storage {
@@ -287,7 +306,44 @@ impl Storage {
                 "ALTER TABLE books ADD COLUMN scroll_direction TEXT NOT NULL DEFAULT 'vertical';",
             )?;
         }
-        conn.execute_batch("PRAGMA user_version = 3;")?;
+        if !Self::column_exists(conn, "ai_conversations", "search_text")? {
+            conn.execute_batch(
+                "ALTER TABLE ai_conversations ADD COLUMN search_text TEXT NOT NULL DEFAULT '';",
+            )?;
+            Self::backfill_ai_search_text(conn)?;
+        }
+        conn.execute_batch("PRAGMA user_version = 4;")?;
+        Ok(())
+    }
+
+    /// Fill `search_text` for conversations created before the search index
+    /// column existed, parsing each stored history defensively.
+    fn backfill_ai_search_text(conn: &Connection) -> rusqlite::Result<()> {
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT c.id, s.history FROM ai_conversations c
+             LEFT JOIN ai_conversation_state s ON s.conversation_id = c.id
+             WHERE c.search_text = ''",
+        ) else {
+            return Ok(());
+        };
+        let rows: Vec<(String, Option<String>)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map(|rows| rows.filter_map(|row| row.ok()).collect())
+            .unwrap_or_default();
+        for (id, history) in rows {
+            let Some(history) = history else { continue };
+            let Ok(parsed) = serde_json::from_str::<Vec<serde_json::Value>>(&history) else {
+                continue;
+            };
+            let text = search_text_from_history(&parsed);
+            if text.is_empty() {
+                continue;
+            }
+            let _ = conn.execute(
+                "UPDATE ai_conversations SET search_text = ?2 WHERE id = ?1",
+                params![id, text],
+            );
+        }
         Ok(())
     }
 
@@ -515,6 +571,107 @@ impl Storage {
         Ok(())
     }
 
+    /// Case-insensitive local search over conversation titles and the
+    /// persisted `search_text` index. Title matches rank first (exact title,
+    /// then title substring, then content), followed by content match count,
+    /// earliest match position and finally `updated_at DESC`.
+    pub fn ai_search_conversations(
+        &self,
+        book_path: &str,
+        query: &str,
+    ) -> Vec<AiConversationSearchResult> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, book_path, book_title, title, provider, model, session_id, created_at, updated_at, search_text
+             FROM ai_conversations WHERE book_path = ?1 ORDER BY updated_at DESC, created_at DESC",
+        ) else {
+            return Vec::new();
+        };
+        let rows: Vec<(AiConversationRecord, String)> = stmt
+            .query_map(params![book_path], |row| {
+                Ok((
+                    Self::row_to_ai_conversation(row)?,
+                    row.get::<_, String>(9)?,
+                ))
+            })
+            .map(|rows| rows.filter_map(|row| row.ok()).collect())
+            .unwrap_or_default();
+        let needle_text = query
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        if needle_text.is_empty() {
+            return rows
+                .into_iter()
+                .map(|(record, _)| AiConversationSearchResult {
+                    record,
+                    snippet: None,
+                    title_match: false,
+                    match_count: 0,
+                })
+                .collect();
+        }
+        let needle: Vec<char> = needle_text.chars().collect();
+        let mut ranked: Vec<RankedConversation> = Vec::new();
+        for (record, search_text) in rows {
+            let title_lower = record
+                .title
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            let exact_title = title_lower == needle_text;
+            let title_contains = title_lower.contains(&needle_text);
+            let content = find_content_match(&search_text, &needle);
+            if !exact_title && !title_contains && content.is_none() {
+                continue;
+            }
+            let (class, count, first_pos, match_count) = if exact_title {
+                (
+                    0u8,
+                    0usize,
+                    0usize,
+                    content.as_ref().map_or(0, |matched| matched.count),
+                )
+            } else if title_contains {
+                (
+                    1u8,
+                    0usize,
+                    0usize,
+                    content.as_ref().map_or(0, |matched| matched.count),
+                )
+            } else {
+                let matched = content.as_ref().expect("content match was checked");
+                (2u8, matched.count, matched.first_pos, matched.count)
+            };
+            ranked.push(RankedConversation {
+                class,
+                count,
+                first_pos,
+                result: AiConversationSearchResult {
+                    record,
+                    snippet: content.map(|matched| matched.snippet),
+                    title_match: exact_title || title_contains,
+                    match_count,
+                },
+            });
+        }
+        ranked.sort_by(|a, b| {
+            a.class
+                .cmp(&b.class)
+                .then_with(|| b.count.cmp(&a.count))
+                .then_with(|| a.first_pos.cmp(&b.first_pos))
+                .then_with(|| b.result.record.updated_at.cmp(&a.result.record.updated_at))
+                .then_with(|| b.result.record.created_at.cmp(&a.result.record.created_at))
+                .then_with(|| a.result.record.id.cmp(&b.result.record.id))
+        });
+        ranked
+            .into_iter()
+            .take(MAX_AI_SEARCH_RESULTS)
+            .map(|entry| entry.result)
+            .collect()
+    }
+
     pub fn load_ai_conversation_state(&self, id: &str) -> (Vec<serde_json::Value>, Vec<crate::ai::overlay::OverlayMark>) {
         let row: Option<(String, String)> = self
             .conn
@@ -541,6 +698,7 @@ impl Storage {
         overlays: &[crate::ai::overlay::OverlayMark],
         updated_at: i64,
     ) -> rusqlite::Result<()> {
+        let search_text = search_text_from_history(history);
         let history = serde_json::to_string(history).unwrap_or_else(|_| "[]".to_string());
         let overlays = serde_json::to_string(overlays).unwrap_or_else(|_| "[]".to_string());
         self.conn.execute(
@@ -548,6 +706,10 @@ impl Storage {
              VALUES (?1, ?2, ?3)
              ON CONFLICT(conversation_id) DO UPDATE SET history = excluded.history, overlays = excluded.overlays",
             params![id, history, overlays],
+        )?;
+        self.conn.execute(
+            "UPDATE ai_conversations SET search_text = ?2 WHERE id = ?1",
+            params![id, search_text],
         )?;
         self.touch_ai_conversation(id, updated_at)?;
         Ok(())
@@ -779,6 +941,153 @@ impl Storage {
             .execute("DELETE FROM annotations WHERE id = ?1", params![id])?;
         Ok(())
     }
+}
+
+struct RankedConversation {
+    class: u8,
+    count: usize,
+    first_pos: usize,
+    result: AiConversationSearchResult,
+}
+
+struct ContentMatch {
+    count: usize,
+    first_pos: usize,
+    snippet: String,
+}
+
+/// Build the plain-text search index for a persisted conversation history.
+/// Keeps user/assistant message text (including attached-file text blocks),
+/// skips image data, tool calls/results, reasoning and malformed parts, and
+/// caps the total stored characters.
+pub fn search_text_from_history(history: &[serde_json::Value]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    for item in history {
+        if total >= MAX_AI_SEARCH_TEXT_CHARS {
+            break;
+        }
+        let item_type = item.get("type").and_then(serde_json::Value::as_str);
+        let role = item.get("role").and_then(serde_json::Value::as_str);
+        if !matches!(role, Some("user") | Some("assistant")) {
+            continue;
+        }
+        if matches!(
+            item_type,
+            Some("function_call")
+                | Some("function_call_output")
+                | Some("reasoning")
+                | Some("additional_tools")
+        ) {
+            continue;
+        }
+        let Some(content) = item.get("content") else {
+            continue;
+        };
+        match content {
+            serde_json::Value::String(text) => push_search_part(&mut parts, &mut total, text),
+            serde_json::Value::Array(content_parts) => {
+                for part in content_parts {
+                    match part.get("type").and_then(serde_json::Value::as_str) {
+                        Some("input_text") | Some("output_text") | Some("text") => {
+                            if let Some(text) =
+                                part.get("text").and_then(serde_json::Value::as_str)
+                            {
+                                push_search_part(&mut parts, &mut total, text);
+                            }
+                        }
+                        Some("refusal") => {
+                            if let Some(text) =
+                                part.get("refusal").and_then(serde_json::Value::as_str)
+                            {
+                                push_search_part(&mut parts, &mut total, text);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    parts.join("\n")
+}
+
+fn push_search_part(parts: &mut Vec<String>, total: &mut usize, text: &str) {
+    let remaining = MAX_AI_SEARCH_TEXT_CHARS.saturating_sub(*total);
+    if remaining == 0 {
+        return;
+    }
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return;
+    }
+    let piece: String = collapsed.chars().take(remaining).collect();
+    let len = piece.chars().count();
+    if len == 0 {
+        return;
+    }
+    *total += len;
+    parts.push(piece);
+}
+
+fn lowercase_with_map(text: &str) -> (Vec<char>, Vec<usize>) {
+    let mut lower = Vec::new();
+    let mut origin = Vec::new();
+    for (index, ch) in text.chars().enumerate() {
+        for mapped in ch.to_lowercase() {
+            lower.push(mapped);
+            origin.push(index);
+        }
+    }
+    (lower, origin)
+}
+
+fn find_content_match(text: &str, needle: &[char]) -> Option<ContentMatch> {
+    if needle.is_empty() || text.is_empty() {
+        return None;
+    }
+    let (haystack, origin) = lowercase_with_map(text);
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    let mut count = 0usize;
+    let mut first_lower = None;
+    let mut index = 0usize;
+    while index + needle.len() <= haystack.len() {
+        if &haystack[index..index + needle.len()] == needle {
+            count += 1;
+            if first_lower.is_none() {
+                first_lower = Some(index);
+            }
+            index += needle.len();
+        } else {
+            index += 1;
+        }
+    }
+    let first = first_lower?;
+    let chars: Vec<char> = text.chars().collect();
+    let start = origin[first].min(chars.len().saturating_sub(1));
+    let end = origin[first + needle.len() - 1].min(chars.len().saturating_sub(1));
+    let from = start.saturating_sub(60);
+    let to = (end + 1 + 80).min(chars.len());
+    let mut snippet = chars[from..to].iter().collect::<String>();
+    snippet = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+    if from > 0 {
+        snippet.insert(0, '…');
+    }
+    if to < chars.len() {
+        snippet.push('…');
+    }
+    if snippet.chars().count() > 180 {
+        snippet = snippet.chars().take(179).collect();
+        snippet.push('…');
+    }
+    Some(ContentMatch {
+        count,
+        first_pos: first,
+        snippet,
+    })
 }
 
 /// Normalize a path string for library lookups (absolute, forward slashes kept as-is).
@@ -1063,7 +1372,198 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    fn test_conversation(id: &str, title: &str, updated_at: i64) -> AiConversationRecord {
+        AiConversationRecord {
+            id: id.to_string(),
+            book_path: r"C:\Books\Math.pdf".to_string(),
+            book_title: "Math".to_string(),
+            title: title.to_string(),
+            provider: "chatgpt".to_string(),
+            model: "gpt-6.2-sol".to_string(),
+            session_id: format!("ses_{id}"),
+            created_at: 1,
+            updated_at,
+        }
+    }
+
+    #[test]
+    fn ai_search_ranks_titles_then_content_and_skips_image_data() {
+        let s = Storage::open_in_memory().unwrap();
+        s.insert_ai_conversation(&test_conversation("exact", "Derivative", 10))
+            .unwrap();
+        s.insert_ai_conversation(&test_conversation("title", "Derivative rules", 20))
+            .unwrap();
+        s.insert_ai_conversation(&test_conversation("many", "Limits", 30))
+            .unwrap();
+        s.insert_ai_conversation(&test_conversation("one", "Integrals", 40))
+            .unwrap();
+        s.insert_ai_conversation(&test_conversation("image", "Pictures", 50))
+            .unwrap();
+        let mut other_book = test_conversation("other_book", "Derivative", 60);
+        other_book.book_path = r"C:\Books\Bio.pdf".to_string();
+        s.insert_ai_conversation(&other_book).unwrap();
+
+        let image = crate::ai::responses::ImageAttachment {
+            name: "crop.png".to_string(),
+            media_type: "image/png".to_string(),
+            base64: "ZGVyaXZhdGl2ZSBzZWNyZXQ=".to_string(),
+        };
+        let history = |turns: Vec<(&str, &str, Vec<crate::ai::responses::ImageAttachment>)>| {
+            let mut items = Vec::new();
+            for (user, assistant, images) in turns {
+                items.push(crate::ai::responses::user_input_item(user, &images, &[]));
+                items.push(serde_json::json!({"role": "assistant", "content": assistant}));
+            }
+            items
+        };
+        s.save_ai_conversation_state(
+            "many",
+            &history(vec![
+                ("First derivative question", "A derivative shows a slope. Derivative again.", vec![]),
+                ("More derivative talk", "Yes, derivative.", vec![]),
+            ]),
+            &[],
+            31,
+        )
+        .unwrap();
+        s.save_ai_conversation_state(
+            "one",
+            &history(vec![("A derivative appears once.", "Okay.", vec![])]),
+            &[],
+            41,
+        )
+        .unwrap();
+        s.save_ai_conversation_state("image", &history(vec![("Pictures", "Attached.", vec![image])]), &[], 51)
+            .unwrap();
+        // Rename/delete/model updates keep working alongside the index.
+        s.rename_ai_conversation("image", "Pictures", 52).unwrap();
+        s.set_ai_conversation_model("image", "opencode-go", "glm-5", 53)
+            .unwrap();
+
+        let results = s.ai_search_conversations(r"C:\Books\Math.pdf", "  DERIVATIVE ");
+        let ids: Vec<&str> = results.iter().map(|r| r.record.id.as_str()).collect();
+        // Exact title > title substring > content (more matches first, then
+        // earlier match and updated_at order). Other books are excluded.
+        assert_eq!(ids, vec!["exact", "title", "many", "one"]);
+        assert!(results[0].title_match);
+        assert!(results[0].snippet.is_none());
+        assert!(results[1].title_match);
+        assert!(!results[2].title_match);
+        let snippet = results[2].snippet.as_deref().unwrap();
+        assert!(snippet.contains("derivative") || snippet.contains("Derivative"), "{snippet}");
+        assert!(results[2].snippet.is_some());
+        assert_eq!(results[2].match_count, 5);
+        assert_eq!(results[3].match_count, 1);
+        assert_eq!(results[0].match_count, 0);
+        assert!(snippet.chars().count() <= 180);
+        assert!(!snippet.contains('\n'));
+        assert!(!results.iter().any(|r| r.record.id == "other_book"));
+
+        // Base64 image data never enters search_text or matches a query.
+        let results = s.ai_search_conversations(r"C:\Books\Math.pdf", "ZGVyaXZhdGl2ZSBzZWNyZXQ");
+        assert!(results.is_empty());
+        let stored: String = s
+            .conn
+            .query_row(
+                "SELECT search_text FROM ai_conversations WHERE id = 'image'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!stored.contains("ZGVyaXZhdGl2ZSBzZWNyZXQ"));
+        assert!(stored.contains("Attached."));
+
+        // Case-insensitive title match and empty query ordering (updated_at DESC).
+        let title_hits = s.ai_search_conversations(r"C:\Books\Math.pdf", "limits");
+        assert_eq!(title_hits.len(), 1);
+        assert_eq!(title_hits[0].record.id, "many");
+        assert_eq!(title_hits[0].match_count, 0);
+        let all = s.ai_search_conversations(r"C:\Books\Math.pdf", "   ");
+        let all_ids: Vec<&str> = all.iter().map(|r| r.record.id.as_str()).collect();
+        assert_eq!(all_ids, vec!["image", "one", "many", "title", "exact"]);
+        assert!(all.iter().all(|r| r.snippet.is_none() && !r.title_match));
+
+        // Saving a new state replaces the indexed content.
+        s.save_ai_conversation_state(
+            "many",
+            &history(vec![("Completely different topic", "No old word here.", vec![])]),
+            &[],
+            70,
+        )
+        .unwrap();
+        let old = s.ai_search_conversations(r"C:\Books\Math.pdf", "derivative");
+        assert!(old.iter().all(|r| r.record.id != "many"), "{old:?}");
+        let new = s.ai_search_conversations(r"C:\Books\Math.pdf", "different topic");
+        assert!(new.iter().any(|r| r.record.id == "many" && r.snippet.is_some()));
+
+        // Deleting removes indexed rows with the conversation.
+        s.delete_ai_conversation("exact").unwrap();
+        let results = s.ai_search_conversations(r"C:\Books\Math.pdf", "derivative");
+        assert!(results.iter().all(|r| r.record.id != "exact"));
+    }
+
+    #[test]
+    fn migration_backfills_search_text_for_existing_conversations() {
+        let path = std::env::temp_dir().join(format!(
+            "jpdf-ai-search-backfill-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE ai_conversations (
+                    id TEXT PRIMARY KEY,
+                    book_path TEXT NOT NULL,
+                    book_title TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE ai_conversation_state (
+                    conversation_id TEXT PRIMARY KEY,
+                    history TEXT NOT NULL,
+                    overlays TEXT NOT NULL DEFAULT '[]'
+                );
+                INSERT INTO ai_conversations VALUES
+                    ('conv_a', 'C:\\Books\\Old.pdf', 'Old', 'Legacy chat', 'chatgpt', 'gpt-6.2-sol', 'ses_a', 1, 5),
+                    ('conv_b', 'C:\\Books\\Old.pdf', 'Old', 'Malformed', 'chatgpt', 'gpt-6.2-sol', 'ses_b', 1, 6),
+                    ('conv_c', 'C:\\Books\\Old.pdf', 'Old', 'Title only', 'chatgpt', 'gpt-6.2-sol', 'ses_c', 1, 7);
+                INSERT INTO ai_conversation_state VALUES
+                    ('conv_a', '[{\"role\":\"user\",\"content\":\"Explain eigenvectors in chapter four\"},{\"role\":\"assistant\",\"content\":null}]', '[]'),
+                    ('conv_b', 'not json at all', '[]');
+                PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+        let s = Storage::open(&path).unwrap();
+        let version: i64 = s
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 4);
+        let results = s.ai_search_conversations(r"C:\Books\Old.pdf", "eigenvectors");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].record.id, "conv_a");
+        assert!(results[0].snippet.as_deref().unwrap().contains("eigenvectors"));
+        let by_title = s.ai_search_conversations(r"C:\Books\Old.pdf", "title only");
+        assert_eq!(by_title.len(), 1);
+        assert_eq!(by_title[0].record.id, "conv_c");
+        assert!(by_title[0].title_match);
+        // Malformed history rows are skipped without breaking the migration.
+        assert_eq!(s.ai_all_conversations().len(), 3);
         drop(s);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("db-wal"));

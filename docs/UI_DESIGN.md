@@ -434,7 +434,10 @@ all-caps); concrete numerals for page counts.
   tabs register a 20 px `TAB_CLOSE_SIZE` close hit
   target every frame (painted on the active tab and hover/focus; tooltip "Close
   tab"). A trailing 26 px `+` icon button opens the **Open PDF in new tab**
-  popup, which embeds the full Library browser (see Library).
+  popup, which embeds the full Library browser (see Library); when the pane's
+  active tab is an AI chat, the same `+` instead starts a new AI chat (empty
+  history focuses the composer, otherwise a fresh conversation replaces the
+  chat in that tab; tooltip "New chat") and never opens the PDF picker.
   - Focused tab (the clicked tab): `accent_soft` fill, 1 px
     `accent_soft_border`, `accent_text` `ui_medium` 12.5 title, 2 px `accent`
     bottom bar.
@@ -726,36 +729,68 @@ all-caps); concrete numerals for page counts.
   conversation id). Its chrome swaps the PDF top bar, rail and status bar for a
   48 px `surface` top bar (wordmark back to library when not popped out, 14 px
   `ui_medium` conversation title truncated, right cluster: 30 px Clock
-  "Conversations" icon button, 30 px Plus "New chat" (disabled while a turn
-  runs), and a 216 × 30 model dropdown showing the selected model name +
-  `ChevronDown`; popovers are `popover_frame` with 292 px width, max 360 px
-  scrolling model list grouped by provider with `Images` / `Text` captions).
+  "Conversations" icon button and a 216 × 30 model dropdown showing the selected
+  model name + `ChevronDown`; there is no new-chat `+` near the model — new chats
+  come from the pane tab-strip `+`, whose tooltip reads "New chat" while an AI
+  tab is active; model popover is `popover_frame` with 292 px width, max 360 px
+  scrolling list grouped by provider with `Images` / `Text` captions).
+  - **Conversations popover** (`conversations_popover_ui`, reusable outside the
+    top bar): 372 px outer `popover_frame` (360 px content, 6 px padding). Top:
+    a 30 px `input_bg` search field (4 px radius, 1 px `hairline_soft` /
+    `accent` when focused, 14 px `Search` icon left, single-line 12.5 px
+    `Search conversations` hint, 30 px X "Clear search" icon button when
+    non-empty) matching titles and full message text live. Below: vertical
+    ScrollArea max 360 px of 2 px-gapped rows — 32 px normal, 46 px when a muted
+    11.5 px single-line content snippet appears under the title. Every row is a
+    full-row click target with 4 px radius; a 28 px left slot holds a 13 px
+    `Check` in `accent_text` on the current conversation (titles always align at
+    +28 px); fixed 30 px Rename (`PenLine`, "Rename conversation") and Delete
+    (`Trash`, "Delete conversation") icon columns sit right-aligned with 4 px
+    outer padding and are always registered. Hover paints a `hover` wash and
+    updates the keyboard highlight (when the pointer moves); the highlighted row
+    uses `accent_soft` fill + `accent_soft_border` hairline with `accent_text`
+    `ui_medium` title. Keyboard starts on the current conversation (or first
+    result), Up/Down moves it clamped (consumed before the search field so the
+    caret never jumps), Enter opens the highlighted result, Esc closes; the
+    popover closes on open and resets search/highlight state. Empty states:
+    "No conversations yet." / "No matching conversations.".
   The stage is `desk` with a 780 px content column (up to 240 px side padding):
   user turns are right-aligned `surface_alt` + `hairline` cards with 4 px radius
-  and 10 px padding (text via Markdown, attached-image thumbnails up to 220 ×
-  180); assistant turns are full-width `surface` + `hairline` 4 px cards with a
-  collapsible `Reasoning` section (muted 12 px, closed by default) and Markdown
-  body; tool calls are collapsible rows (`Tool name · Done/Failed/Running…`,
-  danger header on errors) whose body shows pretty JSON `mono` arguments and
-  the result summary (or "Waiting for the tool result…"). Markdown: 13 px body,
-  `ui_medium` headings, `input_bg` code blocks/wells with `mono` 12 px, inline
-  code in `input_bg` 4 px radius, block quotes with a 2 px `hairline` left rule,
-  lists with muted bullets, tables from the same tokens; links are
-  `accent_text`. Live turns stream the same shapes for reasoning/text/tool
-  arguments. Errors sit in a `danger_bg` + `danger_border` 4 px card with
-  "Manage usage" (plan limit) and/or "Open AI settings" (auth/model) buttons.
+  and 10 px padding (text via Markdown; attached-image thumbnails up to 220 ×
+  180; attached files as non-removable 42 px `surface_alt` + `hairline_soft`
+  chips with a 16 px `BookOpen` (PDF) / `FileText` icon, truncated 12 px
+  `ui_medium` filename and muted 11 px `kind · detail` caption such as
+  `PDF · 12 pages` / `Text · 4 KB`); assistant turns are full-width `surface` +
+  `hairline` 4 px cards with a collapsible `Reasoning` section (muted 12 px,
+  closed by default) and Markdown body; tool calls are collapsible rows (`Tool
+  name · Done/Failed/Running…`, danger header on errors) whose body shows pretty
+  JSON `mono` arguments and the result summary (or "Waiting for the tool
+  result…"). Markdown: 13 px body, `ui_medium` headings, `input_bg` code
+  blocks/wells with `mono` 12 px, inline code in `input_bg` 4 px radius, block
+  quotes with a 2 px `hairline` left rule, lists with muted bullets, tables from
+  the same tokens; links are `accent_text`. Live turns stream the same shapes for
+  reasoning/text/tool arguments. Errors sit in a `danger_bg` + `danger_border` 4 px
+  card with "Manage usage" (plan limit) and/or "Open AI settings" (auth/model)
+  buttons (attachment errors share this card, joined by newlines).
   The composer is a `surface` bottom panel with a 1 px top hairline, attachment
-  chips (`surface_alt`, 42 px thumbnails, X button), a multiline `input_bg`
+  chips (`surface_alt`, `hairline_soft`, 4 px radius, 6 px padding: 42 px image
+  thumbnails with 30 px X "Remove image", or compact file tokens with a 16 px
+  `BookOpen` / `FileText` icon, truncated 12 px `ui_medium` name, muted 11 px
+  kind/size caption and 30 px X "Remove attachment"; PDFs extracting show
+  `Reading "<name>"…` and disable Send until ready), a multiline `input_bg`
   text box (1 px `hairline_soft`, `accent` when focused, 4 px radius, 13 px),
-  and a footer with provider context on the left ("Using ChatGPT plan" +
-  `accent_text` underlined "Manage usage" link; "OpenCode Go · uses your Go
-  allowance"; "No provider connected"; red "This model doesn't accept images."
-  when an image is attached to a text-only model) and Secondary Stop / Primary
-  Send with icons on the right. Empty/unconnected states use a flat `surface`
-  setup card with "Open AI settings". First ChatGPT sign-in shows a 430 px
-  `egui::Modal` ("You're using your ChatGPT plan", "Got it" Primary + "Manage
-  usage" Ghost); rename/delete conversations use 430 px modals with 24 px
-  padding, 6 px radius, `popover_shadow`. No pills, gradients, spinners or
+  and a footer with a 30 px `Paperclip` icon button "Attach files" on the left
+  (native multi-select dialog: All supported files / Images / Documents and
+  text), provider context next to it ("Using ChatGPT plan" + `accent_text`
+  underlined "Manage usage" link; "OpenCode Go · uses your Go allowance"; "No
+  provider connected"; red "This model doesn't accept images." when an image is
+  attached to a text-only model, which still accepts text/PDF files) and
+  Secondary Stop / Primary Send with icons on the right. Files can also be
+  dropped onto an active AI tab or AI pop-out. Empty/unconnected states use a
+  flat `surface` setup card with "Open AI settings". First ChatGPT sign-in shows
+  a 430 px `egui::Modal` ("You're using your ChatGPT plan", "Got it" Primary +
+  "Manage usage" Ghost); rename/delete conversations use 430 px modals with
+  24 px padding, 6 px radius, `popover_shadow`. No pills, gradients, spinners or
   entrance animations.
 - **AI overlays & Ask tool**: temporary conversation overlays are painted on
   the shared stage after marks using only tokens — rectangles use 2 px `accent`

@@ -57,11 +57,14 @@ pub enum Icon {
     Send,
     Stop,
     Scan,
+    Search,
+    Paperclip,
+    FileText,
 }
 
 impl Icon {
     /// Total number of icons (keeps exhaustive matches honest in tests).
-    pub const COUNT: usize = 49;
+    pub const COUNT: usize = 52;
 }
 
 /// Paint a wider bookmark outline with a numeric count centered inside it
@@ -184,6 +187,10 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
         }
         Icon::ChevronLeft => line(vec![p(15.0, 5.5), p(8.5, 12.0), p(15.0, 18.5)]),
         Icon::ChevronRight => line(vec![p(9.0, 5.5), p(15.5, 12.0), p(9.0, 18.5)]),
+        Icon::Search => {
+            circle(10.6, 10.6, 6.4);
+            seg(15.4, 15.4, 20.2, 20.2);
+        }
         Icon::ZoomIn | Icon::ZoomOut => {
             circle(10.8, 10.8, 6.6);
             seg(15.6, 15.6, 20.4, 20.4);
@@ -490,6 +497,33 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
             line(vec![p(20.5, 15.5), p(20.5, 19.5), p(15.5, 19.5)]);
             line(vec![p(8.5, 19.5), p(3.5, 19.5), p(3.5, 15.5)]);
             seg(8.0, 12.0, 16.0, 12.0);
+        }
+        Icon::Paperclip => {
+            // Tilted upright paperclip: rounded outer loop + shorter inner loop.
+            let angle = 42.0_f32.to_radians();
+            let (s, c) = angle.sin_cos();
+            let rot = |pt: Pos2| {
+                let dx = pt.x - 12.0 * k;
+                let dy = pt.y - 12.0 * k;
+                pos2(12.0 * k + dx * c + dy * s, 12.0 * k - dx * s + dy * c)
+            };
+            let mut outer = vec![p(9.0, 6.2), p(9.0, 15.6)];
+            outer.extend(arc(12.0, 15.6, 3.0, 180.0, -180.0));
+            outer.push(p(15.0, 15.6));
+            outer.push(p(15.0, 6.2));
+            outer.extend(arc(12.0, 6.2, 3.0, 0.0, -180.0));
+            line(outer.into_iter().map(rot).collect());
+            let mut inner = vec![p(11.3, 14.8), p(11.3, 7.8)];
+            inner.extend(arc(12.1, 7.8, 0.8, 180.0, -180.0));
+            inner.push(p(12.9, 7.8));
+            inner.push(p(12.9, 14.0));
+            line(inner.into_iter().map(rot).collect());
+        }
+        Icon::FileText => {
+            rounded_rect(5.0, 3.2, 19.0, 20.8, 2.4);
+            seg(8.2, 9.2, 15.8, 9.2);
+            seg(8.2, 12.8, 15.8, 12.8);
+            seg(8.2, 16.4, 13.0, 16.4);
         }
     }
 }

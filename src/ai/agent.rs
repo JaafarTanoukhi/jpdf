@@ -13,7 +13,8 @@ use super::chatgpt::{self, ChatGptEndpoints};
 use super::models::ProviderId;
 use super::overlay::OverlayMark;
 use super::responses::{
-    self, ImageAttachment, ProviderError, ProviderErrorKind, RequestConfig, StreamEvent,
+    self, FileAttachment, ImageAttachment, ProviderError, ProviderErrorKind, RequestConfig,
+    StreamEvent,
 };
 use super::store::CredentialStore;
 use super::tools::{self, MAX_TOOL_STEPS, ToolReply, ToolSpec};
@@ -23,6 +24,7 @@ use crate::http::CancelToken;
 pub struct UserInput {
     pub text: String,
     pub images: Vec<ImageAttachment>,
+    pub files: Vec<FileAttachment>,
 }
 
 pub struct AgentBackend {
@@ -365,7 +367,11 @@ pub fn run(job: AgentJob) {
     };
 
     if let Some(input) = user_input {
-        history.push(responses::user_input_item(&input.text, &input.images));
+        history.push(responses::user_input_item(
+            &input.text,
+            &input.images,
+            &input.files,
+        ));
         if !sink.history(&history) {
             return;
         }
@@ -707,6 +713,12 @@ mod tests {
             user_input: Some(UserInput {
                 text: "Explain page 2".to_string(),
                 images: Vec::new(),
+                files: vec![FileAttachment {
+                    name: "notes.txt".to_string(),
+                    kind: "Text".to_string(),
+                    detail: "10 B".to_string(),
+                    text: "extra notes".to_string(),
+                }],
             }),
             cancel,
             events: tx,
@@ -757,6 +769,14 @@ mod tests {
         assert_eq!(first_body["store"], false);
         assert_eq!(first_body["stream"], true);
         assert_eq!(first_body["input"][0]["role"], "user");
+        assert!(first_body["input"][0]["content"].as_array().is_some_and(|parts| {
+            parts.iter().any(|part| {
+                part["type"] == "input_text"
+                    && part["text"].as_str().is_some_and(|text| {
+                        text == "Attached file \"notes.txt\" (Text · 10 B):\nextra notes"
+                    })
+            })
+        }));
         let second_body: Value = serde_json::from_str(&bodies[1]).unwrap();
         assert_eq!(second_body["input"].as_array().unwrap().len(), 3);
         assert_eq!(second_body["input"][2]["type"], "function_call_output");
@@ -793,6 +813,7 @@ mod tests {
             user_input: Some(UserInput {
                 text: "Outline?".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
             }),
             cancel: cancel.clone(),
             events: tx,
@@ -865,6 +886,7 @@ mod tests {
             user_input: Some(UserInput {
                 text: "Hi".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
             }),
             cancel: CancelToken::new(),
             events: tx,
@@ -955,6 +977,7 @@ mod tests {
             user_input: Some(UserInput {
                 text: "Hi".to_string(),
                 images: Vec::new(),
+                files: Vec::new(),
             }),
             cancel: CancelToken::new(),
             events: tx,

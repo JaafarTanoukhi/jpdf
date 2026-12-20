@@ -57,6 +57,61 @@ impl ImageAttachment {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileAttachment {
+    pub name: String,
+    /// Short kind shown in chips and the model header ("PDF" or "Text").
+    pub kind: String,
+    /// Short caption shown after the kind ("12 pages", "4 KB").
+    pub detail: String,
+    /// Extracted plain text sent as an input_text block.
+    pub text: String,
+}
+
+impl FileAttachment {
+    pub fn header_line(&self) -> String {
+        format!(
+            "{ATTACHED_FILE_PREFIX}{}\" ({} · {}):",
+            self.name, self.kind, self.detail
+        )
+    }
+
+    /// Model-visible block: the recognizable header line followed by the
+    /// extracted content. `parse_history` splits the header back into a chip.
+    pub fn block_text(&self) -> String {
+        format!("{}\n{}", self.header_line(), self.text)
+    }
+}
+
+/// Text of an attached-file block's header, kept for transcript chips without
+/// loading the file contents into the chat bubble.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileAttachmentHeader {
+    pub name: String,
+    pub kind: String,
+    pub detail: String,
+}
+
+pub const ATTACHED_FILE_PREFIX: &str = "Attached file \"";
+
+/// Recognize the first line produced by [`FileAttachment::header_line`] in a
+/// persisted user `input_text` part.
+pub fn parse_file_attachment_header(text: &str) -> Option<FileAttachmentHeader> {
+    let rest = text.strip_prefix(ATTACHED_FILE_PREFIX)?;
+    let (name, after_name) = rest.split_once("\" (")?;
+    let (first_line, _body) = after_name.split_once('\n')?;
+    let meta = first_line.strip_suffix("):")?;
+    let (kind, detail) = meta.split_once(" · ")?;
+    if name.is_empty() || kind.is_empty() || detail.is_empty() {
+        return None;
+    }
+    Some(FileAttachmentHeader {
+        name: name.to_string(),
+        kind: kind.to_string(),
+        detail: detail.to_string(),
+    })
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ToolResultContent {
     pub text: String,
@@ -82,13 +137,20 @@ impl ToolResultContent {
     }
 }
 
-pub fn user_input_item(text: &str, images: &[ImageAttachment]) -> Value {
-    if images.is_empty() {
+pub fn user_input_item(
+    text: &str,
+    images: &[ImageAttachment],
+    files: &[FileAttachment],
+) -> Value {
+    if images.is_empty() && files.is_empty() {
         json!({ "role": "user", "content": text })
     } else {
         let mut content = Vec::new();
         if !text.is_empty() {
             content.push(json!({ "type": "input_text", "text": text }));
+        }
+        for file in files {
+            content.push(json!({ "type": "input_text", "text": file.block_text() }));
         }
         for image in images {
             content.push(json!({
@@ -1072,7 +1134,7 @@ mod tests {
     #[test]
     fn request_bodies_differ_only_in_tool_placement() {
         let tools = tool_specs(true);
-        let input = vec![user_input_item("Explain this", &[])];
+        let input = vec![user_input_item("Explain this", &[], &[])];
         let chatgpt = build_request_body(ProviderId::ChatGpt, "gpt-6.2-sol", "sys", &input, &tools);
         assert!(chatgpt.get("tools").is_none());
         assert_eq!(chatgpt["store"], false);
@@ -1101,7 +1163,7 @@ mod tests {
             media_type: "image/png".to_string(),
             base64: "iVBORw0KGgo=".to_string(),
         };
-        let item = user_input_item("What is this?", std::slice::from_ref(&image));
+        let item = user_input_item("What is this?", std::slice::from_ref(&image), &[]);
         assert_eq!(item["content"][0]["type"], "input_text");
         assert_eq!(item["content"][1]["type"], "input_image");
         assert_eq!(item["content"][1]["image_url"], "data:image/png;base64,iVBORw0KGgo=");
@@ -1123,6 +1185,88 @@ mod tests {
         assert_eq!(headers.url, format!("{}/openai/v1/responses", crate::ai::go_provider::base_url()));
         assert!(headers.headers.iter().any(|(name, value)| name == "x-opencode-session" && value == "ses_123"));
         assert!(headers.headers.iter().any(|(name, value)| name == "Authorization" && value == "Bearer oc_sk_x"));
+    }
+
+    #[test]
+    fn user_input_items_encode_text_files_images_and_headers() {
+        let image = ImageAttachment {
+            name: "crop.png".to_string(),
+            media_type: "image/png".to_string(),
+            base64: "iVBORw0KGgo=".to_string(),
+        };
+        let file = FileAttachment {
+            name: "notes.md".to_string(),
+            kind: "Text".to_string(),
+            detail: "4 KB".to_string(),
+            text: "# Notes\nLine two".to_string(),
+        };
+        let item = user_input_item("Summarize this", std::slice::from_ref(&image), std::slice::from_ref(&file));
+        let content = item["content"].as_array().unwrap();
+        assert_eq!(content.len(), 3);
+        assert_eq!(content[0]["type"], "input_text");
+        assert_eq!(content[0]["text"], "Summarize this");
+        assert_eq!(content[1]["type"], "input_text");
+        assert_eq!(content[1]["text"], "Attached file \"notes.md\" (Text · 4 KB):\n# Notes\nLine two");
+        assert_eq!(content[2]["type"], "input_image");
+        let header = parse_file_attachment_header(content[1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(header.name, "notes.md");
+        assert_eq!(header.kind, "Text");
+        assert_eq!(header.detail, "4 KB");
+        assert!(parse_file_attachment_header("Attached file \"notes.md\" (Text · 4 KB):").is_none());
+        assert!(parse_file_attachment_header("Attached file \"notes.md\" (Text · 4 KB):\nbody").is_some());
+        assert!(parse_file_attachment_header("Attached image").is_none());
+
+        // Attachments alone are still a valid user turn.
+        let only_file = user_input_item("", &[], std::slice::from_ref(&file));
+        let content = only_file["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["type"], "input_text");
+
+        // Text-only models keep file blocks and replace images with text.
+        let turn = user_input_item("q", std::slice::from_ref(&image), std::slice::from_ref(&file));
+        let prepared = prepare_input(std::slice::from_ref(&turn), false);
+        let parts = prepared[0]["content"].as_array().unwrap();
+        assert!(parts.iter().all(|part| part["type"] != "input_image"));
+        assert!(parts.iter().any(|part| {
+            part["type"] == "input_text"
+                && part["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Attached file \"notes.md\" (Text · 4 KB):"))
+        }));
+
+        // Large file blocks count toward the budget and drop whole old turns.
+        let mut history = Vec::new();
+        for round in 0..3 {
+            let attached = FileAttachment {
+                name: format!("notes{round}.txt"),
+                kind: "Text".to_string(),
+                detail: "2 KB".to_string(),
+                text: "filler words ".repeat(150),
+            };
+            history.push(user_input_item(
+                &format!("question {round}"),
+                &[],
+                std::slice::from_ref(&attached),
+            ));
+            history.push(json!({"role": "assistant", "content": "answer"}));
+        }
+        let prepared = prepare_input_with_budget(&history, true, 2600);
+        assert!(
+            prepared[0]["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("omitted"))
+        );
+        let body = &prepared[1..];
+        assert_eq!(body.len() % 2, 0);
+        for chunk in body.chunks(2) {
+            assert_eq!(chunk[0]["role"], "user");
+            assert!(chunk[0]["content"].as_array().unwrap().iter().any(|part| {
+                part["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Attached file \""))
+            }));
+            assert_eq!(chunk[1]["role"], "assistant");
+        }
     }
 
     #[test]
@@ -1182,6 +1326,7 @@ mod tests {
             history.push(user_input_item(
                 &format!("question {turn}"),
                 std::slice::from_ref(&image),
+                &[],
             ));
             history.push(function_call_output_item(
                 &format!("call_{turn}"),
@@ -1224,7 +1369,7 @@ mod tests {
     fn prepare_input_trims_oldest_turns_without_splitting_tool_pairs() {
         let mut history = Vec::new();
         for turn in 0..6 {
-            history.push(user_input_item(&format!("question {turn}"), &[]));
+            history.push(user_input_item(&format!("question {turn}"), &[], &[]));
             history.push(json!({
                 "type": "function_call",
                 "call_id": format!("call_{turn}"),

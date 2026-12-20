@@ -487,6 +487,13 @@ mod tests {
                 4.5,
                 "accent text on active item",
             );
+            assert_contrast(
+                &pal,
+                pal.muted,
+                pal.accent_soft,
+                4.5,
+                "muted secondary text on active item",
+            );
             assert_contrast(&pal, pal.accent_text, pal.desk, 4.5, "accent text on desk");
             assert_contrast(
                 &pal,

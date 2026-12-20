@@ -10,8 +10,8 @@ use crate::ai::chatgpt;
 use crate::ai::go_provider::{self, GoUsage};
 use crate::ai::models::{ModelInfo, ModelSelection, ProviderId};
 use crate::ai::overlay::{OverlayKind, OverlayMark};
-use crate::ai::pdf_worker::{PdfJob, PdfWorker};
-use crate::ai::responses::{self, ImageAttachment};
+use crate::ai::pdf_worker::{PdfAttachmentError, PdfAttachmentText, PdfJob, PdfWorker};
+use crate::ai::responses::{self, FileAttachment, ImageAttachment};
 use crate::ai::store::{CredentialStore, ProfileStatus};
 use crate::ai::tools::{self, ToolReply};
 use crate::ai::util;
@@ -30,8 +30,8 @@ use crate::library::{self, LibraryEntry};
 use crate::model::{Annotation, LayoutMode, MarkColor, NormPoint, NormRect, Rotation, ScrollDirection, ZoomMode};
 use crate::shell;
 use crate::storage::{
-    AiConversationRecord, BookRecord, DefaultZoom, ImportPreference, MarkGrouping, Settings,
-    Storage, ThemePref,
+    AiConversationRecord, AiConversationSearchResult, BookRecord, DefaultZoom, ImportPreference,
+    MarkGrouping, Settings, Storage, ThemePref,
 };
 use crate::theme::{self, Palette, fonts, metrics, popover_shadow, with_alpha};
 use crate::update::{self, DownloadProgress, LatestRelease, UpdateState};
@@ -379,6 +379,27 @@ impl AiUiState {
     }
 }
 
+#[derive(Clone, Debug)]
+enum ComposerFileState {
+    /// A PDF attachment is being extracted on the background PDF worker.
+    Reading,
+    Ready(FileAttachment),
+}
+
+#[derive(Clone, Debug)]
+struct ComposerFile {
+    id: u64,
+    name: String,
+    state: ComposerFileState,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ConversationsPopoverState {
+    query: String,
+    highlighted: Option<String>,
+    focus_search: bool,
+}
+
 struct AiTab {
     conversation_id: String,
     book_path: String,
@@ -391,6 +412,7 @@ struct AiTab {
     entries: Vec<ChatEntry>,
     composer_text: String,
     composer_images: Vec<ImageAttachment>,
+    composer_files: Vec<ComposerFile>,
     composer_focused: bool,
     focus_composer_frames: u8,
     pending_region: Option<(usize, NormRect)>,
@@ -402,6 +424,7 @@ struct AiTab {
     tool_feedback: HashMap<String, (String, bool)>,
     model_menu_open: bool,
     history_menu_open: bool,
+    conv_popover: ConversationsPopoverState,
     scroll_to_bottom: bool,
 }
 
@@ -420,6 +443,7 @@ impl AiTab {
             entries,
             composer_text: String::new(),
             composer_images: Vec::new(),
+            composer_files: Vec::new(),
             composer_focused: false,
             focus_composer_frames: 0,
             pending_region: None,
@@ -431,6 +455,7 @@ impl AiTab {
             tool_feedback: HashMap::new(),
             model_menu_open: false,
             history_menu_open: false,
+            conv_popover: ConversationsPopoverState::default(),
             scroll_to_bottom: true,
         }
     }
@@ -445,6 +470,13 @@ struct PendingCrop {
     page: usize,
     rect: NormRect,
     receiver: Receiver<ToolReply>,
+}
+
+struct PendingAttachment {
+    tab_id: TabId,
+    attachment_id: u64,
+    name: String,
+    receiver: Receiver<Result<PdfAttachmentText, PdfAttachmentError>>,
 }
 
 enum AiUiEvent {
@@ -667,6 +699,8 @@ pub struct JpdfApp {
     ai_active_conversation: HashMap<String, String>,
     ai_image_textures: HashMap<u64, Option<TextureHandle>>,
     ai_pending_crops: Vec<PendingCrop>,
+    ai_pending_attachments: Vec<PendingAttachment>,
+    ai_next_attachment_id: u64,
     ai_next_turn_id: u64,
     ai_tx: Sender<AgentEvent>,
     ai_rx: Receiver<AgentEvent>,
@@ -811,6 +845,8 @@ impl JpdfApp {
             ai_active_conversation: HashMap::new(),
             ai_image_textures: HashMap::new(),
             ai_pending_crops: Vec::new(),
+            ai_pending_attachments: Vec::new(),
+            ai_next_attachment_id: 1,
             ai_next_turn_id: 1,
             ai_tx,
             ai_rx,
@@ -2457,6 +2493,7 @@ impl JpdfApp {
             self.ai_handle_agent_event(ctx, event);
         }
         self.ai_poll_pending_crops();
+        self.ai_poll_pending_attachments();
         if self.update_closing {
             return;
         }
@@ -2559,18 +2596,8 @@ impl JpdfApp {
                 .workspace
                 .active_tab()
                 .filter(|id| self.ai_tabs.contains_key(id));
-            let all_images = dropped.iter().all(|path| {
-                path.extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| {
-                        matches!(
-                            ext.to_ascii_lowercase().as_str(),
-                            "png" | "jpg" | "jpeg" | "webp" | "gif"
-                        )
-                    })
-            });
-            if active_ai.is_some() && all_images {
-                self.ai_attach_image_files(&dropped);
+            if let Some(tab_id) = active_ai {
+                self.ai_attach_files_to_tab(tab_id, &dropped);
             } else if let Some(path) = dropped.into_iter().next() {
                 self.open_path(ctx, &path);
             }
@@ -5815,6 +5842,9 @@ impl JpdfApp {
                 .zoom_focus
                 .is_some_and(|focus| pane.active == Some(focus));
             let entries = self.tab_entries(&pane.tabs);
+            let pane_active_is_ai = pane
+                .active
+                .is_some_and(|id| self.ai_tabs.contains_key(&id));
             let out = tabstrip_paint(
                 ui,
                 pal,
@@ -5823,6 +5853,7 @@ impl JpdfApp {
                 pane.active,
                 accent_active,
                 true,
+                pane_active_is_ai,
                 self.tab_drag.as_ref(),
                 false,
                 Id::unique(("jpdf-strip", pane_id)),
@@ -5844,7 +5875,19 @@ impl JpdfApp {
                 self.workspace.set_active_pane(pane_id);
                 self.tab_drag = None;
                 structural_change = true;
-                cmd = Some(AppCmd::OpenTabPicker);
+                let active_ai = self
+                    .workspace
+                    .pane(pane_id)
+                    .and_then(|pane| pane.active)
+                    .filter(|id| self.ai_tabs.contains_key(id));
+                match strip_plus_action(active_ai.is_some()) {
+                    StripPlusAction::NewAiChat => {
+                        if let Some(tab_id) = active_ai {
+                            self.ai_new_chat_in_tab(&ctx, tab_id);
+                        }
+                    }
+                    StripPlusAction::OpenPdfPicker => cmd = Some(AppCmd::OpenTabPicker),
+                }
             }
             if let Some((tab, grab_x)) = out.drag_started
                 && self.tab_drag.is_none()
@@ -6221,6 +6264,7 @@ impl JpdfApp {
                     &entries,
                     popout.active,
                     accent_active,
+                    false,
                     false,
                     tab_drag.as_ref(),
                     true,
@@ -6813,6 +6857,7 @@ impl JpdfApp {
                     popout.active,
                     accent_active,
                     false,
+                    false,
                     None,
                     true,
                     Id::unique(("jpdf-ai-popout-strip", popout.id)),
@@ -6868,6 +6913,17 @@ impl JpdfApp {
         };
         if !self.ai_tabs.contains_key(&active) {
             return;
+        }
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter(|file| !file.path().as_os_str().is_empty())
+                .map(|file| file.path().to_path_buf())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.ai_attach_files_to_tab(active, &dropped);
         }
         let top = egui::Panel::top(Id::unique(("jpdf-ai-popout-topbar", popout.id)))
             .exact_size(metrics::TOPBAR_HEIGHT)
@@ -7735,13 +7791,17 @@ impl JpdfApp {
                 return;
             }
             let text = tab.composer_text.trim().to_string();
-            let images = std::mem::take(&mut tab.composer_images);
-            if text.is_empty() && images.is_empty() {
-                tab.composer_images = images;
+            if text.is_empty() && tab.composer_images.is_empty() && tab.composer_files.is_empty() {
                 return;
             }
-            if !images.is_empty() && !supports_images {
-                tab.composer_images = images;
+            if tab
+                .composer_files
+                .iter()
+                .any(|file| matches!(file.state, ComposerFileState::Reading))
+            {
+                return;
+            }
+            if !tab.composer_images.is_empty() && !supports_images {
                 tab.error = Some(
                     "The selected model doesn't accept images. Choose a vision-capable model or remove the image."
                         .to_string(),
@@ -7749,6 +7809,15 @@ impl JpdfApp {
                 tab.error_usage_limit = false;
                 return;
             }
+            let images = std::mem::take(&mut tab.composer_images);
+            let files: Vec<FileAttachment> = tab
+                .composer_files
+                .drain(..)
+                .filter_map(|file| match file.state {
+                    ComposerFileState::Ready(attachment) => Some(attachment),
+                    ComposerFileState::Reading => None,
+                })
+                .collect();
             tab.composer_text.clear();
             tab.error = None;
             tab.error_usage_limit = false;
@@ -7758,12 +7827,15 @@ impl JpdfApp {
             tab.cancel = Some(cancel.clone());
             tab.live = Some(LiveTurn::new(turn_id));
             tab.scroll_to_bottom = true;
+            let title_seed = if !text.is_empty() {
+                text.as_str()
+            } else if !files.is_empty() {
+                "File question"
+            } else {
+                "Image question"
+            };
             let new_title = if tab.title == "New chat" || tab.title.trim().is_empty() {
-                Some(Self::ai_title_from_text(if !text.is_empty() {
-                    &text
-                } else {
-                    "Image question"
-                }))
+                Some(Self::ai_title_from_text(title_seed))
             } else {
                 None
             };
@@ -7780,6 +7852,7 @@ impl JpdfApp {
                 cancel,
                 text,
                 images,
+                files,
             )
         };
         self.ai_next_turn_id += 1;
@@ -7793,6 +7866,7 @@ impl JpdfApp {
             cancel,
             text,
             images,
+            files,
         ) = job_info;
         if let Some(title) = new_title {
             let _ = self.storage.rename_ai_conversation(
@@ -7820,7 +7894,11 @@ impl JpdfApp {
             instructions,
             supports_images,
             history,
-            user_input: Some(UserInput { text, images }),
+            user_input: Some(UserInput {
+                text,
+                images,
+                files,
+            }),
             cancel,
             events: self.ai_tx.clone(),
             wake: Arc::new(move || wake_ctx.request_repaint()),
@@ -7830,64 +7908,225 @@ impl JpdfApp {
             .spawn(move || agent::run(job));
     }
 
-    fn ai_attach_image_files(&mut self, paths: &[PathBuf]) {
-        let Some(tab_id) = self
-            .workspace
-            .active_tab()
-            .filter(|id| self.ai_tabs.contains_key(id))
-        else {
+    fn ai_attach_files_to_tab(&mut self, tab_id: TabId, paths: &[PathBuf]) {
+        if !self.ai_tabs.contains_key(&tab_id) {
+            return;
+        }
+        let mut next_id = self.ai_next_attachment_id;
+        let Some(tab) = self.ai_tabs.get_mut(&tab_id) else {
             return;
         };
-        let mut attachments = Vec::new();
-        let mut error = None;
+        let mut new_images: Vec<ImageAttachment> = Vec::new();
+        let mut new_files: Vec<ComposerFile> = Vec::new();
+        let mut jobs: Vec<(u64, String, PathBuf)> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        let mut file_count = tab.composer_files.len();
+        let mut total_chars: usize = tab
+            .composer_files
+            .iter()
+            .filter_map(|file| match &file.state {
+                ComposerFileState::Ready(attachment) => Some(attachment.text.chars().count()),
+                ComposerFileState::Reading => None,
+            })
+            .sum();
         for path in paths {
+            let name = attachment_file_name(path);
             let extension = path
                 .extension()
                 .and_then(|ext| ext.to_str())
                 .map(str::to_ascii_lowercase)
                 .unwrap_or_default();
             let media_type = match extension.as_str() {
-                "png" => "image/png",
-                "jpg" | "jpeg" => "image/jpeg",
-                "webp" => "image/webp",
-                "gif" => "image/gif",
-                _ => continue,
+                "png" => Some("image/png"),
+                "jpg" | "jpeg" => Some("image/jpeg"),
+                "webp" => Some("image/webp"),
+                "gif" => Some("image/gif"),
+                _ => None,
             };
-            match std::fs::read(path) {
-                Ok(bytes) if bytes.len() <= 20 * 1024 * 1024 => {
-                    attachments.push(ImageAttachment {
-                        name: path
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or("Image")
-                            .to_string(),
-                        media_type: media_type.to_string(),
-                        base64: util::base64_encode(&bytes),
-                    });
+            if let Some(media_type) = media_type {
+                match std::fs::read(path) {
+                    Ok(bytes) if bytes.len() <= MAX_ATTACHMENT_IMAGE_BYTES => {
+                        new_images.push(ImageAttachment {
+                            name,
+                            media_type: media_type.to_string(),
+                            base64: util::base64_encode(&bytes),
+                        });
+                    }
+                    Ok(_) => errors.push(format!(
+                        "\"{name}\" is larger than 20 MB and couldn't be attached."
+                    )),
+                    Err(_) => errors.push(format!("\"{name}\" couldn't be read.")),
                 }
-                Ok(_) => {
-                    error = Some(format!(
-                        "\"{}\" is larger than 20 MB and couldn't be attached.",
-                        path.file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or("Image")
-                    ));
+                continue;
+            }
+            if extension == "pdf" {
+                if file_count >= MAX_ATTACHMENT_FILES {
+                    let message = attachment_file_count_error();
+                    if !errors.contains(&message) {
+                        errors.push(message);
+                    }
+                    continue;
                 }
-                Err(_) => {
-                    error = Some("Couldn't read the dropped image.".to_string());
+                if !path.is_file() {
+                    errors.push(format!("\"{name}\" couldn't be read."));
+                    continue;
+                }
+                let id = next_id;
+                next_id += 1;
+                file_count += 1;
+                new_files.push(ComposerFile {
+                    id,
+                    name: name.clone(),
+                    state: ComposerFileState::Reading,
+                });
+                jobs.push((id, name, path.clone()));
+                continue;
+            }
+            let allowlisted = ATTACHMENT_TEXT_EXTENSIONS.contains(&extension.as_str());
+            let attachment = match read_text_attachment(path, &name, allowlisted) {
+                Ok(attachment) => attachment,
+                Err(message) => {
+                    errors.push(message);
+                    continue;
+                }
+            };
+            let char_count = attachment.text.chars().count();
+            if file_count >= MAX_ATTACHMENT_FILES {
+                let message = attachment_file_count_error();
+                if !errors.contains(&message) {
+                    errors.push(message);
+                }
+                continue;
+            }
+            if total_chars + char_count > MAX_ATTACHMENT_TOTAL_CHARS {
+                let message = attachment_total_chars_error();
+                if !errors.contains(&message) {
+                    errors.push(message);
+                }
+                continue;
+            }
+            file_count += 1;
+            total_chars += char_count;
+            let id = next_id;
+            next_id += 1;
+            new_files.push(ComposerFile {
+                id,
+                name: name.clone(),
+                state: ComposerFileState::Ready(attachment),
+            });
+        }
+        let added = !new_images.is_empty() || !new_files.is_empty();
+        tab.composer_images.extend(new_images);
+        tab.composer_files.extend(new_files);
+        if added {
+            tab.focus_composer_frames = 2;
+        }
+        if !errors.is_empty() {
+            tab.error = Some(errors.join("\n"));
+            tab.error_usage_limit = false;
+        } else if added {
+            tab.error = None;
+            tab.error_usage_limit = false;
+        }
+        self.ai_next_attachment_id = next_id;
+        for (attachment_id, name, path) in jobs {
+            let (tx, rx) = mpsc::channel();
+            self.ai_pdf.request(PdfJob::ExtractAttachment {
+                path: path.to_string_lossy().into_owned(),
+                reply: tx,
+            });
+            self.ai_pending_attachments.push(PendingAttachment {
+                tab_id,
+                attachment_id,
+                name,
+                receiver: rx,
+            });
+        }
+    }
+
+    fn ai_pick_attachment_files(&mut self, tab_id: TabId) {
+        if !self.ai_tabs.contains_key(&tab_id) {
+            return;
+        }
+        let mut all: Vec<&str> = Vec::new();
+        all.extend_from_slice(ATTACHMENT_IMAGE_EXTENSIONS);
+        all.push("pdf");
+        all.extend_from_slice(ATTACHMENT_TEXT_EXTENSIONS);
+        let mut documents: Vec<&str> = vec!["pdf"];
+        documents.extend_from_slice(ATTACHMENT_TEXT_EXTENSIONS);
+        let picked = rfd::FileDialog::new()
+            .set_title("Attach files")
+            .add_filter("All supported files", &all)
+            .add_filter("Images", ATTACHMENT_IMAGE_EXTENSIONS)
+            .add_filter("Documents and text", &documents)
+            .pick_files();
+        if let Some(paths) = picked {
+            self.ai_attach_files_to_tab(tab_id, &paths);
+        }
+    }
+
+    fn ai_poll_pending_attachments(&mut self) {
+        let mut finished: Vec<(PendingAttachment, Result<PdfAttachmentText, PdfAttachmentError>)> =
+            Vec::new();
+        let mut index = 0;
+        while index < self.ai_pending_attachments.len() {
+            match self.ai_pending_attachments[index].receiver.try_recv() {
+                Ok(result) => {
+                    let pending = self.ai_pending_attachments.remove(index);
+                    finished.push((pending, result));
+                }
+                Err(mpsc::TryRecvError::Empty) => index += 1,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let pending = self.ai_pending_attachments.remove(index);
+                    finished.push((pending, Err(PdfAttachmentError::Read)));
                 }
             }
         }
-        if let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
-            if !attachments.is_empty() {
-                tab.composer_images.extend(attachments);
-                tab.focus_composer_frames = 2;
-                tab.error = None;
-                tab.error_usage_limit = false;
-            }
-            if let Some(error) = error {
-                tab.error = Some(error);
-                tab.error_usage_limit = false;
+        for (pending, result) in finished {
+            let Some(tab) = self.ai_tabs.get_mut(&pending.tab_id) else {
+                continue;
+            };
+            let Some(position) = tab
+                .composer_files
+                .iter()
+                .position(|file| file.id == pending.attachment_id)
+            else {
+                continue;
+            };
+            match result {
+                Ok(extracted) => {
+                    let other_chars: usize = tab
+                        .composer_files
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| *index != position)
+                        .filter_map(|(_, file)| match &file.state {
+                            ComposerFileState::Ready(attachment) => {
+                                Some(attachment.text.chars().count())
+                            }
+                            ComposerFileState::Reading => None,
+                        })
+                        .sum();
+                    if other_chars + extracted.text.chars().count() > MAX_ATTACHMENT_TOTAL_CHARS {
+                        tab.composer_files.remove(position);
+                        tab.error = Some(attachment_total_chars_error());
+                        tab.error_usage_limit = false;
+                    } else {
+                        let detail = pdf_attachment_detail(&extracted);
+                        tab.composer_files[position].state =
+                            ComposerFileState::Ready(FileAttachment {
+                                name: sanitize_attachment_name(&pending.name),
+                                kind: "PDF".to_string(),
+                                detail,
+                                text: extracted.text,
+                            });
+                    }
+                }
+                Err(kind) => {
+                    tab.composer_files.remove(position);
+                    tab.error = Some(pdf_attachment_error_message(&pending.name, kind));
+                    tab.error_usage_limit = false;
+                }
             }
         }
     }
@@ -8755,7 +8994,6 @@ impl JpdfApp {
         let book_path = snapshot.book_path.clone();
         let provider = snapshot.provider;
         let model = snapshot.model.clone();
-        let running = snapshot.running();
         let mut model_open = snapshot.model_menu_open;
         let mut history_open = snapshot.history_menu_open;
         let model_name = self
@@ -8773,15 +9011,9 @@ impl JpdfApp {
         let models_loading = self.ai_state.models_loading;
         let models_error = self.ai_state.models_error.clone();
         let models_snapshot = self.ai_state.models.clone();
-        let conversations = if history_open {
-            self.storage.ai_conversations_for_book(&book_path)
-        } else {
-            Vec::new()
-        };
 
         enum Action {
             Home,
-            NewChat,
             SelectConversation(String),
             RenameConversation(String, String),
             DeleteConversation(String),
@@ -8827,7 +9059,7 @@ impl JpdfApp {
             }
             left_x = wm_rect.max.x + 16.0;
         }
-        let right_w = 216.0 + 4.0 + 30.0 + 4.0 + 30.0;
+        let right_w = 216.0 + 4.0 + 30.0;
         let right_rect = Rect::from_min_max(
             pos2(rect.max.x - 12.0 - right_w, rect.min.y),
             pos2(rect.max.x - 12.0, rect.max.y),
@@ -8861,18 +9093,12 @@ impl JpdfApp {
         if history_resp.clicked() {
             history_open = !history_open;
             model_open = false;
-        }
-        if icon_button(
-            &mut right_ui,
-            pal,
-            Icon::Plus,
-            "New chat",
-            false,
-            !running,
-        )
-        .clicked()
-        {
-            actions.push(Action::NewChat);
+            if history_open && let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
+                tab.conv_popover = ConversationsPopoverState {
+                    focus_search: true,
+                    ..Default::default()
+                };
+            }
         }
         let model_label = if model.is_empty() {
             "Choose model".to_string()
@@ -9018,72 +9244,58 @@ impl JpdfApp {
         model_open = is_model_open;
 
         let mut is_history_open = history_open;
-        Popup::from_response(&history_resp)
-            .open_bool(&mut is_history_open)
-            .kind(PopupKind::Menu)
-            .layout(Layout::top_down_justified(Align::Min))
-            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-            .align(RectAlign::BOTTOM_END)
-            .gap(6.0)
-            .width(300.0)
-            .frame(popover_frame(pal))
-            .show(|ui| {
-                ui.set_width(288.0);
-                ui.spacing_mut().item_spacing.y = 2.0;
-                if conversations.is_empty() {
-                    ui.label(
-                        RichText::new("No conversations yet.")
-                            .font(fonts::ui(12.5))
-                            .color(pal.muted),
-                    );
-                }
-                for record in &conversations {
-                    let current = record.id == conversation_id;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        let width = (ui.available_width() - 64.0).max(80.0);
-                        let title_color = if current { pal.accent_text } else { pal.ink };
-                        let title_font = if current {
-                            fonts::ui_medium(12.5)
-                        } else {
-                            fonts::ui(12.5)
-                        };
-                        if ui
-                            .add_sized(
-                                [width, 26.0],
-                                egui::Button::new(
-                                    RichText::new(&record.title)
-                                        .font(title_font)
-                                        .color(title_color),
-                                )
-                                .frame(false),
-                            )
-                            .on_hover_text("Open conversation")
-                            .clicked()
-                        {
-                            actions.push(Action::SelectConversation(record.id.clone()));
+        let mut popover_state = self
+            .ai_tabs
+            .get(&tab_id)
+            .map(|tab| tab.conv_popover.clone())
+            .unwrap_or_default();
+        let mut close_popover = false;
+        {
+            let storage = &self.storage;
+            Popup::from_response(&history_resp)
+                .open_bool(&mut is_history_open)
+                .kind(PopupKind::Menu)
+                .layout(Layout::top_down_justified(Align::Min))
+                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                .align(RectAlign::BOTTOM_END)
+                .gap(6.0)
+                .width(372.0)
+                .frame(popover_frame(pal))
+                .show(|ui| {
+                    for popover_action in conversations_popover_ui(
+                        ui,
+                        pal,
+                        storage,
+                        &book_path,
+                        &conversation_id,
+                        &mut popover_state,
+                    ) {
+                        match popover_action {
+                            ConversationPopoverAction::Open(id) => {
+                                actions.push(Action::SelectConversation(id));
+                                close_popover = true;
+                            }
+                            ConversationPopoverAction::Rename(id, title) => {
+                                actions.push(Action::RenameConversation(id, title));
+                            }
+                            ConversationPopoverAction::Delete(id) => {
+                                actions.push(Action::DeleteConversation(id));
+                            }
+                            ConversationPopoverAction::Close => close_popover = true,
                         }
-                        if icon_button(ui, pal, Icon::PenLine, "Rename conversation", false, true)
-                            .clicked()
-                        {
-                            actions.push(Action::RenameConversation(
-                                record.id.clone(),
-                                record.title.clone(),
-                            ));
-                        }
-                        if icon_button(ui, pal, Icon::Trash, "Delete conversation", false, true)
-                            .clicked()
-                        {
-                            actions.push(Action::DeleteConversation(record.id.clone()));
-                        }
-                    });
-                }
-            });
-        history_open = is_history_open;
-
+                    }
+                });
+        }
+        if close_popover {
+            is_history_open = false;
+        }
+        if !is_history_open {
+            popover_state = ConversationsPopoverState::default();
+        }
         if let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
             tab.model_menu_open = model_open;
-            tab.history_menu_open = history_open;
+            tab.history_menu_open = is_history_open;
+            tab.conv_popover = popover_state;
         }
         let ctx = ui.ctx().clone();
         for action in actions {
@@ -9091,7 +9303,6 @@ impl JpdfApp {
                 Action::Home => {
                     let _ = self.handle_cmd(&ctx, AppCmd::Home);
                 }
-                Action::NewChat => self.ai_new_chat_in_tab(&ctx, tab_id),
                 Action::SelectConversation(id) => {
                     self.ai_open_conversation_in_tab(&ctx, Some(tab_id), &id)
                 }
@@ -9129,6 +9340,8 @@ impl JpdfApp {
             Send,
             Stop,
             RemoveImage(usize),
+            RemoveFile(u64),
+            AttachFiles,
             OpenSettings,
             OpenUsage,
         }
@@ -9150,8 +9363,12 @@ impl JpdfApp {
                 let ready = provider_ready && !tab.model.is_empty();
                 let running = tab.running();
                 let model_accepts_images = model_info.as_ref().map(|i| i.supports_images).unwrap_or(true);
-                if !tab.composer_images.is_empty() || tab.pending_region.is_some() {
-                    let mut remove = None;
+                if !tab.composer_images.is_empty()
+                    || !tab.composer_files.is_empty()
+                    || tab.pending_region.is_some()
+                {
+                    let mut remove_image = None;
+                    let mut remove_file = None;
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                         for (index, image) in tab.composer_images.iter().enumerate() {
@@ -9169,10 +9386,43 @@ impl JpdfApp {
                                         if icon_button(ui, pal, Icon::X, "Remove image", false, true)
                                             .clicked()
                                         {
-                                            remove = Some(index);
+                                            remove_image = Some(index);
                                         }
                                     });
                                 });
+                        }
+                        for file in &tab.composer_files {
+                            let (title, caption, icon) = match &file.state {
+                                ComposerFileState::Reading => (
+                                    format!("Reading \"{}\"…", file.name),
+                                    "PDF".to_string(),
+                                    Icon::BookOpen,
+                                ),
+                                ComposerFileState::Ready(attachment) => (
+                                    attachment.name.clone(),
+                                    format!("{} · {}", attachment.kind, attachment.detail),
+                                    if attachment.kind == "PDF" {
+                                        Icon::BookOpen
+                                    } else {
+                                        Icon::FileText
+                                    },
+                                ),
+                            };
+                            let removed = ui
+                                .push_id(("jpdf-ai-composer-file", file.id), |ui| {
+                                    attachment_chip_ui(
+                                        ui,
+                                        pal,
+                                        &title,
+                                        &caption,
+                                        icon,
+                                        Some("Remove attachment"),
+                                    )
+                                })
+                                .inner;
+                            if removed {
+                                remove_file = Some(file.id);
+                            }
                         }
                         if tab.pending_region.is_some() {
                             ui.label(
@@ -9182,8 +9432,11 @@ impl JpdfApp {
                             );
                         }
                     });
-                    if let Some(index) = remove {
+                    if let Some(index) = remove_image {
                         actions.push(Action::RemoveImage(index));
+                    }
+                    if let Some(id) = remove_file {
+                        actions.push(Action::RemoveFile(id));
                     }
                     ui.add_space(8.0);
                 }
@@ -9240,11 +9493,17 @@ impl JpdfApp {
                 }
                 let has_images = !tab.composer_images.is_empty() || tab.pending_region.is_some();
                 let images_ok = model_accepts_images || !has_images;
-                let has_content =
-                    !tab.composer_text.trim().is_empty() || !tab.composer_images.is_empty();
+                let files_reading = tab
+                    .composer_files
+                    .iter()
+                    .any(|file| matches!(file.state, ComposerFileState::Reading));
+                let has_content = !tab.composer_text.trim().is_empty()
+                    || !tab.composer_images.is_empty()
+                    || !tab.composer_files.is_empty();
                 let can_send = ready
                     && !running
                     && tab.pending_region.is_none()
+                    && !files_reading
                     && images_ok
                     && has_content;
                 let chatgpt_plan = provider == ProviderId::ChatGpt && provider_ready;
@@ -9292,6 +9551,10 @@ impl JpdfApp {
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
+                    if icon_button(ui, pal, Icon::Paperclip, "Attach files", false, !running).clicked()
+                    {
+                        actions.push(Action::AttachFiles);
+                    }
                     if chatgpt_plan {
                         ui.label(
                             RichText::new("Using ChatGPT plan")
@@ -9455,7 +9718,7 @@ impl JpdfApp {
                                 }
                                 for (index, entry) in tab.entries.iter().enumerate() {
                                     match entry {
-                                        ChatEntry::User { text, images } => {
+                                        ChatEntry::User { text, images, files } => {
                                             ui.with_layout(Layout::top_down(Align::Max), |ui| {
                                                 Frame::NONE
                                                     .fill(pal.surface_alt)
@@ -9471,6 +9734,30 @@ impl JpdfApp {
                                                                     ai_ui::paint_image_thumbnail(
                                                                         ui, &ctx, textures, image,
                                                                         220.0, 180.0,
+                                                                    );
+                                                                }
+                                                            });
+                                                            if !text.is_empty() || !files.is_empty() {
+                                                                ui.add_space(4.0);
+                                                            }
+                                                        }
+                                                        if !files.is_empty() {
+                                                            ui.horizontal_wrapped(|ui| {
+                                                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                                                for (file_index, file) in files.iter().enumerate() {
+                                                                    let icon = if file.kind == "PDF" {
+                                                                        Icon::BookOpen
+                                                                    } else {
+                                                                        Icon::FileText
+                                                                    };
+                                                                    let caption = format!("{} · {}", file.kind, file.detail);
+                                                                    let _ = ui.push_id(
+                                                                        ("jpdf-ai-user-file", index, file_index),
+                                                                        |ui| {
+                                                                            attachment_chip_ui(
+                                                                                ui, pal, &file.name, &caption, icon, None,
+                                                                            );
+                                                                        },
                                                                     );
                                                                 }
                                                             });
@@ -9765,6 +10052,12 @@ impl JpdfApp {
                         tab.composer_images.remove(index);
                     }
                 }
+                Action::RemoveFile(id) => {
+                    if let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
+                        tab.composer_files.retain(|file| file.id != id);
+                    }
+                }
+                Action::AttachFiles => self.ai_pick_attachment_files(tab_id),
                 Action::OpenSettings => self.open_ai_settings(&ctx),
                 Action::OpenUsage => crate::shell::open_url(chatgpt::USAGE_URL),
             }
@@ -13755,6 +14048,22 @@ fn tab_entries_for(
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StripPlusAction {
+    /// Active tab is an AI conversation: start or focus a chat instead.
+    NewAiChat,
+    /// Active tab is a PDF (or none): open the Library PDF picker.
+    OpenPdfPicker,
+}
+
+fn strip_plus_action(active_is_ai: bool) -> StripPlusAction {
+    if active_is_ai {
+        StripPlusAction::NewAiChat
+    } else {
+        StripPlusAction::OpenPdfPicker
+    }
+}
+
 struct StripOutput {
     activate: Option<TabId>,
     close: Option<TabId>,
@@ -13807,6 +14116,7 @@ fn tabstrip_paint(
     active: Option<TabId>,
     pane_active: bool,
     show_plus: bool,
+    plus_is_ai: bool,
     drag: Option<&TabDrag>,
     _popout_host: bool,
     id: Id,
@@ -14017,10 +14327,12 @@ fn tabstrip_paint(
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        if resp
-            .on_hover_text("Open a PDF in a new tab")
-            .clicked()
-        {
+        let plus_tooltip = if plus_is_ai {
+            "New chat"
+        } else {
+            "Open a PDF in a new tab"
+        };
+        if resp.on_hover_text(plus_tooltip).clicked() {
             out.open_dialog = true;
         }
     }
@@ -14773,6 +15085,588 @@ fn reading_ribbon(
         let _ = response.on_hover_text(format!("Page {} of {} · drag to jump", viewer.page, count));
     }
     action
+}
+
+const MAX_ATTACHMENT_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+const MAX_ATTACHMENT_FILES: usize = 6;
+const MAX_TEXT_FILE_BYTES: usize = 256 * 1024;
+const MAX_ATTACHMENT_FILE_CHARS: usize = 100_000;
+const MAX_ATTACHMENT_TOTAL_CHARS: usize = 300_000;
+const ATTACHMENT_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
+const ATTACHMENT_TEXT_EXTENSIONS: &[&str] = &[
+    "txt", "md", "markdown", "csv", "tsv", "json", "yaml", "yml", "toml", "xml", "html",
+    "htm", "css", "js", "jsx", "ts", "tsx", "py", "rs", "c", "h", "cpp", "hpp", "cs",
+    "java", "kt", "go", "rb", "php", "sh", "bash", "ps1", "bat", "tex", "bib", "log",
+    "sql", "cfg", "ini", "conf", "lua", "r", "swift", "dart", "scala", "vue", "svelte",
+];
+
+fn attachment_file_count_error() -> String {
+    format!("Up to {MAX_ATTACHMENT_FILES} files can be attached at a time.")
+}
+
+fn attachment_total_chars_error() -> String {
+    "Attachments can include up to 300,000 characters at a time.".to_string()
+}
+
+fn attachment_file_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file")
+        .to_string()
+}
+
+fn sanitize_attachment_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|ch| match ch {
+            '"' => '\'',
+            '\n' | '\r' | '\t' => ' ',
+            other => other,
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "file".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn attachment_size_label(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{} KB", (bytes / 1024).max(1))
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn attachment_is_text_bytes(bytes: &[u8]) -> bool {
+    !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
+}
+
+fn read_text_attachment(
+    path: &Path,
+    name: &str,
+    allowlisted: bool,
+) -> Result<FileAttachment, String> {
+    let unsupported = || {
+        format!("\"{name}\" isn't a supported attachment. Attach images, PDFs or text files.")
+    };
+    let metadata =
+        std::fs::metadata(path).map_err(|_| format!("\"{name}\" couldn't be read."))?;
+    if !metadata.is_file() {
+        return Err(unsupported());
+    }
+    if metadata.len() > MAX_TEXT_FILE_BYTES as u64 {
+        if allowlisted {
+            return Err(format!(
+                "\"{name}\" is larger than 256 KB and couldn't be attached."
+            ));
+        }
+        return Err(unsupported());
+    }
+    let bytes = std::fs::read(path).map_err(|_| format!("\"{name}\" couldn't be read."))?;
+    if !attachment_is_text_bytes(&bytes) {
+        if allowlisted {
+            return Err(format!(
+                "\"{name}\" isn't valid UTF-8 text and couldn't be attached."
+            ));
+        }
+        return Err(unsupported());
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| unsupported())?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let truncated = text.chars().count() > MAX_ATTACHMENT_FILE_CHARS;
+    let mut content: String = if truncated {
+        text.chars().take(MAX_ATTACHMENT_FILE_CHARS).collect()
+    } else {
+        text.to_string()
+    };
+    if truncated {
+        content.push_str("\n[text truncated]");
+    }
+    let mut detail = attachment_size_label(bytes.len());
+    if truncated {
+        detail.push_str(" · truncated");
+    }
+    Ok(FileAttachment {
+        name: sanitize_attachment_name(name),
+        kind: "Text".to_string(),
+        detail,
+        text: content,
+    })
+}
+
+fn pdf_attachment_detail(extracted: &PdfAttachmentText) -> String {
+    let page_word = |count: usize| if count == 1 { "page" } else { "pages" };
+    if extracted.pages_read < extracted.total_pages {
+        format!("{} of {} pages", extracted.pages_read, extracted.total_pages)
+    } else if extracted.truncated {
+        format!(
+            "{} {} · truncated",
+            extracted.total_pages,
+            page_word(extracted.total_pages)
+        )
+    } else {
+        format!("{} {}", extracted.total_pages, page_word(extracted.total_pages))
+    }
+}
+
+fn pdf_attachment_error_message(name: &str, error: PdfAttachmentError) -> String {
+    let name = sanitize_attachment_name(name);
+    match error {
+        PdfAttachmentError::Read => format!("\"{name}\" couldn't be read."),
+        PdfAttachmentError::Open => format!(
+            "\"{name}\" couldn't be opened. It may be damaged or password-protected."
+        ),
+        PdfAttachmentError::NoText => {
+            format!("\"{name}\" has no extractable text. It may be a scanned PDF.")
+        }
+    }
+}
+
+/// Compact attachment chip used by the composer (with a remove X button) and
+/// by reloaded user message bubbles (without one). Returns true when removed.
+fn attachment_chip_ui(
+    ui: &mut Ui,
+    pal: &Palette,
+    title: &str,
+    caption: &str,
+    icon: Icon,
+    remove_tooltip: Option<&str>,
+) -> bool {
+    let title_font = fonts::ui_medium(12.0);
+    let caption_font = fonts::ui(11.0);
+    let title_w = text_width(ui, title, title_font.clone());
+    let caption_w = text_width(ui, caption, caption_font.clone());
+    let text_w = title_w.max(caption_w).min(150.0);
+    let remove_w = if remove_tooltip.is_some() { 34.0 } else { 8.0 };
+    let width = 8.0 + 16.0 + 6.0 + text_w + remove_w;
+    let height = 42.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let painter = ui.painter().with_clip_rect(ui.clip_rect());
+    let radius = CornerRadius::same(4);
+    painter.rect_filled(rect, radius, pal.surface_alt);
+    painter.rect_stroke(
+        rect.shrink(0.5),
+        radius,
+        Stroke::new(1.0, pal.hairline_soft),
+        StrokeKind::Inside,
+    );
+    paint_icon(
+        &painter,
+        Rect::from_center_size(
+            pos2(rect.min.x + 8.0 + 8.0, rect.center().y),
+            Vec2::splat(16.0),
+        ),
+        icon,
+        pal.muted,
+        1.55,
+    );
+    let text_x = rect.min.x + 8.0 + 16.0 + 6.0;
+    paint_truncated(
+        &painter,
+        pos2(text_x, rect.min.y + 5.0),
+        text_w,
+        title,
+        title_font,
+        pal.ink,
+    );
+    paint_truncated(
+        &painter,
+        pos2(text_x, rect.min.y + 22.0),
+        text_w,
+        caption,
+        caption_font,
+        pal.muted,
+    );
+    if let Some(tooltip) = remove_tooltip {
+        let button_rect = Rect::from_min_size(
+            pos2(rect.max.x - 2.0 - 30.0, rect.center().y - 15.0),
+            Vec2::splat(30.0),
+        );
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .id_salt(("jpdf-attachment-remove", title))
+                .max_rect(button_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        return icon_button(&mut child, pal, Icon::X, tooltip, false, true).clicked();
+    }
+    false
+}
+
+#[derive(Debug)]
+enum ConversationPopoverAction {
+    Open(String),
+    Rename(String, String),
+    Delete(String),
+    Close,
+}
+
+struct ConversationRowState {
+    hovered: bool,
+    open: bool,
+    rename: bool,
+    delete: bool,
+}
+
+fn move_conversation_highlight(
+    current: Option<usize>,
+    count: usize,
+    delta: isize,
+) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    match current {
+        Some(index) => {
+            let moved = (index as isize + delta).clamp(0, count as isize - 1);
+            Some(moved as usize)
+        }
+        None => Some(if delta >= 0 { 0 } else { count - 1 }),
+    }
+}
+
+fn pick_conversation_highlight<'a>(
+    highlighted: Option<&'a str>,
+    ids: &'a [String],
+    current_id: &str,
+    query_is_empty: bool,
+) -> Option<&'a str> {
+    if let Some(id) = highlighted
+        && ids.iter().any(|candidate| candidate == id)
+    {
+        return Some(id);
+    }
+    if query_is_empty
+        && let Some(id) = ids.iter().find(|id| id.as_str() == current_id)
+    {
+        return Some(id.as_str());
+    }
+    ids.first().map(String::as_str)
+}
+
+fn ensure_conversation_highlight(
+    highlighted: &mut Option<String>,
+    results: &[AiConversationSearchResult],
+    current_id: &str,
+    query_is_empty: bool,
+) {
+    let ids: Vec<String> = results
+        .iter()
+        .map(|result| result.record.id.clone())
+        .collect();
+    *highlighted =
+        pick_conversation_highlight(highlighted.as_deref(), &ids, current_id, query_is_empty)
+            .map(str::to_string);
+}
+
+/// Conversation history popover body: live title/full-text search field,
+/// keyboard-navigable highlighted rows (Up/Down, Enter, Esc), current
+/// conversation check mark, and aligned Rename/Delete icon columns. Kept as a
+/// standalone helper so the composer footer can host the same panel.
+fn conversations_popover_ui(
+    ui: &mut Ui,
+    pal: &Palette,
+    storage: &Storage,
+    book_path: &str,
+    current_id: &str,
+    state: &mut ConversationsPopoverState,
+) -> Vec<ConversationPopoverAction> {
+    let mut actions: Vec<ConversationPopoverAction> = Vec::new();
+    ui.set_width(360.0);
+    ui.spacing_mut().item_spacing.y = 6.0;
+    let mut results = storage.ai_search_conversations(book_path, &state.query);
+    ensure_conversation_highlight(
+        &mut state.highlighted,
+        &results,
+        current_id,
+        state.query.trim().is_empty(),
+    );
+
+    let (move_up, move_down, enter, escape) = ui.input_mut(|input| {
+        (
+            input.consume_key(Modifiers::NONE, Key::ArrowUp),
+            input.consume_key(Modifiers::NONE, Key::ArrowDown),
+            input.consume_key(Modifiers::NONE, Key::Enter),
+            input.consume_key(Modifiers::NONE, Key::Escape),
+        )
+    });
+    if escape {
+        actions.push(ConversationPopoverAction::Close);
+    }
+    if move_up || move_down {
+        let current_index = state
+            .highlighted
+            .as_deref()
+            .and_then(|id| results.iter().position(|result| result.record.id == id));
+        if let Some(index) = move_conversation_highlight(
+            current_index,
+            results.len(),
+            if move_down { 1 } else { -1 },
+        ) {
+            state.highlighted = results
+                .get(index)
+                .map(|result| result.record.id.clone());
+        }
+    }
+    if enter && let Some(id) = state.highlighted.clone() {
+        actions.push(ConversationPopoverAction::Open(id));
+    }
+
+    let search_id = ui.scope_id().with("jpdf-conversation-search");
+    let search_focused = ui.memory(|memory| memory.has_focus(search_id));
+    let mut search_changed = false;
+    Frame::NONE
+        .fill(pal.input_bg)
+        .stroke(Stroke::new(
+            1.0,
+            if search_focused {
+                pal.accent
+            } else {
+                pal.hairline_soft
+            },
+        ))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(8, 0))
+        .show(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 30.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    paint_icon(ui.painter(), icon_rect, Icon::Search, pal.muted, 1.6);
+                    let clear_space = if state.query.is_empty() { 0.0 } else { 36.0 };
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut state.query)
+                            .id(search_id)
+                            .font(fonts::ui(12.5))
+                            .text_color(pal.ink)
+                            .hint_text(RichText::new("Search conversations").color(pal.muted))
+                            .frame(Frame::NONE)
+                            .desired_width((ui.available_width() - clear_space).max(40.0)),
+                    );
+                    if state.focus_search {
+                        response.request_focus();
+                        state.focus_search = false;
+                    }
+                    if response.changed() {
+                        search_changed = true;
+                    }
+                    if !state.query.is_empty()
+                        && icon_button(ui, pal, Icon::X, "Clear search", false, true).clicked()
+                    {
+                        state.query.clear();
+                        state.highlighted = None;
+                        search_changed = true;
+                        response.request_focus();
+                    }
+                },
+            );
+        });
+    if search_changed {
+        state.highlighted = None;
+        results = storage.ai_search_conversations(book_path, &state.query);
+        ensure_conversation_highlight(
+            &mut state.highlighted,
+            &results,
+            current_id,
+            state.query.trim().is_empty(),
+        );
+    }
+
+    if results.is_empty() {
+        ui.add_space(2.0);
+        let empty_text = if state.query.trim().is_empty() {
+            "No conversations yet."
+        } else {
+            "No matching conversations."
+        };
+        ui.label(
+            RichText::new(empty_text)
+                .font(fonts::ui(12.5))
+                .color(pal.muted),
+        );
+        ui.add_space(4.0);
+        return actions;
+    }
+
+    let highlighted = state.highlighted.clone();
+    let pointer_moved = ui.input(|input| input.pointer.delta() != Vec2::ZERO);
+    let mut hovered_id: Option<String> = None;
+    ScrollArea::vertical()
+        .id_salt("jpdf-conversations-results")
+        .max_height(360.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for result in &results {
+                let id = &result.record.id;
+                let current = id == current_id;
+                let is_highlighted = highlighted.as_deref() == Some(id.as_str());
+                let outcome = ui
+                    .push_id(("jpdf-conversation-row", id.as_str()), |ui| {
+                        conversation_row_ui(ui, pal, result, current, is_highlighted)
+                    })
+                    .inner;
+                if outcome.hovered {
+                    hovered_id = Some(id.clone());
+                }
+                if outcome.delete {
+                    actions.push(ConversationPopoverAction::Delete(id.clone()));
+                } else if outcome.rename {
+                    actions.push(ConversationPopoverAction::Rename(
+                        id.clone(),
+                        result.record.title.clone(),
+                    ));
+                } else if outcome.open {
+                    state.highlighted = Some(id.clone());
+                    actions.push(ConversationPopoverAction::Open(id.clone()));
+                }
+            }
+        });
+    if pointer_moved && let Some(id) = hovered_id {
+        state.highlighted = Some(id);
+    }
+    actions
+}
+
+fn conversation_row_ui(
+    ui: &mut Ui,
+    pal: &Palette,
+    result: &AiConversationSearchResult,
+    current: bool,
+    highlighted: bool,
+) -> ConversationRowState {
+    let width = ui.available_width();
+    let row_h = if result.snippet.is_some() { 46.0 } else { 32.0 };
+    let (rect, row_resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
+    let delete_rect = Rect::from_min_size(
+        pos2(rect.max.x - 4.0 - 30.0, rect.center().y - 15.0),
+        Vec2::splat(30.0),
+    );
+    let rename_rect = Rect::from_min_size(
+        pos2(delete_rect.min.x - 2.0 - 30.0, rect.center().y - 15.0),
+        Vec2::splat(30.0),
+    );
+    let pointer_on_icons = ui.input(|input| {
+        input
+            .pointer
+            .hover_pos()
+            .is_some_and(|pos| delete_rect.contains(pos) || rename_rect.contains(pos))
+    });
+    let row_hovered = row_resp.hovered() && !pointer_on_icons;
+    let painter = ui.painter().with_clip_rect(ui.clip_rect());
+    let radius = CornerRadius::same(4);
+    if highlighted {
+        painter.rect_filled(rect, radius, pal.accent_soft);
+        painter.rect_stroke(
+            rect.shrink(0.5),
+            radius,
+            Stroke::new(1.0, pal.accent_soft_border),
+            StrokeKind::Inside,
+        );
+    } else if row_hovered {
+        painter.rect_filled(rect, radius, pal.hover);
+    }
+    let title_x = rect.min.x + 28.0;
+    let text_max = (rename_rect.min.x - 6.0 - title_x).max(20.0);
+    if current {
+        paint_icon(
+            &painter,
+            Rect::from_center_size(
+                pos2(rect.min.x + 14.0, rect.center().y),
+                Vec2::splat(13.0),
+            ),
+            Icon::Check,
+            pal.accent_text,
+            1.75,
+        );
+    }
+    let title_color = if highlighted || current {
+        pal.accent_text
+    } else {
+        pal.ink
+    };
+    let title_font = if highlighted || current {
+        fonts::ui_medium(12.5)
+    } else {
+        fonts::ui(12.5)
+    };
+    let title_y = if result.snippet.is_some() {
+        rect.min.y + 5.0
+    } else {
+        rect.center().y - 8.5
+    };
+    paint_truncated(
+        &painter,
+        pos2(title_x, title_y),
+        text_max,
+        &result.record.title,
+        title_font,
+        title_color,
+    );
+    if let Some(snippet) = &result.snippet {
+        paint_truncated(
+            &painter,
+            pos2(title_x, rect.min.y + 23.0),
+            text_max,
+            snippet,
+            fonts::ui(11.5),
+            pal.muted,
+        );
+    }
+    if row_hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let mut delete_child = ui.new_child(
+        UiBuilder::new()
+            .id_salt("conversation-delete")
+            .max_rect(delete_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    let delete_resp = icon_button(
+        &mut delete_child,
+        pal,
+        Icon::Trash,
+        "Delete conversation",
+        false,
+        true,
+    );
+    let mut rename_child = ui.new_child(
+        UiBuilder::new()
+            .id_salt("conversation-rename")
+            .max_rect(rename_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    let rename_resp = icon_button(
+        &mut rename_child,
+        pal,
+        Icon::PenLine,
+        "Rename conversation",
+        false,
+        true,
+    );
+    let delete_clicked = delete_resp.clicked();
+    let rename_clicked = rename_resp.clicked();
+    let icon_clicked = delete_clicked || rename_clicked;
+    let open = row_resp.clicked() && !icon_clicked && !pointer_on_icons;
+    if row_hovered {
+        let _ = row_resp.on_hover_text("Open conversation");
+    }
+    ConversationRowState {
+        hovered: row_hovered,
+        open,
+        rename: rename_clicked,
+        delete: delete_clicked,
+    }
 }
 
 #[cfg(test)]
@@ -15743,5 +16637,206 @@ mod tests {
         assert_eq!(legacy.version, 1);
         assert!(legacy.ai_tabs.is_empty());
         assert_eq!(WORKSPACE_VERSION, 2);
+    }
+
+    #[test]
+    fn tab_strip_plus_follows_the_active_tab_kind() {
+        assert_eq!(strip_plus_action(true), StripPlusAction::NewAiChat);
+        assert_eq!(strip_plus_action(false), StripPlusAction::OpenPdfPicker);
+    }
+
+    #[test]
+    fn conversation_highlight_moves_clamped_and_prefers_current_then_first() {
+        assert_eq!(move_conversation_highlight(None, 0, 1), None);
+        assert_eq!(move_conversation_highlight(None, 3, 1), Some(0));
+        assert_eq!(move_conversation_highlight(None, 3, -1), Some(2));
+        assert_eq!(move_conversation_highlight(Some(0), 3, -1), Some(0));
+        assert_eq!(move_conversation_highlight(Some(2), 3, 1), Some(2));
+        assert_eq!(move_conversation_highlight(Some(1), 3, 1), Some(2));
+        assert_eq!(move_conversation_highlight(Some(1), 3, -1), Some(0));
+
+        let ids = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        assert_eq!(pick_conversation_highlight(None, &ids, "b", true), Some("b"));
+        assert_eq!(pick_conversation_highlight(None, &ids, "missing", true), Some("a"));
+        assert_eq!(pick_conversation_highlight(None, &ids, "b", false), Some("a"));
+        assert_eq!(pick_conversation_highlight(Some("c"), &ids, "b", true), Some("c"));
+        assert_eq!(pick_conversation_highlight(Some("gone"), &ids, "c", true), Some("c"));
+        assert_eq!(pick_conversation_highlight(Some("gone"), &[], "c", true), None);
+    }
+
+    #[test]
+    fn conversations_popover_keyboard_search_and_escape_work_headless() {
+        let storage = Storage::open_in_memory().unwrap();
+        let book = r"C:\Books\Math.pdf";
+        let record = |id: &str, title: &str, updated_at: i64| AiConversationRecord {
+            id: id.to_string(),
+            book_path: book.to_string(),
+            book_title: "Math".to_string(),
+            title: title.to_string(),
+            provider: "chatgpt".to_string(),
+            model: "gpt-6.2-sol".to_string(),
+            session_id: format!("ses_{id}"),
+            created_at: 1,
+            updated_at,
+        };
+        storage
+            .insert_ai_conversation(&record("conv_a", "Derivative", 10))
+            .unwrap();
+        storage
+            .insert_ai_conversation(&record("conv_b", "Integrals", 20))
+            .unwrap();
+        storage
+            .save_ai_conversation_state(
+                "conv_b",
+                &[
+                    serde_json::json!({"role": "user", "content": "Explain partial fractions"}),
+                    serde_json::json!({"role": "assistant", "content": "Use decomposition."}),
+                ],
+                &[],
+                25,
+            )
+            .unwrap();
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let pal = crate::theme::palette(false);
+        let mut state = ConversationsPopoverState {
+            focus_search: true,
+            ..Default::default()
+        };
+        let key = |key: Key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let run = |events: Vec<egui::Event>,
+                   state: &mut ConversationsPopoverState|
+         -> Vec<ConversationPopoverAction> {
+            let mut actions = Vec::new();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                actions = conversations_popover_ui(ui, &pal, &storage, book, "conv_a", state);
+            });
+            output.textures_delta.clear();
+            actions
+        };
+
+        // Frame 1 requests search focus; empty query highlights the current
+        // conversation (conv_a is second in updated_at order).
+        assert!(run(vec![], &mut state).is_empty());
+        assert_eq!(state.highlighted.as_deref(), Some("conv_a"));
+
+        // Up moves to conv_b (clamped at the top) and Enter opens it.
+        let actions = run(vec![key(Key::ArrowUp), key(Key::Enter)], &mut state);
+        assert!(
+            matches!(actions.as_slice(), [ConversationPopoverAction::Open(id)] if id == "conv_b"),
+            "{actions:?}"
+        );
+        assert_eq!(state.highlighted.as_deref(), Some("conv_b"));
+
+        // Typing in the focused field updates the query live, resets the
+        // highlight to the best content match and does not jump the caret.
+        assert!(run(vec![egui::Event::Text("partial".to_string())], &mut state).is_empty());
+        assert_eq!(state.query, "partial");
+        assert_eq!(state.highlighted.as_deref(), Some("conv_b"));
+        assert!(
+            matches!(
+                run(vec![key(Key::Escape)], &mut state).as_slice(),
+                [ConversationPopoverAction::Close]
+            )
+        );
+
+        // Empty results state still allows typing and keeps no highlight.
+        state.query = "zzzz-no-match".to_string();
+        state.highlighted = None;
+        assert!(run(vec![], &mut state).is_empty());
+        assert_eq!(state.highlighted, None);
+    }
+
+    #[test]
+    fn attachment_text_files_validate_encoding_size_and_caps() {
+        let dir = std::env::temp_dir().join(format!(
+            "jpdf-attachment-test-{}-{}",
+            std::process::id(),
+            util::now_unix_millis()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let write = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+
+        let notes = write("notes.md", b"\xEF\xBB\xBF# Notes\r\nLine two\r\n");
+        let attachment = read_text_attachment(&notes, "notes.md", true).unwrap();
+        assert_eq!(attachment.kind, "Text");
+        assert_eq!(attachment.name, "notes.md");
+        assert!(attachment.text.starts_with("# Notes"));
+        assert!(!attachment.text.contains('\u{feff}'));
+        assert_eq!(attachment.detail, attachment_size_label(22));
+
+        // A valid UTF-8 file without an allowlisted extension still attaches.
+        let readme = write("README", b"plain text readme");
+        assert!(read_text_attachment(&readme, "README", false).is_ok());
+
+        // Binary/UTF-16 data is rejected instead of attaching gibberish.
+        let binary = write("report.docx", b"PK\x03\x04\x00\xff\xfe\x00binary");
+        let error = read_text_attachment(&binary, "report.docx", false).unwrap_err();
+        assert_eq!(
+            error,
+            "\"report.docx\" isn't a supported attachment. Attach images, PDFs or text files."
+        );
+        let utf16 = write("utf16.txt", b"\xFF\xFEh\x00i\x00");
+        let error = read_text_attachment(&utf16, "utf16.txt", true).unwrap_err();
+        assert!(error.contains("isn't valid UTF-8 text"));
+
+        // Oversized text files fail with a clear message.
+        let big = write("big.txt", &vec![b'a'; MAX_TEXT_FILE_BYTES + 1]);
+        let error = read_text_attachment(&big, "big.txt", true).unwrap_err();
+        assert_eq!(error, "\"big.txt\" is larger than 256 KB and couldn't be attached.");
+        let unknown_big = write("blob.bin", &vec![b'a'; MAX_TEXT_FILE_BYTES + 1]);
+        let error = read_text_attachment(&unknown_big, "blob.bin", false).unwrap_err();
+        assert!(error.contains("isn't a supported attachment"));
+
+        // Per-file character cap appends a truncation note and caption.
+        let long = "x".repeat(MAX_ATTACHMENT_FILE_CHARS + 25);
+        let long_path = write("long.log", long.as_bytes());
+        let attachment = read_text_attachment(&long_path, "long.log", true).unwrap();
+        assert!(attachment.text.ends_with("\n[text truncated]"));
+        assert!(attachment.detail.ends_with(" · truncated"));
+        assert!(attachment.text.chars().count() <= MAX_ATTACHMENT_FILE_CHARS + 20);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attachment_detail_labels_cover_pages_and_truncation() {
+        let extracted = |pages_read, total_pages, truncated| PdfAttachmentText {
+            text: "text".to_string(),
+            pages_read,
+            total_pages,
+            truncated,
+        };
+        assert_eq!(pdf_attachment_detail(&extracted(2, 2, false)), "2 pages");
+        assert_eq!(pdf_attachment_detail(&extracted(1, 1, false)), "1 page");
+        assert_eq!(pdf_attachment_detail(&extracted(30, 200, true)), "30 of 200 pages");
+        assert_eq!(pdf_attachment_detail(&extracted(1, 1, true)), "1 page · truncated");
+        assert_eq!(
+            pdf_attachment_error_message("scan.pdf", PdfAttachmentError::NoText),
+            "\"scan.pdf\" has no extractable text. It may be a scanned PDF."
+        );
+        assert_eq!(
+            pdf_attachment_error_message("broken.pdf", PdfAttachmentError::Open),
+            "\"broken.pdf\" couldn't be opened. It may be damaged or password-protected."
+        );
+        assert_eq!(
+            pdf_attachment_error_message("missing.pdf", PdfAttachmentError::Read),
+            "\"missing.pdf\" couldn't be read."
+        );
     }
 }
