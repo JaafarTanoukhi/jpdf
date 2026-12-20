@@ -517,16 +517,20 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   its count is drawn inside a wider bookmark outline (`paint_bookmark_count` via
   `toolbar_button`) instead of trailing the label.
 - **Status bar:** Rotate left 30 px icon button, `[Scroll|↕][Pages]` layout switch
-  where **Scroll** is a two-part button (`scroll_layout_switch` in `widgets.rs`):
-  the main part selects Scroll, and its attached 24 px direction part (separated
-  by a hairline, showing the current ↕/↔ chevron with tooltip "Scroll direction:
-  Vertical" / "Horizontal") opens a 168 px `popover_frame` dropdown **above**
+  where **Scroll** is a compact two-zone button (`scroll_layout_switch` in
+  `widgets.rs`) that reads as one button (no divider line; 2 px gap between the
+  "Scroll" label and the 14 px arrow icon, with 6 px content padding; the full
+  **Scroll ↕** and **Pages** buttons always share the same width): the main part
+  selects Scroll, and
+  the direction zone shows the current ↕/↔ chevron with tooltip "Scroll direction:
+  Vertical" / "Horizontal" and opens a 168 px `popover_frame` dropdown **above**
   (`RectAlign::TOP_START`, 6 px gap) with 28 px `menu_item` rows Vertical /
   Horizontal (icons + check on current). Picking an entry sets the direction and
-  activates Scroll as one undoable Layout action; active tile spans both Scroll
-  parts, Pages is the other segment. Then Rotate right icon button; reading
-  ribbon fills the middle; status text right. `PageUp`/`PageDown` step along the
-  reading axis in Scroll and flip pages in Pages.
+  activates Scroll as one undoable Layout action; the active tile spans both
+  Scroll zones, Pages is the other segment, and inactive Scroll hovers the whole
+  combined button. Then Rotate right icon button; reading ribbon fills the middle;
+  status text right. `PageUp`/`PageDown` step along the reading axis in Scroll and
+  flip pages in Pages.
 - **Tool rail:** 36 px `rail_button`s (Select V, Note N, Marker P), hairline,
   Bookmark button (click toggles current page, drag onto a page bookmarks it),
   hairline, then 26 px `swatch_dot`s for the active annotation tool only (4 note,

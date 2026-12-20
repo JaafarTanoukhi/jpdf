@@ -321,20 +321,24 @@ pub fn segmented<T: Copy + PartialEq>(
     picked
 }
 
-const SCROLL_DIRECTION_PART_W: f32 = 24.0;
+const SCROLL_ARROW_ICON: f32 = 14.0;
+/// Visual gap between the "Scroll" label and the arrow icon.
+const SCROLL_ARROW_GAP: f32 = 2.0;
+const SCROLL_SIDE_PAD_X: f32 = 6.0;
+const PAGES_LABEL_PAD_X: f32 = 12.0;
 
-fn scroll_layout_label_width(ui: &Ui) -> f32 {
+fn scroll_layout_button_widths(ui: &Ui) -> (f32, f32) {
     let font = fonts::ui_medium(12.5);
-    ["Scroll", "Pages"]
-        .iter()
-        .map(|label| text_width(ui, label, font.clone()) + 24.0)
-        .fold(44.0_f32, f32::max)
-        .ceil()
+    let scroll_text_w = text_width(ui, "Scroll", font.clone());
+    let scroll_w = scroll_text_w + SCROLL_ARROW_GAP + SCROLL_ARROW_ICON + SCROLL_SIDE_PAD_X * 2.0;
+    let pages_w = (text_width(ui, "Pages", font) + PAGES_LABEL_PAD_X * 2.0).max(44.0);
+    let button_w = scroll_w.ceil().max(pages_w.ceil());
+    (button_w, scroll_text_w)
 }
 
 /// Width [`scroll_layout_switch`] will occupy.
 pub fn scroll_layout_switch_width(ui: &Ui) -> f32 {
-    scroll_layout_label_width(ui) * 2.0 + SCROLL_DIRECTION_PART_W + 4.0
+    scroll_layout_button_widths(ui).0 * 2.0 + 4.0
 }
 
 /// Result of interacting with the status-bar layout switch.
@@ -346,9 +350,11 @@ pub struct ScrollLayoutSwitchResult {
     pub direction: Option<ScrollDirection>,
 }
 
-/// Status-bar layout switch with a split **Scroll** button: the main part
-/// selects Scroll, and its attached direction part opens a small menu above
-/// with Vertical / Horizontal. `menu_open` is the persistent popup state.
+/// Status-bar layout switch with a compact **Scroll** button: the main part
+/// selects Scroll, and its arrow icon (2 px right of the label) opens a small
+/// menu above with Vertical / Horizontal. Both zones share one active tile with
+/// no divider line and both full buttons are the same width, so they read as
+/// one control. `menu_open` is the persistent popup state.
 pub fn scroll_layout_switch(
     ui: &mut Ui,
     pal: &Palette,
@@ -357,7 +363,7 @@ pub fn scroll_layout_switch(
     menu_open: &mut bool,
 ) -> ScrollLayoutSwitchResult {
     let mut result = ScrollLayoutSwitchResult::default();
-    let label_w = scroll_layout_label_width(ui);
+    let (button_w, scroll_text_w) = scroll_layout_button_widths(ui);
     let total_w = scroll_layout_switch_width(ui);
     let (rect, _) = ui.allocate_exact_size(vec2(total_w, 26.0), Sense::hover());
     let painter = ui.painter().with_clip_rect(ui.clip_rect());
@@ -373,15 +379,24 @@ pub fn scroll_layout_switch(
     let inner_y = rect.min.y + 2.0;
     let inner_h = rect.height() - 4.0;
     let x0 = rect.min.x + 2.0;
-    let scroll_main = Rect::from_min_size(pos2(x0, inner_y), vec2(label_w, inner_h));
-    let scroll_arrow = Rect::from_min_size(
-        pos2(scroll_main.max.x, inner_y),
-        vec2(SCROLL_DIRECTION_PART_W, inner_h),
+    let scroll_button = Rect::from_min_size(pos2(x0, inner_y), vec2(button_w, inner_h));
+    let pages = Rect::from_min_size(pos2(x0 + button_w, inner_y), vec2(button_w, inner_h));
+    let scroll_content_w = scroll_text_w + SCROLL_ARROW_GAP + SCROLL_ARROW_ICON;
+    let scroll_content_left =
+        scroll_button.min.x + ((button_w - scroll_content_w) * 0.5).floor();
+    let scroll_text_right = scroll_content_left + scroll_text_w;
+    let scroll_icon_left = scroll_text_right + SCROLL_ARROW_GAP;
+    let scroll_icon_center = pos2(
+        scroll_icon_left + SCROLL_ARROW_ICON * 0.5,
+        scroll_button.center().y,
     );
-    let scroll_button = Rect::from_min_max(scroll_main.min, scroll_arrow.max);
-    let pages = Rect::from_min_size(
-        pos2(scroll_arrow.max.x, inner_y),
-        vec2(label_w, inner_h),
+    let scroll_main = Rect::from_min_max(
+        scroll_button.min,
+        pos2(scroll_icon_left, scroll_button.max.y),
+    );
+    let scroll_arrow = Rect::from_min_max(
+        pos2(scroll_icon_left, scroll_button.min.y),
+        scroll_button.max,
     );
 
     let scroll_resp = ui.interact(
@@ -444,40 +459,10 @@ pub fn scroll_layout_switch(
             StrokeKind::Inside,
         );
     } else {
-        if scroll_resp.hovered() {
-            painter.rect_filled(
-                scroll_main,
-                CornerRadius {
-                    nw: 3,
-                    ne: 0,
-                    sw: 3,
-                    se: 0,
-                },
-                pal.hover,
-            );
-        }
         if is_open {
-            painter.rect_filled(
-                scroll_arrow,
-                CornerRadius {
-                    nw: 0,
-                    ne: 3,
-                    sw: 0,
-                    se: 3,
-                },
-                pal.pressed,
-            );
-        } else if arrow_resp.hovered() {
-            painter.rect_filled(
-                scroll_arrow,
-                CornerRadius {
-                    nw: 0,
-                    ne: 3,
-                    sw: 0,
-                    se: 3,
-                },
-                pal.hover,
-            );
+            painter.rect_filled(scroll_button, seg_radius, pal.pressed);
+        } else if scroll_resp.hovered() || arrow_resp.hovered() {
+            painter.rect_filled(scroll_button, seg_radius, pal.hover);
         }
     }
     if pages_active {
@@ -492,23 +477,14 @@ pub fn scroll_layout_switch(
         painter.rect_filled(pages, seg_radius, pal.hover);
     }
 
-    // Split-button divider between "Scroll" and its direction part.
-    painter.line_segment(
-        [
-            pos2(scroll_arrow.min.x, inner_y + 4.0),
-            pos2(scroll_arrow.min.x, inner_y + inner_h - 4.0),
-        ],
-        Stroke::new(1.0, pal.hairline_soft),
-    );
-
-    let scroll_color = if scroll_active || scroll_resp.hovered() {
+    let scroll_color = if scroll_active || scroll_resp.hovered() || arrow_resp.hovered() || is_open {
         pal.ink
     } else {
         pal.muted
     };
     painter.text(
-        scroll_main.center(),
-        eframe::egui::Align2::CENTER_CENTER,
+        pos2(scroll_content_left, scroll_button.center().y),
+        eframe::egui::Align2::LEFT_CENTER,
         "Scroll",
         if scroll_active {
             fonts::ui_medium(12.5)
@@ -528,7 +504,7 @@ pub fn scroll_layout_switch(
     };
     paint_icon(
         &painter,
-        Rect::from_center_size(scroll_arrow.center(), Vec2::splat(14.0)),
+        Rect::from_center_size(scroll_icon_center, Vec2::splat(SCROLL_ARROW_ICON)),
         direction_icon,
         arrow_color,
         1.6,
