@@ -63,6 +63,57 @@ pub fn icon_button(
     }
 }
 
+/// 28×28 icon-only button for compact control rows (the AI composer footer).
+/// Same state painting as [`icon_button`] at a tighter size.
+pub fn compact_icon_button(
+    ui: &mut Ui,
+    pal: &Palette,
+    icon: Icon,
+    tooltip: &str,
+    active: bool,
+    enabled: bool,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::splat(28.0),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    let painter = ui.painter().with_clip_rect(ui.clip_rect());
+    let hovered = enabled && response.hovered();
+    let radius = CornerRadius::same(4);
+    let fg = if !enabled {
+        pal.faint
+    } else if active {
+        painter.rect_filled(rect, radius, pal.accent_soft);
+        painter.rect_stroke(
+            rect.shrink(0.5),
+            radius,
+            Stroke::new(1.0, pal.accent_soft_border),
+            StrokeKind::Inside,
+        );
+        pal.accent_text
+    } else if hovered {
+        painter.rect_filled(rect, radius, pal.hover);
+        pal.ink
+    } else {
+        pal.muted
+    };
+    paint_icon(
+        &painter,
+        Rect::from_center_size(rect.center(), Vec2::splat(15.0)),
+        icon,
+        fg,
+        1.6,
+    );
+    if enabled {
+        hover_cursor(ui, &response);
+    }
+    if tooltip.is_empty() {
+        response
+    } else {
+        response.on_hover_text(tooltip)
+    }
+}
+
 /// 36×36 button for the left tool rail, drawn into an explicit rectangle so
 /// the active accent bar can sit on the rail's left edge. Active state = soft
 /// accent tile + 2 px accent bar (two cues, not colour alone).
@@ -233,6 +284,86 @@ pub fn button(
         hover_cursor(ui, &response);
     }
     response
+}
+
+/// 28×28 square icon action button for compact rows (AI composer Send/Stop).
+/// Same fills/borders as [`button`]; tooltip names the action.
+pub fn compact_action_button(
+    ui: &mut Ui,
+    pal: &Palette,
+    icon: Icon,
+    tooltip: &str,
+    kind: ButtonKind,
+    enabled: bool,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::splat(28.0),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    let hovered = enabled && response.hovered();
+    let painter = ui.painter().with_clip_rect(ui.clip_rect());
+    let radius = CornerRadius::same(4);
+    let (fill, border, fg) = match kind {
+        ButtonKind::Primary => {
+            if !enabled {
+                (pal.accent_soft, None, pal.faint)
+            } else if hovered {
+                (pal.accent_hover, None, pal.on_accent)
+            } else {
+                (pal.accent, None, pal.on_accent)
+            }
+        }
+        ButtonKind::Secondary => {
+            let fill = if !enabled {
+                pal.surface_alt
+            } else if hovered {
+                pal.hover
+            } else {
+                pal.surface
+            };
+            (
+                fill,
+                Some(pal.hairline),
+                if enabled { pal.ink } else { pal.faint },
+            )
+        }
+        ButtonKind::Ghost => (
+            if hovered { pal.hover } else { Color32::TRANSPARENT },
+            None,
+            if enabled { pal.text } else { pal.faint },
+        ),
+        ButtonKind::Danger => (
+            if hovered { pal.danger_bg } else { Color32::TRANSPARENT },
+            Some(pal.danger_border),
+            if enabled { pal.danger } else { pal.faint },
+        ),
+    };
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(rect, radius, fill);
+    }
+    if let Some(border) = border {
+        painter.rect_stroke(
+            rect.shrink(0.5),
+            radius,
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+    }
+    paint_icon(
+        &painter,
+        Rect::from_center_size(rect.center(), Vec2::splat(15.0)),
+        icon,
+        fg,
+        1.7,
+    );
+    if enabled {
+        hover_cursor(ui, &response);
+    }
+    if tooltip.is_empty() {
+        response
+    } else {
+        response.on_hover_text(tooltip)
+    }
 }
 
 /// Width [`segmented`] will occupy for these options.
