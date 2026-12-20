@@ -80,7 +80,7 @@ checkout.
 
 ```sh
 cargo check --all-targets          # must finish with 0 warnings
-cargo test                         # 91 tests: 75 lib + 7 engine + 6 perf + 3 real books
+cargo test                         # 95 tests: 79 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 5 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -126,10 +126,13 @@ Existing database books are migrated once into shortcuts in the root
 (`library_fs_v1` meta flag). Minimal header: clickable `Library` title (returns to
 the root) + quiet count + **Folders / All books** segmented toggle; no back
 button, top-right action buttons or refresh icon. Inside a folder a single
-quiet breadcrumb row under the title shows `Library › Folder › Subfolder`
-(12 px; earlier segments muted and clickable with hover `accent_text`, current
-segment `ui_medium` ink, small `ChevronRight` separators; overlong paths keep
-the root and trailing segments with `…`; hidden at the root and in All books).
+quiet breadcrumb row under the title starts directly at the first folder inside
+the Library (`Folder › Subfolder`, no `Library` segment; 12 px; earlier segments
+muted and clickable with hover `accent_text`, current segment `ui_medium` ink,
+small `ChevronRight` separators; overlong paths keep trailing folders with a
+leading `…`; hidden at the root and in All books). Dragging a PDF over an
+ancestor crumb opens that folder immediately while the drag stays alive (ghost
+and dragged item remain in hand).
 Right-click empty
 space in folder view opens a context menu (Refresh, then New folder directly
 under it, divider, Import file, Import folder; inside Recents only Refresh; no
@@ -188,11 +191,17 @@ Dragging a pop-out tab outside its window docks it back, and
 closing a pop-out docks main tabs back while closing side tabs. Tab right-click
 context menus are removed (no Pop out / Close / Dock dropdown). Every tab has independent page, scroll, zoom, layout,
 rotation and tool state; marks/notes/bookmarks/undo history are shared live
-across every view of the same PDF. Zoom focus: clicking a tab or canvas focuses
-that pane's active tab; clicking empty tab-strip space focuses the active tab in
-that strip; clicking empty chrome outside the tab strips (top bar, tool rail,
-status bar) clears zoom focus while control clicks keep it; with no
-focused tab zoom applies the same relative step to every open tab. Open
+across every view of the same PDF. View focus (`zoom_focus`): clicking a tab or
+canvas focuses that pane's active tab; clicking empty tab-strip space focuses
+the active tab in that strip; clicking empty chrome outside the tab strips (top
+bar, tool rail, status bar) clears it while control clicks keep it. With a
+focused tab only it changes; with no focused tab every per-view control applies
+to every open tab where eligible: zoom (same relative step/Fit mode), layout
+Scroll/Pages (same mode), rotate left/right (same rotation step per tab),
+reading-ribbon slider and ticks (same percentage on each tab), page prev/next,
+typed page jumps and Home/End, and rail tool/colour buttons. Each window scopes commands to its
+own tabs when focus lives in another window. Document/shared actions (undo/redo, bookmarks/marks, drawer toggle,
+fullscreen) still act on the active tab/document. Open
 tabs/splits/active pane/pop-outs restore on launch from `workspace.json` when
 "Remember tabs and splits" is on; with it off the app starts at the Library,
 fresh opens are single tabs, and stored layouts are discarded/not updated.
@@ -388,15 +397,20 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   and stage; they share the in-memory `Document` caches/marks with the main window.
   The active pane of the main workspace drives its top bar, rail, drawer, status
   bar and shortcuts; clicking a pane (stage or tab) focuses it. Clicking a tab
-  focuses that tab's zoom target (accent-soft active tab style); zoom in/out
-  (Ctrl+wheel/pinch, Ctrl+`+`/`-`/`0`, zoom cluster, zoom menu, Fit width/height,
-  Actual size) applies only to the focused tab. Clicking the document stage or a
-  page focuses that pane's active tab for zoom; clicking empty tab-strip space
-  focuses the active tab in that strip; clicking empty chrome outside the strips
-  (top bar, tool rail or status bar) clears zoom focus from all tabs (all selected
-  tabs render neutral) while control clicks keep it; with no focused tab, every
-  zoom action applies to every open tab using the same relative step (Fit/mode
-  actions set that mode on all). Bookmarked pages show an accent bookmark badge
+  focuses that tab's view target (accent-soft active tab style); per-view
+  controls apply only to the focused tab, or to every open tab when no tab is
+  focused (`ViewerAction`): zoom in/out (Ctrl+wheel/pinch, Ctrl+`+`/`-`/`0`,
+  zoom cluster, zoom menu, Fit width/height, Actual size) by the same relative
+  step/mode; layout Scroll/Pages (same mode on all); rotate left/right (same
+  rotation step per tab); reading ribbon slider/ticks (same percentage on each tab);
+  page prev/next, typed page jumps and Home/End (relative per tab); rail tool and note/pen colour
+  buttons. A pop-out window scopes these commands to its own tabs when focus is
+  in another window. Clicking the document stage or a page focuses that pane's active tab;
+  clicking empty tab-strip space focuses the active tab in that strip; clicking
+  empty chrome outside the strips (top bar, tool rail or status bar) clears view
+  focus from all tabs (all selected tabs render neutral) while control clicks
+  keep it. Undo/redo, bookmark/mark actions, drawer toggle and fullscreen remain
+  document/global actions on the active tab/window. Bookmarked pages show an accent bookmark badge
   (24 px, radius 4, white bookmark icon) pinned 10 px from the page's displayed
   top-right corner in every view, in addition to the ribbon tick. Splits/tabs empty
   collapse automatically; closing the last main tab returns to the library (tabs
@@ -422,7 +436,9 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   Enter or blur commits, Esc cancels. There is no View menu; the zoom menu is an
   `egui::Popup` (`popover_frame`, `menu_item`, `menu_divider`) containing Fit
   width / Fit height / Actual size / Zoom in / Zoom out / Full screen (`F11`).
-  The Marks button is omitted until at least one annotation (or bookmark) exists.
+  The Marks button is omitted until at least one annotation (or bookmark) exists;
+  its count is drawn inside a wider bookmark outline (`paint_bookmark_count` via
+  `toolbar_button`) instead of trailing the label.
 - **Tool rail:** 36 px `rail_button`s (Select V, Note N, Marker P), hairline,
   Bookmark button (click toggles current page, drag onto a page bookmarks it),
   hairline, then 26 px `swatch_dot`s for the active annotation tool only (4 note,
@@ -457,11 +473,15 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   `accent_text`), quiet count ("Empty folder"/"1 item"/"N items" or "N books"),
   and right-aligned `Folders` / `All books` segmented control; no back button,
   top-right action buttons or refresh icon. Inside folders a minimal breadcrumb
-  row sits under the title (`library_breadcrumbs_ui`): 12 px `ui` muted ancestor
-  links (clickable to truncate `nav`; hover `accent_text`), small `ChevronRight`
-  separators, current folder `ui_medium` `ink`, middle segments collapsing to `…`
-  when too long; hidden at the root and in All books (the row also works in the
-  tab popup). Body scrolls a grid of column slots (min 168, max 5 cols, cap 214);
+  row sits under the title (`library_breadcrumbs_ui`), starting at the first
+  folder inside the Library (no `Library` segment): 12 px `ui` muted ancestor
+  links (clickable to truncate `nav`; hover `accent_text` and `accent_soft` wash
+  when dragged over), small `ChevronRight` separators, current folder `ui_medium`
+  `ink`, middle segments collapsing to `…` when too long; hidden at the root and
+  in All books (the row also works in the tab popup). Drag-hovering an ancestor
+  crumb opens that folder immediately while preserving the in-progress PDF drag
+  (ghost and item stay in hand); the hover latch stays held until the pointer
+  leaves the crumb row so a reflowed truncated trail can't cascade upward. Body scrolls a grid of column slots (min 168, max 5 cols, cap 214);
   visual items use 78% of the slot width: folders are custom landscape
   open-folder illustrations (`paint_library_folder`) at the old size — `surface`
   tabbed back + `desk` hollow opening + front flap, empty folders show the

@@ -20,10 +20,11 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   with a **real Windows folder-backed library** (`Documents\jpdf\Library`):
   minimal header with clickable **Library** title, quiet count and a **Folders /
   All books** segmented toggle; no back button, action buttons or refresh icon.
-  Inside folders a minimal breadcrumb row under the title shows `Library ›
-  Folder › Subfolder` (earlier segments clickable, current folder emphasized,
-  small chevrons; hidden at the root and in All books, also inside the tab
-  popup). Right-click empty space for Refresh, New folder (directly under
+  Inside folders a minimal breadcrumb row under the title starts at the first
+  folder inside the Library (`New folder`, `Folder › Subfolder` — no `Library`
+  crumb; earlier segments clickable, current folder emphasized, small chevrons;
+  hidden at the root and in All books, also inside the tab popup; drag-hovering
+  an ancestor crumb opens it immediately with the dragged item still in hand). Right-click empty space for Refresh, New folder (directly under
   Refresh, with an inline Windows-style naming field: type, Enter or click
   outside to confirm, Esc cancels — no modal), Import file and Import folder
   (inside Recents only Refresh); in All books it offers Switch to folder view.
@@ -64,12 +65,14 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   viewer; switch tabs, close side tabs with X, reorder by dragging, move to
   another pane (drop in its centre), or split side-by-side/top-bottom by dropping
   on a pane edge. Drag the gap divider to resize splits. Clicking a tab focuses
-  it for zoom (accent highlight), so zooming only affects that tab; clicking the
-  page or canvas focuses that pane's active tab, and clicking empty tab-strip
+  it (accent highlight), so per-view controls apply only to that tab; clicking
+  the page or canvas focuses that pane's active tab, and clicking empty tab-strip
   space focuses the active tab in that strip. Clicking empty chrome outside the
-  tab strips (top bar, tool rail, status bar) clears tab focus and zoom then
-  applies the same relative step to every open tab. Zoom buttons/menu/shortcuts
-  follow the same focused-vs-all rule.
+  tab strips (top bar, tool rail, status bar) clears tab focus; then zoom, layout
+  (Scroll/Pages), rotation (same step per tab), the reading-ribbon slider (same
+  percentage per tab), page navigation, and tool/colour buttons all apply to
+  every open tab where eligible; a pop-out window scopes commands to its own
+  tabs when focus is in another window.
 - **Main tab per PDF:** the first tab of each PDF has no close button and
   cannot be popped away permanently; it alone defines the book's saved reading
   position/view and library progress. Side tabs are closable.
@@ -136,7 +139,7 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 - **Marks drawer**: toggle between **By mark** (Bookmarks, Notes, Highlights,
   Drawings) and **By page**; type icon (bookmark, sticky note, highlighter, pen) +
   label + snippet, click to jump with an amber focus pulse, hover/focus delete,
-  live count badge
+  live count inside the top-bar bookmark toggle
 - Everything is saved locally the moment you make it, in normalized page
   coordinates so marks stay put at every zoom level and rotation
 

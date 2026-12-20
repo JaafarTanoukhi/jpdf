@@ -3,7 +3,7 @@
 //! Every control is drawn from the tokens in [`crate::theme`]; components never
 //! invent their own colours, radii or fonts (see `docs/UI_DESIGN.md`).
 
-use crate::icons::{Icon, paint_icon};
+use crate::icons::{Icon, paint_bookmark_count, paint_icon};
 use crate::model::MarkColor;
 use crate::theme::{Palette, fonts, popover_shadow};
 use eframe::egui::text::{LayoutJob, TextWrapping};
@@ -425,16 +425,24 @@ pub fn menu_divider(ui: &mut Ui, pal: &Palette) {
     );
 }
 
+/// Shared sizing for [`toolbar_button`] and [`toolbar_button_width`]. Bookmark
+/// buttons carrying a badge use a wider icon so the count fits inside; a 3-char
+/// badge ("99+") gets a little more room.
+fn toolbar_button_badge_icon_size(icon: Option<Icon>, badge: Option<usize>) -> f32 {
+    match (icon, badge.filter(|n| *n > 0)) {
+        (Some(Icon::Bookmark), Some(n)) if badge_label(n).len() >= 3 => 24.0,
+        (Some(Icon::Bookmark), Some(_)) => 22.0,
+        _ => 15.0,
+    }
+}
+
 /// Width of a [`toolbar_button`] for the given label/icon/badge.
 pub fn toolbar_button_width(ui: &Ui, label: &str, icon: Option<Icon>, badge: Option<usize>) -> f32 {
     let mut w = 20.0; // 10 px padding each side
     if icon.is_some() {
-        w += 15.0 + 6.0;
+        w += toolbar_button_badge_icon_size(icon, badge) + 6.0;
     }
     w += text_width(ui, label, fonts::ui_medium(13.0));
-    if let Some(n) = badge.filter(|n| *n > 0) {
-        w += 5.0 + text_width(ui, &badge_label(n), fonts::ui_medium(11.5));
-    }
     w.max(30.0)
 }
 
@@ -448,7 +456,8 @@ fn badge_label(count: usize) -> String {
 
 /// 30 px labelled toolbar button painted into an explicit rectangle (used by
 /// the top bar so its groups can be centred precisely). `active` gives the
-/// accent-soft tile + hairline, the same active language as the rail.
+/// accent-soft tile + hairline, the same active language as the rail. A badge
+/// count is drawn inside a wider bookmark icon instead of beside the label.
 #[allow(clippy::too_many_arguments)]
 pub fn toolbar_button(
     ui: &mut Ui,
@@ -486,21 +495,27 @@ pub fn toolbar_button(
     let label_font = fonts::ui_medium(13.0);
     let label_w = text_width(ui, label, label_font.clone());
     let badge_text = badge.filter(|n| *n > 0).map(badge_label);
-    let badge_w = badge_text
-        .as_ref()
-        .map(|text| 5.0 + text_width(ui, text, fonts::ui_medium(11.5)))
-        .unwrap_or(0.0);
-    let icon_w = if icon.is_some() { 15.0 + 6.0 } else { 0.0 };
-    let mut x = rect.center().x - (icon_w + label_w + badge_w) * 0.5;
+    let icon_size = toolbar_button_badge_icon_size(icon, badge);
+    let icon_w = if icon.is_some() { icon_size + 6.0 } else { 0.0 };
+    let mut x = rect.center().x - (icon_w + label_w) * 0.5;
     if let Some(icon) = icon {
-        paint_icon(
-            &painter,
-            Rect::from_center_size(pos2(x + 7.5, rect.center().y), Vec2::splat(15.0)),
-            icon,
-            fg,
-            1.6,
+        let icon_rect = Rect::from_center_size(
+            pos2(x + icon_size * 0.5, rect.center().y),
+            Vec2::splat(icon_size),
         );
-        x += 15.0 + 6.0;
+        if icon == Icon::Bookmark
+            && let Some(text) = badge_text.as_deref()
+        {
+            let font = match text.len() {
+                1 => fonts::ui_medium(10.5),
+                2 => fonts::ui_medium(9.0),
+                _ => fonts::ui_medium(8.0),
+            };
+            paint_bookmark_count(&painter, icon_rect, fg, text, font);
+        } else {
+            paint_icon(&painter, icon_rect, icon, fg, 1.6);
+        }
+        x += icon_w;
     }
     painter.text(
         pos2(x, rect.center().y),
@@ -509,17 +524,6 @@ pub fn toolbar_button(
         label_font,
         fg,
     );
-    x += label_w;
-    if let Some(text) = badge_text {
-        x += 5.0;
-        painter.text(
-            pos2(x, rect.center().y),
-            eframe::egui::Align2::LEFT_CENTER,
-            text,
-            fonts::ui_medium(11.5),
-            if active { pal.accent_text } else { pal.muted },
-        );
-    }
     if hovered {
         hover_cursor(ui, &response);
     }

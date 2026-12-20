@@ -729,9 +729,6 @@ impl Viewer {
     }
 
     pub fn set_tool(&mut self, tool: Tool) {
-        if self.tool == tool {
-            return;
-        }
         // Clicking the active tool again returns to Select (except Select itself).
         self.tool = if self.tool == tool && tool != Tool::Select {
             Tool::Select

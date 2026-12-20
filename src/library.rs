@@ -364,6 +364,10 @@ pub fn move_entry_into(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .ok_or_else(|| "The item has no name.".to_string())?;
+    // Dropping an item back into its own folder is a no-op (not a rename).
+    if src.parent().is_some_and(|parent| same_path(parent, dest_dir)) {
+        return Ok(src.to_path_buf());
+    }
     let is_dir = src.is_dir();
     let dest = unique_child(dest_dir, &name, is_dir);
     if std::fs::rename(src, &dest).is_ok() {
@@ -889,6 +893,15 @@ mod tests {
         assert_eq!(grouped.file_name().unwrap().to_string_lossy(), "New folder");
         assert!(grouped.join("A.pdf").exists() && grouped.join("B.pdf").exists());
         assert!(!a.exists() && !b.exists());
+
+        // Moving a file into its own folder is a no-op (no "file (2)" rename).
+        let same = temp_dir("move-same-parent");
+        let stay = same.join("Stay.pdf");
+        std::fs::write(&stay, b"stay").unwrap();
+        assert_eq!(move_entry_into(&stay, &same).unwrap(), stay);
+        assert!(stay.exists());
+        assert_eq!(std::fs::read_dir(&same).unwrap().count(), 1);
+        std::fs::remove_dir_all(&same).unwrap();
 
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&src_dir).unwrap();

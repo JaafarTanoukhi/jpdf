@@ -123,7 +123,17 @@ struct LibraryBrowserState {
     all_books: Vec<LibraryBookItem>,
     folder_previews: HashMap<PathBuf, Vec<PathBuf>>,
     drag: Option<LibraryDrag>,
+    /// Set after drag-hovering a breadcrumb; cleared only once the pointer
+    /// leaves the breadcrumb row (or the drag ends), preventing reflow cascades.
+    drag_nav_latched: bool,
     inline_edit: Option<InlineFolderEdit>,
+}
+
+/// Result of clicking or drag-hovering an ancestor breadcrumb.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BreadcrumbHit {
+    index: usize,
+    drag_hover: bool,
 }
 
 /// A PDF card being dragged inside the Library grid.
@@ -251,10 +261,39 @@ enum ZoomAction {
     FitHeight,
 }
 
+/// One per-tab view command. With a focused tab only that tab is affected; with
+/// no focused tab every open tab applies it (same mode/rotation/percentage).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ViewerAction {
+    Zoom(ZoomAction),
+    Rotate(i32),
+    Layout(LayoutMode),
+    NextPage,
+    PreviousPage,
+    GoToPage(usize),
+    GoToProgress(f32),
+    ScrollStep(i32),
+    Tool(Tool),
+    NoteColor(MarkColor),
+    PenColor(MarkColor),
+}
+
 #[derive(Default)]
 struct TopbarResult {
     cmd: Option<AppCmd>,
-    zoom: Option<ZoomAction>,
+    action: Option<ViewerAction>,
+    unfocus: bool,
+}
+
+#[derive(Default)]
+struct RailResult {
+    action: Option<ViewerAction>,
+    unfocus: bool,
+}
+
+#[derive(Default)]
+struct StatusbarResult {
+    action: Option<ViewerAction>,
     unfocus: bool,
 }
 
@@ -1034,6 +1073,11 @@ impl JpdfApp {
                 .collect();
             for id in others {
                 self.close_tab(id);
+            }
+            // If this book's tabs all live in pop-outs, bring one back to main.
+            let pane = self.next_pane_id;
+            if self.workspace.ensure_main_tab(pane) {
+                self.next_pane_id += 1;
             }
             for id in popouts_before {
                 if self.workspace.popout(id).is_none() {
@@ -2477,17 +2521,27 @@ impl JpdfApp {
         let Some(tab_id) = self.workspace.active_tab() else {
             return;
         };
-        if let Some(tab) = self.tabs.get_mut(&tab_id) {
-            viewer_shortcuts(ctx, &mut tab.viewer);
+        let action = if let Some(tab) = self.tabs.get_mut(&tab_id) {
+            viewer_shortcuts(ctx, &mut tab.viewer)
+        } else {
+            Vec::new()
+        };
+        if !action.is_empty() {
+            let focus = main_action_focus(&self.workspace, self.zoom_focus);
+            for action in action {
+                apply_viewer_action_to_tabs(&mut self.tabs, focus, action);
+            }
         }
     }
 
     fn apply_zoom_action(&mut self, action: ZoomAction) {
-        apply_zoom_action_to_tabs(&mut self.tabs, self.zoom_focus, action);
+        let focus = main_action_focus(&self.workspace, self.zoom_focus);
+        apply_zoom_action_to_tabs(&mut self.tabs, focus, action);
     }
 
     fn apply_zoom_factor(&mut self, factor: f32) {
-        apply_zoom_factor_to_tabs(&mut self.tabs, self.zoom_focus, factor);
+        let focus = main_action_focus(&self.workspace, self.zoom_focus);
+        apply_zoom_factor_to_tabs(&mut self.tabs, focus, factor);
     }
 
     fn handle_cmd(&mut self, ctx: &egui::Context, cmd: AppCmd) {
@@ -2660,7 +2714,7 @@ impl JpdfApp {
             )
             .clicked()
             {
-                viewer.previous_page();
+                result.action = Some(ViewerAction::PreviousPage);
             }
         }
         let body_x = center_x0 + prev_w + inner_gap;
@@ -2767,7 +2821,7 @@ impl JpdfApp {
         }
         if let Some(parsed) = finish_input {
             if let Some(page) = parsed {
-                viewer.go_to_page(page);
+                result.action = Some(ViewerAction::GoToPage(page));
             }
             *page_input = None;
         }
@@ -2789,7 +2843,7 @@ impl JpdfApp {
             )
             .clicked()
             {
-                viewer.next_page();
+                result.action = Some(ViewerAction::NextPage);
             }
         }
 
@@ -2833,8 +2887,10 @@ impl JpdfApp {
         );
         let (zoom_hit, pct_resp) = zoom_cluster(ui, pal, zoom_rect, base.with("zoom"), viewer);
         match zoom_hit {
-            Some(ZoomHit::Out) => result.zoom = Some(ZoomAction::ZoomOut),
-            Some(ZoomHit::In) => result.zoom = Some(ZoomAction::ZoomIn),
+            Some(ZoomHit::Out) => {
+                result.action = Some(ViewerAction::Zoom(ZoomAction::ZoomOut))
+            }
+            Some(ZoomHit::In) => result.action = Some(ViewerAction::Zoom(ZoomAction::ZoomIn)),
             Some(ZoomHit::Menu) => {
                 *open_menu = if *open_menu == Some(MenuId::Zoom) {
                     None
@@ -2913,7 +2969,7 @@ impl JpdfApp {
                     )
                     .clicked()
                     {
-                        result.zoom = Some(ZoomAction::FitWidth);
+                        result.action = Some(ViewerAction::Zoom(ZoomAction::FitWidth));
                         picked = true;
                     }
                     if menu_item(
@@ -2926,22 +2982,22 @@ impl JpdfApp {
                     )
                     .clicked()
                     {
-                        result.zoom = Some(ZoomAction::FitHeight);
+                        result.action = Some(ViewerAction::Zoom(ZoomAction::FitHeight));
                         picked = true;
                     }
                     if menu_item(ui, pal, Some(Icon::Square), "Actual size (100%)", None, Some(at_100))
                         .clicked()
                     {
-                        result.zoom = Some(ZoomAction::ActualSize);
+                        result.action = Some(ViewerAction::Zoom(ZoomAction::ActualSize));
                         picked = true;
                     }
                     menu_divider(ui, pal);
                     if menu_item(ui, pal, Some(Icon::Plus), "Zoom in", None, None).clicked() {
-                        result.zoom = Some(ZoomAction::ZoomIn);
+                        result.action = Some(ViewerAction::Zoom(ZoomAction::ZoomIn));
                         picked = true;
                     }
                     if menu_item(ui, pal, Some(Icon::Minus), "Zoom out", None, None).clicked() {
-                        result.zoom = Some(ZoomAction::ZoomOut);
+                        result.action = Some(ViewerAction::Zoom(ZoomAction::ZoomOut));
                         picked = true;
                     }
                     menu_divider(ui, pal);
@@ -2971,7 +3027,8 @@ impl JpdfApp {
         viewer: &mut Viewer,
         multiple: bool,
         bookmark_drag: &mut bool,
-    ) -> bool {
+    ) -> RailResult {
+        let mut result = RailResult::default();
         let rail = ui.max_rect();
         let cx = rail.center().x;
         let base = Id::unique("jpdf-rail");
@@ -2990,7 +3047,7 @@ impl JpdfApp {
             )
             .clicked()
             {
-                viewer.set_tool(tool);
+                result.action = Some(ViewerAction::Tool(tool));
             }
             y += 40.0;
         }
@@ -3095,15 +3152,16 @@ impl JpdfApp {
                 let tip = format!("{} {}", color.capitalize(), noun);
                 if swatch_dot(&mut child, pal, *color, current == *color, &tip).clicked() {
                     match viewer.tool {
-                        Tool::Note => viewer.note_color = *color,
-                        Tool::Marker => viewer.pen_color = *color,
+                        Tool::Note => result.action = Some(ViewerAction::NoteColor(*color)),
+                        Tool::Marker => result.action = Some(ViewerAction::PenColor(*color)),
                         Tool::Select => {}
                     }
                 }
                 y += 28.0;
             }
         }
-        empty_resp.clicked()
+        result.unfocus = empty_resp.clicked();
+        result
     }
 
     fn drawer_ui(
@@ -3373,7 +3431,8 @@ impl JpdfApp {
         None
     }
 
-    fn statusbar_ui(ui: &mut Ui, pal: &Palette, viewer: &mut Viewer) -> bool {
+    fn statusbar_ui(ui: &mut Ui, pal: &Palette, viewer: &Viewer) -> StatusbarResult {
+        let mut result = StatusbarResult::default();
         let bar = ui.max_rect();
         let cy = bar.center().y;
         let base = Id::unique("jpdf-statusbar");
@@ -3389,7 +3448,7 @@ impl JpdfApp {
                     .layout(Layout::left_to_right(Align::Center)),
             );
             if icon_button(&mut child, pal, Icon::RotateCcw, "Rotate left", false, true).clicked() {
-                viewer.rotate_by(-90);
+                result.action = Some(ViewerAction::Rotate(-90));
             }
         }
 
@@ -3406,7 +3465,7 @@ impl JpdfApp {
                     .layout(Layout::left_to_right(Align::Min)),
             );
             if let Some(mode) = segmented(&mut child, pal, &options, viewer.layout) {
-                viewer.set_layout(mode);
+                result.action = Some(ViewerAction::Layout(mode));
             }
         }
 
@@ -3421,7 +3480,7 @@ impl JpdfApp {
                     .layout(Layout::left_to_right(Align::Center)),
             );
             if icon_button(&mut child, pal, Icon::RotateCw, "Rotate right", false, true).clicked() {
-                viewer.rotate_by(90);
+                result.action = Some(ViewerAction::Rotate(90));
             }
         }
 
@@ -3450,7 +3509,9 @@ impl JpdfApp {
                     .max_rect(ribbon_rect)
                     .layout(Layout::left_to_right(Align::Min)),
             );
-            reading_ribbon(&mut child, pal, viewer, ribbon_w);
+            if let Some(action) = reading_ribbon(&mut child, pal, viewer, ribbon_w) {
+                result.action = Some(action);
+            }
         }
 
         if !status.is_empty() {
@@ -3470,7 +3531,8 @@ impl JpdfApp {
                 let _ = response.on_hover_text(&status);
             }
         }
-        empty_resp.clicked()
+        result.unfocus = empty_resp.clicked();
+        result
     }
 
     // ---------------------------------------------------------------------
@@ -3605,7 +3667,7 @@ impl JpdfApp {
         if let Some(nav) = navigate {
             self.library.view = LibraryView::Folders;
             self.library.nav = nav;
-            self.library.drag = None;
+            // Keep an in-progress PDF drag alive when hovering a breadcrumb.
             self.refresh_library();
         }
         if let Some(segment) = enter_folder {
@@ -3806,7 +3868,7 @@ impl JpdfApp {
         if let Some(nav) = actions.navigate.take() {
             picker.browser.view = LibraryView::Folders;
             picker.browser.nav = nav;
-            picker.browser.drag = None;
+            // Keep an in-progress PDF drag alive when hovering a breadcrumb.
             nav_changed = true;
         }
         if let Some(segment) = actions.enter_folder.take() {
@@ -4616,8 +4678,9 @@ impl JpdfApp {
                 },
             )
         };
-        if let Some(action) = result.zoom {
-            apply_zoom_action_to_tabs(tabs, *zoom_focus, action);
+        let focus = main_action_focus(workspace, *zoom_focus);
+        if let Some(action) = result.action {
+            apply_viewer_action_to_tabs(tabs, focus, action);
         }
         if result.unfocus {
             *zoom_focus = None;
@@ -4637,17 +4700,24 @@ impl JpdfApp {
         let Some(tab_id) = workspace.active_tab() else {
             return;
         };
-        let Some(tab) = tabs.get_mut(&tab_id) else {
-            return;
+        let result = {
+            let Some(tab) = tabs.get_mut(&tab_id) else {
+                return;
+            };
+            JpdfApp::rail_ui(
+                ui,
+                pal,
+                &mut tab.viewer,
+                settings.multiple_bookmarks,
+                bookmark_drag,
+            )
         };
-        if JpdfApp::rail_ui(
-            ui,
-            pal,
-            &mut tab.viewer,
-            settings.multiple_bookmarks,
-            bookmark_drag,
-        ) {
+        if result.unfocus {
             *zoom_focus = None;
+        }
+        if let Some(action) = result.action {
+            let focus = main_action_focus(workspace, *zoom_focus);
+            apply_viewer_action_to_tabs(tabs, focus, action);
         }
     }
 
@@ -4682,11 +4752,18 @@ impl JpdfApp {
         let Some(tab_id) = workspace.active_tab() else {
             return;
         };
-        let Some(tab) = tabs.get_mut(&tab_id) else {
-            return;
+        let result = {
+            let Some(tab) = tabs.get(&tab_id) else {
+                return;
+            };
+            JpdfApp::statusbar_ui(ui, pal, &tab.viewer)
         };
-        if JpdfApp::statusbar_ui(ui, pal, &mut tab.viewer) {
+        if result.unfocus {
             *zoom_focus = None;
+        }
+        if let Some(action) = result.action {
+            let focus = main_action_focus(workspace, *zoom_focus);
+            apply_viewer_action_to_tabs(tabs, focus, action);
         }
     }
 
@@ -4782,8 +4859,7 @@ impl JpdfApp {
         let layout = self.workspace.layout(rect, metrics::SPLIT_GAP);
 
         // Clicking inside a pane focuses it for the shell chrome/shortcuts.
-        // Clicking the stage (page or empty desk) clears tab zoom focus so
-        // zoom returns to applying to every open tab.
+        // Clicking the stage focuses that pane's active tab for per-view commands.
         if self.tab_drag.is_none() && ui.input(|i| i.pointer.any_pressed()) {
             if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
                 if !blocked.iter().any(|r| r.contains(pos)) && layout.divider_at(pos).is_none() {
@@ -5309,15 +5385,24 @@ impl JpdfApp {
             && !ctx.egui_wants_keyboard_input()
         {
             if let Some(action) = consume_zoom_shortcuts(&ctx) {
-                apply_zoom_action_to_tabs(tabs, *zoom_focus, action);
+                let focus = popout_action_focus(popout, *zoom_focus);
+                apply_zoom_action_to_tabs(tabs, focus, action);
             }
-            if let Some(tab) = popout.active.and_then(|id| tabs.get_mut(&id)) {
-                viewer_shortcuts(&ctx, &mut tab.viewer);
+            let actions = if let Some(tab) = popout.active.and_then(|id| tabs.get_mut(&id)) {
+                viewer_shortcuts(&ctx, &mut tab.viewer)
+            } else {
+                Vec::new()
+            };
+            if !actions.is_empty() {
+                let focus = popout_action_focus(popout, *zoom_focus);
+                for action in actions {
+                    apply_viewer_action_to_tabs(tabs, focus, action);
+                }
             }
         }
 
         let mut toggle_fullscreen = false;
-        let mut topbar_zoom: Option<ZoomAction> = None;
+        let mut topbar_action: Option<ViewerAction> = None;
         let mut topbar_unfocus = false;
         let topbar = egui::Panel::top(Id::unique(("jpdf-popout-topbar", popout.id)))
             .exact_size(metrics::TOPBAR_HEIGHT)
@@ -5348,8 +5433,8 @@ impl JpdfApp {
                 if matches!(result.cmd, Some(AppCmd::ToggleFullscreen)) {
                     toggle_fullscreen = true;
                 }
-                if let Some(action) = result.zoom {
-                    topbar_zoom = Some(action);
+                if let Some(action) = result.action {
+                    topbar_action = Some(action);
                 }
                 if result.unfocus {
                     topbar_unfocus = true;
@@ -5359,26 +5444,37 @@ impl JpdfApp {
             pui.fullscreen = !pui.fullscreen;
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(pui.fullscreen));
         }
-        if let Some(action) = topbar_zoom {
-            apply_zoom_action_to_tabs(tabs, *zoom_focus, action);
+        if let Some(action) = topbar_action {
+            let focus = popout_action_focus(popout, *zoom_focus);
+            apply_viewer_action_to_tabs(tabs, focus, action);
         }
         if topbar_unfocus {
             *zoom_focus = None;
         }
 
+        let mut status_action: Option<ViewerAction> = None;
+        let mut status_unfocus = false;
         let bottom = egui::Panel::bottom(Id::unique(("jpdf-popout-status", popout.id)))
             .exact_size(metrics::STATUSBAR_HEIGHT)
             .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
                 if let Some(tab_id) = popout.active
-                    && let Some(tab) = tabs.get_mut(&tab_id)
+                    && let Some(tab) = tabs.get(&tab_id)
                 {
-                    if JpdfApp::statusbar_ui(ui, pal, &mut tab.viewer) {
-                        *zoom_focus = None;
-                    }
+                    let result = JpdfApp::statusbar_ui(ui, pal, &tab.viewer);
+                    status_action = result.action;
+                    status_unfocus = result.unfocus;
                 }
             });
+        if status_unfocus {
+            *zoom_focus = None;
+        }
+        if let Some(action) = status_action {
+            let focus = popout_action_focus(popout, *zoom_focus);
+            apply_viewer_action_to_tabs(tabs, focus, action);
+        }
 
+        let mut rail_result: Option<RailResult> = None;
         let rail = egui::Panel::left(Id::unique(("jpdf-popout-rail", popout.id)))
             .exact_size(metrics::RAIL_WIDTH)
             .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
@@ -5386,17 +5482,24 @@ impl JpdfApp {
                 if let Some(tab_id) = popout.active
                     && let Some(tab) = tabs.get_mut(&tab_id)
                 {
-                    if JpdfApp::rail_ui(
+                    rail_result = Some(JpdfApp::rail_ui(
                         ui,
                         pal,
                         &mut tab.viewer,
                         multiple_bookmarks,
                         &mut pui.bookmark_drag,
-                    ) {
-                        *zoom_focus = None;
-                    }
+                    ));
                 }
             });
+        if let Some(result) = rail_result {
+            if result.unfocus {
+                *zoom_focus = None;
+            }
+            if let Some(action) = result.action {
+                let focus = popout_action_focus(popout, *zoom_focus);
+                apply_viewer_action_to_tabs(tabs, focus, action);
+            }
+        }
 
         {
             let painter = ui.painter().with_clip_rect(screen_rect);
@@ -5441,7 +5544,8 @@ impl JpdfApp {
             });
         let zoom_delta = ctx.input(|i| i.zoom_delta());
         if (zoom_delta - 1.0).abs() > 0.0005 && !focused_stage_drawn {
-            apply_zoom_factor_to_tabs(tabs, *zoom_focus, zoom_delta);
+            let focus = popout_action_focus(popout, *zoom_focus);
+            apply_zoom_factor_to_tabs(tabs, focus, zoom_delta);
         }
 
         if pui.bookmark_drag {
@@ -5694,6 +5798,95 @@ fn apply_zoom_action_to_viewer(viewer: &mut Viewer, action: ZoomAction) {
     }
 }
 
+/// Apply one per-tab view command to a single viewer.
+fn apply_viewer_action_to_viewer(viewer: &mut Viewer, action: ViewerAction) {
+    match action {
+        ViewerAction::Zoom(action) => apply_zoom_action_to_viewer(viewer, action),
+        ViewerAction::Rotate(delta) => viewer.rotate_by(delta),
+        ViewerAction::Layout(mode) => viewer.set_layout(mode),
+        ViewerAction::NextPage => viewer.next_page(),
+        ViewerAction::PreviousPage => viewer.previous_page(),
+        ViewerAction::GoToPage(page) => viewer.go_to_page(page),
+        ViewerAction::GoToProgress(progress) => {
+            let count = viewer.page_count().max(1);
+            let page = ((progress.clamp(0.0, 1.0) * (count - 1) as f32).round() as usize + 1)
+                .clamp(1, count);
+            if page != viewer.page {
+                viewer.go_to_page(page);
+            }
+        }
+        ViewerAction::ScrollStep(direction) => {
+            if viewer.layout == LayoutMode::Paged {
+                if direction > 0 {
+                    viewer.next_page();
+                } else {
+                    viewer.previous_page();
+                }
+            } else {
+                let step = (viewer.viewport_height() * 0.85).max(60.0);
+                viewer.scroll_by(step * direction as f32);
+            }
+        }
+        ViewerAction::Tool(tool) => viewer.set_tool(tool),
+        ViewerAction::NoteColor(color) => viewer.note_color = color,
+        ViewerAction::PenColor(color) => viewer.pen_color = color,
+    }
+}
+
+/// Main window target: a focused tab inside the main workspace is targeted
+/// alone; no focus applies the action to every open tab; a focus that belongs
+/// to a pop-out window falls back to this window's active tab.
+fn main_action_focus(workspace: &Workspace, zoom_focus: Option<TabId>) -> Option<TabId> {
+    match zoom_focus {
+        Some(id) if workspace.pane_for_tab(id).is_some() => Some(id),
+        Some(_) => workspace.active_tab(),
+        None => None,
+    }
+}
+
+/// Pop-out target: same scoping, restricted to tabs in this pop-out window.
+fn popout_action_focus(popout: &Popout, zoom_focus: Option<TabId>) -> Option<TabId> {
+    match zoom_focus {
+        Some(id) if popout.tabs.contains(&id) => Some(id),
+        Some(_) => popout.active,
+        None => None,
+    }
+}
+
+/// View-command dispatch: with a focused tab only that tab changes; with no
+/// focused tab every open tab applies the same command where eligible (same
+/// zoom step, layout, rotation step, percentage, tool/colour; relative page
+/// moves).
+fn apply_viewer_action_to_tabs(
+    tabs: &mut HashMap<TabId, Tab>,
+    focused: Option<TabId>,
+    action: ViewerAction,
+) {
+    if let Some(tab) = focused.and_then(|id| tabs.get_mut(&id)) {
+        apply_viewer_action_to_viewer(&mut tab.viewer, action);
+        return;
+    }
+    if let ViewerAction::Tool(tool) = action {
+        // Clicking the shared active tool toggles every tab back to Select;
+        // otherwise all tabs switch to the clicked tool (no mixed toggling).
+        let all_match = tabs.values().all(|tab| tab.viewer.tool == tool);
+        let target = if all_match && tool != Tool::Select {
+            Tool::Select
+        } else {
+            tool
+        };
+        for tab in tabs.values_mut() {
+            if tab.viewer.tool != target {
+                tab.viewer.set_tool(target);
+            }
+        }
+        return;
+    }
+    for tab in tabs.values_mut() {
+        apply_viewer_action_to_viewer(&mut tab.viewer, action);
+    }
+}
+
 /// Zoom dispatch: with a focused tab only that tab zooms; with no focused
 /// tab every open tab zooms by the same command (same relative step).
 fn apply_zoom_action_to_tabs(
@@ -5701,13 +5894,7 @@ fn apply_zoom_action_to_tabs(
     focused: Option<TabId>,
     action: ZoomAction,
 ) {
-    if let Some(tab) = focused.and_then(|id| tabs.get_mut(&id)) {
-        apply_zoom_action_to_viewer(&mut tab.viewer, action);
-        return;
-    }
-    for tab in tabs.values_mut() {
-        apply_zoom_action_to_viewer(&mut tab.viewer, action);
-    }
+    apply_viewer_action_to_tabs(tabs, focused, ViewerAction::Zoom(action));
 }
 
 fn apply_zoom_factor_to_tabs(
@@ -5742,8 +5929,10 @@ fn consume_zoom_shortcuts(ctx: &egui::Context) -> Option<ZoomAction> {
     None
 }
 
-/// Shared viewer shortcuts (also used inside pop-out windows).
-fn viewer_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) {
+/// Shared viewer shortcuts (also used inside pop-out windows). Document-level
+/// actions (copy, undo/redo) run on the active view directly; per-view actions
+/// are returned so the caller can apply them with the focused/all-tab rule.
+fn viewer_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) -> Vec<ViewerAction> {
     // egui-winit turns Ctrl+C into `Event::Copy` rather than a key event, so
     // take that event for the document selection when no text field has focus.
     let copy_event = ctx.input_mut(|i| {
@@ -5781,42 +5970,34 @@ fn viewer_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) {
     }) {
         viewer.redo();
     }
+    let mut actions = Vec::new();
     // Tools: V select, N note, P marker.
     for tool in [Tool::Select, Tool::Note, Tool::Marker] {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, tool.key())) {
-            viewer.set_tool(tool);
+            actions.push(ViewerAction::Tool(tool));
         }
     }
-    match viewer.layout {
-        LayoutMode::Paged => {
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight))
-                || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown))
-            {
-                viewer.next_page();
-            }
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft))
-                || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp))
-            {
-                viewer.previous_page();
-            }
+    if viewer.layout == LayoutMode::Paged {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
+            actions.push(ViewerAction::NextPage);
         }
-        LayoutMode::Scroll => {
-            let step = (viewer.viewport_height() * 0.85).max(60.0);
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown)) {
-                viewer.scroll_by(step);
-            }
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp)) {
-                viewer.scroll_by(-step);
-            }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
+            actions.push(ViewerAction::PreviousPage);
         }
+    }
+    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown)) {
+        actions.push(ViewerAction::ScrollStep(1));
+    }
+    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp)) {
+        actions.push(ViewerAction::ScrollStep(-1));
     }
     if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home)) {
-        viewer.go_to_page(1);
+        actions.push(ViewerAction::GoToPage(1));
     }
     if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End)) {
-        let last = viewer.page_count();
-        viewer.go_to_page(last);
+        actions.push(ViewerAction::GoToPage(usize::MAX));
     }
+    actions
 }
 
 fn collect_cover_requests(
@@ -5891,10 +6072,70 @@ fn refresh_library_browser(browser: &mut LibraryBrowserState, recents_enabled: b
     }
 }
 
-/// Minimal single-line breadcrumb row under the Library header: root and
-/// ancestor folders are clickable; the current folder is ink `ui_medium`.
-/// Overlong paths keep the root and trailing folders with a leading "…".
-/// Returns the clicked ancestor index, if any.
+/// Pointer eligible for drag-hover breadcrumb navigation. Once a crumb fires,
+/// the latch stays held while the pointer remains in the crumb row so a
+/// reflowed truncated trail cannot navigate again without the user leaving it.
+fn drag_crumb_pointer(
+    pointer: Option<Pos2>,
+    primary_down: bool,
+    latched: bool,
+    crumb_row: Rect,
+) -> (Option<Pos2>, bool) {
+    let Some(pointer) = pointer else {
+        return (None, false);
+    };
+    if !primary_down {
+        return (None, false);
+    }
+    let latched = latched && crumb_row.contains(pointer);
+    if latched {
+        (None, true)
+    } else {
+        (Some(pointer), false)
+    }
+}
+
+/// Lay out the folder trail (nav[1..]); indices in the result are navigation
+/// indices (1..=widths.len()). A full trail fits as-is; overlong trails keep
+/// trailing folders with a leading ellipsis, or just the current folder.
+fn breadcrumb_slots(
+    widths: &[f32],
+    ellipsis_w: f32,
+    sep: f32,
+    max_w: f32,
+) -> Vec<(Option<usize>, f32)> {
+    let count = widths.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let full_w: f32 = widths.iter().sum::<f32>() + sep * count.saturating_sub(1) as f32;
+    if full_w <= max_w {
+        return widths
+            .iter()
+            .enumerate()
+            .map(|(offset, width)| (Some(offset + 1), *width))
+            .collect();
+    }
+    for start in 1..count {
+        let tail: f32 =
+            widths[start..].iter().sum::<f32>() + sep * (count - 1 - start) as f32;
+        if ellipsis_w + sep + tail <= max_w {
+            let mut slots = Vec::with_capacity(1 + count - start);
+            slots.push((None, ellipsis_w));
+            for (offset, width) in widths.iter().enumerate().skip(start) {
+                slots.push((Some(offset + 1), *width));
+            }
+            return slots;
+        }
+    }
+    vec![(Some(count), widths[count - 1])]
+}
+
+/// Minimal single-line breadcrumb row under the Library header: starts at the
+/// first folder inside the Library (no "Library" segment); ancestor folders are
+/// clickable/drag-hover targets and the current folder is ink `ui_medium`.
+/// Overlong paths keep trailing folders with a leading "…".
+/// Returns the target ancestor index and whether drag-hover triggered it.
 fn library_breadcrumbs_ui(
     ui: &mut Ui,
     pal: &Palette,
@@ -5903,7 +6144,8 @@ fn library_breadcrumbs_ui(
     max_w: f32,
     top: f32,
     locked: bool,
-) -> Option<usize> {
+    drag_pointer: Option<Pos2>,
+) -> Option<BreadcrumbHit> {
     let count = nav.len();
     if count <= 1 || max_w <= 0.0 {
         return None;
@@ -5911,10 +6153,13 @@ fn library_breadcrumbs_ui(
     let link_font = fonts::ui(12.0);
     let current_font = fonts::ui_medium(12.0);
     let sep = 16.0_f32;
-    let widths: Vec<f32> = nav
+    // Folder trail starts at nav[1] (skip the Library root segment).
+    let trail = &nav[1..];
+    let widths: Vec<f32> = trail
         .iter()
         .enumerate()
-        .map(|(index, segment)| {
+        .map(|(offset, segment)| {
+            let index = offset + 1;
             let font = if index + 1 == count {
                 current_font.clone()
             } else {
@@ -5924,36 +6169,8 @@ fn library_breadcrumbs_ui(
         })
         .collect();
     let ellipsis_w = text_width(ui, "…", link_font.clone());
-    let full_w: f32 = widths.iter().sum::<f32>() + sep * (count - 1) as f32;
     // Slots are (nav index or None for "…", width).
-    let mut slots: Vec<(Option<usize>, f32)> = Vec::new();
-    if full_w <= max_w {
-        for (index, width) in widths.iter().enumerate() {
-            slots.push((Some(index), *width));
-        }
-    } else {
-        let mut suffix_start = None;
-        for start in 1..count {
-            let tail: f32 =
-                widths[start..].iter().sum::<f32>() + sep * (count - 1 - start) as f32;
-            if widths[0] + sep + ellipsis_w + sep + tail <= max_w {
-                suffix_start = Some(start);
-                break;
-            }
-        }
-        if let Some(start) = suffix_start {
-            slots.push((Some(0), widths[0]));
-            slots.push((None, ellipsis_w));
-            for (index, width) in widths.iter().enumerate().skip(start) {
-                slots.push((Some(index), *width));
-            }
-        } else if ellipsis_w + sep + widths[count - 1] <= max_w {
-            slots.push((None, ellipsis_w));
-            slots.push((Some(count - 1), widths[count - 1]));
-        } else {
-            slots.push((Some(count - 1), widths[count - 1]));
-        }
-    }
+    let slots = breadcrumb_slots(&widths, ellipsis_w, sep, max_w);
 
     let cy = top + 8.0;
     let clip = ui.clip_rect();
@@ -6010,11 +6227,16 @@ fn library_breadcrumbs_ui(
             let response =
                 ui.interact(hit, ui.scope_id().with(("jpdf-crumb", index)), Sense::click());
             let hovered = response.hovered();
-            let color = if hovered && !locked {
+            let drag_hover = drag_pointer.is_some_and(|pointer| hit.contains(pointer)) && !locked;
+            let highlighted = (hovered || drag_hover) && !locked;
+            let color = if highlighted {
                 pal.accent_text
             } else {
                 pal.muted
             };
+            if drag_hover {
+                painter.rect_filled(hit, CornerRadius::same(4), pal.accent_soft);
+            }
             painter.text(
                 pos2(x, cy),
                 Align2::LEFT_CENTER,
@@ -6025,8 +6247,11 @@ fn library_breadcrumbs_ui(
             if hovered && !locked {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            if response.clicked() && !locked {
-                clicked = Some(index);
+            if (response.clicked() || drag_hover) && !locked {
+                clicked = Some(BreadcrumbHit {
+                    index,
+                    drag_hover,
+                });
             }
             x += width;
         }
@@ -6114,6 +6339,14 @@ fn library_browser_ui(
     {
         drag.pointer = pointer;
     }
+    let drag_pointer = drag_previous
+        .as_ref()
+        .map(|drag| drag.pointer)
+        .filter(|_| ctx.input(|input| input.pointer.primary_down()));
+    let mut drag_nav_latched = browser.drag_nav_latched
+        && drag_pointer.is_some()
+        && view == LibraryView::Folders
+        && nav.len() > 1;
     let mut drag_start: Option<LibraryDrag> = None;
     let mut inline_edit = browser.inline_edit.take();
     let had_inline_edit = inline_edit.is_some();
@@ -6217,18 +6450,30 @@ fn library_browser_ui(
                     actions.switch_view = Some(picked);
                 }
             }
-            if show_crumbs
-                && let Some(index) = library_breadcrumbs_ui(
+            if show_crumbs {
+                let crumb_top = header.min.y + 58.0;
+                let crumb_row = Rect::from_min_size(
+                    pos2(left, crumb_top - 6.0),
+                    vec2(content_w, 32.0),
+                );
+                let (crumb_pointer, latched) =
+                    drag_crumb_pointer(drag_pointer, true, drag_nav_latched, crumb_row);
+                drag_nav_latched = latched;
+                if let Some(hit) = library_breadcrumbs_ui(
                     ui,
                     pal,
                     &nav,
                     left,
                     content_w,
-                    header.min.y + 58.0,
+                    crumb_top,
                     had_inline_edit,
-                )
-            {
-                actions.navigate = Some(nav[..=index].to_vec());
+                    crumb_pointer,
+                ) {
+                    actions.navigate = Some(nav[..=hit.index].to_vec());
+                    if hit.drag_hover {
+                        drag_nav_latched = true;
+                    }
+                }
             }
             ui.add_space(8.0);
 
@@ -6930,6 +7175,7 @@ fn library_browser_ui(
                 ui.add_space(32.0);
             }
         });
+    browser.drag_nav_latched = drag_nav_latched;
 
     if let Some(edit) = pending_edit {
         inline_edit = Some(edit);
@@ -6954,6 +7200,7 @@ fn library_browser_ui(
     let pointer_down = ctx.input(|input| input.pointer.primary_down());
     if let Some(start) = drag_start {
         browser.drag = Some(start);
+        browser.drag_nav_latched = false;
     } else if let Some(drag) = &mut browser.drag
         && let Some(pointer) = ctx.pointer_latest_pos()
     {
@@ -6962,6 +7209,7 @@ fn library_browser_ui(
     if !pointer_down
         && let Some(drag) = browser.drag.take()
     {
+        browser.drag_nav_latched = false;
         if let Some((target_path, _, is_dir, folder_target)) = card_rects
             .iter()
             .find(|(path, rect, ..)| *path != drag.path && rect.contains(drag.pointer))
@@ -8205,7 +8453,13 @@ fn status_line(viewer: &Viewer, pal: &Palette) -> (String, Color32) {
 
 /// Reading ribbon: a thin page-position track with a draggable knob showing
 /// the reading percentage, plus bookmark ticks that jump straight to a page.
-fn reading_ribbon(ui: &mut Ui, pal: &Palette, viewer: &mut Viewer, width: f32) {
+fn reading_ribbon(
+    ui: &mut Ui,
+    pal: &Palette,
+    viewer: &Viewer,
+    width: f32,
+) -> Option<ViewerAction> {
+    let mut action = None;
     let (rect, response) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click_and_drag());
     let count = viewer.page_count().max(1);
     let enabled = count > 1;
@@ -8248,7 +8502,7 @@ fn reading_ribbon(ui: &mut Ui, pal: &Palette, viewer: &mut Viewer, width: f32) {
         let _ = resp.on_hover_text(format!("Page {page}"));
     }
     if let Some(page) = jumped {
-        viewer.go_to_page(page);
+        action = Some(ViewerAction::GoToProgress(bookmark_t(page)));
     }
     let holding = response.is_pointer_button_down_on() || response.dragged() || response.clicked();
     if enabled
@@ -8258,10 +8512,7 @@ fn reading_ribbon(ui: &mut Ui, pal: &Palette, viewer: &mut Viewer, width: f32) {
         && bookmark_at(pos).is_none()
     {
         let t = ((pos.x - track.min.x) / track.width().max(1.0)).clamp(0.0, 1.0);
-        let page = ((t * (count - 1) as f32).round() as usize + 1).clamp(1, count);
-        if page != viewer.page {
-            viewer.go_to_page(page);
-        }
+        action = Some(ViewerAction::GoToProgress(t));
     }
     let progress = if enabled {
         (viewer.page.saturating_sub(1) as f32 / (count - 1) as f32).clamp(0.0, 1.0)
@@ -8323,6 +8574,7 @@ fn reading_ribbon(ui: &mut Ui, pal: &Palette, viewer: &mut Viewer, width: f32) {
         }
         let _ = response.on_hover_text(format!("Page {} of {} · drag to jump", viewer.page, count));
     }
+    action
 }
 
 #[cfg(test)]
@@ -8331,11 +8583,15 @@ mod tests {
     use crate::engine::{DocumentInfo, PageInfo};
 
     fn make_tab(zoom: ZoomMode, last_scale: f32) -> Tab {
+        make_tab_with_pages(zoom, last_scale, 1)
+    }
+
+    fn make_tab_with_pages(zoom: ZoomMode, last_scale: f32, pages: usize) -> Tab {
         let book = BookRecord {
             id: 1,
             path: String::new(),
             title: "Test".to_string(),
-            page_count: 1,
+            page_count: pages,
             last_page: 1,
             zoom: ZoomMode::Width,
             layout: LayoutMode::Scroll,
@@ -8344,10 +8600,13 @@ mod tests {
             last_opened_at: 0,
         };
         let info = DocumentInfo {
-            pages: vec![PageInfo {
-                width: 612.0,
-                height: 792.0,
-            }],
+            pages: vec![
+                PageInfo {
+                    width: 612.0,
+                    height: 792.0,
+                };
+                pages
+            ],
         };
         let doc = Rc::new(RefCell::new(Document::new(1, &book, info, Vec::new())));
         let mut viewer = Viewer::new(
@@ -8387,6 +8646,122 @@ mod tests {
         apply_zoom_action_to_tabs(&mut tabs, None, ZoomAction::FitWidth);
         assert_eq!(tabs[&1].viewer.zoom, ZoomMode::Width);
         assert_eq!(tabs[&2].viewer.zoom, ZoomMode::Width);
+    }
+
+    #[test]
+    fn view_actions_apply_to_focused_tab_or_all_tabs_when_unfocused() {
+        let mut tabs = HashMap::new();
+        tabs.insert(1, make_tab_with_pages(ZoomMode::Width, 1.0, 11));
+        tabs.insert(2, make_tab_with_pages(ZoomMode::Width, 1.0, 5));
+
+        // Focused: only tab 1 changes.
+        apply_viewer_action_to_tabs(&mut tabs, Some(1), ViewerAction::Rotate(90));
+        apply_viewer_action_to_tabs(&mut tabs, Some(1), ViewerAction::Layout(LayoutMode::Paged));
+        apply_viewer_action_to_tabs(&mut tabs, Some(1), ViewerAction::GoToProgress(0.5));
+        assert_eq!(tabs[&1].viewer.rotation, Rotation::from_degrees(90));
+        assert_eq!(tabs[&1].viewer.layout, LayoutMode::Paged);
+        assert_eq!(tabs[&1].viewer.page, 6);
+        assert_eq!(tabs[&2].viewer.rotation, Rotation::ZERO);
+        assert_eq!(tabs[&2].viewer.layout, LayoutMode::Scroll);
+        assert_eq!(tabs[&2].viewer.page, 1);
+
+        // Unfocused: rotation, layout, tool/colour and percentage hit all tabs.
+        apply_viewer_action_to_tabs(&mut tabs, None, ViewerAction::Rotate(90));
+        apply_viewer_action_to_tabs(&mut tabs, None, ViewerAction::Layout(LayoutMode::Paged));
+        apply_viewer_action_to_tabs(&mut tabs, None, ViewerAction::Tool(Tool::Marker));
+        apply_viewer_action_to_tabs(&mut tabs, None, ViewerAction::PenColor(MarkColor::Blue));
+        apply_viewer_action_to_tabs(&mut tabs, None, ViewerAction::GoToProgress(0.5));
+        assert_eq!(tabs[&1].viewer.rotation, Rotation::from_degrees(180));
+        assert_eq!(tabs[&2].viewer.rotation, Rotation::from_degrees(90));
+        assert_eq!(tabs[&2].viewer.layout, LayoutMode::Paged);
+        assert_eq!(tabs[&2].viewer.tool, Tool::Marker);
+        assert_eq!(tabs[&2].viewer.pen_color, MarkColor::Blue);
+        assert_eq!(tabs[&1].viewer.page, 6);
+        assert_eq!(tabs[&2].viewer.page, 3);
+
+        // Mixed tools converge on the clicked tool; clicking it again toggles all off.
+        tabs.get_mut(&1).unwrap().viewer.set_tool(Tool::Note);
+        apply_viewer_action_to_tabs(&mut tabs, None, ViewerAction::Tool(Tool::Marker));
+        assert_eq!(tabs[&1].viewer.tool, Tool::Marker);
+        assert_eq!(tabs[&2].viewer.tool, Tool::Marker);
+        apply_viewer_action_to_tabs(&mut tabs, None, ViewerAction::Tool(Tool::Marker));
+        assert_eq!(tabs[&1].viewer.tool, Tool::Select);
+        assert_eq!(tabs[&2].viewer.tool, Tool::Select);
+        // Focused path toggles the active tool off on a second press too.
+        apply_viewer_action_to_tabs(&mut tabs, Some(1), ViewerAction::Tool(Tool::Marker));
+        assert_eq!(tabs[&1].viewer.tool, Tool::Marker);
+        assert_eq!(tabs[&2].viewer.tool, Tool::Select);
+        apply_viewer_action_to_tabs(&mut tabs, Some(1), ViewerAction::Tool(Tool::Marker));
+        assert_eq!(tabs[&1].viewer.tool, Tool::Select);
+    }
+
+    #[test]
+    fn window_action_focus_scopes_to_the_input_window() {
+        // Main workspace has tab 10; pop-out holds tab 20.
+        let mut ws = Workspace::new();
+        ws.set_root_pane(1, 10);
+        assert_eq!(main_action_focus(&ws, None), None);
+        assert_eq!(main_action_focus(&ws, Some(10)), Some(10));
+        assert_eq!(main_action_focus(&ws, Some(20)), Some(10));
+        let popout = Popout::new(7, vec![20], Some(20), 0.0, 0.0, 640.0, 480.0);
+        assert_eq!(popout_action_focus(&popout, None), None);
+        assert_eq!(popout_action_focus(&popout, Some(20)), Some(20));
+        assert_eq!(popout_action_focus(&popout, Some(10)), Some(20));
+    }
+
+    #[test]
+    fn breadcrumb_slots_hide_root_and_keep_trailing_folders() {
+        // Two folders fit fully; indices are nav indices starting at 1.
+        assert_eq!(
+            breadcrumb_slots(&[40.0, 60.0], 12.0, 16.0, 200.0),
+            vec![(Some(1), 40.0), (Some(2), 60.0)]
+        );
+        // Overlong trail: leading ellipsis + trailing folders.
+        assert_eq!(
+            breadcrumb_slots(&[100.0, 40.0, 80.0], 12.0, 16.0, 200.0),
+            vec![(None, 12.0), (Some(2), 40.0), (Some(3), 80.0)]
+        );
+        // Even "… › current" doesn't fit: only the current folder remains.
+        assert_eq!(
+            breadcrumb_slots(&[100.0, 40.0, 80.0], 12.0, 16.0, 60.0),
+            vec![(Some(3), 80.0)]
+        );
+        // Single folder never shows an ellipsis.
+        assert_eq!(
+            breadcrumb_slots(&[70.0], 12.0, 16.0, 40.0),
+            vec![(Some(1), 70.0)]
+        );
+    }
+
+    #[test]
+    fn drag_hover_crumb_latch_waits_until_leaving_the_crumb_row() {
+        let row = Rect::from_min_size(pos2(232.0, 52.0), vec2(940.0, 32.0));
+        let inside = pos2(270.0, 66.0);
+        let moved_inside = pos2(320.0, 74.0);
+        let outside = pos2(270.0, 110.0);
+        // Moving around inside the row stays latched after a navigation fires.
+        assert_eq!(
+            drag_crumb_pointer(Some(inside), true, true, row),
+            (None, true)
+        );
+        assert_eq!(
+            drag_crumb_pointer(Some(moved_inside), true, true, row),
+            (None, true)
+        );
+        // Leaving the row re-arms drag-hover navigation.
+        assert_eq!(
+            drag_crumb_pointer(Some(outside), true, true, row),
+            (Some(outside), false)
+        );
+        assert_eq!(
+            drag_crumb_pointer(Some(inside), true, false, row),
+            (Some(inside), false)
+        );
+        // Releasing the drag clears the latch.
+        assert_eq!(
+            drag_crumb_pointer(Some(inside), false, true, row),
+            (None, false)
+        );
     }
 
     #[test]

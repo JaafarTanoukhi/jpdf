@@ -1,7 +1,10 @@
 //! Vector icons drawn directly with egui's painter on a 24-unit grid
 //! (Lucide-style strokes), so the binary stays small and icons are crisp.
 
-use eframe::egui::{Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, pos2, vec2};
+use eframe::egui::{
+    Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, pos2,
+    vec2,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
@@ -52,6 +55,38 @@ pub enum Icon {
 impl Icon {
     /// Total number of icons (keeps exhaustive matches honest in tests).
     pub const COUNT: usize = 42;
+}
+
+/// Paint a wider bookmark outline with a numeric count centered inside it
+/// (used by the top-bar Marks button).
+pub fn paint_bookmark_count(
+    painter: &Painter,
+    rect: Rect,
+    color: Color32,
+    text: &str,
+    font: FontId,
+) {
+    let k = rect.width().min(rect.height()) / 24.0;
+    let origin = pos2(rect.center().x - 12.0 * k, rect.center().y - 12.0 * k);
+    let p = |x: f32, y: f32| pos2(origin.x + x * k, origin.y + y * k);
+    painter.add(Shape::line(
+        vec![
+            p(3.8, 3.8),
+            p(20.2, 3.8),
+            p(20.2, 21.0),
+            p(12.0, 16.2),
+            p(3.8, 21.0),
+            p(3.8, 3.8),
+        ],
+        Stroke::new(1.6, color),
+    ));
+    painter.text(
+        p(12.0, 9.6),
+        Align2::CENTER_CENTER,
+        text,
+        font,
+        color,
+    );
 }
 
 /// Paint `icon` centered inside `rect`.

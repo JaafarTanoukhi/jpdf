@@ -289,7 +289,7 @@ all-caps); concrete numerals for page counts.
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────┐
-│ Top bar 48  [icon jpdf] Title   ↶ ↷  ‹ 4 / 586 ›   − 100% + │ ♭ Marks 3   │
+│ Top bar 48  [icon jpdf] Title   ↶ ↷  ‹ 4 / 586 ›   − 100% + │ ♭3 Marks     │
 ├──────┬───────────────────────────────────────────────────────┬─────────────┤
 │ Rail │ Tab strip 32  [4 pages.pdf ×] [+]                     │  Marks      │
 │ 48   ├───────────────────────────────────────────────────────┤  drawer 296 │
@@ -313,7 +313,8 @@ all-caps); concrete numerals for page counts.
   Undo / Redo 30 px icon buttons (disabled = faint; tooltips include
   `Ctrl+Z` / `Ctrl+Y`), hairline divider, zoom group `− 100% +` in one 30 px
   inset control (surface_alt, radius 4), and — only once the book has at least one
-  mark — a hairline divider + Marks toggle (label + count badge; active =
+  mark — a hairline divider + Marks toggle (wider bookmark icon with the count
+  inside it, followed by the `Marks` label; active =
   accent_soft tile + hairline). There is no View menu.
   - Zoom menu (200 px `popover_frame`): Fit width ✓, Fit height ✓, Actual size
     (100%) ✓, divider, Zoom in, Zoom out, divider, Full screen (`F11`) /
@@ -329,8 +330,11 @@ all-caps); concrete numerals for page counts.
   centre (track in hairline, accent fill, 24 px paper knob with 2 px accent ring
   showing the reading percentage inside, 15 px accent halo on hover/drag, small
   bookmark-logo markers on the track that jump to their page when clicked,
-  tooltip "Page N of M · drag to jump"); status text right. See the interaction
-  rules below for the exact status order.
+  tooltip "Page N of M · drag to jump"); status text right. With no focused tab
+  the rotate buttons, Scroll/Pages switch and ribbon slider/ticks apply to every
+  open tab (same layout, each rotated by the same step, slider/ticks the same
+  reading percentage per tab). See the interaction rules below for the exact
+  status order.
 - **Marks drawer**: header "Marks" (`ui_medium` 19 px) + close (no subtitle);
   By mark / By page segmented toggle (Bound to Settings → Marks → Group marks
   by, default By mark). By page groups marks under `Page N` with a trailing
@@ -406,15 +410,20 @@ all-caps); concrete numerals for page counts.
   - Focused tab (the clicked tab): `accent_soft` fill, 1 px
     `accent_soft_border`, `accent_text` `ui_medium` 12.5 title, 2 px `accent`
     bottom bar.
-  - Selected tab without zoom focus (or inactive pane): `surface_alt` fill, 1 px
-    `hairline_soft`, `ink` `ui_medium` title. Clicking a tab focuses it for zoom
-    (wheel/pinch/shortcuts/zoom cluster/menu/Fit modes apply only to it). Clicking
-    the document stage/page/canvas focuses that pane's active tab for zoom;
-    clicking empty tab-strip space focuses the active tab in that strip; clicking
-    empty chrome outside the tab strips — top bar, tool rail or status bar —
-    clears focus from all tabs; with no focused tab every zoom action applies to
-    every open tab with the same relative step (Fit/mode actions set that mode on
-    all). Clicking controls/settings keeps focus.
+  - Selected tab without view focus (or inactive pane): `surface_alt` fill, 1 px
+    `hairline_soft`, `ink` `ui_medium` title. Clicking a tab focuses it (all
+    per-view controls affect only it). Clicking the document stage/page/canvas
+    focuses that pane's active tab; clicking empty tab-strip space focuses the
+    active tab in that strip; clicking empty chrome outside the tab strips — top
+    bar, tool rail or status bar — clears focus from all tabs. With no focused
+    tab every eligible per-view control applies to every open tab: zoom
+    (wheel/pinch/shortcuts/zoom cluster/menu/Fit modes, same relative step),
+    layout Scroll/Pages, rotate left/right (same rotation step), reading-ribbon slider/ticks (same
+    percentage), page prev/next, typed page jumps and Home/End, and rail tool/colour buttons. A
+    pop-out window scopes commands to its own tabs if focus is in another window.
+    Undo/redo, bookmark/mark actions, drawer toggle and fullscreen stay
+    document/global actions on the active tab/window. Clicking controls/settings
+    keeps focus.
   - Inactive tab: transparent, `muted` `ui` 12.5 title; hover wash `hover` +
     `ink`; dragged tab gets `pressed` wash. A floating `surface` ghost chip with
     a hairline and the title follows the pointer while dragging.
@@ -481,13 +490,17 @@ all-caps); concrete numerals for page counts.
   top-right action buttons or Refresh icon.
 - **Breadcrumbs:** shown only inside a folder in Folders view (`nav.len() > 1`,
   hidden at the root and in All books), as one quiet row under the title
-  (`library_breadcrumbs_ui`, header grows 72 → 92 px): `Library › Folder ›
+  (`library_breadcrumbs_ui`, header grows 72 → 92 px) starting at the first
+  folder inside the Library — no `Library` crumb: `New folder`, `Folder ›
   Subfolder` at 12 px with small `ChevronRight` separators (16 px slots).
-  Earlier segments are `muted` `ui` links (hover `accent_text` + pointer) that
-  truncate the navigation back to that folder; the current folder is `ui_medium`
-  `ink` (truncated to the remaining width if needed). Overlong paths keep the
-  root and trailing segments and collapse the middle to `…`. The same row is
-  embedded in the tab `+` popup.
+  Earlier segments are `muted` `ui` links (hover `accent_text` + pointer, or
+  `accent_text` + `accent_soft` wash while a dragged PDF hovers them) that truncate
+  the navigation back to that folder; dragging a PDF over an ancestor crumb
+  opens that folder immediately while the drag stays active (ghost and item stay
+  in hand). The drag-hover latch stays held until the pointer leaves the crumb
+  row (or the drag ends), so reflowed `…` trails cannot cascade. The current folder is `ui_medium` `ink` (truncated to the remaining
+  width if needed). Overlong paths keep trailing folders with a leading `…`.
+  The same row is embedded in the tab `+` popup.
 - **Folder view:** grid of column slots (min 168 px, max 5 columns, cap 214 px),
   folders first then PDFs, sorted case-insensitively. Visual items use 78% of the
   slot width (the old folder size): folders are landscape open-folder
