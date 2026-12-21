@@ -128,7 +128,8 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   and tool, while
   marks, notes, bookmarks and undo/redo stay shared live across every view.
 - Pop-out OS windows: drag a tab outside the window to pop it out; the pop-out
-  has its own tab strip, top bar, rail and status bar and shares
+  has its own tab strip, top bar, rail and status bar (an AI tab in a pop-out
+  shows just its tab strip, chat and composer) and shares
   documents/caches with the main window. The last tab left in the main window
   can't be popped out — at least one tab always stays in the main window. Tabs
   have no right-click menu; drag a pop-out tab outside its window (or close the
@@ -202,7 +203,9 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 - A native AI chat tab opens in its own tab (rail chat button, `A`, the selection
   bar **Ask AI**, or the **Ask** region tool `R`); tabs split beside the PDF and
   pop out like any other tab, and open tabs/conversations restore with the
-  workspace. The AI tab has no access to your shell, files or coding tools.
+  workspace. The PDF top bar, rail, marks drawer and status bar stay in place
+  when an AI tab is active, so switching tabs never jumps the PDF page or
+  layout. The AI tab has no access to your shell, files or coding tools.
 - **Providers:** official **Sign in with ChatGPT** (ChatGPT Plus/Pro plan usage via
   a browser loopback OAuth flow; no API key; first sign-in explains plan usage and
   links Manage usage) and **OpenCode Go** with your personal API key, tagged with
@@ -211,8 +214,10 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   Windows user with DPAPI; tokens never live in SQLite.
 - **Per-book conversations** stored in jpdf's SQLite database: create, switch,
   rename and delete conversations; each keeps its own model (with image/text
-  capability labels), stable session id and temporary overlays. Every model call
-  is streamed and can be stopped mid-answer.
+  capability labels), stable session id and temporary overlays. The compact
+  composer footer holds new chat (`+`), the model selector (provider / model,
+  grouped by provider) and the conversation picker; every model call is streamed
+  and can be stopped mid-answer.
 - **PDF tools:** the model can list open books, read document info and the outline,
   search the book, extract page text, read your current text selection and saved
   marks, render pages or zoomed regions (vision models only), navigate the viewer
@@ -228,8 +233,8 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   lists, quotes, tables, code blocks, inline code) with plain assistant prose on
   the chat background, collapsible reasoning and tool calls (arguments, result
   summary, error state), attached-image thumbnails, error cards with recovery
-  actions, and a `Using ChatGPT plan` / Go allowance line with a Manage usage link
-  on plan usage limits.
+  actions, and a compact composer with Send/Stop plus a `Using ChatGPT plan` / Go
+  allowance line and a Manage usage link on plan usage limits.
 
 ## Keyboard shortcuts
 

@@ -494,11 +494,14 @@ all-caps); concrete numerals for page counts.
   sharing the same `Document`s/caches. Each has its own 32 px tab strip (no `+`),
   top bar (`TOPBAR_HEIGHT`, no wordmark or Marks drawer toggle; title, page
   navigator, undo/redo, zoom cluster/menu, full screen), left rail, status bar
-  and stage. Their tab strips support reordering and dock-back by dragging a tab
-  outside the window (or closing the window docks main tabs back); bounds are
-  persisted and restored.
+  and stage. An AI tab in a pop-out window uses only its 32 px tab strip, chat
+  and composer (no PDF chrome and no separate AI top bar). Their tab strips
+  support reordering and dock-back by dragging a tab outside the window (or
+  closing the window docks main tabs back); bounds are persisted and restored.
 - **Shell focus:** the active pane of the main workspace drives the single top
-  bar, left rail, marks drawer, status bar and keyboard shortcuts. Clicking any
+  bar, left rail, marks drawer, status bar and keyboard shortcuts. That PDF
+  chrome stays present and identical when the active tab is an AI tab (see AI
+  tab below), so switching tabs never changes the stage rectangle. Clicking any
   pane stage or tab focuses that pane (and activates the clicked tab). The
   remaining panes still render with their own view state; marks/undo/notes are
   shared live through the document. Closing the last tab in the main workspace
@@ -748,13 +751,16 @@ all-caps); concrete numerals for page counts.
     the library, where Settings lives).
 - **AI tab**: a workspace tab like any PDF tab (per-pane 32 px tab strip, drag to
   reorder/move/split/pop out, closable, restored from `workspace.json` with its
-  conversation id). Its chrome swaps the PDF top bar, rail and status bar for a
-  48 px `surface` top bar (wordmark back to library when not popped out, 14 px
-  `ui_medium` conversation title truncated, right cluster: 30 px Clock
-  "Conversations" icon button, 30 px Plus "New chat" (disabled while a turn
-  runs), and a 216 × 30 model dropdown showing the selected model name +
-  `ChevronDown`; popovers are `popover_frame` with 292 px width, max 360 px
-  scrolling model list grouped by provider with `Images` / `Text` captions).
+  conversation id). The main window keeps the exact PDF top bar, left tool rail,
+  marks drawer and status bar on every tab — selecting or splitting an AI tab
+  never swaps chrome or changes the stage rect, so a PDF beside it never
+  reflows or jumps. That chrome stays bound to the relevant PDF: an active AI
+  tab resolves its book's main tab (then the active pane's or workspace's PDF,
+  main tabs preferred), and a focused AI tab scopes PDF commands to that
+  displayed PDF tab; unfocused commands keep the normal all-tab /
+  displayed-document rules. An AI-only workspace (no PDF tab at all) shows only
+  a minimal 48 px `surface` bar with the wordmark back to the library. AI
+  pop-out windows skip PDF chrome entirely: 32 px tab strip, chat and composer.
   The stage is `desk` with a 780 px content column (up to 240 px side padding):
   user turns are right-aligned `surface_alt` + `hairline` cards with 4 px radius
   and 10 px padding (text via Markdown, attached-image thumbnails up to 220 ×
@@ -775,19 +781,32 @@ all-caps); concrete numerals for page counts.
   reasoning, tool arguments). Errors sit in a `danger_bg` + `danger_border`
   4 px card with "Manage usage" (plan limit) and/or "Open AI settings"
   (auth/model) buttons.
-  The composer is a `surface` bottom panel with a 1 px top hairline, attachment
-  chips (`surface_alt`, 42 px thumbnails, X button), a multiline `input_bg`
-  text box (1 px `hairline_soft`, `accent` when focused, 4 px radius, 13 px),
-  and a footer with provider context on the left ("Using ChatGPT plan" +
-  `accent_text` underlined "Manage usage" link; "OpenCode Go · uses your Go
-  allowance"; "No provider connected"; red "This model doesn't accept images."
-  when an image is attached to a text-only model) and Secondary Stop / Primary
-  Send with icons on the right. Empty/unconnected states use a flat `surface`
-  setup card with "Open AI settings". First ChatGPT sign-in shows a 430 px
-  `egui::Modal` ("You're using your ChatGPT plan", "Got it" Primary + "Manage
-  usage" Ghost); rename/delete conversations use 430 px modals with 24 px
-  padding, 6 px radius, `popover_shadow`. No pills, gradients, spinners or
-  entrance animations.
+  The composer is a `surface` bottom panel with a 1 px top hairline and up to
+  780 px content width. Its `input_bg` container (1 px `hairline_soft`, `accent`
+  when focused, 4 px radius, 8 px padding) holds attachment chips (`surface_alt`,
+  42 px thumbnails, 28 px X "Remove image"), a multiline 13 px text box
+  ("Ask about this book", 2 rows), a compact 28 px footer row and a provider
+  context line. Footer left: 28×28 Plus "New chat" icon button (disabled while a
+  turn runs), a compact model selector (`Provider / Model` in `ui` 12.5 px —
+  muted "Choose model" or selected model in `accent_text`, `ChevronDown`; open
+  state `accent_soft` tile; opens a 292 px `popover_frame` above, grouped by
+  provider with `Images` / `Text` captions, current check, loading/error states
+  and "Open AI settings" when no model is available), and a conversation picker
+  (Clock + truncated current conversation title + `ChevronDown`; collapses to a
+  28×28 Clock icon button in narrow panels; tooltip "Conversations"; opens a
+  300 px popover above with switch/rename/delete rows and their modals). Footer
+  right: 28×28 Primary Send (signal accent, tooltip "Send", disabled
+  accent_soft/faint) or Secondary Stop (tooltip "Stop") while a turn runs.
+  Widths adapt and labels truncate so narrow 840×560 windows and split panes
+  never clip. Below the footer the muted 11.5 px context line reads "Using
+  ChatGPT plan" + `accent_text` underlined "Manage usage" link, "OpenCode Go ·
+  uses your Go allowance" or "No provider connected", plus danger "This model
+  doesn't accept images." when an image is attached to a text-only model.
+  Empty/unconnected states use a flat `surface` setup card with "Open AI
+  settings". First ChatGPT sign-in shows a 430 px `egui::Modal` ("You're using
+  your ChatGPT plan", "Got it" Primary + "Manage usage" Ghost); rename/delete
+  conversations use 430 px modals with 24 px padding, 6 px radius,
+  `popover_shadow`. No pills, gradients, spinners or entrance animations.
 - **AI overlays & Ask tool**: temporary conversation overlays are painted on
   the shared stage after marks using only tokens — rectangles use 2 px `accent`
   stroke + 8% accent fill with an optional `surface` label chip

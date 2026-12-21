@@ -39,10 +39,11 @@ use crate::viewer::{
     EngineRequest, SaveStatus, Tool, ViewSnapshot, Viewer, ViewerAiAction, ViewerConfig,
 };
 use crate::widgets::{
-    ButtonKind, button, button_width, check_item, icon_button, menu_divider, menu_item,
-    paint_centered_clamped, paint_centered_truncated, paint_clamped, paint_truncated,
-    popover_frame, rail_button, scroll_layout_switch, scroll_layout_switch_width, segmented,
-    segmented_width, swatch_dot, switch, text_width, toolbar_button, toolbar_button_width,
+    ButtonKind, button, button_width, check_item, compact_action_button, compact_icon_button,
+    icon_button, menu_divider, menu_item, paint_centered_clamped, paint_centered_truncated,
+    paint_clamped, paint_truncated, popover_frame, rail_button, scroll_layout_switch,
+    scroll_layout_switch_width, segmented, segmented_width, swatch_dot, switch, text_width,
+    toolbar_button, toolbar_button_width,
 };
 use crate::workspace::{
     DropZone, LayoutNode, Pane, PaneId, Popout, PopoutId, SplitAxis, TabId, Workspace,
@@ -3015,20 +3016,37 @@ impl JpdfApp {
         if let Some(action) = consume_zoom_shortcuts(ctx) {
             self.apply_zoom_action(action);
         }
-        let Some(tab_id) = self.workspace.active_tab() else {
+        let Some(active_tab) = self.workspace.active_tab() else {
             return;
         };
-        if !wants_keyboard
-            && ctx.input(|i| i.key_pressed(Key::A))
-            && let Some(doc) = tab_doc(&self.tabs, tab_id)
-        {
-            let (path, title) = {
-                let doc = doc.borrow();
-                (doc.path.clone(), doc.title.clone())
-            };
-            self.ai_open_for_book(ctx, &path, &title, true);
-            return;
+        if !wants_keyboard && ctx.input(|i| i.key_pressed(Key::A)) {
+            if let Some(tab) = self.ai_tabs.get_mut(&active_tab) {
+                tab.focus_composer_frames = 2;
+                tab.scroll_to_bottom = true;
+                return;
+            }
+            if let Some(doc) = tab_doc(&self.tabs, active_tab) {
+                let (path, title) = {
+                    let doc = doc.borrow();
+                    (doc.path.clone(), doc.title.clone())
+                };
+                self.ai_open_for_book(ctx, &path, &title, true);
+                return;
+            }
         }
+        let tab_id = if self.tabs.contains_key(&active_tab) {
+            active_tab
+        } else if let Some(id) = main_chrome_tab(
+            &self.workspace,
+            &self.tabs,
+            &self.ai_tabs,
+            active_tab,
+            self.zoom_focus,
+        ) {
+            id
+        } else {
+            return;
+        };
         let shortcuts = if let Some(tab) = self.tabs.get_mut(&tab_id) {
             viewer_shortcuts(ctx, &mut tab.viewer)
         } else {
@@ -3041,7 +3059,7 @@ impl JpdfApp {
             self.redo_history_action();
         }
         if !shortcuts.actions.is_empty() {
-            let focus = main_action_focus(&self.workspace, self.zoom_focus);
+            let focus = self.main_pdf_command_focus();
             let nav_doc = tab_doc(&self.tabs, tab_id);
             let history = self.history.clone();
             for action in shortcuts.actions {
@@ -3056,14 +3074,23 @@ impl JpdfApp {
         }
     }
 
+    /// PDF-command focus for the main window, mapping a focused AI tab to the
+    /// PDF tab displayed by the chrome.
+    fn main_pdf_command_focus(&self) -> Option<TabId> {
+        let active = self.workspace.active_tab()?;
+        let chrome =
+            main_chrome_tab(&self.workspace, &self.tabs, &self.ai_tabs, active, self.zoom_focus)?;
+        main_pdf_focus(&self.workspace, &self.tabs, self.zoom_focus, chrome)
+    }
+
     fn apply_zoom_action(&mut self, action: ZoomAction) {
-        let focus = main_action_focus(&self.workspace, self.zoom_focus);
+        let focus = self.main_pdf_command_focus();
         let history = self.history.clone();
         apply_zoom_action_to_tabs_recorded(&mut self.tabs, focus, action, &history);
     }
 
     fn apply_zoom_factor(&mut self, factor: f32) {
-        let focus = main_action_focus(&self.workspace, self.zoom_focus);
+        let focus = self.main_pdf_command_focus();
         let history = self.history.clone();
         apply_zoom_factor_to_tabs_scoped(&mut self.tabs, focus, factor, Some(&history));
     }
@@ -5466,6 +5493,7 @@ impl JpdfApp {
     fn main_topbar_ui(&mut self, ui: &mut Ui, pal: &Palette) -> Option<AppCmd> {
         let JpdfApp {
             tabs,
+            ai_tabs,
             workspace,
             workspace_dirty,
             page_input,
@@ -5479,8 +5507,8 @@ impl JpdfApp {
             ..
         } = self;
         let tab_id = workspace.active_tab()?;
-        let display_id = display_tab_id(tabs, tab_id, *zoom_focus);
-        let nav_doc = tab_doc(tabs, tab_id);
+        let display_id = main_chrome_tab(workspace, tabs, ai_tabs, tab_id, *zoom_focus)?;
+        let nav_doc = tab_doc(tabs, display_id);
         let (can_undo, can_redo) = {
             let hist = history.borrow();
             (hist.can_undo(), hist.can_redo())
@@ -5505,7 +5533,7 @@ impl JpdfApp {
                 },
             )
         };
-        let focus = main_action_focus(workspace, *zoom_focus);
+        let focus = main_pdf_focus(workspace, tabs, *zoom_focus, display_id);
         if result.unfocus {
             let before = SelectionSnapshot::capture(workspace, *zoom_focus, None);
             *zoom_focus = None;
@@ -5539,9 +5567,11 @@ impl JpdfApp {
     fn main_rail_ui(&mut self, ui: &mut Ui, pal: &Palette) {
         let ctx = ui.ctx().clone();
         let mut open_ai_book: Option<(String, String)> = None;
+        let mut focus_ai_tab: Option<TabId> = None;
         {
             let JpdfApp {
                 tabs,
+                ai_tabs,
                 workspace,
                 settings,
                 bookmark_drag,
@@ -5549,8 +5579,17 @@ impl JpdfApp {
                 history,
                 ..
             } = self;
-            let Some(tab_id) = workspace.active_tab() else {
+            let Some(active_tab) = workspace.active_tab() else {
                 return;
+            };
+            let tab_id = if tabs.contains_key(&active_tab) {
+                active_tab
+            } else {
+                let Some(tab_id) = main_chrome_tab(workspace, tabs, ai_tabs, active_tab, *zoom_focus)
+                else {
+                    return;
+                };
+                tab_id
             };
             let nav_doc = tab_doc(tabs, tab_id);
             let result = {
@@ -5572,7 +5611,7 @@ impl JpdfApp {
                 history.borrow_mut().record_selection(before, after);
             }
             if let Some(action) = result.action {
-                let focus = main_action_focus(workspace, *zoom_focus);
+                let focus = main_pdf_focus(workspace, tabs, *zoom_focus, tab_id);
                 apply_viewer_action_to_tabs_scoped(
                     tabs,
                     focus,
@@ -5581,12 +5620,20 @@ impl JpdfApp {
                     Some(history),
                 );
             }
-            if result.open_ai
-                && let Some(doc) = nav_doc
-            {
-                let doc = doc.borrow();
-                open_ai_book = Some((doc.path.clone(), doc.title.clone()));
+            if result.open_ai {
+                if ai_tabs.contains_key(&active_tab) {
+                    focus_ai_tab = Some(active_tab);
+                } else if let Some(doc) = nav_doc {
+                    let doc = doc.borrow();
+                    open_ai_book = Some((doc.path.clone(), doc.title.clone()));
+                }
             }
+        }
+        if let Some(tab_id) = focus_ai_tab
+            && let Some(tab) = self.ai_tabs.get_mut(&tab_id)
+        {
+            tab.focus_composer_frames = 2;
+            tab.scroll_to_bottom = true;
         }
         if let Some((path, title)) = open_ai_book {
             self.ai_open_for_book(&ctx, &path, &title, true);
@@ -5596,6 +5643,7 @@ impl JpdfApp {
     fn main_drawer_ui(&mut self, ui: &mut Ui, pal: &Palette) -> Option<AppCmd> {
         let JpdfApp {
             tabs,
+            ai_tabs,
             workspace,
             drawer_open,
             settings,
@@ -5604,7 +5652,12 @@ impl JpdfApp {
             history,
             ..
         } = self;
-        let tab_id = workspace.active_tab()?;
+        let active_tab = workspace.active_tab()?;
+        let tab_id = if tabs.contains_key(&active_tab) {
+            active_tab
+        } else {
+            main_chrome_tab(workspace, tabs, ai_tabs, active_tab, *zoom_focus)?
+        };
         let (doc, selected) = {
             let tab = tabs.get_mut(&tab_id)?;
             let selected = JpdfApp::drawer_ui(
@@ -5618,7 +5671,7 @@ impl JpdfApp {
             (tab.doc.clone(), selected)
         };
         if let Some(id) = selected {
-            let focus = main_action_focus(workspace, *zoom_focus);
+            let focus = main_pdf_focus(workspace, tabs, *zoom_focus, tab_id);
             apply_focus_annotation_to_tabs(tabs, &doc, focus, &id, Some(history));
         }
         None
@@ -5627,6 +5680,7 @@ impl JpdfApp {
     fn main_statusbar_ui(&mut self, ui: &mut Ui, pal: &Palette) {
         let JpdfApp {
             tabs,
+            ai_tabs,
             workspace,
             zoom_focus,
             history,
@@ -5636,15 +5690,17 @@ impl JpdfApp {
         let Some(tab_id) = workspace.active_tab() else {
             return;
         };
-        let display_id = display_tab_id(tabs, tab_id, *zoom_focus);
-        let nav_doc = tab_doc(tabs, tab_id);
+        let Some(display_id) = main_chrome_tab(workspace, tabs, ai_tabs, tab_id, *zoom_focus) else {
+            return;
+        };
+        let nav_doc = tab_doc(tabs, display_id);
         let result = {
             let Some(tab) = tabs.get(&display_id) else {
                 return;
             };
             JpdfApp::statusbar_ui(ui, pal, &tab.viewer, scroll_menu_open)
         };
-        let focus = main_action_focus(workspace, *zoom_focus);
+        let focus = main_pdf_focus(workspace, tabs, *zoom_focus, display_id);
         if result.unfocus {
             let before = SelectionSnapshot::capture(workspace, *zoom_focus, None);
             *zoom_focus = None;
@@ -5660,6 +5716,52 @@ impl JpdfApp {
                 Some(history),
             );
         }
+    }
+
+    /// Minimal top bar for an AI-only main workspace (no PDF tab to supply the
+    /// PDF chrome): only the wordmark back to the library.
+    fn ai_only_topbar_ui(&mut self, ui: &mut Ui, pal: &Palette) -> Option<AppCmd> {
+        let logo = if pal.dark {
+            &self.logo_dark
+        } else {
+            &self.logo_light
+        };
+        let rect = ui.max_rect();
+        let cy = rect.center().y;
+        let left_x = rect.min.x + 14.0;
+        let wm_icon = 20.0;
+        let wm_text_w = text_width(ui, "jpdf", fonts::ui_bold(20.0));
+        let wm_rect = Rect::from_min_size(
+            pos2(left_x, cy - 16.0),
+            vec2(6.0 + wm_icon + 7.0 + wm_text_w + 8.0, 32.0),
+        );
+        let wm = ui.interact(
+            wm_rect,
+            Id::unique("jpdf-ai-only-wordmark"),
+            Sense::click(),
+        );
+        {
+            let painter = ui.painter().with_clip_rect(rect);
+            if wm.hovered() {
+                painter.rect_filled(wm_rect, CornerRadius::same(4), pal.hover);
+            }
+            paint_wordmark(
+                &painter,
+                logo,
+                wm_rect.min.x + 6.0,
+                cy,
+                wm_icon,
+                20.0,
+                pal.ink,
+            );
+        }
+        if wm.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if wm.on_hover_text("Back to library").clicked() {
+            return Some(AppCmd::Home);
+        }
+        None
     }
 
     fn tab_entries(&self, ids: &[TabId]) -> Vec<(TabId, String, bool)> {
@@ -6879,15 +6981,6 @@ impl JpdfApp {
         if !self.ai_tabs.contains_key(&active) {
             return;
         }
-        let top = egui::Panel::top(Id::unique(("jpdf-ai-popout-topbar", popout.id)))
-            .exact_size(metrics::TOPBAR_HEIGHT)
-            .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
-            .show(ui, |ui| self.ai_topbar_ui(ui, pal, active, true));
-        ui.painter().hline(
-            top.response.rect.x_range(),
-            top.response.rect.max.y - 0.5,
-            Stroke::new(1.0, pal.hairline),
-        );
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(pal.desk).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
@@ -7740,7 +7833,7 @@ impl JpdfApp {
                 return;
             }
             if tab.model.is_empty() {
-                tab.error = Some("Choose a model in the top bar or Settings → AI.".to_string());
+                tab.error = Some("Choose a model in the composer or Settings → AI.".to_string());
                 tab.error_usage_limit = false;
                 return;
             }
@@ -8755,376 +8848,8 @@ impl JpdfApp {
         self.ai_ensure_loaded(ctx);
     }
 
-    fn ai_topbar_ui(&mut self, ui: &mut Ui, pal: &Palette, tab_id: TabId, popout: bool) {
-        self.ai_ensure_loaded(ui.ctx());
-        let Some(snapshot) = self.ai_tabs.get(&tab_id) else {
-            return;
-        };
-        let title = snapshot.title.clone();
-        let conversation_id = snapshot.conversation_id.clone();
-        let book_path = snapshot.book_path.clone();
-        let provider = snapshot.provider;
-        let model = snapshot.model.clone();
-        let running = snapshot.running();
-        let mut model_open = snapshot.model_menu_open;
-        let mut history_open = snapshot.history_menu_open;
-        let model_name = self
-            .ai_model_info(provider, &model)
-            .map(|info| info.name.clone())
-            .unwrap_or_else(|| {
-                if model.is_empty() {
-                    "Choose model".to_string()
-                } else {
-                    model.clone()
-                }
-            });
-        let chatgpt_ready = self.ai_provider_ready(ProviderId::ChatGpt);
-        let go_ready = self.ai_provider_ready(ProviderId::OpenCodeGo);
-        let models_loading = self.ai_state.models_loading;
-        let models_error = self.ai_state.models_error.clone();
-        let models_snapshot = self.ai_state.models.clone();
-        let conversations = if history_open {
-            self.storage.ai_conversations_for_book(&book_path)
-        } else {
-            Vec::new()
-        };
-
-        enum Action {
-            Home,
-            NewChat,
-            SelectConversation(String),
-            RenameConversation(String, String),
-            DeleteConversation(String),
-            SetModel(ModelSelection),
-            OpenSettings,
-        }
-        let mut actions: Vec<Action> = Vec::new();
-        let rect = ui.max_rect();
-        let mut left_x = rect.min.x + 14.0;
-        if !popout {
-            let logo = if pal.dark { &self.logo_dark } else { &self.logo_light };
-            let wm_icon = 20.0;
-            let wm_text_w = text_width(ui, "jpdf", fonts::ui_bold(20.0));
-            let wm_rect = Rect::from_min_size(
-                pos2(left_x, rect.center().y - 16.0),
-                vec2(6.0 + wm_icon + 7.0 + wm_text_w + 8.0, 32.0),
-            );
-            let wm = ui.interact(
-                wm_rect,
-                ui.scope_id().with(("jpdf-ai-wordmark", tab_id)),
-                Sense::click(),
-            );
-            {
-                let painter = ui.painter().with_clip_rect(rect);
-                if wm.hovered() {
-                    painter.rect_filled(wm_rect, CornerRadius::same(4), pal.hover);
-                }
-                paint_wordmark(
-                    &painter,
-                    logo,
-                    wm_rect.min.x + 6.0,
-                    rect.center().y,
-                    wm_icon,
-                    20.0,
-                    pal.ink,
-                );
-            }
-            if wm.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if wm.on_hover_text("Back to library").clicked() {
-                actions.push(Action::Home);
-            }
-            left_x = wm_rect.max.x + 16.0;
-        }
-        let right_w = 216.0 + 4.0 + 30.0 + 4.0 + 30.0;
-        let right_rect = Rect::from_min_max(
-            pos2(rect.max.x - 12.0 - right_w, rect.min.y),
-            pos2(rect.max.x - 12.0, rect.max.y),
-        );
-        let title_max = (right_rect.min.x - 16.0 - left_x).max(40.0);
-        {
-            let painter = ui.painter().with_clip_rect(rect);
-            paint_truncated(
-                &painter,
-                pos2(left_x, rect.center().y - 9.0),
-                title_max,
-                &title,
-                fonts::ui_medium(14.0),
-                pal.ink,
-            );
-        }
-        let mut right_ui = ui.new_child(
-            UiBuilder::new()
-                .max_rect(right_rect)
-                .layout(Layout::right_to_left(Align::Center)),
-        );
-        right_ui.spacing_mut().item_spacing.x = 4.0;
-        let history_resp = icon_button(
-            &mut right_ui,
-            pal,
-            Icon::Clock,
-            "Conversations",
-            history_open,
-            true,
-        );
-        if history_resp.clicked() {
-            history_open = !history_open;
-            model_open = false;
-        }
-        if icon_button(
-            &mut right_ui,
-            pal,
-            Icon::Plus,
-            "New chat",
-            false,
-            !running,
-        )
-        .clicked()
-        {
-            actions.push(Action::NewChat);
-        }
-        let model_label = if model.is_empty() {
-            "Choose model".to_string()
-        } else {
-            model_name
-        };
-        let (model_rect, model_resp) =
-            right_ui.allocate_exact_size(vec2(216.0, 30.0), Sense::click());
-        {
-            let painter = right_ui.painter().with_clip_rect(right_ui.clip_rect());
-            let hovered = model_resp.hovered();
-            let radius = CornerRadius::same(4);
-            painter.rect_filled(
-                model_rect,
-                radius,
-                if hovered { pal.hover } else { pal.surface },
-            );
-            painter.rect_stroke(
-                model_rect.shrink(0.5),
-                radius,
-                Stroke::new(1.0, pal.hairline),
-                StrokeKind::Inside,
-            );
-            paint_truncated(
-                &painter,
-                pos2(model_rect.min.x + 10.0, model_rect.center().y - 8.5),
-                (model_rect.width() - 20.0 - 18.0 - 4.0).max(0.0),
-                &model_label,
-                fonts::ui_medium(12.5),
-                if model.is_empty() { pal.muted } else { pal.ink },
-            );
-            paint_icon(
-                &painter,
-                Rect::from_center_size(
-                    pos2(model_rect.max.x - 14.0, model_rect.center().y),
-                    Vec2::splat(13.0),
-                ),
-                Icon::ChevronDown,
-                pal.muted,
-                1.6,
-            );
-        }
-        if model_resp.hovered() {
-            right_ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        if model_resp.clicked() {
-            model_open = !model_open;
-            history_open = false;
-        }
-        let mut is_model_open = model_open;
-        Popup::from_response(&model_resp)
-            .open_bool(&mut is_model_open)
-            .kind(PopupKind::Menu)
-            .layout(Layout::top_down_justified(Align::Min))
-            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-            .align(RectAlign::BOTTOM_END)
-            .gap(6.0)
-            .width(292.0)
-            .frame(popover_frame(pal))
-            .show(|ui| {
-                ui.set_width(280.0);
-                ui.spacing_mut().item_spacing.y = 2.0;
-                if models_loading {
-                    ui.label(
-                        RichText::new("Loading models…")
-                            .font(fonts::ui(12.5))
-                            .color(pal.muted),
-                    );
-                }
-                if let Some(error) = &models_error {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(error).font(fonts::ui(11.5)).color(pal.danger),
-                        )
-                        .wrap(),
-                    );
-                }
-                let any = ScrollArea::vertical()
-                    .id_salt("jpdf-ai-topbar-models")
-                    .max_height(360.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        let mut any = false;
-                        for provider in [ProviderId::ChatGpt, ProviderId::OpenCodeGo] {
-                            let ready = match provider {
-                                ProviderId::ChatGpt => chatgpt_ready,
-                                ProviderId::OpenCodeGo => go_ready,
-                            };
-                            if !ready {
-                                continue;
-                            }
-                            let list: Vec<&ModelInfo> = models_snapshot
-                                .iter()
-                                .filter(|info| info.provider == provider)
-                                .collect();
-                            if list.is_empty() {
-                                continue;
-                            }
-                            any = true;
-                            ui.label(
-                                RichText::new(provider.label())
-                                    .font(fonts::ui_medium(11.5))
-                                    .color(pal.muted),
-                            );
-                            for info in list {
-                                let capability = if info.supports_images { "Images" } else { "Text" };
-                                let selected = info.provider == provider && info.id == model;
-                                if ai_ui::model_picker_row(ui, pal, &info.name, capability, selected)
-                                    .clicked()
-                                {
-                                    actions.push(Action::SetModel(info.selection()));
-                                }
-                            }
-                            ui.add_space(6.0);
-                        }
-                        any
-                    })
-                    .inner;
-                if !any && !models_loading {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new("No models are available. Connect a provider in Settings → AI.")
-                                .font(fonts::ui(12.0))
-                                .color(pal.muted),
-                        )
-                        .wrap(),
-                    );
-                    if button(
-                        ui,
-                        pal,
-                        "Open AI settings",
-                        None,
-                        ButtonKind::Secondary,
-                        true,
-                        0.0,
-                    )
-                    .clicked()
-                    {
-                        actions.push(Action::OpenSettings);
-                    }
-                }
-            });
-        model_open = is_model_open;
-
-        let mut is_history_open = history_open;
-        Popup::from_response(&history_resp)
-            .open_bool(&mut is_history_open)
-            .kind(PopupKind::Menu)
-            .layout(Layout::top_down_justified(Align::Min))
-            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-            .align(RectAlign::BOTTOM_END)
-            .gap(6.0)
-            .width(300.0)
-            .frame(popover_frame(pal))
-            .show(|ui| {
-                ui.set_width(288.0);
-                ui.spacing_mut().item_spacing.y = 2.0;
-                if conversations.is_empty() {
-                    ui.label(
-                        RichText::new("No conversations yet.")
-                            .font(fonts::ui(12.5))
-                            .color(pal.muted),
-                    );
-                }
-                for record in &conversations {
-                    let current = record.id == conversation_id;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        let width = (ui.available_width() - 64.0).max(80.0);
-                        let title_color = if current { pal.accent_text } else { pal.ink };
-                        let title_font = if current {
-                            fonts::ui_medium(12.5)
-                        } else {
-                            fonts::ui(12.5)
-                        };
-                        if ui
-                            .add_sized(
-                                [width, 26.0],
-                                egui::Button::new(
-                                    RichText::new(&record.title)
-                                        .font(title_font)
-                                        .color(title_color),
-                                )
-                                .frame(false),
-                            )
-                            .on_hover_text("Open conversation")
-                            .clicked()
-                        {
-                            actions.push(Action::SelectConversation(record.id.clone()));
-                        }
-                        if icon_button(ui, pal, Icon::PenLine, "Rename conversation", false, true)
-                            .clicked()
-                        {
-                            actions.push(Action::RenameConversation(
-                                record.id.clone(),
-                                record.title.clone(),
-                            ));
-                        }
-                        if icon_button(ui, pal, Icon::Trash, "Delete conversation", false, true)
-                            .clicked()
-                        {
-                            actions.push(Action::DeleteConversation(record.id.clone()));
-                        }
-                    });
-                }
-            });
-        history_open = is_history_open;
-
-        if let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
-            tab.model_menu_open = model_open;
-            tab.history_menu_open = history_open;
-        }
-        let ctx = ui.ctx().clone();
-        for action in actions {
-            match action {
-                Action::Home => {
-                    let _ = self.handle_cmd(&ctx, AppCmd::Home);
-                }
-                Action::NewChat => self.ai_new_chat_in_tab(&ctx, tab_id),
-                Action::SelectConversation(id) => {
-                    self.ai_open_conversation_in_tab(&ctx, Some(tab_id), &id)
-                }
-                Action::RenameConversation(id, title) => {
-                    self.ai_rename_dialog = Some((id, title));
-                }
-                Action::DeleteConversation(id) => {
-                    if let Some(record) = self.storage.ai_conversation(&id) {
-                        self.ai_delete_dialog = Some(record);
-                    }
-                }
-                Action::SetModel(selection) => {
-                    self.ai_set_tab_model(&ctx, tab_id, selection);
-                    if let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
-                        tab.model_menu_open = false;
-                    }
-                }
-                Action::OpenSettings => self.open_ai_settings(&ctx),
-            }
-        }
-    }
-
     fn ai_stage_ui(&mut self, ui: &mut Ui, pal: &Palette, tab_id: TabId) {
+        self.ai_ensure_loaded(ui.ctx());
         let Some(snapshot) = self.ai_tabs.get(&tab_id) else {
             ui.allocate_space(ui.available_size());
             return;
@@ -9134,8 +8859,29 @@ impl JpdfApp {
         let model_info = self.ai_model_info(provider, &model).cloned();
         let provider_ready = self.ai_provider_ready(provider);
         let models_loading = self.ai_state.models_loading;
+        let models_error = self.ai_state.models_error.clone();
+        let models_snapshot = self.ai_state.models.clone();
+        let chatgpt_ready = self.ai_provider_ready(ProviderId::ChatGpt);
+        let go_ready = self.ai_provider_ready(ProviderId::OpenCodeGo);
+        let title = snapshot.title.clone();
+        let conversation_id = snapshot.conversation_id.clone();
+        let book_path = snapshot.book_path.clone();
+        let model_name = self
+            .ai_model_info(provider, &model)
+            .map(|info| info.name.clone())
+            .unwrap_or_else(|| model.clone());
+        let model_label = if model.is_empty() {
+            "Choose model".to_string()
+        } else {
+            format!("{} / {}", provider.label(), model_name)
+        };
 
         enum Action {
+            NewChat,
+            SelectConversation(String),
+            RenameConversation(String, String),
+            DeleteConversation(String),
+            SetModel(ModelSelection),
             Send,
             Stop,
             RemoveImage(usize),
@@ -9145,11 +8891,13 @@ impl JpdfApp {
         let mut actions: Vec<Action> = Vec::new();
 
         let composer_side = (((ui.available_width() - 780.0) * 0.5).max(16.0)).min(240.0) as i8;
+        let mut model_anchor: Option<Response> = None;
+        let mut history_anchor: Option<Response> = None;
         let composer = egui::Panel::bottom(Id::unique(("jpdf-ai-composer-panel", tab_id)))
             .frame(
                 Frame::NONE
                     .fill(pal.surface)
-                    .inner_margin(Margin::symmetric(composer_side, 12)),
+                    .inner_margin(Margin::symmetric(composer_side, 10)),
             )
             .show(ui, |ui| {
                 let Some(tab) = self.ai_tabs.get_mut(&tab_id) else {
@@ -9159,45 +8907,10 @@ impl JpdfApp {
                 let ctx = ui.ctx().clone();
                 let ready = provider_ready && !tab.model.is_empty();
                 let running = tab.running();
-                let model_accepts_images = model_info.as_ref().map(|i| i.supports_images).unwrap_or(true);
-                if !tab.composer_images.is_empty() || tab.pending_region.is_some() {
-                    let mut remove = None;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                        for (index, image) in tab.composer_images.iter().enumerate() {
-                            Frame::NONE
-                                .fill(pal.surface_alt)
-                                .stroke(Stroke::new(1.0, pal.hairline_soft))
-                                .corner_radius(CornerRadius::same(4))
-                                .inner_margin(Margin::same(6))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        ai_ui::paint_image_thumbnail(
-                                            ui, &ctx, textures, image, 42.0, 42.0,
-                                        );
-                                        if icon_button(ui, pal, Icon::X, "Remove image", false, true)
-                                            .clicked()
-                                        {
-                                            remove = Some(index);
-                                        }
-                                    });
-                                });
-                        }
-                        if tab.pending_region.is_some() {
-                            ui.label(
-                                RichText::new("Rendering selected region…")
-                                    .font(fonts::ui(11.5))
-                                    .color(pal.muted),
-                            );
-                        }
-                    });
-                    if let Some(index) = remove {
-                        actions.push(Action::RemoveImage(index));
-                    }
-                    ui.add_space(8.0);
-                }
-
+                let model_accepts_images = model_info
+                    .as_ref()
+                    .map(|i| i.supports_images)
+                    .unwrap_or(true);
                 let composer_id = Id::unique(("jpdf-ai-composer", tab_id));
                 let was_focused = ui.memory(|memory| memory.has_focus(composer_id));
                 // egui-winit turns Ctrl+V into Event::Paste (text) or
@@ -9268,6 +8981,9 @@ impl JpdfApp {
                             false
                         }
                     });
+                let mut model_open = tab.model_menu_open;
+                let mut history_open = tab.history_menu_open;
+                let mut remove_image = None;
                 let frame = Frame::NONE
                     .fill(pal.input_bg)
                     .stroke(Stroke::new(
@@ -9275,20 +8991,262 @@ impl JpdfApp {
                         if was_focused { pal.accent } else { pal.hairline_soft },
                     ))
                     .corner_radius(CornerRadius::same(4))
-                    .inner_margin(Margin::same(10))
+                    .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
+                        if !tab.composer_images.is_empty() || tab.pending_region.is_some() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                for (index, image) in tab.composer_images.iter().enumerate() {
+                                    Frame::NONE
+                                        .fill(pal.surface_alt)
+                                        .stroke(Stroke::new(1.0, pal.hairline_soft))
+                                        .corner_radius(CornerRadius::same(4))
+                                        .inner_margin(Margin::same(4))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 2.0;
+                                                ai_ui::paint_image_thumbnail(
+                                                    ui, &ctx, textures, image, 42.0, 42.0,
+                                                );
+                                                if compact_icon_button(
+                                                    ui,
+                                                    pal,
+                                                    Icon::X,
+                                                    "Remove image",
+                                                    false,
+                                                    true,
+                                                )
+                                                .clicked()
+                                                {
+                                                    remove_image = Some(index);
+                                                }
+                                            });
+                                        });
+                                }
+                                if tab.pending_region.is_some() {
+                                    ui.label(
+                                        RichText::new("Rendering selected region…")
+                                            .font(fonts::ui(11.5))
+                                            .color(pal.muted),
+                                    );
+                                }
+                            });
+                            ui.add_space(6.0);
+                        }
                         let response = ui.add(
                             egui::TextEdit::multiline(&mut tab.composer_text)
                                 .id(composer_id)
                                 .font(fonts::ui(13.0))
                                 .text_color(pal.ink)
-                                .hint_text(
-                                    RichText::new("Ask about this book").color(pal.muted),
-                                )
+                                .hint_text(RichText::new("Ask about this book").color(pal.muted))
                                 .desired_width(f32::INFINITY)
                                 .desired_rows(2)
                                 .frame(Frame::NONE),
                         );
+                        ui.add_space(6.0);
+                        let row_w = ui.available_width();
+                        let model_label_w = text_width(ui, &model_label, fonts::ui(12.5));
+                        let conversation_title_w = text_width(ui, &title, fonts::ui(12.0));
+                        let footer =
+                            composer_footer_layout(row_w, model_label_w, conversation_title_w);
+                        let (row_rect, _) = ui.allocate_exact_size(
+                            vec2(row_w, COMPOSER_CONTROL_SIZE),
+                            Sense::hover(),
+                        );
+                        let origin = row_rect.min;
+                        if footer.plus_w > 0.0 {
+                            let rect = Rect::from_min_size(
+                                origin,
+                                vec2(footer.plus_w, COMPOSER_CONTROL_SIZE),
+                            );
+                            let mut child = ui.new_child(
+                                UiBuilder::new()
+                                    .max_rect(rect)
+                                    .layout(Layout::left_to_right(Align::Center)),
+                            );
+                            if compact_icon_button(
+                                &mut child,
+                                pal,
+                                Icon::Plus,
+                                "New chat",
+                                false,
+                                !running,
+                            )
+                            .clicked()
+                            {
+                                actions.push(Action::NewChat);
+                            }
+                        }
+                        if footer.model_w > 0.0 {
+                            let rect = Rect::from_min_size(
+                                origin + vec2(footer.model_x, 0.0),
+                                vec2(footer.model_w, COMPOSER_CONTROL_SIZE),
+                            );
+                            let resp = ui.interact(
+                                rect,
+                                Id::unique(("jpdf-ai-composer-model", tab_id)),
+                                Sense::click(),
+                            );
+                            paint_composer_model_button(
+                                ui,
+                                pal,
+                                rect,
+                                &resp,
+                                model_open,
+                                &model_label,
+                                !tab.model.is_empty() && provider_ready,
+                            );
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            let resp = resp.on_hover_text(format!("Model: {model_label}"));
+                            if resp.clicked() {
+                                model_open = !model_open;
+                                history_open = false;
+                            }
+                            model_anchor = Some(resp);
+                        }
+                        if footer.conversation_w > 0.0 {
+                            let rect = Rect::from_min_size(
+                                origin + vec2(footer.conversation_x, 0.0),
+                                vec2(footer.conversation_w, COMPOSER_CONTROL_SIZE),
+                            );
+                            let resp = if footer.conversation_title {
+                                let resp = ui.interact(
+                                    rect,
+                                    Id::unique(("jpdf-ai-composer-conversations", tab_id)),
+                                    Sense::click(),
+                                );
+                                paint_composer_conversation_button(
+                                    ui,
+                                    pal,
+                                    rect,
+                                    &resp,
+                                    history_open,
+                                    &title,
+                                );
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                resp.on_hover_text("Conversations")
+                            } else {
+                                let mut child = ui.new_child(
+                                    UiBuilder::new()
+                                        .max_rect(rect)
+                                        .layout(Layout::left_to_right(Align::Center)),
+                                );
+                                compact_icon_button(
+                                    &mut child,
+                                    pal,
+                                    Icon::Clock,
+                                    "Conversations",
+                                    history_open,
+                                    true,
+                                )
+                            };
+                            if resp.clicked() {
+                                history_open = !history_open;
+                                model_open = false;
+                            }
+                            history_anchor = Some(resp);
+                        }
+                        if footer.send_w > 0.0 {
+                            let rect = Rect::from_min_size(
+                                origin + vec2(footer.send_x, 0.0),
+                                vec2(COMPOSER_CONTROL_SIZE, COMPOSER_CONTROL_SIZE),
+                            );
+                            let mut child = ui.new_child(
+                                UiBuilder::new()
+                                    .max_rect(rect)
+                                    .layout(Layout::left_to_right(Align::Center)),
+                            );
+                            if running {
+                                if compact_action_button(
+                                    &mut child,
+                                    pal,
+                                    Icon::Stop,
+                                    "Stop",
+                                    ButtonKind::Secondary,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(Action::Stop);
+                                }
+                            } else if compact_action_button(
+                                &mut child,
+                                pal,
+                                Icon::Send,
+                                "Send",
+                                ButtonKind::Primary,
+                                can_send,
+                            )
+                            .clicked()
+                            {
+                                actions.push(Action::Send);
+                            }
+                        }
+                        ui.add_space(6.0);
+                        let context_text = if chatgpt_plan {
+                            "Using ChatGPT plan"
+                        } else if provider == ProviderId::OpenCodeGo && provider_ready {
+                            "OpenCode Go · uses your Go allowance"
+                        } else {
+                            "No provider connected"
+                        };
+                        let avail_w = ui.available_width();
+                        let context_font = fonts::ui(11.5);
+                        let link_w = if chatgpt_plan {
+                            text_width(ui, "Manage usage", fonts::ui(11.5))
+                        } else {
+                            0.0
+                        };
+                        let link_gap = if chatgpt_plan { 8.0 } else { 0.0 };
+                        let (context_rect, _) =
+                            ui.allocate_exact_size(vec2(avail_w, 18.0), Sense::hover());
+                        let cy = context_rect.center().y;
+                        let link_only = chatgpt_plan && avail_w < link_w + 24.0;
+                        if !link_only {
+                            let text_max = if chatgpt_plan {
+                                (avail_w - link_w - link_gap).max(0.0)
+                            } else {
+                                avail_w
+                            };
+                            let painter = ui.painter().with_clip_rect(ui.clip_rect());
+                            let painted = paint_truncated(
+                                &painter,
+                                pos2(context_rect.min.x, cy - 8.0),
+                                text_max,
+                                context_text,
+                                context_font,
+                                pal.muted,
+                            );
+                            if chatgpt_plan {
+                                let link_x = context_rect.min.x + painted.x + link_gap;
+                                let link_rect = Rect::from_min_size(
+                                    pos2(link_x, context_rect.min.y),
+                                    vec2(link_w.max(1.0), context_rect.height()),
+                                );
+                                if link_x + link_w <= context_rect.max.x + 0.5
+                                    && paint_usage_link(ui, pal, link_rect)
+                                {
+                                    actions.push(Action::OpenUsage);
+                                }
+                            }
+                        } else if paint_usage_link(ui, pal, context_rect) {
+                            actions.push(Action::OpenUsage);
+                        }
+                        if !images_ok && provider_ready {
+                            ui.add_space(2.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("This model doesn't accept images.")
+                                        .font(fonts::ui(11.5))
+                                        .color(pal.danger),
+                                )
+                                .wrap(),
+                            );
+                        }
                         response
                     });
                 let response = frame.inner;
@@ -9297,85 +9255,221 @@ impl JpdfApp {
                     tab.focus_composer_frames -= 1;
                 }
                 tab.composer_focused = response.has_focus();
+                tab.model_menu_open = model_open;
+                tab.history_menu_open = history_open;
+                if let Some(index) = remove_image {
+                    actions.push(Action::RemoveImage(index));
+                }
                 if send_enter {
                     actions.push(Action::Send);
                 }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if chatgpt_plan {
-                        ui.label(
-                            RichText::new("Using ChatGPT plan")
-                                .font(fonts::ui(11.5))
-                                .color(pal.muted),
-                        );
-                        let link = ui.add(
-                            egui::Label::new(
-                                RichText::new("Manage usage")
-                                    .font(fonts::ui(11.5))
-                                    .color(pal.accent_text)
-                                    .underline(),
-                            )
-                            .sense(Sense::click()),
-                        );
-                        if link.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                            actions.push(Action::OpenUsage);
-                        }
-                    } else if provider == ProviderId::OpenCodeGo && provider_ready {
-                        ui.label(
-                            RichText::new("OpenCode Go · uses your Go allowance")
-                                .font(fonts::ui(11.5))
-                                .color(pal.muted),
-                        );
-                    } else if !provider_ready {
-                        ui.label(
-                            RichText::new("No provider connected")
-                                .font(fonts::ui(11.5))
-                                .color(pal.muted),
-                        );
-                    }
-                    if !images_ok && provider_ready {
-                        ui.label(
-                            RichText::new("This model doesn't accept images.")
-                                .font(fonts::ui(11.5))
-                                .color(pal.danger),
-                        );
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if running {
-                            if button(
-                                ui,
-                                pal,
-                                "Stop",
-                                Some(Icon::Stop),
-                                ButtonKind::Secondary,
-                                true,
-                                0.0,
-                            )
-                            .clicked()
-                            {
-                                actions.push(Action::Stop);
-                            }
-                        } else if button(
-                            ui,
-                            pal,
-                            "Send",
-                            Some(Icon::Send),
-                            ButtonKind::Primary,
-                            can_send,
-                            0.0,
-                        )
-                        .clicked()
-                        {
-                            actions.push(Action::Send);
-                        }
-                    });
-                });
             });
         ui.painter().hline(
             composer.response.rect.x_range(),
             composer.response.rect.min.y + 0.5,
             Stroke::new(1.0, pal.hairline),
         );
+
+        if let Some(anchor) = history_anchor {
+            let Some(snapshot) = self.ai_tabs.get(&tab_id) else {
+                return;
+            };
+            let mut is_open = snapshot.history_menu_open;
+            let conversations = if is_open {
+                self.storage.ai_conversations_for_book(&book_path)
+            } else {
+                Vec::new()
+            };
+            let current = conversation_id.clone();
+            Popup::from_response(&anchor)
+                .open_bool(&mut is_open)
+                .kind(PopupKind::Menu)
+                .layout(Layout::top_down_justified(Align::Min))
+                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                .align(RectAlign::TOP_START)
+                .gap(6.0)
+                .width(300.0)
+                .frame(popover_frame(pal))
+                .show(|ui| {
+                    ui.set_width(288.0);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    if conversations.is_empty() {
+                        ui.label(
+                            RichText::new("No conversations yet.")
+                                .font(fonts::ui(12.5))
+                                .color(pal.muted),
+                        );
+                    }
+                    for record in &conversations {
+                        let current_row = record.id == current;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let width = (ui.available_width() - 64.0).max(80.0);
+                            let title_color = if current_row {
+                                pal.accent_text
+                            } else {
+                                pal.ink
+                            };
+                            let title_font = if current_row {
+                                fonts::ui_medium(12.5)
+                            } else {
+                                fonts::ui(12.5)
+                            };
+                            if ui
+                                .add_sized(
+                                    [width, 26.0],
+                                    egui::Button::new(
+                                        RichText::new(&record.title)
+                                            .font(title_font)
+                                            .color(title_color),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("Open conversation")
+                                .clicked()
+                            {
+                                actions.push(Action::SelectConversation(record.id.clone()));
+                            }
+                            if icon_button(
+                                ui,
+                                pal,
+                                Icon::PenLine,
+                                "Rename conversation",
+                                false,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                actions.push(Action::RenameConversation(
+                                    record.id.clone(),
+                                    record.title.clone(),
+                                ));
+                            }
+                            if icon_button(ui, pal, Icon::Trash, "Delete conversation", false, true)
+                                .clicked()
+                            {
+                                actions.push(Action::DeleteConversation(record.id.clone()));
+                            }
+                        });
+                    }
+                });
+            if let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
+                tab.history_menu_open = is_open;
+            }
+        }
+
+        if let Some(anchor) = model_anchor {
+            let Some(snapshot) = self.ai_tabs.get(&tab_id) else {
+                return;
+            };
+            let mut is_open = snapshot.model_menu_open;
+            let current_model = snapshot.model.clone();
+            let current_provider = snapshot.provider;
+            Popup::from_response(&anchor)
+                .open_bool(&mut is_open)
+                .kind(PopupKind::Menu)
+                .layout(Layout::top_down_justified(Align::Min))
+                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                .align(RectAlign::TOP_START)
+                .gap(6.0)
+                .width(292.0)
+                .frame(popover_frame(pal))
+                .show(|ui| {
+                    ui.set_width(280.0);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    if models_loading {
+                        ui.label(
+                            RichText::new("Loading models…")
+                                .font(fonts::ui(12.5))
+                                .color(pal.muted),
+                        );
+                    }
+                    if let Some(error) = &models_error {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(error).font(fonts::ui(11.5)).color(pal.danger),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    let any = ScrollArea::vertical()
+                        .id_salt("jpdf-ai-composer-models")
+                        .max_height(360.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            let mut any = false;
+                            for provider in [ProviderId::ChatGpt, ProviderId::OpenCodeGo] {
+                                let ready = match provider {
+                                    ProviderId::ChatGpt => chatgpt_ready,
+                                    ProviderId::OpenCodeGo => go_ready,
+                                };
+                                if !ready {
+                                    continue;
+                                }
+                                let list: Vec<&ModelInfo> = models_snapshot
+                                    .iter()
+                                    .filter(|info| info.provider == provider)
+                                    .collect();
+                                if list.is_empty() {
+                                    continue;
+                                }
+                                any = true;
+                                ui.label(
+                                    RichText::new(provider.label())
+                                        .font(fonts::ui_medium(11.5))
+                                        .color(pal.muted),
+                                );
+                                for info in list {
+                                    let capability = if info.supports_images {
+                                        "Images"
+                                    } else {
+                                        "Text"
+                                    };
+                                    let selected = info.provider == current_provider
+                                        && info.id == current_model;
+                                    if ai_ui::model_picker_row(
+                                        ui, pal, &info.name, capability, selected,
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(Action::SetModel(info.selection()));
+                                    }
+                                }
+                                ui.add_space(6.0);
+                            }
+                            any
+                        })
+                        .inner;
+                    if !any && !models_loading {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "No models are available. Connect a provider in Settings → AI.",
+                                )
+                                .font(fonts::ui(12.0))
+                                .color(pal.muted),
+                            )
+                            .wrap(),
+                        );
+                        if button(
+                            ui,
+                            pal,
+                            "Open AI settings",
+                            None,
+                            ButtonKind::Secondary,
+                            true,
+                            0.0,
+                        )
+                        .clicked()
+                        {
+                            actions.push(Action::OpenSettings);
+                        }
+                    }
+                });
+            if let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
+                tab.model_menu_open = is_open;
+            }
+        }
 
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(pal.desk).inner_margin(Margin::same(0)))
@@ -9423,7 +9517,7 @@ impl JpdfApp {
                                             } else if models_loading {
                                                 "Loading available models…"
                                             } else {
-                                                "Pick a model in the top bar, or set a default model in Settings → AI."
+                                                "Pick a model in the composer, or set a default model in Settings → AI."
                                             };
                                             ui.add(
                                                 egui::Label::new(
@@ -9754,6 +9848,24 @@ impl JpdfApp {
         let ctx = ui.ctx().clone();
         for action in actions {
             match action {
+                Action::NewChat => self.ai_new_chat_in_tab(&ctx, tab_id),
+                Action::SelectConversation(id) => {
+                    self.ai_open_conversation_in_tab(&ctx, Some(tab_id), &id)
+                }
+                Action::RenameConversation(id, title) => {
+                    self.ai_rename_dialog = Some((id, title));
+                }
+                Action::DeleteConversation(id) => {
+                    if let Some(record) = self.storage.ai_conversation(&id) {
+                        self.ai_delete_dialog = Some(record);
+                    }
+                }
+                Action::SetModel(selection) => {
+                    self.ai_set_tab_model(&ctx, tab_id, selection);
+                    if let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
+                        tab.model_menu_open = false;
+                    }
+                }
                 Action::Send => self.ai_send_message(&ctx, tab_id),
                 Action::Stop => self.ai_stop_turn(tab_id),
                 Action::RemoveImage(index) => {
@@ -10795,6 +10907,15 @@ impl eframe::App for JpdfApp {
             let empty = self
                 .workspace
                 .active_tab()
+                .and_then(|active| {
+                    main_chrome_tab(
+                        &self.workspace,
+                        &self.tabs,
+                        &self.ai_tabs,
+                        active,
+                        self.zoom_focus,
+                    )
+                })
                 .and_then(|id| self.tabs.get(&id))
                 .is_none_or(|tab| tab.doc.borrow().annotations.is_empty());
             if empty {
@@ -10804,8 +10925,7 @@ impl eframe::App for JpdfApp {
 
         let workspace_visible = !self.show_library && !self.workspace.is_empty();
         let active_tab_id = self.workspace.active_tab();
-        let active_ai_tab = active_tab_id.filter(|id| self.ai_tabs.contains_key(id));
-        if let Some(ai_id) = active_ai_tab
+        if let Some(ai_id) = active_tab_id.filter(|id| self.ai_tabs.contains_key(id))
             && let Some(tab) = self.ai_tabs.get(&ai_id)
         {
             self.ai_active_conversation
@@ -10816,27 +10936,18 @@ impl eframe::App for JpdfApp {
         }
         let mut cmd: Option<AppCmd> = None;
         if workspace_visible {
-            if let Some(ai_id) = active_ai_tab {
-                let top = egui::Panel::top("jpdf-ai-topbar")
-                    .exact_size(metrics::TOPBAR_HEIGHT)
-                    .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
-                    .show(ui, |ui| self.ai_topbar_ui(ui, &pal, ai_id, false));
-                ui.painter().hline(
-                    top.response.rect.x_range(),
-                    top.response.rect.max.y - 0.5,
-                    Stroke::new(1.0, pal.hairline),
-                );
-                let mut blocked = Vec::new();
-                if self.update_dialog.is_some() || self.ai_modal_open() {
-                    blocked.push(ctx.content_rect());
-                }
-                let central = egui::CentralPanel::default()
-                    .frame(Frame::NONE.fill(pal.desk).inner_margin(Margin::same(0)))
-                    .show(ui, |ui| self.workspace_ui(ui, &pal, &blocked));
-                if let Some(c) = central.inner {
-                    cmd = Some(c);
-                }
-            } else {
+            let chrome_tab = active_tab_id.and_then(|active| {
+                main_chrome_tab(
+                    &self.workspace,
+                    &self.tabs,
+                    &self.ai_tabs,
+                    active,
+                    self.zoom_focus,
+                )
+            });
+            if chrome_tab.is_some() {
+                // The PDF chrome is identical for PDF and AI tabs so the stage
+                // rect never changes when switching between them.
                 let top = egui::Panel::top("jpdf-topbar")
                     .exact_size(metrics::TOPBAR_HEIGHT)
                     .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
@@ -10893,6 +11004,32 @@ impl eframe::App for JpdfApp {
                 // Overlays that sit above the stage must not let pointer events
                 // fall through to the document.
                 let mut blocked: Vec<Rect> = drawer_rect.into_iter().collect();
+                if self.update_dialog.is_some() || self.ai_modal_open() {
+                    blocked.push(ctx.content_rect());
+                }
+                let central = egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(pal.desk).inner_margin(Margin::same(0)))
+                    .show(ui, |ui| self.workspace_ui(ui, &pal, &blocked));
+                if let Some(c) = central.inner {
+                    cmd = Some(c);
+                }
+            } else {
+                // AI-only main workspace (no PDF tab at all): no PDF chrome
+                // exists, so keep only a minimal return-to-library bar; the
+                // chat controls live in the composer.
+                let top = egui::Panel::top("jpdf-ai-only-topbar")
+                    .exact_size(metrics::TOPBAR_HEIGHT)
+                    .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
+                    .show(ui, |ui| self.ai_only_topbar_ui(ui, &pal));
+                if let Some(c) = top.inner {
+                    cmd = Some(c);
+                }
+                ui.painter().hline(
+                    top.response.rect.x_range(),
+                    top.response.rect.max.y - 0.5,
+                    Stroke::new(1.0, pal.hairline),
+                );
+                let mut blocked = Vec::new();
                 if self.update_dialog.is_some() || self.ai_modal_open() {
                     blocked.push(ctx.content_rect());
                 }
@@ -11072,6 +11209,80 @@ fn tab_doc(tabs: &HashMap<TabId, Tab>, tab_id: TabId) -> Option<Rc<RefCell<Docum
     tabs.get(&tab_id).map(|tab| tab.doc.clone())
 }
 
+/// Resolve the PDF tab that supplies the main-window PDF chrome. For an active
+/// PDF tab this is the existing `display_tab_id` rule (the focused tab itself,
+/// or the document's main tab when unfocused). For an active AI tab, follow its
+/// book into the main workspace: that book's main tab first, then a same-book
+/// tab in the active pane, then a same-book tab elsewhere, then any PDF in the
+/// active pane, then any PDF in the workspace (main tabs preferred). Returns
+/// `None` for an AI-only workspace.
+fn main_chrome_tab(
+    workspace: &Workspace,
+    tabs: &HashMap<TabId, Tab>,
+    ai_tabs: &HashMap<TabId, AiTab>,
+    active_tab: TabId,
+    zoom_focus: Option<TabId>,
+) -> Option<TabId> {
+    if tabs.contains_key(&active_tab) {
+        let display = display_tab_id(tabs, active_tab, zoom_focus);
+        return tabs.contains_key(&display).then_some(display);
+    }
+    let ai = ai_tabs.get(&active_tab)?;
+    let workspace_tabs: Vec<TabId> = workspace
+        .all_tabs()
+        .into_iter()
+        .filter(|id| tabs.contains_key(id))
+        .collect();
+    if workspace_tabs.is_empty() {
+        return None;
+    }
+    let pane_tabs: Vec<TabId> = workspace
+        .active_pane()
+        .and_then(|pane| workspace.pane(pane))
+        .map(|pane| {
+            pane.tabs
+                .iter()
+                .copied()
+                .filter(|id| tabs.contains_key(id))
+                .collect()
+        })
+        .unwrap_or_default();
+    let is_main = |id: TabId| {
+        tabs.get(&id)
+            .is_some_and(|tab| tab.doc.borrow().main_tab == Some(id))
+    };
+    let same_book = |id: TabId| {
+        tabs.get(&id)
+            .is_some_and(|tab| tab.doc.borrow().path == ai.book_path)
+    };
+    // 1. The book's main tab anywhere in the main workspace.
+    if let Some(id) = workspace_tabs
+        .iter()
+        .copied()
+        .find(|id| same_book(*id) && is_main(*id))
+    {
+        return Some(id);
+    }
+    // 2. A same-book PDF tab in the active pane, then anywhere in the workspace.
+    if let Some(id) = pane_tabs.iter().copied().find(|id| same_book(*id)) {
+        return Some(id);
+    }
+    if let Some(id) = workspace_tabs.iter().copied().find(|id| same_book(*id)) {
+        return Some(id);
+    }
+    // 3. Any PDF in the active pane (main tabs preferred), then the workspace.
+    let prefer_main = |ids: &[TabId]| -> Option<TabId> {
+        ids.iter()
+            .copied()
+            .find(|id| is_main(*id))
+            .or_else(|| ids.first().copied())
+    };
+    if let Some(id) = prefer_main(&pane_tabs) {
+        return Some(id);
+    }
+    prefer_main(&workspace_tabs)
+}
+
 /// Main window target: a focused tab inside the main workspace is targeted
 /// alone; no focus applies the action to every open tab; a focus that belongs
 /// to a pop-out window falls back to this window's active tab.
@@ -11079,6 +11290,23 @@ fn main_action_focus(workspace: &Workspace, zoom_focus: Option<TabId>) -> Option
     match zoom_focus {
         Some(id) if workspace.pane_for_tab(id).is_some() => Some(id),
         Some(_) => workspace.active_tab(),
+        None => None,
+    }
+}
+
+/// PDF-command focus for the main-window chrome: mirrors `main_action_focus`,
+/// but a focused (or active) AI tab maps to the PDF tab the chrome displays so
+/// toolbar, rail and status-bar commands still target that viewer. No focused
+/// tab keeps the unfocused all-tab / displayed-document rules.
+fn main_pdf_focus(
+    workspace: &Workspace,
+    tabs: &HashMap<TabId, Tab>,
+    zoom_focus: Option<TabId>,
+    chrome_tab: TabId,
+) -> Option<TabId> {
+    match main_action_focus(workspace, zoom_focus) {
+        Some(id) if tabs.contains_key(&id) => Some(id),
+        Some(_) => Some(chrome_tab),
         None => None,
     }
 }
@@ -14976,6 +15204,203 @@ fn reading_ribbon(
     action
 }
 
+const COMPOSER_CONTROL_SIZE: f32 = 28.0;
+const COMPOSER_CONTROL_GAP: f32 = 4.0;
+const COMPOSER_SEND_GAP: f32 = 6.0;
+
+/// Relative geometry of the compact AI composer footer: `+` new chat, model
+/// selector, conversation selector and the Send/Stop action pinned right. The
+/// conversation selector shows the current title when there is room and
+/// collapses to a 28 px Clock icon button in narrow split panes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ComposerFooterLayout {
+    plus_w: f32,
+    model_x: f32,
+    model_w: f32,
+    conversation_x: f32,
+    conversation_w: f32,
+    conversation_title: bool,
+    send_x: f32,
+    send_w: f32,
+}
+
+fn composer_footer_layout(
+    width: f32,
+    model_label_w: f32,
+    conversation_title_w: f32,
+) -> ComposerFooterLayout {
+    let width = width.max(0.0);
+    let mut layout = ComposerFooterLayout::default();
+    if width < COMPOSER_CONTROL_SIZE {
+        return layout;
+    }
+    layout.send_w = COMPOSER_CONTROL_SIZE;
+    layout.send_x = width - COMPOSER_CONTROL_SIZE;
+    let left_end = layout.send_x - COMPOSER_SEND_GAP;
+    if left_end < COMPOSER_CONTROL_SIZE {
+        return layout;
+    }
+    layout.plus_w = COMPOSER_CONTROL_SIZE;
+    let cursor = COMPOSER_CONTROL_SIZE + COMPOSER_CONTROL_GAP;
+    let remaining = (left_end - cursor).max(0.0);
+    let model_natural = 29.0 + model_label_w;
+    let conv_natural = 47.0 + conversation_title_w.min(132.0);
+    if remaining >= 160.0 {
+        let conv_desired = conv_natural.clamp(92.0, 168.0);
+        let conv_max = (remaining - COMPOSER_CONTROL_GAP - 96.0).max(92.0);
+        let mut conv_w = conv_desired.min(conv_max);
+        let mut model_w =
+            model_natural.min((remaining - COMPOSER_CONTROL_GAP - conv_w).max(0.0));
+        if model_w < 64.0 {
+            model_w = 64.0_f32.min(remaining);
+            conv_w = (remaining - COMPOSER_CONTROL_GAP - model_w).max(0.0);
+        }
+        if conv_w >= 72.0 {
+            layout.model_x = cursor;
+            layout.model_w = model_w;
+            layout.conversation_x = cursor + model_w + COMPOSER_CONTROL_GAP;
+            layout.conversation_w = conv_w;
+            layout.conversation_title = true;
+        } else {
+            layout.model_x = cursor;
+            layout.model_w = model_natural.min(remaining);
+        }
+    } else if remaining >= 80.0 {
+        let conv_w = COMPOSER_CONTROL_SIZE;
+        let model_avail = remaining - COMPOSER_CONTROL_GAP - conv_w;
+        if model_avail >= 48.0 {
+            let model_w = model_natural.min(model_avail);
+            layout.model_x = cursor;
+            layout.model_w = model_w;
+            layout.conversation_x = cursor + model_w + COMPOSER_CONTROL_GAP;
+            layout.conversation_w = conv_w;
+        } else {
+            layout.model_x = cursor;
+            layout.model_w = model_natural.min(remaining);
+        }
+    } else if remaining >= 40.0 {
+        layout.model_x = cursor;
+        layout.model_w = model_natural.min(remaining);
+    }
+    layout
+}
+
+fn paint_composer_model_button(
+    ui: &Ui,
+    pal: &Palette,
+    rect: Rect,
+    response: &Response,
+    open: bool,
+    label: &str,
+    selected: bool,
+) {
+    let painter = ui.painter().with_clip_rect(ui.clip_rect());
+    let radius = CornerRadius::same(4);
+    if open {
+        painter.rect_filled(rect, radius, pal.accent_soft);
+        painter.rect_stroke(
+            rect.shrink(0.5),
+            radius,
+            Stroke::new(1.0, pal.accent_soft_border),
+            StrokeKind::Inside,
+        );
+    } else if response.hovered() {
+        painter.rect_filled(rect, radius, pal.hover);
+    }
+    let text_color = if selected { pal.accent_text } else { pal.muted };
+    let chevron_color = if open { pal.accent_text } else { pal.muted };
+    paint_truncated(
+        &painter,
+        pos2(rect.min.x + 7.0, rect.center().y - 8.5),
+        (rect.width() - 7.0 - 6.0 - 4.0 - 12.0).max(0.0),
+        label,
+        fonts::ui(12.5),
+        text_color,
+    );
+    paint_icon(
+        &painter,
+        Rect::from_center_size(pos2(rect.max.x - 12.0, rect.center().y), Vec2::splat(12.0)),
+        Icon::ChevronDown,
+        chevron_color,
+        1.6,
+    );
+}
+
+fn paint_composer_conversation_button(
+    ui: &Ui,
+    pal: &Palette,
+    rect: Rect,
+    response: &Response,
+    open: bool,
+    title: &str,
+) {
+    let painter = ui.painter().with_clip_rect(ui.clip_rect());
+    let radius = CornerRadius::same(4);
+    if open {
+        painter.rect_filled(rect, radius, pal.accent_soft);
+        painter.rect_stroke(
+            rect.shrink(0.5),
+            radius,
+            Stroke::new(1.0, pal.accent_soft_border),
+            StrokeKind::Inside,
+        );
+    } else if response.hovered() {
+        painter.rect_filled(rect, radius, pal.hover);
+    }
+    let fg = if open {
+        pal.accent_text
+    } else if response.hovered() {
+        pal.ink
+    } else {
+        pal.text
+    };
+    let accent = if open { pal.accent_text } else { pal.muted };
+    let text_x = rect.min.x + 6.0 + 14.0 + 5.0;
+    paint_icon(
+        &painter,
+        Rect::from_center_size(
+            pos2(rect.min.x + 6.0 + 7.0, rect.center().y),
+            Vec2::splat(14.0),
+        ),
+        Icon::Clock,
+        accent,
+        1.6,
+    );
+    paint_truncated(
+        &painter,
+        pos2(text_x, rect.center().y - 8.0),
+        (rect.max.x - 22.0 - text_x).max(0.0),
+        title,
+        fonts::ui(12.0),
+        fg,
+    );
+    paint_icon(
+        &painter,
+        Rect::from_center_size(pos2(rect.max.x - 12.0, rect.center().y), Vec2::splat(12.0)),
+        Icon::ChevronDown,
+        accent,
+        1.6,
+    );
+}
+
+fn paint_usage_link(ui: &mut Ui, pal: &Palette, rect: Rect) -> bool {
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    let link = child.add(
+        egui::Label::new(
+            RichText::new("Manage usage")
+                .font(fonts::ui(11.5))
+                .color(pal.accent_text)
+                .underline(),
+        )
+        .sense(Sense::click()),
+    );
+    link.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -15913,6 +16338,120 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0], (1, "Test".to_string(), true));
         assert_eq!(entries[1], (2, "Explain chapter 2".to_string(), false));
+    }
+
+    #[test]
+    fn composer_footer_layout_fits_wide_and_narrow_panes() {
+        // Wide desktop composer: plus, model label, title conversation and Send
+        // all fit without overlap and Send stays pinned right.
+        let wide = composer_footer_layout(744.0, 160.0, 120.0);
+        assert_eq!(wide.plus_w, 28.0);
+        assert_eq!(wide.send_w, 28.0);
+        assert_eq!(wide.send_x + wide.send_w, 744.0);
+        assert!(wide.model_w >= 160.0);
+        assert!(wide.conversation_title);
+        assert!(wide.conversation_x + wide.conversation_w <= wide.send_x - COMPOSER_SEND_GAP + 0.001);
+        assert!(wide.model_x + wide.model_w <= wide.conversation_x);
+
+        // Half-split pane: the title selector still fits and the model slot
+        // takes the remaining room (truncating its label in paint).
+        let split = composer_footer_layout(338.0, 240.0, 60.0);
+        assert!(split.conversation_title);
+        assert!(split.model_w >= 64.0);
+        assert!(split.model_x + split.model_w <= split.conversation_x);
+        assert!(split.conversation_x + split.conversation_w <= split.send_x - COMPOSER_SEND_GAP + 0.001);
+        assert!(split.send_x + split.send_w <= 338.0 + 0.001);
+
+        // Narrow split: the conversation picker collapses to the Clock icon.
+        let narrow = composer_footer_layout(220.0, 240.0, 120.0);
+        assert!(!narrow.conversation_title);
+        assert_eq!(narrow.conversation_w, 28.0);
+        assert!(narrow.model_w >= 48.0);
+        assert!(narrow.conversation_x + narrow.conversation_w <= narrow.send_x - COMPOSER_SEND_GAP + 0.001);
+        assert!(narrow.model_x + narrow.model_w <= narrow.conversation_x);
+
+        // Very narrow: model only, never overlapping the send button.
+        let tiny = composer_footer_layout(120.0, 240.0, 60.0);
+        assert_eq!(tiny.conversation_w, 0.0);
+        assert!(tiny.model_w > 0.0);
+        assert!(tiny.model_x + tiny.model_w <= tiny.send_x - COMPOSER_SEND_GAP + 0.001);
+
+        // Unusable width: no controls overlap.
+        let zero = composer_footer_layout(10.0, 240.0, 60.0);
+        assert_eq!(zero.plus_w, 0.0);
+        assert_eq!(zero.model_w, 0.0);
+        assert_eq!(zero.send_w, 0.0);
+    }
+
+    #[test]
+    fn pdf_chrome_resolves_associated_pdf_when_ai_tab_is_active() {
+        let mut tabs = HashMap::new();
+        let a_main = make_tab_with_pages(ZoomMode::Width, 1.0, 5);
+        a_main.doc.borrow_mut().path = r"C:\Books\Math.pdf".to_string();
+        a_main.doc.borrow_mut().main_tab = Some(10);
+        let a_doc = a_main.doc.clone();
+        let a_side = Tab {
+            doc: a_doc.clone(),
+            viewer: Viewer::new(
+                a_doc.clone(),
+                ViewerConfig {
+                    zoom: ZoomMode::Width,
+                    layout: LayoutMode::Scroll,
+                    rotation: Rotation::ZERO,
+                    scroll_direction: ScrollDirection::Vertical,
+                    initial_page: 1,
+                },
+            ),
+        };
+        let b_main = make_tab(ZoomMode::Width, 1.0);
+        b_main.doc.borrow_mut().path = r"C:\Books\Physics.pdf".to_string();
+        b_main.doc.borrow_mut().main_tab = Some(20);
+        tabs.insert(10, a_main);
+        tabs.insert(11, a_side);
+        tabs.insert(20, b_main);
+        let mut ai_tabs = HashMap::new();
+        ai_tabs.insert(100, make_ai_tab("c1", r"C:\Books\Math.pdf", "Math chat"));
+        ai_tabs.insert(101, make_ai_tab("c2", r"C:\Books\Missing.pdf", "Missing chat"));
+
+        // Split: pane 1 holds the Math main tab, pane 2 holds the Math AI tab
+        // (active and focused). The chrome follows the AI tab's book.
+        let mut ws = Workspace::new();
+        ws.set_root_pane(1, 10);
+        ws.split_pane(1, DropZone::Right, 2).unwrap();
+        ws.add_tab(2, 100, None);
+        ws.set_active_pane(2);
+        assert_eq!(ws.active_tab(), Some(100));
+        assert_eq!(main_chrome_tab(&ws, &tabs, &ai_tabs, 100, Some(100)), Some(10));
+        assert_eq!(main_pdf_focus(&ws, &tabs, Some(100), 10), Some(10));
+        assert_eq!(main_pdf_focus(&ws, &tabs, Some(999), 10), Some(10));
+        assert_eq!(main_pdf_focus(&ws, &tabs, None, 10), None);
+
+        // Unfocused AI tab still resolves the book's main tab, never its side tab.
+        ws.add_tab(2, 11, None);
+        ws.set_active_tab(2, 100);
+        assert_eq!(main_chrome_tab(&ws, &tabs, &ai_tabs, 100, None), Some(10));
+
+        // AI tab for a book with no open PDF: prefer a PDF in the active pane,
+        // then any PDF in the workspace.
+        ws.set_active_tab(2, 101);
+        assert_eq!(main_chrome_tab(&ws, &tabs, &ai_tabs, 101, Some(101)), Some(11));
+        ws.remove_tab(11);
+        ws.set_active_tab(2, 101);
+        assert_eq!(main_chrome_tab(&ws, &tabs, &ai_tabs, 101, Some(101)), Some(10));
+
+        // Active PDF tabs keep the existing display_tab_id rule.
+        let mut pdf_ws = Workspace::new();
+        pdf_ws.set_root_pane(4, 11);
+        assert_eq!(main_chrome_tab(&pdf_ws, &tabs, &ai_tabs, 11, None), Some(10));
+        assert_eq!(main_chrome_tab(&pdf_ws, &tabs, &ai_tabs, 11, Some(11)), Some(11));
+        assert_eq!(main_pdf_focus(&pdf_ws, &tabs, Some(11), 10), Some(11));
+        assert_eq!(main_pdf_focus(&pdf_ws, &tabs, None, 10), None);
+
+        // AI-only workspace has no PDF chrome.
+        let mut ai_only = Workspace::new();
+        ai_only.set_root_pane(3, 100);
+        assert_eq!(main_chrome_tab(&ai_only, &tabs, &ai_tabs, 100, Some(100)), None);
+        assert_eq!(main_chrome_tab(&ai_only, &tabs, &ai_tabs, 101, None), None);
     }
 
     #[test]
