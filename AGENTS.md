@@ -31,6 +31,18 @@ landing or cleanup.
 - Never switch branches, reset, stash, commit or run repo-wide `cargo fmt` in the
   main checkout. Format only files you changed, keep diffs focused, and never
   revert another branch's work, so parallel changes merge cleanly.
+- **Shared build cache (sequential sessions):** before running Cargo in the
+  worktree, point `CARGO_TARGET_DIR` at the main checkout's `target` folder so
+  dependency artifacts are reused instead of recompiled from scratch in every
+  worktree:
+  `$env:CARGO_TARGET_DIR = Join-Path (Split-Path (git rev-parse --path-format=absolute --git-common-dir)) 'target'`
+  (PowerShell; adjust or unset for other shells). Never copy `target/` into a
+  worktree. Cargo still rebuilds only the changed `jpdf` crate; debug/test/release
+  profiles stay separate inside that shared target. Do not share it across
+  simultaneous Cargo commands from parallel sessions — Cargo locks the target
+  directory, so concurrent sessions should keep their own target. Launch the
+  debug exe from the shared path (`<main>\target\debug\jpdf.exe`) and stop it
+  before rebuilding.
 
 ### 2. Prepare the landing (inside your worktree)
 
