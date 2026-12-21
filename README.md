@@ -117,10 +117,9 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   toggle, multi-select marquee, right-click menus and dialogs, compact Quick
   open / Cancel footer). Double-click a book to add it to the active pane as a
   new tab (single click selects; double-click a folder to enter it). When the
-  pane's active tab is an AI chat, `+` starts a new AI chat instead (empty
-  chat focuses the composer; otherwise a new conversation record replaces it in
-  that tab). It starts in the last folder used by the picker this session, or
-  the active book's Library folder.
+  pane's active tab is an AI chat, `+` opens another AI chat tab on that same
+  conversation in the same pane instead of the PDF picker. It starts in the last
+  folder used by the picker this session, or the active book's Library folder.
 - **Remember tabs and splits for each book** (default on) remembers each PDF's
   tabs, splits, pop-outs and per-tab pages; opening that book from the Library
   restores its exact layout and replaces the current workspace. Turning it off
@@ -204,21 +203,30 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 
 **AI assistant (PDF-scoped)**
 
-- A native AI chat tab opens in its own tab (rail chat button, `A`, the selection
-  bar **Ask AI**, or the **Ask** region tool `R`); tabs split beside the PDF and
-  pop out like any other tab, and open tabs/conversations restore with the
-  workspace. The PDF top bar, rail, marks drawer and status bar stay in place
-  when an AI tab is active, so switching tabs never jumps the PDF page or
-  layout. The AI tab has no access to your shell, files or coding tools.
+- A native AI chat tab opens from the rail chat button, `A`, the selection bar
+  **Ask AI**, or the **Ask** region tool `R` in its own side-by-side pane to the
+  right of the PDF (not as a tab inside the PDF's pane); AI tabs can still be
+  split or popped out, and open tabs/conversations restore with the workspace.
+  While an AI tab is active, the top bar shows the conversation title, undo/redo,
+  AI text zoom (`− 100% +`, 60%–250%, `Ctrl`+`+`/`-`/`0`, `Ctrl`+wheel, persisted
+  per tab) and full screen, with no page navigator or Marks; the status bar shows
+  "AI chat" and the book title instead of PDF controls. Wheel, `PageUp`/`PageDown`,
+  `Home`/`End` and arrows scroll the transcript only, zoom scales the chat text,
+  and the PDF beside it is left untouched. The AI tab has no access to your
+  shell, files or coding tools.
 - **Providers:** official **Sign in with ChatGPT** (ChatGPT Plus/Pro plan usage via
   a browser loopback OAuth flow; no API key; first sign-in explains plan usage and
   links Manage usage) and **OpenCode Go** with your personal API key, tagged with
   jpdf's own User-Agent and a stable session id per conversation. No OpenCode
   Desktop/CLI or Codex CLI is needed. Credentials are encrypted for the current
   Windows user with DPAPI; tokens never live in SQLite.
-- **Per-book conversations** stored in jpdf's SQLite database: create, switch,
+- **Per-book conversations** stored in jpdf's SQLite database: switch,
   rename and delete conversations; each keeps its own model (with image/text
-  capability labels), stable session id and temporary overlays. Every model call
+  capability labels), stable session id and temporary overlays. A new chat is
+  only a draft until its first reply arrives: the AI names the conversation
+  itself with a short title on that first reply, then the conversation is saved
+  to history with that title (empty or failed drafts never clutter history).
+  Every model call
   is streamed and can be stopped mid-answer. The compact composer footer holds
   the paperclip **Attach files** button, the model selector (provider / model,
   grouped by provider) and the conversation picker, plus Send/Stop. The Clock
@@ -227,8 +235,8 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   title matches ranked first and muted content snippets; rows have aligned
   Rename/Delete columns, a check on the current conversation, hover/keyboard
   highlight (Up/Down to move, Enter to open, Esc to close; typing searches
-  without arrow-key caret jumps). The pane tab-strip `+` starts a new AI chat
-  while an AI tab is active; there is no `+` next to the model.
+  without arrow-key caret jumps). The pane tab-strip `+` opens another AI tab
+  on the same conversation; there is no `+` next to the model.
 - **PDF tools:** the model can list open books, read document info and the outline,
   search the book, extract page text, read your current text selection and saved
   marks, render pages or zoomed regions (vision models only), navigate the viewer

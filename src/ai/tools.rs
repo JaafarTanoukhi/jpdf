@@ -267,3 +267,77 @@ pub fn system_prompt(book_title: &str, images_supported: bool) -> String {
 }
 
 pub const MAX_TOOL_STEPS: usize = 8;
+pub const TITLE_TOOL_NAME: &str = "set_conversation_title";
+pub const MAX_GENERATED_TITLE_CHARS: usize = 60;
+
+/// First-turn-only tool that asks the model to name the conversation in the
+/// same turn as its first reply.
+pub fn title_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: TITLE_TOOL_NAME,
+        description: "Set a short 3-6 word title for this conversation from the user's first request. Call this once on the first turn only, then answer the user's request.",
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "Short 3-6 word conversation title, at most 60 characters."
+                }
+            },
+            "required": ["title"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+/// First-turn tool instruction appended to the system prompt.
+pub fn title_instruction() -> &'static str {
+    "On this first turn, start by calling set_conversation_title once with a short 3-6 word title for this conversation based on the user's request, then answer the request normally."
+}
+
+pub fn parse_title_tool_arguments(arguments: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(arguments).ok()?;
+    sanitize_generated_title(value.get("title")?.as_str()?)
+}
+
+/// Normalize a model-supplied conversation title: one line, trimmed of quotes
+/// and trailing punctuation, capped at 60 characters.
+pub fn sanitize_generated_title(raw: &str) -> Option<String> {
+    let collapsed = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cleaned = collapsed
+        .trim_matches(|ch| matches!(ch, '"' | '\'' | '`' | '“' | '”' | '‘' | '’'))
+        .trim_end_matches(['.', ':', ';'])
+        .trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let title: String = cleaned.chars().take(MAX_GENERATED_TITLE_CHARS).collect();
+    let title = title.trim().to_string();
+    if title.is_empty() { None } else { Some(title) }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_sanitizes_generated_titles() {
+        assert_eq!(
+            parse_title_tool_arguments(r#"{"title":"  Cardiac   cycle proof. "}"#).as_deref(),
+            Some("Cardiac cycle proof")
+        );
+        assert_eq!(
+            parse_title_tool_arguments("{\"title\":\"\\\"Cell organelles\\\"\"}").as_deref(),
+            Some("Cell organelles")
+        );
+        assert_eq!(parse_title_tool_arguments("{}"), None);
+        assert_eq!(parse_title_tool_arguments("not json"), None);
+        assert_eq!(parse_title_tool_arguments(r#"{"title":"   "}"#), None);
+        let long = "a".repeat(120);
+        let parsed = parse_title_tool_arguments(&format!(r#"{{"title":"{long}"}}"#)).unwrap();
+        assert_eq!(parsed.chars().count(), MAX_GENERATED_TITLE_CHARS);
+    }
+}

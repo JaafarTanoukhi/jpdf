@@ -439,9 +439,10 @@ all-caps); concrete numerals for page counts.
   target every frame (painted on the active tab and hover/focus; tooltip "Close
   tab"). A trailing 26 px `+` icon button opens the **Open PDF in new tab**
   popup, which embeds the full Library browser (see Library); when the pane's
-  active tab is an AI chat, the same `+` instead starts a new AI chat (empty
-  history focuses the composer, otherwise a fresh conversation replaces the
-  chat in that tab; tooltip "New chat") and never opens the PDF picker.
+  active tab is an AI chat, the same `+` instead opens another AI tab on that
+  same conversation right beside it in the pane (same history/title, independent
+  composer/scroll/zoom; tooltip "Open this conversation in another tab") and
+  never opens the PDF picker.
   - Focused tab (the clicked tab): `accent_soft` fill, 1 px
     `accent_soft_border`, `accent_text` `ui_medium` 12.5 title, 2 px `accent`
     bottom bar.
@@ -503,10 +504,13 @@ all-caps); concrete numerals for page counts.
   support reordering and dock-back by dragging a tab outside the window (or
   closing the window docks main tabs back); bounds are persisted and restored.
 - **Shell focus:** the active pane of the main workspace drives the single top
-  bar, left rail, marks drawer, status bar and keyboard shortcuts. That PDF
-  chrome stays present and identical when the active tab is an AI tab (see AI
-  tab below), so switching tabs never changes the stage rectangle. Clicking any
-  pane stage or tab focuses that pane (and activates the clicked tab). The
+  bar, status bar and keyboard shortcuts. When that pane's active tab is a PDF
+  the shell shows PDF chrome (page navigator, PDF zoom/menu, Marks, reading
+  ribbon); when it is an AI tab it shows AI chrome instead (conversation title,
+  transcript zoom/menu, "AI chat" status bar; see AI tab below). The top bar and
+  status bar keep the same fixed heights so the stage rectangle stays constant.
+  Clicking any
+  pane stage or tab activates that pane (and the clicked tab). The
   remaining panes still render with their own view state; marks/undo/notes are
   shared live through the document. Closing the last tab in the main workspace
   returns to the library; pop-out windows keep running until closed/docked.
@@ -765,23 +769,47 @@ all-caps); concrete numerals for page counts.
     11.5 px (truncated; full path on hover).
   - The Settings page is reachable from the home sidebar (the wordmark returns to
     the library, where Settings lives).
-- **AI tab**: a workspace tab like any PDF tab (per-pane 32 px tab strip, drag to
+- **AI tab**: a workspace tab kind (per-pane 32 px tab strip, drag to
   reorder/move/split/pop out, closable, restored from `workspace.json` with its
-  conversation id). The main window keeps the exact PDF top bar, left tool rail,
-  marks drawer and status bar on every tab — selecting or splitting an AI tab
-  never swaps chrome or changes the stage rect, so a PDF beside it never
-  reflows or jumps. That chrome stays bound to the relevant PDF: an active AI
-  tab resolves its book's main tab (then the active pane's or workspace's PDF,
-  main tabs preferred), and a focused AI tab scopes PDF commands to that
-  displayed PDF tab; unfocused commands keep the normal all-tab /
-  displayed-document rules. An AI-only workspace (no PDF tab at all) shows only
-  a minimal 48 px `surface` bar with the wordmark back to the library. AI
-  pop-out windows skip PDF chrome entirely: 32 px tab strip, chat and composer.
-  The pane tab-strip `+` starts a new AI chat when the active tab is an AI tab
-  (empty history focuses the composer; otherwise creates a conversation and
-  swaps it into the tab) with tooltip "New chat"; PDF-active panes keep the Open
-  PDF in new tab picker; pop-out AI strips hide `+`. There is no new-chat `+`
-  near the model or in the composer.
+  conversation id and per-tab `zoom`). Rail Chat, `A`, selection-bar "Ask AI"
+  and the Ask-region tool open the book's AI tab in its own side-by-side right
+  pane: an existing pane holding only AI tabs is reused, otherwise the active
+  PDF pane splits 50/50 to the right (an existing AI tab still sharing a PDF pane
+  is moved into its own right-hand pane). The pane tab-strip `+` on an AI-active
+  pane duplicates the conversation into another AI tab right after the source
+  tab in the same pane (same history/title; independent composer, scroll and
+  zoom; tooltip "Open this conversation in another tab"); PDF-active panes keep
+  the Open PDF in new tab picker and pop-out AI strips hide `+`. There is no
+  new-chat `+` near the model or composer. AI pop-out windows use only the 32 px
+  tab strip, chat and composer (Ctrl+wheel zooms the transcript).
+  When the active pane's active tab is an AI tab, the main window shows AI chrome
+  at the same plane sizes: 48 px top bar with wordmark, conversation title,
+  app-wide undo/redo, a 108 px `− 100% +` transcript zoom cluster (60%–250% in
+  10% steps, persisted as `SavedAiTab.zoom`), AI zoom menu (`Actual size (100%)`,
+  divider, `Zoom in`, `Zoom out`) and the full-screen toggle — no page navigator
+  or Marks toggle. The 32 px status bar shows a `Chat` icon + "AI chat" on the
+  left and the truncated book title on the right, with no rotate/layout/reading
+  ribbon. Clicking the PDF pane restores the PDF chrome; an AI-only workspace
+  (no PDF tab) keeps only a minimal 48 px `surface` wordmark bar. Zoom controls,
+  zoom menu, `Ctrl`+wheel/pinch, `Ctrl`+`+`/`-`/`0` and keyboard scroll keys
+  (`PageUp`/`PageDown`/`Home`/`End`, arrows) apply only to the focused AI
+  transcript and never to the PDF pane; zoom scales transcript Markdown (body,
+  headings, lists, quotes, tables, code, math), user text, reasoning and tool
+  calls while the composer stays fixed. Scroll keys adjust the chat ScrollArea
+  (clamped to its measured max offset; sticky-bottom suspended for explicit
+  commands). Clicking empty chrome/status bar clears tab focus as elsewhere.
+  New AI chats are in-memory drafts (`saved = false`, generated conversation +
+  session ids) and do not appear in the conversations popover or SQLite until
+  their first reply completes. On that first turn the agent offers the hidden
+  `set_conversation_title` tool with a one-line prompt instruction; the model
+  calls it with a 3–6 word title (sanitized to one line, ≤ 60 chars), it is
+  suppressed from live/parsed tool rows, and `TitleSuggested` updates every tab
+  of that conversation (no prompt-derived fallback; manual rename wins). On
+  `Completed` the draft is inserted into `ai_conversations` with that AI title
+  and saved with its history/overlays; cancelled/failed drafts stay unsaved.
+  Duplicate tabs of one conversation keep the same history/title/saved state
+  live across `HistoryUpdated`/`Completed`/title events; only one turn in that
+  conversation may run at a time.
   The stage is `desk` with a 780 px content column (up to 240 px side padding):
   user turns are right-aligned `surface_alt` + `hairline` cards with 4 px radius
   and 10 px padding (text via Markdown, attached-image thumbnails up to 220 ×
@@ -802,7 +830,10 @@ all-caps); concrete numerals for page counts.
   `$…$`) in the surrounding 13 px UI font with raised/lowered scripts and `mono`
   fallback glyphs for symbols Source Sans 3 lacks; links are `accent_text`.
   Live turns stream the same shapes (plain assistant body, reasoning, tool
-  arguments). Errors sit in a `danger_bg` + `danger_border` 4 px card with
+  arguments). Transcript zoom (60%–250% per AI tab) scales all of these chat
+  fonts and their Markdown vitals (headings, body, code/math wells, tables,
+  quotes, lists, user text, reasoning and tool rows), with the composer/chrome
+  left at fixed size. Errors sit in a `danger_bg` + `danger_border` 4 px card with
   "Manage usage" (plan limit) and/or "Open AI settings" (auth/model) buttons
   (attachment errors share this card, joined by newlines).
   - **Conversations popover** (`conversations_popover_ui`, hosted by the

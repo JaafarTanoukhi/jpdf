@@ -80,7 +80,7 @@ checkout.
 
 ```sh
 cargo check --all-targets          # must finish with 0 warnings
-cargo test                         # 187 tests: 171 lib + 7 engine + 6 perf + 3 real books
+cargo test                         # 192 tests: 176 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 5 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -305,30 +305,66 @@ HTTPS-only. Tests use local mock servers and `JPDF_AI_GO_BASE_URL` only; never c
 real providers or the real `%APPDATA%\jpdf`.
 
 AI is a workspace tab kind (`ai_tabs`, same tab strip/splits/pop-outs/workspace
-restore; saved as `ai_tabs` in `workspace.json`, no main-tab crown): rail Chat button
-and `A` open the book's AI tab, selection bar "Ask AI" (and the Ask tool `R` region
-drag) send a crop/prompt to the composer. The main window never swaps the PDF top
-bar, rail, drawer or status bar for AI chrome: those stay identical for PDF and
-AI tabs so switching tabs never changes the stage rect or jumps a PDF. When an AI
-tab is active, the chrome resolves the relevant PDF (`main_chrome_tab`: the AI
-tab's book main tab, then the active pane / workspace PDF, main tabs preferred)
-and PDF commands scope to that displayed tab when the AI tab is focused; no
-focused tab keeps the normal all-tab / displayed-document rules. An AI-only
-workspace (no PDF tab) shows only a minimal 48 px bar with the wordmark back to
-the library. AI controls live compactly in the composer, not a top bar: 28 px
+restore; saved as `ai_tabs` with per-tab `zoom` in `workspace.json`, no main-tab
+crown): rail Chat button and `A` open the book's AI tab, selection bar "Ask AI"
+(and the Ask tool `R` region drag) open it and send a crop/prompt to the composer.
+Opening via those AI tools puts the AI tab in its own side-by-side pane on the
+right rather than as a new tab inside the PDF's pane: reuse an existing pane that
+holds only AI tabs, otherwise split the active pane to the right 50/50; an
+existing AI tab still sharing a pane with PDF tabs moves into its own right-hand
+pane. The pane tab-strip `+` on an AI-active pane creates another AI tab on the
+same conversation, inserted right after the source tab in the same pane (same
+conversation id/history/title, independent composer/scroll/zoom; tooltip "Open
+this conversation in another tab"); PDF-active panes keep the Open PDF in new
+tab picker, and pop-out AI strips hide `+`. There is no new-chat `+` near the
+model or in the composer. AI pop-out windows have only the 32 px tab strip, chat
+and composer.
+
+When the active pane's active tab is an AI tab, the main window shows AI chrome
+at the same plane sizes: 48 px top bar with wordmark, conversation title,
+app-wide undo/redo, AI transcript zoom cluster (`− 100% +`, 60%–250% in 10%
+steps, persisted per tab as `SavedAiTab.zoom`), AI zoom menu (Actual size (100%),
+Zoom in, Zoom out) and the full-screen toggle — with no page navigator or Marks.
+The 32 px status bar shows `Chat` icon + "AI chat" left and the book title right,
+with no rotate/layout/reading-ribbon controls. Top-bar zoom controls, zoom
+menu, `Ctrl`+wheel/pinch, `Ctrl`+`+`/`-`/`0` and keyboard scroll keys
+(`PageUp`/`PageDown`/`Home`/`End`, arrows) affect only the AI transcript and
+never the PDF pane: zoom scales assistant Markdown (body, headings, lists,
+quotes, tables, code, math), user text, reasoning and tool calls while the
+composer stays fixed; scroll keys drive the chat ScrollArea (wheel scrolls the
+hovered transcript; `stick_to_bottom` is suspended for explicit scroll commands
+and targets clamp to the measured max offset). Clicking the PDF pane switches
+chrome and shortcuts back to PDF controls; an AI-only workspace (no PDF tab)
+shows only a minimal 48 px bar with the wordmark back to the library. AI controls
+live compactly in the composer, not a top bar: 28 px
 footer row with a paperclip `Attach files` button, a model selector
 (`Provider / Model`, opens the grouped provider model popover above), a
 conversation picker (Clock + truncated title, collapses to a Clock icon button
 in narrow panes; opens the searchable conversations popover), and a 28×28
 Primary Send / Secondary Stop action on the right; the provider/plan context
 line (plan + Manage usage link, Go allowance, No provider connected, text-only
-image warning) sits below it. There is no new-chat `+` near the model or in the
-composer: the per-pane tab-strip `+` is exclusive to a new AI chat when that
-pane's active tab is an AI tab (`strip_plus_action`: empty history focuses the
-composer, otherwise creates a new conversation record and swaps it into that
-tab), while a PDF-active pane keeps the Open PDF in new tab picker; pop-out AI
-strips keep `+` hidden. AI pop-out windows have only the 32 px tab strip, chat
-and composer. Multiple conversations per book live in SQLite
+image warning) sits below it.
+
+Conversations are deferred drafts until the AI replies: a new AI chat lives only
+in memory (`AiTab.saved = false`, generated conversation id + session id) and is
+not inserted into `ai_conversations` or shown in the conversations popover until
+its first completed reply. Sending in a draft enables the first-turn-only
+`set_conversation_title` tool and appends `tools::title_instruction()` to the
+system prompt; the model calls it with a short 3–6 word title, which is hidden
+from live tool rows and from `parse_history` (its function_call/output pair is
+skipped, live `ToolStarted`/`ToolArgsDelta` suppressed) while the agent answers
+`Conversation title recorded.` internally and emits `AgentEvent::TitleSuggested`.
+The app normalizes the title (`sanitize_generated_title`: one line, ≤ 60 chars)
+and updates every tab showing that conversation (no title derived from the
+user's prompt; manual rename still wins). On `AgentEvent::Completed` for a
+draft, `ai_ensure_conversation_saved` inserts the SQLite record using the AI
+title, book/tab provider+model+session+created_at, marks all matching tabs
+saved and persists history/overlays; cancelled or failed drafts stay unsaved and
+later saved turns persist normally. Duplicate AI tabs on one conversation stay
+in sync: `HistoryUpdated` updates all matching tabs, title/saved/completion
+paths loop every matching tab, and a second send in the same conversation is
+blocked with a toast while another tab is running. Multiple conversations per
+book live in SQLite
 (`ai_conversations` + `ai_conversation_state(history, overlays)`,
 `user_version = 4`): create, reopen, rename, delete, and search; each stores its
 own provider/model/session id. The Clock/Conversations popover has an
@@ -354,7 +390,8 @@ tool calls with stop/cancel. Assistant prose is plain on the desk column (no
 card; user turns stay right-aligned bubbles); only fenced code and display-math
 blocks are `input_bg` wells. Math in `src/ai_ui.rs` is dependency-free LaTeX →
 Unicode/rich-text runs (`\(…\)`, `$…$`, `\[…\]`, `$$…$$`, scripts, fractions,
-roots, Greek/operators). Tools are PDF-only:
+roots, Greek/operators). Tools are PDF-only plus the first-turn-only hidden
+`set_conversation_title` naming tool:
 `list_open_documents`, `get_document_info`, `get_outline`, `search_document`,
 `get_page_text`, `get_selection`, `get_marks`, `navigate_to_page` (transient: never
 writes reading progress), `draw_rectangle`, `highlight_text`, `add_temporary_note`,
@@ -499,8 +536,8 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/theme.rs` | `Palette` tokens, `metrics::*`, `fonts::*` (bundled Source Sans 3 + Consolas hints/code), `install_fonts`, egui `Visuals` + style, WCAG helpers and design-system tests. |
 | `src/widgets.rs` | Standard components: `button`, `icon_button`, `rail_button`, `toolbar_button`, `segmented`, `scroll_layout_switch` (split Scroll button + direction dropdown), `switch`, `swatch_dot`, `menu_item`, `check_item`, `popover_frame`, `paint_truncated`, `paint_clamped`, width helpers. |
 | `src/icons.rs` | 24-unit vector icons painted with egui shapes (includes `Crown` for main tabs). Add new icons here (update `Icon::COUNT`). |
-| `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates, AI, and the AI providers subpage); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing; `+` starts a new AI chat on AI tabs or opens the PDF picker on PDF tabs), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon, stable across PDF/AI tabs); AI chat UI/compact composer, searchable conversations popover, multi-kind attachment pipeline and chips, conversation lifecycle, agent-event and PDF-tool dispatch, modals; open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
-| `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction, attached-file block headers + persistence markers), `agent.rs` (background turn loop + tool round-trips), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/render/highlight worker + attachment text extraction), `tools.rs` (PDF tool schemas/prompt), `overlay.rs` (temporary overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
+| `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates, AI, and the AI providers subpage); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing; `+` duplicates the conversation into another AI tab on AI panes or opens the PDF picker on PDF tabs), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon for PDF panes; conversation-title top bar with AI transcript zoom and a quiet AI status bar on AI panes), AI chat UI/compact composer, searchable conversations popover, deferred draft conversations + AI title tool, duplicate-tab sync, multi-kind attachment pipeline and chips, conversation lifecycle, agent-event and PDF-tool dispatch, modals; open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
+| `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction, attached-file block headers + persistence markers), `agent.rs` (background turn loop + tool round-trips, hidden first-turn title tool/event), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/render/highlight worker + attachment text extraction), `tools.rs` (PDF tool schemas/prompt, title tool + sanitizer), `overlay.rs` (temporary overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
 | `src/ai_ui.rs` | AI transcript parser (`parse_history`, splitting attached-file blocks into chips), hand-rolled Markdown + LaTeX math renderer, PNG thumbnail texture cache, model picker row, tool-name formatting. |
 | `src/history.rs` | Unified app undo/redo timeline: `HistoryEntry` (shared mark edits, scoped `ViewChange`s with `ViewSnapshot`s, `SelectionSnapshot` for active pane/tab/pop-out + `zoom_focus`), lazy coalescing (`close_pending`), `UndoCategories` ("Undo/Redo applies on") and pruning. |
 | `src/viewer.rs` | One view: stage painting, layout/anchor math, scroll engine, preview lookup, selection, markup tools, note popover, selection bar, scrollbars, per-view requests. |
@@ -577,9 +614,9 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   (`TAB_CLOSE_SIZE`; painted on the active tab and hover/focus, tooltip "Close
   tab") and a trailing 26 px `+` icon button that opens the
   Library tab popup (not the native file dialog) on a PDF-active pane; on an
-  AI-active pane it starts a new AI chat instead (`strip_plus_action`: empty
-  history focuses the composer, otherwise creates a new conversation record and
-  swaps it into that tab; tooltip "New chat"). Active
+  AI-active pane it duplicates the current conversation into another AI tab in
+  the same pane (`strip_plus_action`: `DuplicateAiTab`; tooltip "Open this
+  conversation in another tab") instead of starting a new chat. Active
   pane's active tab = `accent_soft` fill, `accent_soft_border`
   hairline, `accent_text` `ui_medium` 12.5 title and a 2 px accent bottom bar;
   an inactive pane's selected tab = `surface_alt` + `hairline_soft` + `ink` (so
@@ -596,13 +633,17 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   cluster/menu, full screen — no wordmark or Marks toggle), tool rail, status bar
   and stage; an AI tab in a pop-out uses only its 32 px tab strip, chat and
   composer. They share the in-memory `Document` caches/marks with the main window.
-  The active pane of the main workspace drives its top bar, rail, drawer, status
-  bar and shortcuts, and those PDF chrome planes stay present on AI tabs (an
-  AI-only workspace with no PDF tab keeps only a minimal 48 px wordmark bar);
-  clicking a pane (stage or tab) focuses it. Clicking a tab
-  focuses that tab's view target (accent-soft active tab style); per-view
-  controls apply only to the focused tab, or to every open tab when no tab is
-  focused (`ViewerAction`): with no focused tab zoom in/out (Ctrl+wheel/pinch,
+  The active pane of the main workspace drives the top bar, status bar and
+  shortcuts: when its active tab is an AI tab the main window shows AI chrome
+  (conversation title, undo/redo, AI zoom cluster/menu and full-screen toggle;
+  `Chat` "AI chat" + book-title status bar; no page navigator, Marks toggle or
+  reading ribbon) and zoom/scroll controls target the AI transcript only; PDF
+  panes keep the PDF chrome described here (an AI-only workspace with no PDF tab
+  keeps only a minimal 48 px wordmark bar). Clicking a pane (stage or tab)
+  activates it. Clicking a tab
+  focuses that tab's view target (accent-soft active tab style); for PDF tabs
+  per-view controls apply only to the focused tab, or to every open tab when no
+  tab is focused (`ViewerAction`): with no focused tab zoom in/out (Ctrl+wheel/pinch,
   Ctrl+`+`/`-`/`0`, zoom cluster, zoom menu, Fit width/height, Actual size) by
   the same relative step/mode, layout Scroll/Pages and scroll direction (same
   mode/direction on all) and rotate left/right (same rotation step per tab)
@@ -612,10 +653,7 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   of the displayed main tab's document; rail tool and note/pen colour buttons
   apply to every open tab. When unfocused, the top-bar page navigator/zoom %
   and status-bar ribbon/page values come from the active document's main tab
-  viewer (`display_tab_id`), otherwise from the focused/active tab. With an AI
-  tab active/focused the PDF chrome resolves the associated PDF tab
-  (`main_chrome_tab`) and focused PDF commands target that displayed tab; no
-  focused tab still applies the unfocused rules above. Tabs of
+  viewer (`display_tab_id`), otherwise from the focused/active tab. Tabs of
   other documents stay put unless explicitly focused. A pop-out window scopes
   these commands to its own tabs when focus is in another window. Clicking the
   document stage or a page focuses that pane's active tab;

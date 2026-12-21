@@ -219,6 +219,9 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
                 .and_then(Value::as_str)
                 .unwrap_or("tool")
                 .to_string();
+            if name == crate::ai::tools::TITLE_TOOL_NAME {
+                continue;
+            }
             let arguments = match item.get("arguments") {
                 Some(Value::String(text)) => text.clone(),
                 Some(other) => other.to_string(),
@@ -1913,24 +1916,25 @@ fn append_math_runs(
     }
 }
 
-fn math_block_ui(ui: &mut Ui, pal: &Palette, latex: &str) {
+fn math_block_ui(ui: &mut Ui, pal: &Palette, latex: &str, scale: f32) {
     let runs = parse_math(latex, true);
     if runs.is_empty() {
         return;
     }
+    let pad = (10.0 * scale).round().clamp(2.0, 80.0) as i8;
     egui::Frame::NONE
         .fill(pal.input_bg)
         .stroke(egui::Stroke::new(1.0, pal.hairline_soft))
         .corner_radius(egui::CornerRadius::same(4))
-        .inner_margin(egui::Margin::same(10))
+        .inner_margin(egui::Margin::same(pad))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let mut job = egui::text::LayoutJob::default();
-            append_math_runs(&mut job, &runs, 15.0, pal.text, true);
+            append_math_runs(&mut job, &runs, 15.0 * scale, pal.text, true);
             job.halign = egui::Align::Center;
             ui.add(egui::Label::new(job).selectable(true).wrap());
         });
-    ui.add_space(6.0);
+    ui.add_space(6.0 * scale);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2294,7 +2298,7 @@ fn inline_label_fonts(
         pal.ink,
         pal.input_bg,
         pal.hairline_soft,
-        theme::fonts::mono((size - 1.0).max(10.0)),
+        theme::fonts::mono((size - 1.0).max(8.0)),
     );
     ui.add(egui::Label::new(job).selectable(true).wrap());
 }
@@ -2377,13 +2381,22 @@ fn hairline_ui(ui: &mut Ui, color: Color32) {
         .hline(rect.x_range(), rect.center().y, egui::Stroke::new(1.0, color));
 }
 
-fn table_ui(ui: &mut Ui, pal: &Palette, header: &[String], rows: &[Vec<String>]) {
+fn table_ui(
+    ui: &mut Ui,
+    pal: &Palette,
+    header: &[String],
+    rows: &[Vec<String>],
+    scale: f32,
+) {
     let cols = header
         .len()
         .max(rows.iter().map(Vec::len).max().unwrap_or(0));
     if cols == 0 {
         return;
     }
+    let size = 12.0 * scale;
+    let gap = 4.0 * scale;
+    let pad = 10.0 * scale;
     let col_w = (ui.available_width() / cols as f32).max(24.0);
     let render_row = |ui: &mut Ui, cells: &[String], is_header: bool| {
         ui.horizontal_top(|ui| {
@@ -2394,7 +2407,7 @@ fn table_ui(ui: &mut Ui, pal: &Palette, header: &[String], rows: &[Vec<String>])
                     vec2(col_w, 0.0),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        let cell_w = (col_w - 10.0).max(16.0);
+                        let cell_w = (col_w - pad).max(16.0);
                         ui.set_min_width(cell_w);
                         ui.set_max_width(cell_w);
                         if is_header {
@@ -2402,13 +2415,13 @@ fn table_ui(ui: &mut Ui, pal: &Palette, header: &[String], rows: &[Vec<String>])
                                 ui,
                                 pal,
                                 cell,
-                                fonts::ui_medium(12.0),
-                                fonts::ui_medium(12.0),
-                                12.0,
+                                fonts::ui_medium(size),
+                                fonts::ui_medium(size),
+                                size,
                                 pal.ink,
                             );
                         } else {
-                            inline_label(ui, pal, cell, 12.0, 12.0, pal.text);
+                            inline_label(ui, pal, cell, size, size, pal.text);
                         }
                     },
                 );
@@ -2416,14 +2429,14 @@ fn table_ui(ui: &mut Ui, pal: &Palette, header: &[String], rows: &[Vec<String>])
         });
     };
     render_row(ui, header, true);
-    ui.add_space(4.0);
+    ui.add_space(gap);
     hairline_ui(ui, pal.hairline);
-    ui.add_space(4.0);
+    ui.add_space(gap);
     for row in rows {
         render_row(ui, row, false);
-        ui.add_space(4.0);
+        ui.add_space(gap);
         hairline_ui(ui, pal.hairline_soft);
-        ui.add_space(4.0);
+        ui.add_space(gap);
     }
 }
 
@@ -2431,6 +2444,17 @@ fn table_ui(ui: &mut Ui, pal: &Palette, header: &[String], rows: &[Vec<String>])
 /// blockquotes, tables, rules, inline code/bold/italic and fenced code blocks.
 /// Plain text still renders cleanly.
 pub fn markdown_ui(ui: &mut Ui, pal: &Palette, text: &str) {
+    markdown_ui_scaled(ui, pal, text, 1.0);
+}
+
+/// Markdown renderer scaled for AI transcript zoom.
+pub fn markdown_ui_scaled(ui: &mut Ui, pal: &Palette, text: &str, scale: f32) {
+    let scale = if scale.is_finite() {
+        scale.clamp(0.5, 3.0)
+    } else {
+        1.0
+    };
+    let body = 13.0 * scale;
     let mut lines = text.lines().peekable();
     while let Some(line) = lines.next() {
         let trimmed = line.trim_end();
@@ -2443,11 +2467,12 @@ pub fn markdown_ui(ui: &mut Ui, pal: &Palette, text: &str) {
                 code_lines.push(next);
             }
             let code = code_lines.join("\n");
+            let pad = (10.0 * scale).round().clamp(2.0, 80.0) as i8;
             egui::Frame::NONE
                 .fill(pal.input_bg)
                 .stroke(egui::Stroke::new(1.0, pal.hairline_soft))
                 .corner_radius(egui::CornerRadius::same(4))
-                .inner_margin(egui::Margin::same(10))
+                .inner_margin(egui::Margin::same(pad))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     egui::ScrollArea::horizontal()
@@ -2456,7 +2481,7 @@ pub fn markdown_ui(ui: &mut Ui, pal: &Palette, text: &str) {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(code)
-                                        .font(theme::fonts::mono(12.0))
+                                        .font(theme::fonts::mono(12.0 * scale))
                                         .color(pal.text),
                                 )
                                 .selectable(true)
@@ -2464,12 +2489,12 @@ pub fn markdown_ui(ui: &mut Ui, pal: &Palette, text: &str) {
                             );
                         });
                 });
-            ui.add_space(6.0);
+            ui.add_space(6.0 * scale);
             continue;
         }
         let stripped = trimmed.trim_start();
         if stripped.is_empty() {
-            ui.add_space(4.0);
+            ui.add_space(4.0 * scale);
             continue;
         }
         let heading_level = stripped.chars().take_while(|ch| *ch == '#').count();
@@ -2483,7 +2508,7 @@ pub fn markdown_ui(ui: &mut Ui, pal: &Palette, text: &str) {
                 2 => 15.5,
                 3 => 14.0,
                 _ => 13.5,
-            };
+            } * scale;
             inline_label_fonts(
                 ui,
                 pal,
@@ -2493,13 +2518,13 @@ pub fn markdown_ui(ui: &mut Ui, pal: &Palette, text: &str) {
                 size,
                 pal.ink,
             );
-            ui.add_space(2.0);
+            ui.add_space(2.0 * scale);
             continue;
         }
         if is_horizontal_rule(stripped) {
-            ui.add_space(4.0);
+            ui.add_space(4.0 * scale);
             hairline_ui(ui, pal.hairline);
-            ui.add_space(6.0);
+            ui.add_space(6.0 * scale);
             continue;
         }
         if stripped.contains('|')
@@ -2519,8 +2544,8 @@ pub fn markdown_ui(ui: &mut Ui, pal: &Palette, text: &str) {
                     rows.push(table_cells(candidate));
                     lines.next();
                 }
-                table_ui(ui, pal, &header, &rows);
-                ui.add_space(2.0);
+                table_ui(ui, pal, &header, &rows, scale);
+                ui.add_space(2.0 * scale);
                 continue;
             }
         }
@@ -2539,26 +2564,30 @@ pub fn markdown_ui(ui: &mut Ui, pal: &Palette, text: &str) {
                 .filter(|part| !part.is_empty())
                 .collect::<Vec<_>>()
                 .join(" ");
+            let pad_y = (2.0 * scale).round().clamp(0.0, 20.0) as i8;
+            let pad_x = (10.0 * scale).round().clamp(0.0, 60.0) as i8;
             let frame = egui::Frame::NONE
                 .inner_margin(egui::Margin {
-                    left: 10,
+                    left: pad_x,
                     right: 0,
-                    top: 2,
-                    bottom: 2,
+                    top: pad_y,
+                    bottom: pad_y,
                 })
                 .show(ui, |ui| {
-                    inline_label(ui, pal, &content, 13.0, 13.0, pal.muted);
+                    inline_label(ui, pal, &content, body, body, pal.muted);
                 });
             let rect = frame.response.rect;
+            let bar_w = (2.0 * scale).max(1.0);
+            let bar_y = 2.0 * scale;
             ui.painter().rect_filled(
                 egui::Rect::from_min_size(
-                    pos2(rect.min.x, rect.min.y + 2.0),
-                    vec2(2.0, (rect.height() - 4.0).max(8.0)),
+                    pos2(rect.min.x, rect.min.y + bar_y),
+                    vec2(bar_w, (rect.height() - bar_y * 2.0).max(8.0)),
                 ),
                 CornerRadius::ZERO,
                 pal.hairline,
             );
-            ui.add_space(4.0);
+            ui.add_space(4.0 * scale);
             continue;
         }
         if let Some(rest) = stripped
@@ -2566,28 +2595,29 @@ pub fn markdown_ui(ui: &mut Ui, pal: &Palette, text: &str) {
             .or_else(|| stripped.strip_prefix("* "))
         {
             ui.horizontal(|ui| {
-                ui.add_space(6.0);
+                ui.add_space(6.0 * scale);
                 ui.label(
                     RichText::new("\u{2022}")
-                        .font(theme::fonts::ui(13.0))
+                        .font(theme::fonts::ui(body))
                         .color(pal.muted),
                 );
-                inline_label(ui, pal, rest, 13.0, 13.0, pal.text);
+                inline_label(ui, pal, rest, body, body, pal.text);
             });
             continue;
         }
         if let Some((number, rest)) = ordered_list_item(stripped) {
             ui.horizontal(|ui| {
-                ui.add_space(6.0);
+                ui.add_space(6.0 * scale);
+                let box_size = (18.0 * scale).max(10.0);
                 ui.add_sized(
-                    [18.0, 18.0],
+                    [box_size, box_size],
                     egui::Label::new(
                         RichText::new(format!("{number}."))
-                            .font(theme::fonts::ui(13.0))
+                            .font(theme::fonts::ui(body))
                             .color(pal.muted),
                     ),
                 );
-                inline_label(ui, pal, rest, 13.0, 13.0, pal.text);
+                inline_label(ui, pal, rest, body, body, pal.text);
             });
             continue;
         }
@@ -2597,20 +2627,20 @@ pub fn markdown_ui(ui: &mut Ui, pal: &Palette, text: &str) {
                 let Some((open_index, delim)) = find_display_math(&segment) else {
                     let prose = segment.trim();
                     if !prose.is_empty() {
-                        inline_label(ui, pal, prose, 13.0, 13.0, pal.text);
-                        ui.add_space(4.0);
+                        inline_label(ui, pal, prose, body, body, pal.text);
+                        ui.add_space(4.0 * scale);
                     }
                     break;
                 };
                 let prefix = segment[..open_index].trim();
                 if !prefix.is_empty() {
-                    inline_label(ui, pal, prefix, 13.0, 13.0, pal.text);
-                    ui.add_space(4.0);
+                    inline_label(ui, pal, prefix, body, body, pal.text);
+                    ui.add_space(4.0 * scale);
                 }
                 let (content, trailing) =
                     collect_display_math(&segment, open_index, delim, &mut lines);
                 if !content.trim().is_empty() {
-                    math_block_ui(ui, pal, &content);
+                    math_block_ui(ui, pal, &content, scale);
                 }
                 match trailing {
                     Some(next) => segment = next,
@@ -2628,8 +2658,8 @@ pub fn markdown_ui(ui: &mut Ui, pal: &Palette, text: &str) {
             paragraph.push(next_trimmed.to_string());
             lines.next();
         }
-        inline_label(ui, pal, &paragraph.join(" "), 13.0, 13.0, pal.text);
-        ui.add_space(4.0);
+        inline_label(ui, pal, &paragraph.join(" "), body, body, pal.text);
+        ui.add_space(4.0 * scale);
     }
 }
 
@@ -3050,5 +3080,77 @@ mod tests {
             }
             other => panic!("unexpected file-only entry: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_history_hides_the_title_tool_call() {
+        let history = vec![
+            serde_json::json!({"role": "user", "content": "Explain the proof."}),
+            serde_json::json!({
+                "type": "function_call",
+                "call_id": "call_t",
+                "name": crate::ai::tools::TITLE_TOOL_NAME,
+                "arguments": "{\"title\":\"Cardiac cycle proof\"}"
+            }),
+            serde_json::json!({
+                "type": "function_call_output",
+                "call_id": "call_t",
+                "output": "Conversation title recorded."
+            }),
+            serde_json::json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Here is the proof."}]
+            }),
+        ];
+        let entries = parse_history(&history);
+        assert_eq!(entries.len(), 2);
+        assert!(matches!(&entries[0], ChatEntry::User { .. }));
+        assert!(matches!(&entries[1], ChatEntry::Assistant { text, .. } if text == "Here is the proof."));
+    }
+
+    #[test]
+    fn scaled_markdown_scales_fonts() {
+        fn collect_fonts(shape: &egui::epaint::Shape, out: &mut Vec<egui::FontId>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => {
+                    for section in &text.galley.job.sections {
+                        out.push(section.format.font_id.clone());
+                    }
+                }
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect_fonts(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let pal = theme::palette(false);
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(780.0, 1200.0),
+        ));
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.set_width(780.0);
+            markdown_ui_scaled(
+                ui,
+                &pal,
+                "# Heading\n\nBody with **bold** and $x$.\n\n```\ncode\n```",
+                1.5,
+            );
+        });
+        let mut fonts = Vec::new();
+        for clipped in &output.shapes {
+            collect_fonts(&clipped.shape, &mut fonts);
+        }
+        output.textures_delta.clear();
+        assert!(fonts.contains(&fonts::ui(19.5)), "{fonts:?}");
+        assert!(fonts.contains(&fonts::ui_medium(19.5)), "{fonts:?}");
+        assert!(fonts.contains(&fonts::ui_medium(25.5)), "{fonts:?}");
+        assert!(fonts.contains(&fonts::mono(18.0)), "{fonts:?}");
     }
 }

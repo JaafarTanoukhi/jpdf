@@ -44,6 +44,8 @@ pub struct AgentJob {
     pub session_id: String,
     pub instructions: String,
     pub supports_images: bool,
+    /// Offer the first-turn-only conversation title tool.
+    pub suggest_title: bool,
     pub history: Vec<Value>,
     pub user_input: Option<UserInput>,
     pub cancel: CancelToken,
@@ -94,6 +96,11 @@ pub enum AgentEvent {
         name: String,
         summary: String,
         is_error: bool,
+    },
+    TitleSuggested {
+        conversation_id: String,
+        turn_id: u64,
+        title: String,
     },
     Overlays {
         conversation_id: String,
@@ -353,6 +360,7 @@ pub fn run(job: AgentJob) {
         session_id,
         instructions,
         supports_images,
+        suggest_title,
         mut history,
         user_input,
         cancel,
@@ -377,7 +385,10 @@ pub fn run(job: AgentJob) {
         }
     }
 
-    let tool_specs = tools::tool_specs(supports_images);
+    let mut tool_specs = tools::tool_specs(supports_images);
+    if suggest_title {
+        tool_specs.push(tools::title_tool_spec());
+    }
     let available: HashSet<&'static str> = tool_specs.iter().map(|tool| tool.name).collect();
     let mut tool_rounds = 0usize;
 
@@ -406,6 +417,7 @@ pub fn run(job: AgentJob) {
         let mut text_acc = String::new();
         let mut reasoning_acc = String::new();
         let mut send_failed = false;
+        let mut hidden_tool_calls: HashSet<String> = HashSet::new();
         let response = responses::stream_response(
             backend.provider,
             &config,
@@ -433,6 +445,10 @@ pub fn run(job: AgentJob) {
                         });
                     }
                     StreamEvent::ToolCallStarted { call_id, name } => {
+                        if name == tools::TITLE_TOOL_NAME {
+                            hidden_tool_calls.insert(call_id);
+                            return;
+                        }
                         send_failed |= !sink.send(AgentEvent::ToolStarted {
                             conversation_id: conversation_id.clone(),
                             turn_id,
@@ -441,6 +457,9 @@ pub fn run(job: AgentJob) {
                         });
                     }
                     StreamEvent::ToolCallArgsDelta { call_id, delta } => {
+                        if hidden_tool_calls.contains(&call_id) {
+                            return;
+                        }
                         send_failed |= !sink.send(AgentEvent::ToolArgsDelta {
                             conversation_id: conversation_id.clone(),
                             turn_id,
@@ -517,6 +536,20 @@ pub fn run(job: AgentJob) {
             }
             let reply = if cancelled_during_tools {
                 ToolReply::error("Cancelled by the user.")
+            } else if suggest_title && call.name == tools::TITLE_TOOL_NAME {
+                match tools::parse_title_tool_arguments(&call.arguments) {
+                    Some(title) => {
+                        sink.send(AgentEvent::TitleSuggested {
+                            conversation_id: conversation_id.clone(),
+                            turn_id,
+                            title,
+                        });
+                        ToolReply::text("Conversation title recorded.")
+                    }
+                    None => ToolReply::error(
+                        "set_conversation_title needs a non-empty \"title\" string.",
+                    ),
+                }
             } else {
                 match execute_tool_call(
                     &call.call_id,
@@ -709,6 +742,7 @@ mod tests {
             session_id: "ses_test".to_string(),
             instructions: "Be helpful.".to_string(),
             supports_images: true,
+            suggest_title: false,
             history: Vec::new(),
             user_input: Some(UserInput {
                 text: "Explain page 2".to_string(),
@@ -784,6 +818,89 @@ mod tests {
     }
 
     #[test]
+    fn first_turn_title_tool_emits_suggestion_and_continues_to_answer() {
+        let first = sse_completed(serde_json::json!({
+            "id": "resp_1",
+            "status": "completed",
+            "output": [
+                {"type": "function_call", "id": "fc_t", "call_id": "call_title", "name": tools::TITLE_TOOL_NAME, "arguments": "{\"title\":\"Fractions in the proof.\"}"}
+            ]
+        }));
+        let second = sse_completed(serde_json::json!({
+            "id": "resp_2",
+            "status": "completed",
+            "output": [
+                {"type": "message", "id": "msg_1", "role": "assistant", "content": [{"type": "output_text", "text": "Page 2 explains it."}]}
+            ]
+        }));
+        let server = MockServer::start(vec![first, second]);
+        let (store, dir) = temp_store("title");
+        let (tx, rx) = mpsc::channel();
+        let cancel = CancelToken::new();
+        let job = AgentJob {
+            turn_id: 1,
+            conversation_id: "conv_title".to_string(),
+            backend: AgentBackend {
+                provider: ProviderId::OpenCodeGo,
+                model: "test-model".to_string(),
+                store,
+                chatgpt_endpoints: None,
+                go_url_override: Some(server.url.clone()),
+            },
+            session_id: "ses_test".to_string(),
+            instructions: format!("Be helpful.\n\n{}", tools::title_instruction()),
+            supports_images: false,
+            suggest_title: true,
+            history: Vec::new(),
+            user_input: Some(UserInput {
+                text: "Explain page 2".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+            }),
+            cancel,
+            events: tx,
+            wake: Arc::new(|| {}),
+        };
+        let worker = std::thread::spawn(move || run(job));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut title = None;
+        let mut completed = false;
+        let mut live_tool_events = 0;
+        while Instant::now() < deadline && !completed {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(AgentEvent::TitleSuggested { title: value, .. }) => title = Some(value),
+                Ok(AgentEvent::ToolStarted { .. } | AgentEvent::ToolArgsDelta { .. }) => {
+                    live_tool_events += 1;
+                }
+                Ok(AgentEvent::ToolRequest { .. }) => panic!("title tool must not hit the UI"),
+                Ok(AgentEvent::Completed { .. }) => completed = true,
+                Ok(AgentEvent::Failed { message, .. }) => panic!("agent failed: {message}"),
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        worker.join().unwrap();
+        assert!(completed);
+        assert_eq!(title.as_deref(), Some("Fractions in the proof"));
+        assert_eq!(live_tool_events, 0);
+        let bodies = server.finish();
+        assert_eq!(bodies.len(), 2);
+        let first_body: Value = serde_json::from_str(&bodies[0]).unwrap();
+        let tools_json = first_body["tools"].to_string();
+        assert!(tools_json.contains(tools::TITLE_TOOL_NAME), "{tools_json}");
+        let second_body: Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert!(
+            second_body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["output"] == "Conversation title recorded.")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn cancelled_turn_persists_synthetic_tool_outputs() {
         let first = sse_completed(serde_json::json!({
             "id": "resp_1",
@@ -809,6 +926,7 @@ mod tests {
             session_id: "ses_test".to_string(),
             instructions: "Be helpful.".to_string(),
             supports_images: false,
+            suggest_title: false,
             history: Vec::new(),
             user_input: Some(UserInput {
                 text: "Outline?".to_string(),
@@ -882,6 +1000,7 @@ mod tests {
             session_id: "ses_test".to_string(),
             instructions: "Be helpful.".to_string(),
             supports_images: false,
+            suggest_title: false,
             history: Vec::new(),
             user_input: Some(UserInput {
                 text: "Hi".to_string(),
@@ -973,6 +1092,7 @@ mod tests {
             session_id: "ses_test".to_string(),
             instructions: "Be helpful.".to_string(),
             supports_images: true,
+            suggest_title: false,
             history: Vec::new(),
             user_input: Some(UserInput {
                 text: "Hi".to_string(),

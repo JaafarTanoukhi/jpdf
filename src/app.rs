@@ -407,8 +407,65 @@ struct ConversationsPopoverState {
     focus_search: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AiScrollCommand {
+    PageUp,
+    PageDown,
+    LineUp,
+    LineDown,
+    Top,
+    Bottom,
+}
+
+const AI_ZOOM_MIN_PERCENT: i32 = 60;
+const AI_ZOOM_MAX_PERCENT: i32 = 250;
+const AI_ZOOM_STEP_PERCENT: i32 = 10;
+
+fn ai_zoom_percent(zoom: f32) -> i32 {
+    if zoom.is_finite() {
+        ((zoom * 100.0).round() as i32).clamp(AI_ZOOM_MIN_PERCENT, AI_ZOOM_MAX_PERCENT)
+    } else {
+        100
+    }
+}
+
+fn ai_zoom_from_percent(percent: i32) -> f32 {
+    percent.clamp(AI_ZOOM_MIN_PERCENT, AI_ZOOM_MAX_PERCENT) as f32 / 100.0
+}
+
+fn ai_zoom_clamp(zoom: f32) -> f32 {
+    ai_zoom_from_percent(ai_zoom_percent(zoom))
+}
+
+fn ai_zoom_action(current: f32, action: ZoomAction) -> f32 {
+    let percent = ai_zoom_percent(current);
+    let next = match action {
+        ZoomAction::ZoomIn => percent + AI_ZOOM_STEP_PERCENT,
+        ZoomAction::ZoomOut => percent - AI_ZOOM_STEP_PERCENT,
+        ZoomAction::ActualSize => 100,
+        ZoomAction::FitWidth | ZoomAction::FitHeight => percent,
+    };
+    ai_zoom_from_percent(next)
+}
+
+fn ai_zoom_factor(current: f32, factor: f32) -> f32 {
+    if !factor.is_finite() || factor <= 0.0 {
+        return ai_zoom_clamp(current);
+    }
+    ai_zoom_clamp(ai_zoom_clamp(current) * factor)
+}
+
+fn default_ai_zoom() -> f32 {
+    1.0
+}
+
 struct AiTab {
     conversation_id: String,
+    created_at: i64,
+    saved: bool,
+    zoom: f32,
+    scroll_command: Option<AiScrollCommand>,
+    scroll_max: f32,
     book_path: String,
     book_title: String,
     title: String,
@@ -440,6 +497,11 @@ impl AiTab {
         let entries = ai_ui::parse_history(&history);
         Self {
             conversation_id: record.id.clone(),
+            created_at: record.created_at,
+            saved: true,
+            zoom: 1.0,
+            scroll_command: None,
+            scroll_max: 0.0,
             book_path: record.book_path.clone(),
             book_title: record.book_title.clone(),
             title: record.title.clone(),
@@ -469,6 +531,42 @@ impl AiTab {
 
     fn running(&self) -> bool {
         self.cancel.is_some()
+    }
+
+    /// Another tab showing the same conversation (own composer/scroll/zoom).
+    fn duplicate(&self) -> Self {
+        Self {
+            conversation_id: self.conversation_id.clone(),
+            created_at: self.created_at,
+            saved: self.saved,
+            zoom: self.zoom,
+            scroll_command: None,
+            scroll_max: 0.0,
+            book_path: self.book_path.clone(),
+            book_title: self.book_title.clone(),
+            title: self.title.clone(),
+            provider: self.provider,
+            model: self.model.clone(),
+            session_id: self.session_id.clone(),
+            entries: ai_ui::parse_history(&self.history),
+            history: self.history.clone(),
+            composer_text: String::new(),
+            composer_images: Vec::new(),
+            composer_files: Vec::new(),
+            composer_focused: false,
+            focus_composer_frames: 2,
+            pending_region: None,
+            live: None,
+            active_turn_id: None,
+            cancel: None,
+            error: None,
+            error_usage_limit: false,
+            tool_feedback: HashMap::new(),
+            model_menu_open: false,
+            history_menu_open: false,
+            conv_popover: ConversationsPopoverState::default(),
+            scroll_to_bottom: true,
+        }
     }
 }
 
@@ -547,6 +645,39 @@ struct TopbarResult {
     redo: bool,
 }
 
+struct AiTopbarResult {
+    cmd: Option<AppCmd>,
+    zoom: Option<ZoomAction>,
+    unfocus: bool,
+    undo: bool,
+    redo: bool,
+}
+
+impl Default for AiTopbarResult {
+    fn default() -> Self {
+        Self {
+            cmd: None,
+            zoom: None,
+            unfocus: false,
+            undo: false,
+            redo: false,
+        }
+    }
+}
+
+struct AiTopbarParams<'a> {
+    title: &'a str,
+    book_title: &'a str,
+    zoom: f32,
+    open_menu: &'a mut Option<MenuId>,
+    fullscreen: &'a mut bool,
+    logo_dark: &'a TextureHandle,
+    logo_light: &'a TextureHandle,
+    can_undo: bool,
+    can_redo: bool,
+    id_salt: u64,
+}
+
 #[derive(Default)]
 struct RailResult {
     action: Option<ViewerAction>,
@@ -605,6 +736,8 @@ struct SavedBookLayout {
 struct SavedAiTab {
     id: TabId,
     conversation_id: String,
+    #[serde(default = "default_ai_zoom")]
+    zoom: f32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2280,7 +2413,9 @@ impl JpdfApp {
             };
             let (history, overlays) = self.storage.load_ai_conversation_state(&record.id);
             self.ai_overlays.insert(record.id.clone(), overlays);
-            restored_ai.insert(saved_ai.id, AiTab::from_record(&record, history));
+            let mut tab = AiTab::from_record(&record, history);
+            tab.zoom = ai_zoom_clamp(saved_ai.zoom);
+            restored_ai.insert(saved_ai.id, tab);
         }
         let mut workspace = saved.workspace;
         let valid: HashSet<TabId> = restored
@@ -2388,6 +2523,7 @@ impl JpdfApp {
                 .map(|(id, tab)| SavedAiTab {
                     id: *id,
                     conversation_id: tab.conversation_id.clone(),
+                    zoom: tab.zoom,
                 })
                 .collect(),
             next_tab_id: self.next_tab_id,
@@ -3044,8 +3180,13 @@ impl JpdfApp {
         if self.show_library || self.workspace.is_empty() {
             return;
         }
+        let focused_ai = self.focused_ai_chrome_tab_id();
         if let Some(action) = consume_zoom_shortcuts(ctx) {
-            self.apply_zoom_action(action);
+            if let Some(ai_id) = focused_ai {
+                self.apply_ai_zoom_action(ai_id, action);
+            } else {
+                self.apply_zoom_action(action);
+            }
         }
         let Some(active_tab) = self.workspace.active_tab() else {
             return;
@@ -3064,6 +3205,14 @@ impl JpdfApp {
                 self.ai_open_for_book(ctx, &path, &title, true);
                 return;
             }
+        }
+        if let Some(ai_id) = focused_ai {
+            if let Some(cmd) = Self::consume_ai_scroll_shortcuts(ctx)
+                && let Some(tab) = self.ai_tabs.get_mut(&ai_id)
+            {
+                tab.scroll_command = Some(cmd);
+            }
+            return;
         }
         let tab_id = if self.tabs.contains_key(&active_tab) {
             active_tab
@@ -3182,6 +3331,200 @@ impl JpdfApp {
     // ---------------------------------------------------------------------
     // Viewer chrome: top bar, tool rail, marks drawer, status bar
     // ---------------------------------------------------------------------
+
+    /// Top bar for a focused AI tab: conversation title, app-wide undo/redo,
+    /// AI transcript zoom (no Fit width/height, no page navigator or Marks) and
+    /// the full-screen button. Same 48 px geometry as the PDF top bar.
+    fn ai_topbar_ui(ui: &mut Ui, pal: &Palette, params: AiTopbarParams<'_>) -> AiTopbarResult {
+        let AiTopbarParams {
+            title,
+            book_title,
+            zoom,
+            open_menu,
+            fullscreen,
+            logo_dark,
+            logo_light,
+            can_undo,
+            can_redo,
+            id_salt,
+        } = params;
+        let mut result = AiTopbarResult::default();
+        let logo_texture = if pal.dark { logo_dark } else { logo_light };
+        let bar = ui.max_rect();
+        let cy = bar.center().y;
+        let left_x = bar.min.x + 10.0;
+        let base = Id::unique(("jpdf-ai-topbar", id_salt));
+        let empty_resp = ui.interact(bar, base.with("empty"), Sense::click());
+
+        // ---- Wordmark: returns to the library ----
+        let wm_icon = 20.0;
+        let wm_text_w = text_width(ui, "jpdf", fonts::ui_bold(20.0));
+        let wm_rect = Rect::from_min_size(
+            pos2(left_x, cy - 16.0),
+            vec2(6.0 + wm_icon + 7.0 + wm_text_w + 8.0, 32.0),
+        );
+        let wm = ui.interact(wm_rect, base.with("wordmark"), Sense::click());
+        {
+            let painter = ui.painter().with_clip_rect(ui.clip_rect());
+            if wm.hovered() {
+                painter.rect_filled(wm_rect, CornerRadius::same(4), pal.hover);
+            }
+            paint_wordmark(
+                &painter,
+                logo_texture,
+                wm_rect.min.x + 6.0,
+                cy,
+                wm_icon,
+                20.0,
+                pal.ink,
+            );
+        }
+        if wm.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if wm.on_hover_text("Back to library").clicked() {
+            result.cmd = Some(AppCmd::Home);
+        }
+        let divider_x = wm_rect.max.x + 6.0;
+        let title_x = divider_x + 10.0;
+
+        // ---- Right cluster: undo/redo + zoom + full screen ----
+        let zoom_w = 108.0_f32;
+        let history_w = 30.0 + 2.0 + 30.0;
+        let history_gap = 13.0;
+        let fullscreen_w = 30.0;
+        let fullscreen_gap = 4.0;
+        let right_total = history_w + history_gap + zoom_w + fullscreen_gap + fullscreen_w;
+        let right_start = bar.max.x - 10.0 - right_total;
+
+        let title_max = (right_start - 16.0 - title_x).clamp(0.0, 420.0);
+        {
+            let painter = ui.painter().with_clip_rect(ui.clip_rect());
+            painter.line_segment(
+                [pos2(divider_x, cy - 10.0), pos2(divider_x, cy + 10.0)],
+                Stroke::new(1.0, pal.hairline),
+            );
+            if title_max >= 48.0 {
+                paint_truncated(
+                    &painter,
+                    pos2(title_x, cy - 9.0),
+                    title_max,
+                    title,
+                    fonts::ui_medium(14.0),
+                    pal.ink,
+                );
+            }
+        }
+        if title_max >= 48.0 {
+            let title_rect = Rect::from_min_size(pos2(title_x, cy - 14.0), vec2(title_max, 28.0));
+            let title_resp = ui.interact(title_rect, base.with("title"), Sense::hover());
+            let _ = title_resp.on_hover_text(format!("{title}\n{book_title}"));
+        }
+
+        let history_rect =
+            Rect::from_min_size(pos2(right_start, cy - 15.0), vec2(history_w, 30.0));
+        {
+            let mut child = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(history_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            if icon_button(&mut child, pal, Icon::Undo, "Undo (Ctrl+Z)", false, can_undo).clicked()
+            {
+                result.undo = true;
+            }
+            child.add_space(2.0);
+            if icon_button(&mut child, pal, Icon::Redo, "Redo (Ctrl+Y)", false, can_redo).clicked()
+            {
+                result.redo = true;
+            }
+        }
+        let zoom_rect = Rect::from_min_size(
+            pos2(right_start + history_w + history_gap, cy - 15.0),
+            vec2(zoom_w, 30.0),
+        );
+        let (zoom_hit, pct_resp) = zoom_cluster(ui, pal, zoom_rect, base.with("zoom"), zoom);
+        match zoom_hit {
+            Some(ZoomHit::Out) => result.zoom = Some(ZoomAction::ZoomOut),
+            Some(ZoomHit::In) => result.zoom = Some(ZoomAction::ZoomIn),
+            Some(ZoomHit::Menu) => {
+                *open_menu = if *open_menu == Some(MenuId::Zoom) {
+                    None
+                } else {
+                    Some(MenuId::Zoom)
+                };
+            }
+            None => {}
+        }
+        let fullscreen_rect = Rect::from_min_size(
+            pos2(zoom_rect.max.x + fullscreen_gap, cy - 15.0),
+            vec2(fullscreen_w, 30.0),
+        );
+        {
+            let mut child = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(fullscreen_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            let (fs_icon, fs_tip) = if *fullscreen {
+                (Icon::ExitFullscreen, "Exit full screen (F11)")
+            } else {
+                (Icon::Fullscreen, "Full screen (F11)")
+            };
+            if icon_button(&mut child, pal, fs_icon, fs_tip, false, true).clicked() {
+                result.cmd = Some(AppCmd::ToggleFullscreen);
+            }
+        }
+
+        if let Some(MenuId::Zoom) = *open_menu {
+            let menu_w = 200.0;
+            let mut open = true;
+            let mut picked = false;
+            Popup::from_response(&pct_resp)
+                .open_bool(&mut open)
+                .kind(PopupKind::Menu)
+                .layout(Layout::top_down_justified(Align::Min))
+                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                .align(RectAlign::BOTTOM_END)
+                .gap(6.0)
+                .width(menu_w)
+                .frame(popover_frame(pal))
+                .show(|ui| {
+                    ui.set_width(menu_w - 12.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let at_100 = ai_zoom_percent(zoom) == 100;
+                    if menu_item(
+                        ui,
+                        pal,
+                        Some(Icon::Square),
+                        "Actual size (100%)",
+                        None,
+                        Some(at_100),
+                    )
+                    .clicked()
+                    {
+                        result.zoom = Some(ZoomAction::ActualSize);
+                        picked = true;
+                    }
+                    menu_divider(ui, pal);
+                    if menu_item(ui, pal, Some(Icon::Plus), "Zoom in", None, None).clicked() {
+                        result.zoom = Some(ZoomAction::ZoomIn);
+                        picked = true;
+                    }
+                    if menu_item(ui, pal, Some(Icon::Minus), "Zoom out", None, None).clicked() {
+                        result.zoom = Some(ZoomAction::ZoomOut);
+                        picked = true;
+                    }
+                });
+            if picked {
+                open = false;
+            }
+            *open_menu = if open { Some(MenuId::Zoom) } else { None };
+        }
+
+        result.unfocus = empty_resp.clicked();
+        result
+    }
 
     fn topbar_ui(ui: &mut Ui, pal: &Palette, params: TopbarParams<'_>) -> TopbarResult {
         let TopbarParams {
@@ -3502,7 +3845,7 @@ impl JpdfApp {
             pos2(right_start + history_w + history_gap, cy - 15.0),
             vec2(zoom_w, 30.0),
         );
-        let (zoom_hit, pct_resp) = zoom_cluster(ui, pal, zoom_rect, base.with("zoom"), viewer);
+        let (zoom_hit, pct_resp) = zoom_cluster(ui, pal, zoom_rect, base.with("zoom"), viewer.last_scale);
         match zoom_hit {
             Some(ZoomHit::Out) => {
                 result.action = Some(ViewerAction::Zoom(ZoomAction::ZoomOut))
@@ -5528,7 +5871,110 @@ impl JpdfApp {
         }
     }
 
+    /// The AI tab currently driving the main window chrome: the active tab of
+    /// the active pane when it is an AI conversation.
+    fn focused_ai_chrome_tab_id(&self) -> Option<TabId> {
+        self.workspace
+            .active_tab()
+            .filter(|id| self.ai_tabs.contains_key(id))
+    }
+
+    fn apply_ai_zoom_action(&mut self, tab_id: TabId, action: ZoomAction) {
+        let mut changed = false;
+        if let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
+            let next = ai_zoom_action(tab.zoom, action);
+            if (next - tab.zoom).abs() > 0.0005 {
+                tab.zoom = next;
+                changed = true;
+            }
+        }
+        if changed {
+            self.workspace_dirty = true;
+        }
+    }
+
+    fn consume_ai_scroll_shortcuts(ctx: &egui::Context) -> Option<AiScrollCommand> {
+        ctx.input_mut(|i| {
+            if i.consume_key(Modifiers::NONE, Key::PageUp) {
+                Some(AiScrollCommand::PageUp)
+            } else if i.consume_key(Modifiers::NONE, Key::PageDown) {
+                Some(AiScrollCommand::PageDown)
+            } else if i.consume_key(Modifiers::NONE, Key::Home) {
+                Some(AiScrollCommand::Top)
+            } else if i.consume_key(Modifiers::NONE, Key::End) {
+                Some(AiScrollCommand::Bottom)
+            } else if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                Some(AiScrollCommand::LineUp)
+            } else if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                Some(AiScrollCommand::LineDown)
+            } else {
+                None
+            }
+        })
+    }
+
     fn main_topbar_ui(&mut self, ui: &mut Ui, pal: &Palette) -> Option<AppCmd> {
+        if let Some(ai_id) = self.focused_ai_chrome_tab_id() {
+            let (title, book_title, zoom) = {
+                let tab = self.ai_tabs.get(&ai_id)?;
+                (tab.title.clone(), tab.book_title.clone(), tab.zoom)
+            };
+            let (can_undo, can_redo) = {
+                let hist = self.history.borrow();
+                (hist.can_undo(), hist.can_redo())
+            };
+            let result = JpdfApp::ai_topbar_ui(
+                ui,
+                pal,
+                AiTopbarParams {
+                    title: &title,
+                    book_title: &book_title,
+                    zoom,
+                    open_menu: &mut self.open_menu,
+                    fullscreen: &mut self.fullscreen,
+                    logo_dark: &self.logo_dark,
+                    logo_light: &self.logo_light,
+                    can_undo,
+                    can_redo,
+                    id_salt: 0,
+                },
+            );
+            if result.unfocus {
+                let before = SelectionSnapshot::capture(&self.workspace, self.zoom_focus, None);
+                self.zoom_focus = None;
+                let after = SelectionSnapshot::capture(&self.workspace, self.zoom_focus, None);
+                self.history.borrow_mut().record_selection(before, after);
+            }
+            if let Some(action) = result.zoom {
+                self.apply_ai_zoom_action(ai_id, action);
+            }
+            if result.undo {
+                let handle = self.history.clone();
+                if undo_history(
+                    &handle,
+                    &mut self.tabs,
+                    &mut self.workspace,
+                    &mut self.zoom_focus,
+                    None,
+                ) {
+                    self.workspace_dirty = true;
+                    self.open_menu = None;
+                }
+            } else if result.redo {
+                let handle = self.history.clone();
+                if redo_history(
+                    &handle,
+                    &mut self.tabs,
+                    &mut self.workspace,
+                    &mut self.zoom_focus,
+                    None,
+                ) {
+                    self.workspace_dirty = true;
+                    self.open_menu = None;
+                }
+            }
+            return result.cmd;
+        }
         let JpdfApp {
             tabs,
             ai_tabs,
@@ -5715,7 +6161,56 @@ impl JpdfApp {
         None
     }
 
+    fn ai_statusbar_ui(ui: &mut Ui, pal: &Palette, book_title: &str) -> bool {
+        let rect = ui.max_rect();
+        let cy = rect.center().y;
+        let empty = ui.interact(rect, Id::unique("jpdf-ai-statusbar-empty"), Sense::click());
+        let painter = ui.painter().with_clip_rect(ui.clip_rect());
+        paint_icon(
+            &painter,
+            Rect::from_center_size(pos2(rect.min.x + 20.0, cy), Vec2::splat(14.0)),
+            Icon::Chat,
+            pal.muted,
+            1.55,
+        );
+        painter.text(
+            pos2(rect.min.x + 34.0, cy),
+            Align2::LEFT_CENTER,
+            "AI chat",
+            fonts::ui_medium(12.0),
+            pal.text,
+        );
+        let font = fonts::ui(11.5);
+        let max_w = (rect.width() - 34.0 - 14.0 - 100.0).max(0.0);
+        if max_w >= 24.0 {
+            let w = text_width(ui, book_title, font.clone()).min(max_w);
+            paint_truncated(
+                &painter,
+                pos2(rect.max.x - 14.0 - w, cy - 8.0),
+                w,
+                book_title,
+                font,
+                pal.muted,
+            );
+        }
+        empty.clicked()
+    }
+
     fn main_statusbar_ui(&mut self, ui: &mut Ui, pal: &Palette) {
+        if let Some(ai_id) = self.focused_ai_chrome_tab_id() {
+            let book_title = self
+                .ai_tabs
+                .get(&ai_id)
+                .map(|tab| tab.book_title.clone())
+                .unwrap_or_default();
+            if JpdfApp::ai_statusbar_ui(ui, pal, &book_title) {
+                let before = SelectionSnapshot::capture(&self.workspace, self.zoom_focus, None);
+                self.zoom_focus = None;
+                let after = SelectionSnapshot::capture(&self.workspace, self.zoom_focus, None);
+                self.history.borrow_mut().record_selection(before, after);
+            }
+            return;
+        }
         let JpdfApp {
             tabs,
             ai_tabs,
@@ -6004,9 +6499,9 @@ impl JpdfApp {
                     .and_then(|pane| pane.active)
                     .filter(|id| self.ai_tabs.contains_key(id));
                 match strip_plus_action(active_ai.is_some()) {
-                    StripPlusAction::NewAiChat => {
+                    StripPlusAction::DuplicateAiTab => {
                         if let Some(tab_id) = active_ai {
-                            self.ai_new_chat_in_tab(&ctx, tab_id);
+                            self.ai_duplicate_tab_in_pane(tab_id);
                         }
                     }
                     StripPlusAction::OpenPdfPicker => cmd = Some(AppCmd::OpenTabPicker),
@@ -6124,7 +6619,21 @@ impl JpdfApp {
         // stage didn't handle the gesture) zooms every targeted tab by the
         // same relative factor.
         if (zoom_input - 1.0).abs() > 0.0005 && !focused_stage_drawn {
-            self.apply_zoom_factor(zoom_input);
+            if let Some(ai_id) = self.focused_ai_chrome_tab_id() {
+                let mut changed = false;
+                if let Some(tab) = self.ai_tabs.get_mut(&ai_id) {
+                    let next = ai_zoom_factor(tab.zoom, zoom_input);
+                    if (next - tab.zoom).abs() > 0.0005 {
+                        tab.zoom = next;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.workspace_dirty = true;
+                }
+            } else {
+                self.apply_zoom_factor(zoom_input);
+            }
         }
 
         // Draggable dividers in the gaps between split panes.
@@ -7048,9 +7557,28 @@ impl JpdfApp {
         if !dropped.is_empty() {
             self.ai_attach_files_to_tab(active, &dropped);
         }
+        if let Some(cmd) = JpdfApp::consume_ai_scroll_shortcuts(&ctx)
+            && let Some(tab) = self.ai_tabs.get_mut(&active)
+        {
+            tab.scroll_command = Some(cmd);
+        }
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(pal.desk).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
+                let zoom_input = ui.input(|i| i.zoom_delta());
+                if (zoom_input - 1.0).abs() > 0.0005 {
+                    let mut changed = false;
+                    if let Some(tab) = self.ai_tabs.get_mut(&active) {
+                        let next = ai_zoom_factor(tab.zoom, zoom_input);
+                        if (next - tab.zoom).abs() > 0.0005 {
+                            tab.zoom = next;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        self.workspace_dirty = true;
+                    }
+                }
                 self.ai_stage_ui(ui, pal, active);
             });
     }
@@ -7524,23 +8052,7 @@ impl JpdfApp {
             });
     }
 
-    fn ai_title_from_text(text: &str) -> String {
-        let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if collapsed.is_empty() {
-            return "New chat".to_string();
-        }
-        let mut title: String = collapsed.chars().take(48).collect();
-        if collapsed.chars().count() > 48 {
-            title.push('…');
-        }
-        title
-    }
-
-    fn ai_create_conversation_record(
-        &mut self,
-        book_path: &str,
-        book_title: &str,
-    ) -> Option<AiConversationRecord> {
+    fn ai_create_draft_tab(&mut self, book_path: &str, book_title: &str) -> Option<AiTab> {
         let id = format!("conv-{}", util::random_uuid_v4().ok()?);
         let session_id = responses::generate_session_id().unwrap_or_else(|_| format!("ses_{}", id));
         let selection = self.ai_default_selection();
@@ -7556,36 +8068,97 @@ impl JpdfApp {
             created_at: now,
             updated_at: now,
         };
-        if let Err(error) = self.storage.insert_ai_conversation(&record) {
-            self.set_toast(format!("Couldn't create the conversation: {error}"));
-            return None;
-        }
-        Some(record)
+        let mut tab = AiTab::from_record(&record, Vec::new());
+        tab.saved = false;
+        Some(tab)
     }
 
-    fn ai_insert_tab(&mut self, tab: AiTab) -> TabId {
+    /// Insert an AI tab into its own side-by-side pane: reuse an existing pane
+    /// that holds only AI tabs, otherwise split the active pane to the right.
+    fn ai_insert_tab_in_own_pane(&mut self, tab: AiTab) -> TabId {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         self.ai_tabs.insert(id, tab);
-        let placed = if self.workspace.is_empty() {
-            false
-        } else if let Some(active) = self.workspace.active_pane() {
-            self.workspace.add_tab(active, id, None)
-        } else {
-            false
-        };
-        if !placed {
+        if self.workspace.is_empty() {
             let pane = self.next_pane_id;
             self.next_pane_id += 1;
             self.workspace.set_root_pane(pane, id);
+        } else {
+            let ai_pane = self
+                .workspace
+                .panes
+                .iter()
+                .find(|(_, pane)| {
+                    !pane.tabs.is_empty()
+                        && pane
+                            .tabs
+                            .iter()
+                            .all(|tab_id| self.ai_tabs.contains_key(tab_id))
+                })
+                .map(|(pane_id, _)| *pane_id);
+            if let Some(pane) = ai_pane {
+                self.workspace.add_tab(pane, id, None);
+            } else {
+                let target = self
+                    .workspace
+                    .active_pane()
+                    .or_else(|| self.workspace.panes.keys().next().copied());
+                let mut placed = false;
+                if let Some(target) = target {
+                    let new_pane = self.next_pane_id;
+                    if self
+                        .workspace
+                        .split_pane(target, DropZone::Right, new_pane)
+                        .is_some()
+                    {
+                        self.next_pane_id += 1;
+                        placed = self.workspace.add_tab(new_pane, id, None);
+                    }
+                    if !placed {
+                        placed = self.workspace.add_tab(target, id, None);
+                    }
+                }
+                if !placed {
+                    let pane = self.next_pane_id;
+                    self.next_pane_id += 1;
+                    self.workspace.set_root_pane(pane, id);
+                }
+            }
         }
         self.zoom_focus = Some(id);
+        self.show_library = false;
+        self.home_page = HomePage::Library;
         self.workspace_dirty = true;
         if let Some(tab) = self.ai_tabs.get(&id) {
             self.ai_active_conversation
                 .insert(tab.book_path.clone(), tab.conversation_id.clone());
         }
         id
+    }
+
+    /// Move an existing AI tab out of a pane shared with PDF tabs into its own
+    /// pane on the right.
+    fn ai_ensure_tab_in_own_pane(&mut self, tab_id: TabId) {
+        let Some(crate::workspace::TabLocation::Pane(pane)) = self.workspace.locate_tab(tab_id)
+        else {
+            return;
+        };
+        let shared_with_pdf = self
+            .workspace
+            .pane(pane)
+            .is_some_and(|pane| pane.tabs.iter().any(|id| self.tabs.contains_key(id)));
+        if !shared_with_pdf {
+            return;
+        }
+        let new_pane = self.next_pane_id;
+        if self
+            .workspace
+            .split_with_tab(tab_id, pane, DropZone::Right, new_pane)
+            .is_some()
+        {
+            self.next_pane_id += 1;
+            self.workspace_dirty = true;
+        }
     }
 
     fn ai_activate_tab(&mut self, tab_id: TabId) {
@@ -7631,6 +8204,7 @@ impl JpdfApp {
             .find(|(_, tab)| tab.book_path == book_path)
             .map(|(id, _)| *id)
         {
+            self.ai_ensure_tab_in_own_pane(existing);
             self.ai_activate_tab(existing);
             if let Some(tab) = self.ai_tabs.get_mut(&existing) {
                 if focus_composer {
@@ -7643,15 +8217,8 @@ impl JpdfApp {
             }
             return Some(existing);
         }
-        let record = self.ai_create_conversation_record(book_path, book_title)?;
-        let (history, overlays) = self.storage.load_ai_conversation_state(&record.id);
-        let tab = AiTab::from_record(&record, history);
-        let id = self.ai_insert_tab(tab);
-        self.ai_overlays.insert(record.id.clone(), overlays);
-        self.ai_active_conversation
-            .insert(book_path.to_string(), record.id.clone());
-        self.show_library = false;
-        self.home_page = HomePage::Library;
+        let tab = self.ai_create_draft_tab(book_path, book_title)?;
+        let id = self.ai_insert_tab_in_own_pane(tab);
         if let Some(tab) = self.ai_tabs.get_mut(&id) {
             if focus_composer {
                 tab.focus_composer_frames = 2;
@@ -7674,6 +8241,7 @@ impl JpdfApp {
             .find(|(_, tab)| tab.conversation_id == conversation_id)
             .map(|(id, _)| *id)
         {
+            self.ai_ensure_tab_in_own_pane(existing);
             if Some(existing) != target_tab {
                 self.ai_activate_tab(existing);
                 return;
@@ -7709,38 +8277,45 @@ impl JpdfApp {
                 tab.focus_composer_frames = 2;
             }
         } else {
-            let id = self.ai_insert_tab(tab);
+            let id = self.ai_insert_tab_in_own_pane(tab);
             self.ai_overlays
                 .insert(conversation_id.to_string(), overlays);
-            self.ai_active_conversation
-                .insert(record.book_path.clone(), conversation_id.to_string());
             if let Some(tab) = self.ai_tabs.get_mut(&id) {
                 tab.focus_composer_frames = 2;
             }
         }
     }
 
-    fn ai_new_chat_in_tab(&mut self, ctx: &egui::Context, tab_id: TabId) {
-        let Some(tab) = self.ai_tabs.get(&tab_id) else {
-            return;
+    /// Tab-strip `+` on an AI tab: another AI tab on the same conversation,
+    /// placed right after the source tab in its pane.
+    fn ai_duplicate_tab_in_pane(&mut self, source_id: TabId) -> Option<TabId> {
+        let tab = self.ai_tabs.get(&source_id)?.duplicate();
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.ai_tabs.insert(id, tab);
+        let placed = if let Some(pane) = self.workspace.pane_for_tab(source_id) {
+            let index = self
+                .workspace
+                .pane(pane)
+                .and_then(|pane| pane.tabs.iter().position(|t| *t == source_id))
+                .map(|index| index + 1);
+            self.workspace.add_tab(pane, id, index)
+        } else {
+            false
         };
-        if tab.running() {
-            return;
+        if !placed {
+            let tab = self.ai_tabs.remove(&id)?;
+            return Some(self.ai_insert_tab_in_own_pane(tab));
         }
-        if tab.history.is_empty() {
-            if let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
-                tab.focus_composer_frames = 2;
-                tab.error = None;
-                tab.error_usage_limit = false;
-            }
-            return;
+        self.zoom_focus = Some(id);
+        self.show_library = false;
+        self.home_page = HomePage::Library;
+        self.workspace_dirty = true;
+        if let Some(tab) = self.ai_tabs.get(&id) {
+            self.ai_active_conversation
+                .insert(tab.book_path.clone(), tab.conversation_id.clone());
         }
-        let book_path = tab.book_path.clone();
-        let book_title = tab.book_title.clone();
-        let Some(record) = self.ai_create_conversation_record(&book_path, &book_title) else {
-            return;
-        };
-        self.ai_open_conversation_in_tab(ctx, Some(tab_id), &record.id);
+        Some(id)
     }
 
     fn ai_rename_conversation(&mut self, id: &str, title: &str) {
@@ -7796,31 +8371,48 @@ impl JpdfApp {
     }
 
     fn ai_set_tab_model(&mut self, _ctx: &egui::Context, tab_id: TabId, selection: ModelSelection) {
-        let Some(tab) = self.ai_tabs.get_mut(&tab_id) else {
+        let Some(tab) = self.ai_tabs.get(&tab_id) else {
             return;
         };
         if tab.running() {
             return;
         }
-        tab.provider = selection.provider;
-        tab.model = selection.model.clone();
-        tab.error = None;
-        tab.error_usage_limit = false;
         let conversation_id = tab.conversation_id.clone();
-        let _ = self.storage.set_ai_conversation_model(
-            &conversation_id,
-            selection.provider.as_str(),
-            &selection.model,
-            util::now_unix_secs(),
-        );
+        let saved = tab.saved;
+        for tab in self
+            .ai_tabs
+            .values_mut()
+            .filter(|tab| tab.conversation_id == conversation_id)
+        {
+            if tab.running() {
+                continue;
+            }
+            tab.provider = selection.provider;
+            tab.model = selection.model.clone();
+            tab.error = None;
+            tab.error_usage_limit = false;
+        }
+        if saved || self.storage.ai_conversation(&conversation_id).is_some() {
+            let _ = self.storage.set_ai_conversation_model(
+                &conversation_id,
+                selection.provider.as_str(),
+                &selection.model,
+                util::now_unix_secs(),
+            );
+        }
     }
 
     fn ai_persist_conversation(&self, conversation_id: &str) {
-        let history = match self
+        let tab = self
             .ai_tabs
             .values()
-            .find(|tab| tab.conversation_id == conversation_id)
+            .find(|tab| tab.conversation_id == conversation_id);
+        if let Some(tab) = tab
+            && !tab.saved
         {
+            return;
+        }
+        let history = match tab {
             Some(tab) => tab.history.clone(),
             None => self.storage.load_ai_conversation_state(conversation_id).0,
         };
@@ -7834,6 +8426,51 @@ impl JpdfApp {
             &overlays,
             util::now_unix_secs(),
         );
+    }
+
+    /// Create the SQLite conversation record for a draft once its first reply
+    /// arrives. Subsequent replies reuse the existing record.
+    fn ai_ensure_conversation_saved(&mut self, conversation_id: &str) -> bool {
+        if self.storage.ai_conversation(conversation_id).is_some() {
+            for tab in self
+                .ai_tabs
+                .values_mut()
+                .filter(|tab| tab.conversation_id == conversation_id)
+            {
+                tab.saved = true;
+            }
+            return true;
+        }
+        let Some(tab) = self
+            .ai_tabs
+            .values()
+            .find(|tab| tab.conversation_id == conversation_id)
+        else {
+            return false;
+        };
+        let record = AiConversationRecord {
+            id: conversation_id.to_string(),
+            book_path: tab.book_path.clone(),
+            book_title: tab.book_title.clone(),
+            title: tab.title.clone(),
+            provider: tab.provider.as_str().to_string(),
+            model: tab.model.clone(),
+            session_id: tab.session_id.clone(),
+            created_at: tab.created_at,
+            updated_at: util::now_unix_secs(),
+        };
+        if let Err(error) = self.storage.insert_ai_conversation(&record) {
+            self.set_toast(format!("Couldn't save the conversation: {error}"));
+            return false;
+        }
+        for tab in self
+            .ai_tabs
+            .values_mut()
+            .filter(|tab| tab.conversation_id == conversation_id)
+        {
+            tab.saved = true;
+        }
+        true
     }
 
     fn ai_current_page_for_path(&self, path: &str) -> Option<usize> {
@@ -7896,6 +8533,15 @@ impl JpdfApp {
         if snapshot.running() || snapshot.pending_region.is_some() {
             return;
         }
+        let conversation_id = snapshot.conversation_id.clone();
+        if self
+            .ai_tabs
+            .values()
+            .any(|tab| tab.conversation_id == conversation_id && tab.running())
+        {
+            self.set_toast("Finish or stop the current response first.".to_string());
+            return;
+        }
         let provider = snapshot.provider;
         let model = snapshot.model.clone();
         let supports_images = self
@@ -7955,28 +8601,14 @@ impl JpdfApp {
             tab.cancel = Some(cancel.clone());
             tab.live = Some(LiveTurn::new(turn_id));
             tab.scroll_to_bottom = true;
-            let title_seed = if !text.is_empty() {
-                text.as_str()
-            } else if !files.is_empty() {
-                "File question"
-            } else {
-                "Image question"
-            };
-            let new_title = if tab.title == "New chat" || tab.title.trim().is_empty() {
-                Some(Self::ai_title_from_text(title_seed))
-            } else {
-                None
-            };
-            if let Some(title) = &new_title {
-                tab.title = title.clone();
-            }
+            let suggest_title = !tab.saved;
             (
                 tab.conversation_id.clone(),
                 tab.book_path.clone(),
                 tab.book_title.clone(),
                 tab.session_id.clone(),
                 tab.history.clone(),
-                new_title,
+                suggest_title,
                 cancel,
                 text,
                 images,
@@ -7990,23 +8622,19 @@ impl JpdfApp {
             book_title,
             session_id,
             history,
-            new_title,
+            suggest_title,
             cancel,
             text,
             images,
             files,
         ) = job_info;
-        if let Some(title) = new_title {
-            let _ = self.storage.rename_ai_conversation(
-                &conversation_id,
-                &title,
-                util::now_unix_secs(),
-            );
-            self.workspace_dirty = true;
-        }
         self.ai_active_conversation
             .insert(book_path, conversation_id.clone());
-        let instructions = tools::system_prompt(&book_title, supports_images);
+        let mut instructions = tools::system_prompt(&book_title, supports_images);
+        if suggest_title {
+            instructions.push_str("\n\n");
+            instructions.push_str(tools::title_instruction());
+        }
         let wake_ctx = ctx.clone();
         let job = AgentJob {
             turn_id,
@@ -8021,6 +8649,7 @@ impl JpdfApp {
             session_id,
             instructions,
             supports_images,
+            suggest_title,
             history,
             user_input: Some(UserInput {
                 text,
@@ -8274,25 +8903,29 @@ impl JpdfApp {
                 turn_id,
                 history,
             } => {
+                let mut updated = false;
+                for tab in self
+                    .ai_tabs
+                    .values_mut()
+                    .filter(|tab| tab.conversation_id == conversation_id)
                 {
-                    let Some(tab) = self
-                        .ai_tabs
-                        .values_mut()
-                        .find(|tab| tab.conversation_id == conversation_id)
-                    else {
-                        return;
-                    };
                     if tab.active_turn_id.is_some() && tab.active_turn_id != Some(turn_id) {
-                        return;
+                        continue;
                     }
-                    tab.history = history;
+                    tab.history = history.clone();
                     tab.entries = ai_ui::parse_history(&tab.history);
-                    if let Some(live) = tab.live.as_mut() {
+                    if tab.active_turn_id == Some(turn_id)
+                        && let Some(live) = tab.live.as_mut()
+                    {
                         live.text.clear();
                         live.reasoning.clear();
                         live.tools.clear();
                     }
                     tab.scroll_to_bottom = true;
+                    updated = true;
+                }
+                if !updated {
+                    return;
                 }
                 self.ai_persist_conversation(&conversation_id);
             }
@@ -8401,13 +9034,43 @@ impl JpdfApp {
                 is_error,
                 ..
             } => {
-                if let Some(tab) = self
+                for tab in self
                     .ai_tabs
                     .values_mut()
-                    .find(|tab| tab.conversation_id == conversation_id)
+                    .filter(|tab| tab.conversation_id == conversation_id)
                 {
-                    tab.tool_feedback.insert(call_id, (summary, is_error));
+                    tab.tool_feedback
+                        .insert(call_id.clone(), (summary.clone(), is_error));
                 }
+            }
+            AgentEvent::TitleSuggested {
+                conversation_id,
+                turn_id: _,
+                title,
+            } => {
+                let Some(title) = tools::sanitize_generated_title(&title) else {
+                    return;
+                };
+                let mut updated = false;
+                for tab in self
+                    .ai_tabs
+                    .values_mut()
+                    .filter(|tab| tab.conversation_id == conversation_id)
+                {
+                    tab.title = title.clone();
+                    updated = true;
+                }
+                if !updated {
+                    return;
+                }
+                if self.storage.ai_conversation(&conversation_id).is_some() {
+                    let _ = self.storage.rename_ai_conversation(
+                        &conversation_id,
+                        &title,
+                        util::now_unix_secs(),
+                    );
+                }
+                self.workspace_dirty = true;
             }
             AgentEvent::Overlays {
                 conversation_id,
@@ -8435,17 +9098,24 @@ impl JpdfApp {
                 conversation_id,
                 turn_id,
             } => {
-                if let Some(tab) = self
+                let mut any_tab = false;
+                for tab in self
                     .ai_tabs
                     .values_mut()
-                    .find(|tab| tab.conversation_id == conversation_id)
-                    && tab.active_turn_id == Some(turn_id)
+                    .filter(|tab| tab.conversation_id == conversation_id)
                 {
-                    tab.cancel = None;
-                    tab.active_turn_id = None;
-                    tab.live = None;
+                    any_tab = true;
+                    if tab.active_turn_id == Some(turn_id) {
+                        tab.cancel = None;
+                        tab.active_turn_id = None;
+                        tab.live = None;
+                        tab.focus_composer_frames = 1;
+                    }
                     tab.scroll_to_bottom = true;
-                    tab.focus_composer_frames = 1;
+                }
+                if any_tab && self.ai_ensure_conversation_saved(&conversation_id) {
+                    self.ai_persist_conversation(&conversation_id);
+                    self.workspace_dirty = true;
                 }
             }
             AgentEvent::Failed {
@@ -9134,6 +9804,7 @@ impl JpdfApp {
         let chatgpt_ready = self.ai_provider_ready(ProviderId::ChatGpt);
         let go_ready = self.ai_provider_ready(ProviderId::OpenCodeGo);
         let title = snapshot.title.clone();
+        let zoom = snapshot.zoom;
         let conversation_id = snapshot.conversation_id.clone();
         let book_path = snapshot.book_path.clone();
         let model_name = self
@@ -9770,11 +10441,43 @@ impl JpdfApp {
                 let textures = &mut self.ai_image_textures;
                 let ctx = ui.ctx().clone();
                 let show_setup = !provider_ready || tab.model.is_empty();
-                ScrollArea::vertical()
-                    .id_salt(("jpdf-ai-chat", tab_id))
+                let scroll_salt = ("jpdf-ai-chat", tab_id, conversation_id.as_str());
+                let scroll_id = ui.make_persistent_id(scroll_salt);
+                let mut chat_scroll = ScrollArea::vertical()
+                    .id_salt(scroll_salt)
                     .auto_shrink([false, false])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
+                    .stick_to_bottom(true);
+                let pending_scroll = tab.scroll_command.take();
+                let viewport_h = ui.available_height().max(1.0);
+                let max_scroll = tab.scroll_max.max(0.0);
+                if let Some(command) = pending_scroll {
+                    // An explicit offset must not be overridden by sticky-bottom
+                    // for this frame; the next frame re-evaluates stickiness.
+                    chat_scroll = chat_scroll
+                        .stick_to_bottom(false)
+                        .vertical_scroll_offset({
+                            let current = egui::scroll_area::State::load(ui.ctx(), scroll_id)
+                                .map(|state| state.clamped_offset().y)
+                                .unwrap_or(0.0)
+                                .clamp(0.0, max_scroll);
+                            match command {
+                                AiScrollCommand::PageUp => {
+                                    (current - viewport_h * 0.85).max(0.0)
+                                }
+                                AiScrollCommand::PageDown => {
+                                    (current + viewport_h * 0.85).min(max_scroll)
+                                }
+                                AiScrollCommand::LineUp => (current - 64.0).max(0.0),
+                                AiScrollCommand::LineDown => {
+                                    (current + 64.0).min(max_scroll)
+                                }
+                                AiScrollCommand::Top => 0.0,
+                                AiScrollCommand::Bottom => max_scroll,
+                            }
+                        });
+                }
+                tab.scroll_to_bottom = false;
+                let scroll_output = chat_scroll.show(ui, |ui| {
                         ui.add_space(16.0);
                         let avail_w = ui.available_width();
                         let content_w = (avail_w - 32.0).clamp(200.0, 780.0);
@@ -9902,7 +10605,7 @@ impl JpdfApp {
                                                             }
                                                         }
                                                         if !text.is_empty() {
-                                                            ai_ui::markdown_ui(ui, pal, text);
+                                                            ai_ui::markdown_ui_scaled(ui, pal, text, zoom);
                                                         }
                                                     });
                                             });
@@ -9914,7 +10617,7 @@ impl JpdfApp {
                                                 if !reasoning.trim().is_empty() {
                                                     egui::CollapsingHeader::new(
                                                         RichText::new("Reasoning")
-                                                            .font(fonts::ui_medium(12.0))
+                                                            .font(fonts::ui_medium(12.0 * zoom))
                                                             .color(pal.muted),
                                                     )
                                                     .id_salt(("jpdf-ai-reasoning", index))
@@ -9923,7 +10626,7 @@ impl JpdfApp {
                                                         ui.add(
                                                             egui::Label::new(
                                                                 RichText::new(reasoning)
-                                                                    .font(fonts::ui(12.0))
+                                                                    .font(fonts::ui(12.0 * zoom))
                                                                     .color(pal.muted),
                                                             )
                                                             .selectable(true)
@@ -9932,7 +10635,7 @@ impl JpdfApp {
                                                     });
                                                     ui.add_space(4.0);
                                                 }
-                                                ai_ui::markdown_ui(ui, pal, text);
+                                                ai_ui::markdown_ui_scaled(ui, pal, text, zoom);
                                             });
                                             ui.add_space(8.0);
                                         }
@@ -9964,7 +10667,7 @@ impl JpdfApp {
                                             ui.push_id(("jpdf-ai-tool", index), |ui| {
                                                 egui::CollapsingHeader::new(
                                                     RichText::new(header)
-                                                        .font(fonts::ui_medium(12.5))
+                                                        .font(fonts::ui_medium(12.5 * zoom))
                                                         .color(header_color),
                                                 )
                                                 .id_salt(("jpdf-ai-tool-header", call_id))
@@ -9973,7 +10676,7 @@ impl JpdfApp {
                                                     if !arguments.trim().is_empty() {
                                                         ui.label(
                                                             RichText::new("Arguments")
-                                                                .font(fonts::ui_medium(11.5))
+                                                                .font(fonts::ui_medium(11.5 * zoom))
                                                                 .color(pal.muted),
                                                         );
                                                         Frame::NONE
@@ -9985,7 +10688,7 @@ impl JpdfApp {
                                                                 ui.add(
                                                                     egui::Label::new(
                                                                         RichText::new(ai_ui::format_json_pretty(arguments))
-                                                                            .font(fonts::mono(11.5))
+                                                                            .font(fonts::mono(11.5 * zoom))
                                                                             .color(pal.text),
                                                                     )
                                                                     .selectable(true)
@@ -9997,13 +10700,13 @@ impl JpdfApp {
                                                     if let Some(summary) = summary {
                                                         ui.label(
                                                             RichText::new("Result")
-                                                                .font(fonts::ui_medium(11.5))
+                                                                .font(fonts::ui_medium(11.5 * zoom))
                                                                 .color(pal.muted),
                                                         );
                                                         ui.add(
                                                             egui::Label::new(
                                                                 RichText::new(summary)
-                                                                    .font(fonts::ui(12.0))
+                                                                    .font(fonts::ui(12.0 * zoom))
                                                                     .color(if failed { pal.danger } else { pal.text }),
                                                             )
                                                             .selectable(true)
@@ -10016,14 +10719,14 @@ impl JpdfApp {
                                                                     output_images,
                                                                     if *output_images == 1 { "" } else { "s" }
                                                                 ))
-                                                                .font(fonts::ui(11.5))
+                                                                .font(fonts::ui(11.5 * zoom))
                                                                 .color(pal.muted),
                                                             );
                                                         }
                                                     } else {
                                                         ui.label(
                                                             RichText::new("Waiting for the tool result…")
-                                                                .font(fonts::ui(12.0))
+                                                                .font(fonts::ui(12.0 * zoom))
                                                                 .color(pal.muted),
                                                         );
                                                     }
@@ -10037,7 +10740,7 @@ impl JpdfApp {
                                     if !live.reasoning.trim().is_empty() {
                                         egui::CollapsingHeader::new(
                                             RichText::new("Reasoning")
-                                                .font(fonts::ui_medium(12.0))
+                                                .font(fonts::ui_medium(12.0 * zoom))
                                                 .color(pal.muted),
                                         )
                                         .id_salt(("jpdf-ai-live-reasoning", tab_id))
@@ -10046,7 +10749,7 @@ impl JpdfApp {
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(&live.reasoning)
-                                                        .font(fonts::ui(12.0))
+                                                        .font(fonts::ui(12.0 * zoom))
                                                         .color(pal.muted),
                                                 )
                                                 .selectable(true)
@@ -10058,7 +10761,7 @@ impl JpdfApp {
                                     if !live.text.trim().is_empty() {
                                         ui.scope(|ui| {
                                             ui.set_width(content_w);
-                                            ai_ui::markdown_ui(ui, pal, &live.text);
+                                            ai_ui::markdown_ui_scaled(ui, pal, &live.text, zoom);
                                         });
                                         ui.add_space(8.0);
                                     }
@@ -10076,14 +10779,14 @@ impl JpdfApp {
                                                 ui.set_width(content_w - 20.0);
                                                 ui.label(
                                                     RichText::new(label)
-                                                        .font(fonts::ui_medium(12.0))
+                                                        .font(fonts::ui_medium(12.0 * zoom))
                                                         .color(pal.text),
                                                 );
                                                 if !tool.arguments.trim().is_empty() {
                                                     ui.add(
                                                         egui::Label::new(
                                                             RichText::new(ai_ui::format_json_pretty(&tool.arguments))
-                                                                .font(fonts::mono(11.0))
+                                                                .font(fonts::mono(11.0 * zoom))
                                                                 .color(pal.muted),
                                                         )
                                                         .selectable(true)
@@ -10107,7 +10810,7 @@ impl JpdfApp {
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(error)
-                                                        .font(fonts::ui(12.5))
+                                                        .font(fonts::ui(12.5 * zoom))
                                                         .color(pal.danger),
                                                 )
                                                 .wrap(),
@@ -10157,11 +10860,12 @@ impl JpdfApp {
                                         .color(pal.muted),
                                     );
                                 }
-                                tab.scroll_to_bottom = false;
                                 ui.add_space(16.0);
                             });
                         });
                     });
+                tab.scroll_max = (scroll_output.content_size.y - scroll_output.inner_rect.height())
+                    .max(0.0);
             });
 
         let ctx = ui.ctx().clone();
@@ -14869,15 +15573,15 @@ fn tab_entries_for(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StripPlusAction {
-    /// Active tab is an AI conversation: start or focus a chat instead.
-    NewAiChat,
+    /// Active tab is an AI conversation: another AI tab on that conversation.
+    DuplicateAiTab,
     /// Active tab is a PDF (or none): open the Library PDF picker.
     OpenPdfPicker,
 }
 
 fn strip_plus_action(active_is_ai: bool) -> StripPlusAction {
     if active_is_ai {
-        StripPlusAction::NewAiChat
+        StripPlusAction::DuplicateAiTab
     } else {
         StripPlusAction::OpenPdfPicker
     }
@@ -15147,7 +15851,7 @@ fn tabstrip_paint(
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         let plus_tooltip = if plus_is_ai {
-            "New chat"
+            "Open this conversation in another tab"
         } else {
             "Open a PDF in a new tab"
         };
@@ -15445,7 +16149,7 @@ fn zoom_cluster(
     pal: &Palette,
     rect: Rect,
     id: Id,
-    viewer: &Viewer,
+    scale: f32,
 ) -> (Option<ZoomHit>, Response) {
     let painter = ui.painter().with_clip_rect(ui.clip_rect());
     let radius = CornerRadius::same(4);
@@ -15491,7 +16195,7 @@ fn zoom_cluster(
     if hovered {
         painter.rect_filled(pct_rect, CornerRadius::same(3), pal.hover);
     }
-    let percent = format!("{}%", (viewer.last_scale * 100.0).round().max(1.0) as i64);
+    let percent = format!("{}%", (scale * 100.0).round().max(1.0) as i64);
     painter.text(
         pct_rect.center(),
         Align2::CENTER_CENTER,
@@ -17703,6 +18407,7 @@ mod tests {
             ai_tabs: vec![SavedAiTab {
                 id: 3,
                 conversation_id: "conv_abc".to_string(),
+                zoom: 1.0,
             }],
             next_tab_id: 4,
             next_pane_id: 6,
@@ -17714,6 +18419,11 @@ mod tests {
         assert_eq!(decoded.ai_tabs.len(), 1);
         assert_eq!(decoded.ai_tabs[0].id, 3);
         assert_eq!(decoded.ai_tabs[0].conversation_id, "conv_abc");
+        assert_eq!(decoded.ai_tabs[0].zoom, 1.0);
+        // Older AI tab entries without zoom default to 100%.
+        let legacy_ai: SavedAiTab =
+            serde_json::from_str(r#"{"id":3,"conversation_id":"conv_abc"}"#).unwrap();
+        assert_eq!(legacy_ai.zoom, 1.0);
         assert_eq!(decoded.workspace.active_tab(), Some(3));
 
         // Version 1 workspace files written before AI tabs still load.
@@ -17776,8 +18486,23 @@ mod tests {
 
     #[test]
     fn tab_strip_plus_follows_the_active_tab_kind() {
-        assert_eq!(strip_plus_action(true), StripPlusAction::NewAiChat);
+        assert_eq!(strip_plus_action(true), StripPlusAction::DuplicateAiTab);
         assert_eq!(strip_plus_action(false), StripPlusAction::OpenPdfPicker);
+    }
+
+    #[test]
+    fn ai_transcript_zoom_steps_and_clamps() {
+        assert_eq!(ai_zoom_percent(1.0), 100);
+        assert!((ai_zoom_action(1.0, ZoomAction::ZoomIn) - 1.1).abs() < 0.0001);
+        assert!((ai_zoom_action(1.1, ZoomAction::ZoomOut) - 1.0).abs() < 0.0001);
+        assert_eq!(ai_zoom_action(1.4, ZoomAction::FitWidth), 1.4);
+        assert_eq!(ai_zoom_action(1.4, ZoomAction::FitHeight), 1.4);
+        assert_eq!(ai_zoom_action(1.34, ZoomAction::ActualSize), 1.0);
+        assert_eq!(ai_zoom_action(2.5, ZoomAction::ZoomIn), 2.5);
+        assert_eq!(ai_zoom_action(0.6, ZoomAction::ZoomOut), 0.6);
+        assert_eq!(ai_zoom_percent(ai_zoom_factor(1.0, 10.0)), 250);
+        assert_eq!(ai_zoom_percent(ai_zoom_factor(1.0, 0.01)), 60);
+        assert_eq!(ai_zoom_percent(f32::NAN), 100);
     }
 
     #[test]
