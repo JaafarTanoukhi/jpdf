@@ -229,7 +229,7 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   Every model call
   is streamed and can be stopped mid-answer. The compact composer footer holds
   the paperclip **Attach files** button, the model selector (provider / model,
-  grouped by provider) and the conversation picker, plus Send/Stop. The Clock
+  grouped by provider) and a Clock **Conversations** button, plus Send/Stop. The
   **Conversations** popover has a live search field over conversation titles and
   full message text (a local SQLite index, updated as messages are saved) with
   title matches ranked first and muted content snippets; rows have aligned
@@ -267,8 +267,8 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   the chat background, collapsible reasoning and tool calls (arguments, result
   summary, error state), attached-image thumbnails, file attachment chips on
   user turns, error cards with recovery actions, and a compact composer with
-  Send/Stop plus a `Using ChatGPT plan` / Go allowance line and a Manage usage
-  link on plan usage limits.
+  Send/Stop plus a `Using ChatGPT plan` / `No provider connected` context line
+  and a Manage usage link on plan usage limits.
 
 ## Keyboard shortcuts
 

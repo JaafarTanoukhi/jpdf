@@ -350,12 +350,12 @@ chrome and shortcuts back to PDF controls; an AI-only workspace (no PDF tab)
 shows only a minimal 48 px bar with the wordmark back to the library. AI controls
 live compactly in the composer, not a top bar: 28 px
 footer row with a paperclip `Attach files` button, a model selector
-(`Provider / Model`, opens the grouped provider model popover above), a
-conversation picker (Clock + truncated title, collapses to a Clock icon button
-in narrow panes; opens the searchable conversations popover), and a 28×28
-Primary Send / Secondary Stop action on the right; the provider/plan context
-line (plan + Manage usage link, Go allowance, No provider connected, text-only
-image warning) sits below it.
+(`Provider / Model`, opens the grouped provider model popover above), a 28×28
+Clock `Conversations` icon button (opens the searchable conversations popover;
+no title text or chevron), and a 28×28 Primary Send / Secondary Stop action on
+the right; the provider/plan context line ("Using ChatGPT plan" + Manage usage
+link, or "No provider connected"; omitted for a connected OpenCode Go provider,
+plus the text-only image warning) sits below it.
 
 Conversations are deferred drafts until the AI replies: a new AI chat lives only
 in memory (`AiTab.saved = false`, generated conversation id + session id) and is

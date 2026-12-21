@@ -9803,7 +9803,6 @@ impl JpdfApp {
             .collect();
         let chatgpt_ready = self.ai_provider_ready(ProviderId::ChatGpt);
         let go_ready = self.ai_provider_ready(ProviderId::OpenCodeGo);
-        let title = snapshot.title.clone();
         let zoom = snapshot.zoom;
         let conversation_id = snapshot.conversation_id.clone();
         let book_path = snapshot.book_path.clone();
@@ -10031,9 +10030,7 @@ impl JpdfApp {
                         ui.add_space(6.0);
                         let row_w = ui.available_width();
                         let model_label_w = text_width(ui, &model_label, fonts::ui(12.5));
-                        let conversation_title_w = text_width(ui, &title, fonts::ui(12.0));
-                        let footer =
-                            composer_footer_layout(row_w, model_label_w, conversation_title_w);
+                        let footer = composer_footer_layout(row_w, model_label_w);
                         let (row_rect, _) = ui.allocate_exact_size(
                             vec2(row_w, COMPOSER_CONTROL_SIZE),
                             Sense::hover(),
@@ -10096,39 +10093,19 @@ impl JpdfApp {
                                 origin + vec2(footer.conversation_x, 0.0),
                                 vec2(footer.conversation_w, COMPOSER_CONTROL_SIZE),
                             );
-                            let resp = if footer.conversation_title {
-                                let resp = ui.interact(
-                                    rect,
-                                    Id::unique(("jpdf-ai-composer-conversations", tab_id)),
-                                    Sense::click(),
-                                );
-                                paint_composer_conversation_button(
-                                    ui,
-                                    pal,
-                                    rect,
-                                    &resp,
-                                    history_open,
-                                    &title,
-                                );
-                                if resp.hovered() {
-                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                resp.on_hover_text("Conversations")
-                            } else {
-                                let mut child = ui.new_child(
-                                    UiBuilder::new()
-                                        .max_rect(rect)
-                                        .layout(Layout::left_to_right(Align::Center)),
-                                );
-                                compact_icon_button(
-                                    &mut child,
-                                    pal,
-                                    Icon::Clock,
-                                    "Conversations",
-                                    history_open,
-                                    true,
-                                )
-                            };
+                            let mut child = ui.new_child(
+                                UiBuilder::new()
+                                    .max_rect(rect)
+                                    .layout(Layout::left_to_right(Align::Center)),
+                            );
+                            let resp = compact_icon_button(
+                                &mut child,
+                                pal,
+                                Icon::Clock,
+                                "Conversations",
+                                history_open,
+                                true,
+                            );
                             if resp.clicked() {
                                 history_open = !history_open;
                                 model_open = false;
@@ -10177,58 +10154,59 @@ impl JpdfApp {
                                 actions.push(Action::Send);
                             }
                         }
-                        ui.add_space(6.0);
-                        let context_text = if chatgpt_plan {
-                            "Using ChatGPT plan"
-                        } else if provider == ProviderId::OpenCodeGo && provider_ready {
-                            "OpenCode Go · uses your Go allowance"
-                        } else {
-                            "No provider connected"
-                        };
-                        let avail_w = ui.available_width();
-                        let context_font = fonts::ui(11.5);
-                        let link_w = if chatgpt_plan {
-                            text_width(ui, "Manage usage", fonts::ui(11.5))
-                        } else {
-                            0.0
-                        };
-                        let link_gap = if chatgpt_plan { 8.0 } else { 0.0 };
-                        let (context_rect, _) =
-                            ui.allocate_exact_size(vec2(avail_w, 18.0), Sense::hover());
-                        let cy = context_rect.center().y;
-                        let link_only = chatgpt_plan && avail_w < link_w + 24.0;
-                        if !link_only {
-                            let text_max = if chatgpt_plan {
-                                (avail_w - link_w - link_gap).max(0.0)
+                        let show_context = chatgpt_plan || !provider_ready;
+                        if show_context {
+                            ui.add_space(6.0);
+                            let context_text = if chatgpt_plan {
+                                "Using ChatGPT plan"
                             } else {
-                                avail_w
+                                "No provider connected"
                             };
-                            let painter = ui.painter().with_clip_rect(ui.clip_rect());
-                            let painted = paint_truncated(
-                                &painter,
-                                pos2(context_rect.min.x, cy - 8.0),
-                                text_max,
-                                context_text,
-                                context_font,
-                                pal.muted,
-                            );
-                            if chatgpt_plan {
-                                let link_x = context_rect.min.x + painted.x + link_gap;
-                                let link_rect = Rect::from_min_size(
-                                    pos2(link_x, context_rect.min.y),
-                                    vec2(link_w.max(1.0), context_rect.height()),
+                            let avail_w = ui.available_width();
+                            let context_font = fonts::ui(11.5);
+                            let link_w = if chatgpt_plan {
+                                text_width(ui, "Manage usage", fonts::ui(11.5))
+                            } else {
+                                0.0
+                            };
+                            let link_gap = if chatgpt_plan { 8.0 } else { 0.0 };
+                            let (context_rect, _) =
+                                ui.allocate_exact_size(vec2(avail_w, 18.0), Sense::hover());
+                            let cy = context_rect.center().y;
+                            let link_only = chatgpt_plan && avail_w < link_w + 24.0;
+                            if !link_only {
+                                let text_max = if chatgpt_plan {
+                                    (avail_w - link_w - link_gap).max(0.0)
+                                } else {
+                                    avail_w
+                                };
+                                let painter = ui.painter().with_clip_rect(ui.clip_rect());
+                                let painted = paint_truncated(
+                                    &painter,
+                                    pos2(context_rect.min.x, cy - 8.0),
+                                    text_max,
+                                    context_text,
+                                    context_font,
+                                    pal.muted,
                                 );
-                                if link_x + link_w <= context_rect.max.x + 0.5
-                                    && paint_usage_link(ui, pal, link_rect)
-                                {
-                                    actions.push(Action::OpenUsage);
+                                if chatgpt_plan {
+                                    let link_x = context_rect.min.x + painted.x + link_gap;
+                                    let link_rect = Rect::from_min_size(
+                                        pos2(link_x, context_rect.min.y),
+                                        vec2(link_w.max(1.0), context_rect.height()),
+                                    );
+                                    if link_x + link_w <= context_rect.max.x + 0.5
+                                        && paint_usage_link(ui, pal, link_rect)
+                                    {
+                                        actions.push(Action::OpenUsage);
+                                    }
                                 }
+                            } else if paint_usage_link(ui, pal, context_rect) {
+                                actions.push(Action::OpenUsage);
                             }
-                        } else if paint_usage_link(ui, pal, context_rect) {
-                            actions.push(Action::OpenUsage);
                         }
                         if !images_ok && provider_ready {
-                            ui.add_space(2.0);
+                            ui.add_space(if show_context { 2.0 } else { 6.0 });
                             ui.add(
                                 egui::Label::new(
                                     RichText::new("This model doesn't accept images.")
@@ -16568,9 +16546,9 @@ const COMPOSER_CONTROL_GAP: f32 = 4.0;
 const COMPOSER_SEND_GAP: f32 = 6.0;
 
 /// Relative geometry of the compact AI composer footer: paperclip Attach files,
-/// model selector, conversation selector and the Send/Stop action pinned right. The
-/// conversation selector shows the current title when there is room and
-/// collapses to a 28 px Clock icon button in narrow split panes.
+/// model selector, Clock Conversations button and the Send/Stop action pinned
+/// right. The conversation selector is always a 28 px Clock icon button and
+/// drops out in very narrow panes.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct ComposerFooterLayout {
     attach_w: f32,
@@ -16578,16 +16556,11 @@ struct ComposerFooterLayout {
     model_w: f32,
     conversation_x: f32,
     conversation_w: f32,
-    conversation_title: bool,
     send_x: f32,
     send_w: f32,
 }
 
-fn composer_footer_layout(
-    width: f32,
-    model_label_w: f32,
-    conversation_title_w: f32,
-) -> ComposerFooterLayout {
+fn composer_footer_layout(width: f32, model_label_w: f32) -> ComposerFooterLayout {
     let width = width.max(0.0);
     let mut layout = ComposerFooterLayout::default();
     if width < COMPOSER_CONTROL_SIZE {
@@ -16603,40 +16576,13 @@ fn composer_footer_layout(
     let cursor = COMPOSER_CONTROL_SIZE + COMPOSER_CONTROL_GAP;
     let remaining = (left_end - cursor).max(0.0);
     let model_natural = 29.0 + model_label_w;
-    let conv_natural = 47.0 + conversation_title_w.min(132.0);
-    if remaining >= 160.0 {
-        let conv_desired = conv_natural.clamp(92.0, 168.0);
-        let conv_max = (remaining - COMPOSER_CONTROL_GAP - 96.0).max(92.0);
-        let mut conv_w = conv_desired.min(conv_max);
-        let mut model_w =
-            model_natural.min((remaining - COMPOSER_CONTROL_GAP - conv_w).max(0.0));
-        if model_w < 64.0 {
-            model_w = 64.0_f32.min(remaining);
-            conv_w = (remaining - COMPOSER_CONTROL_GAP - model_w).max(0.0);
-        }
-        if conv_w >= 72.0 {
-            layout.model_x = cursor;
-            layout.model_w = model_w;
-            layout.conversation_x = cursor + model_w + COMPOSER_CONTROL_GAP;
-            layout.conversation_w = conv_w;
-            layout.conversation_title = true;
-        } else {
-            layout.model_x = cursor;
-            layout.model_w = model_natural.min(remaining);
-        }
-    } else if remaining >= 80.0 {
+    if remaining >= 80.0 {
         let conv_w = COMPOSER_CONTROL_SIZE;
-        let model_avail = remaining - COMPOSER_CONTROL_GAP - conv_w;
-        if model_avail >= 48.0 {
-            let model_w = model_natural.min(model_avail);
-            layout.model_x = cursor;
-            layout.model_w = model_w;
-            layout.conversation_x = cursor + model_w + COMPOSER_CONTROL_GAP;
-            layout.conversation_w = conv_w;
-        } else {
-            layout.model_x = cursor;
-            layout.model_w = model_natural.min(remaining);
-        }
+        let model_w = model_natural.min(remaining - COMPOSER_CONTROL_GAP - conv_w);
+        layout.model_x = cursor;
+        layout.model_w = model_w;
+        layout.conversation_x = cursor + model_w + COMPOSER_CONTROL_GAP;
+        layout.conversation_w = conv_w;
     } else if remaining >= 40.0 {
         layout.model_x = cursor;
         layout.model_w = model_natural.min(remaining);
@@ -16681,63 +16627,6 @@ fn paint_composer_model_button(
         Rect::from_center_size(pos2(rect.max.x - 12.0, rect.center().y), Vec2::splat(12.0)),
         Icon::ChevronDown,
         chevron_color,
-        1.6,
-    );
-}
-
-fn paint_composer_conversation_button(
-    ui: &Ui,
-    pal: &Palette,
-    rect: Rect,
-    response: &Response,
-    open: bool,
-    title: &str,
-) {
-    let painter = ui.painter().with_clip_rect(ui.clip_rect());
-    let radius = CornerRadius::same(4);
-    if open {
-        painter.rect_filled(rect, radius, pal.accent_soft);
-        painter.rect_stroke(
-            rect.shrink(0.5),
-            radius,
-            Stroke::new(1.0, pal.accent_soft_border),
-            StrokeKind::Inside,
-        );
-    } else if response.hovered() {
-        painter.rect_filled(rect, radius, pal.hover);
-    }
-    let fg = if open {
-        pal.accent_text
-    } else if response.hovered() {
-        pal.ink
-    } else {
-        pal.text
-    };
-    let accent = if open { pal.accent_text } else { pal.muted };
-    let text_x = rect.min.x + 6.0 + 14.0 + 5.0;
-    paint_icon(
-        &painter,
-        Rect::from_center_size(
-            pos2(rect.min.x + 6.0 + 7.0, rect.center().y),
-            Vec2::splat(14.0),
-        ),
-        Icon::Clock,
-        accent,
-        1.6,
-    );
-    paint_truncated(
-        &painter,
-        pos2(text_x, rect.center().y - 8.0),
-        (rect.max.x - 22.0 - text_x).max(0.0),
-        title,
-        fonts::ui(12.0),
-        fg,
-    );
-    paint_icon(
-        &painter,
-        Rect::from_center_size(pos2(rect.max.x - 12.0, rect.center().y), Vec2::splat(12.0)),
-        Icon::ChevronDown,
-        accent,
         1.6,
     );
 }
@@ -18284,42 +18173,41 @@ mod tests {
 
     #[test]
     fn composer_footer_layout_fits_wide_and_narrow_panes() {
-        // Wide desktop composer: attach, model label, title conversation and Send
+        // Wide desktop composer: attach, model label, Clock Conversations and Send
         // all fit without overlap and Send stays pinned right.
-        let wide = composer_footer_layout(744.0, 160.0, 120.0);
+        let wide = composer_footer_layout(744.0, 160.0);
         assert_eq!(wide.attach_w, 28.0);
         assert_eq!(wide.send_w, 28.0);
         assert_eq!(wide.send_x + wide.send_w, 744.0);
         assert!(wide.model_w >= 160.0);
-        assert!(wide.conversation_title);
+        assert_eq!(wide.conversation_w, 28.0);
         assert!(wide.conversation_x + wide.conversation_w <= wide.send_x - COMPOSER_SEND_GAP + 0.001);
         assert!(wide.model_x + wide.model_w <= wide.conversation_x);
 
-        // Half-split pane: the title selector still fits and the model slot
-        // takes the remaining room (truncating its label in paint).
-        let split = composer_footer_layout(338.0, 240.0, 60.0);
-        assert!(split.conversation_title);
-        assert!(split.model_w >= 64.0);
+        // Half-split pane: the Clock button still fits and the model slot takes
+        // the remaining room (truncating its label in paint).
+        let split = composer_footer_layout(338.0, 240.0);
+        assert_eq!(split.conversation_w, 28.0);
+        assert!(split.model_w > 48.0);
         assert!(split.model_x + split.model_w <= split.conversation_x);
         assert!(split.conversation_x + split.conversation_w <= split.send_x - COMPOSER_SEND_GAP + 0.001);
         assert!(split.send_x + split.send_w <= 338.0 + 0.001);
 
-        // Narrow split: the conversation picker collapses to the Clock icon.
-        let narrow = composer_footer_layout(220.0, 240.0, 120.0);
-        assert!(!narrow.conversation_title);
+        // Narrow split: the Clock button keeps its slot while the model shrinks.
+        let narrow = composer_footer_layout(220.0, 240.0);
         assert_eq!(narrow.conversation_w, 28.0);
         assert!(narrow.model_w >= 48.0);
         assert!(narrow.conversation_x + narrow.conversation_w <= narrow.send_x - COMPOSER_SEND_GAP + 0.001);
         assert!(narrow.model_x + narrow.model_w <= narrow.conversation_x);
 
         // Very narrow: model only, never overlapping the send button.
-        let tiny = composer_footer_layout(120.0, 240.0, 60.0);
+        let tiny = composer_footer_layout(120.0, 240.0);
         assert_eq!(tiny.conversation_w, 0.0);
         assert!(tiny.model_w > 0.0);
         assert!(tiny.model_x + tiny.model_w <= tiny.send_x - COMPOSER_SEND_GAP + 0.001);
 
         // Unusable width: no controls overlap.
-        let zero = composer_footer_layout(10.0, 240.0, 60.0);
+        let zero = composer_footer_layout(10.0, 240.0);
         assert_eq!(zero.attach_w, 0.0);
         assert_eq!(zero.model_w, 0.0);
         assert_eq!(zero.send_w, 0.0);

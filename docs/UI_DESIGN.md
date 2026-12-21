@@ -837,7 +837,7 @@ all-caps); concrete numerals for page counts.
   "Manage usage" (plan limit) and/or "Open AI settings" (auth/model) buttons
   (attachment errors share this card, joined by newlines).
   - **Conversations popover** (`conversations_popover_ui`, hosted by the
-    composer's conversation picker): 372 px outer `popover_frame` (360 px
+    composer's Clock Conversations button): 372 px outer `popover_frame` (360 px
     content, 6 px padding). Top: a 30 px `input_bg` search field (4 px radius,
     1 px `hairline_soft` / `accent` when focused, 14 px `Search` icon left,
     single-line 12.5 px `Search conversations` hint, 30 px X "Clear search" icon
@@ -873,20 +873,19 @@ all-caps); concrete numerals for page counts.
   model" or selected model in `accent_text`, `ChevronDown`; open state
   `accent_soft` tile; opens a 292 px `popover_frame` above, grouped by provider
   with `Images` / `Text` captions, current check, loading/error states and "Open
-  AI settings" when no model is available), and a conversation picker (Clock +
-  truncated current conversation title + `ChevronDown`; collapses to a 28×28
-  Clock icon button in narrow panels; tooltip "Conversations"; opens the
-  conversations popover above). Footer right: 28×28 Primary Send (signal accent,
+  AI settings" when no model is available), and a 28×28 Clock icon button
+  (tooltip "Conversations"; opens the conversations popover above; no title
+  text or chevron). Footer right: 28×28 Primary Send (signal accent,
   tooltip "Send", disabled accent_soft/faint) or Secondary Stop (tooltip "Stop")
   while a turn runs. There is no new-chat `+` in the composer. Widths adapt and
   labels truncate so narrow 840×560 windows and split panes never clip. Below
   the footer the muted 11.5 px context line reads "Using ChatGPT plan" +
-  `accent_text` underlined "Manage usage" link, "OpenCode Go · uses your Go
-  allowance" or "No provider connected", plus danger "This model doesn't accept
-  images." when an image is attached to a text-only model (which still accepts
-  text/PDF files). Files can also be dropped onto an active AI tab or AI pop-out;
-  images can be pasted with Ctrl+V. Empty/unconnected states use a flat `surface`
-  setup card with "Open AI settings". First ChatGPT sign-in shows a 430 px
+  `accent_text` underlined "Manage usage" link or "No provider connected" (no
+  context line for a connected OpenCode Go provider), plus danger "This model
+  doesn't accept images." when an image is attached to a text-only model (which
+  still accepts text/PDF files). Files can also be dropped onto an active AI tab
+  or AI pop-out; images can be pasted with Ctrl+V. Empty/unconnected states use
+  a flat `surface` setup card with "Open AI settings". First ChatGPT sign-in shows a 430 px
   `egui::Modal` ("You're using your ChatGPT plan", "Got it" Primary + "Manage
   usage" Ghost); rename/delete conversations use 430 px modals with 24 px
   padding, 6 px radius, `popover_shadow`. No pills, gradients, spinners or
