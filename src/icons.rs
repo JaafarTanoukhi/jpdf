@@ -502,10 +502,11 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
             // Tilted upright paperclip: rounded outer loop + shorter inner loop.
             let angle = 42.0_f32.to_radians();
             let (s, c) = angle.sin_cos();
+            let center = rect.center();
             let rot = |pt: Pos2| {
-                let dx = pt.x - 12.0 * k;
-                let dy = pt.y - 12.0 * k;
-                pos2(12.0 * k + dx * c + dy * s, 12.0 * k - dx * s + dy * c)
+                let dx = pt.x - center.x;
+                let dy = pt.y - center.y;
+                pos2(center.x + dx * c + dy * s, center.y - dx * s + dy * c)
             };
             let mut outer = vec![p(9.0, 6.2), p(9.0, 15.6)];
             outer.extend(arc(12.0, 15.6, 3.0, 180.0, -180.0));
