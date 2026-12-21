@@ -705,14 +705,22 @@ all-caps); concrete numerals for page counts.
   - Marks: Group marks by segmented (By mark / By page; default By mark; shared
     with the Marks drawer toggle) and a Multiple bookmarks switch (default off;
     keeps more than one bookmark per book).
-  - AI: two rows only — `Providers` (quiet single-line summary caption:
+  - AI: three rows only — `Providers` (quiet single-line summary caption:
     "No providers connected." / "ChatGPT plan connected." / "OpenCode Go
     connected." / "ChatGPT plan and OpenCode Go connected." / "ChatGPT plan
     needs sign-in."; right-aligned Secondary "Manage providers" button opening
     the AI providers subpage; inactive/disconnected leftover ChatGPT
-    registrations don't count) and `Default model` (236 px secondary-style
+    registrations don't count), `Default model` (236 px secondary-style
     dropdown opening a 292 px scrollable model popover grouped by provider with
-    `Name` + `Images` / `Text` caption and a Ghost "Refresh models" action).
+    `Name` + `Images` / `Text` caption and a Ghost "Refresh models" action),
+    and `Default effort` (caption "Used for new AI conversations when the model
+    supports it."; 160 px same-style dropdown showing Auto or the friendly
+    effort label, opening a 176 px popover of menu rows: Auto + the union of
+    efforts reported by enabled models in canonical order Minimal, Low, Medium,
+    High, Extra high, Max then custom names, checked current; empty state "No
+    effort options reported by providers."; stored as `Settings.ai_default_effort`,
+    empty = Auto and seeds new drafts only when the selected model reports that
+    effort).
     Connecting Go verifies the key against models + usage before saving.
   - AI providers subpage (in-page Settings screen, not a modal; same sidebar,
     680 px centred column, vertical scroll): Ghost "Back to settings"
@@ -875,7 +883,18 @@ all-caps); concrete numerals for page counts.
   model" or selected model in `accent_text`, `ChevronDown`; open state
   `accent_soft` tile; opens a 292 px `popover_frame` above, grouped by provider
   with `Images` / `Text` captions, current check, loading/error states and "Open
-  AI settings" when no model is available), and a 28×28 Clock icon button
+  AI settings" when no model is available), an optional effort selector when
+  the selected model reports effort values (same 28 px / 12.5 px style, min
+  56 px wide: label Auto muted or friendly provider value in `accent_text` such
+  as Max or Extra high, `ChevronDown`; tooltip "Effort: Max" / "Effort: Auto
+  (model default)"; open state `accent_soft` tile; opens a right-aligned 160 px
+  `popover_frame` above with menu rows Auto + the model's provider-reported
+  efforts in order, checked current; hidden for models with no reported
+  efforts and dropped when the pane is too narrow for model + effort + Clock +
+  Send; picking a value syncs every tab of the conversation and persists in
+  `ai_conversations.effort`; changing models keeps a still-reported value,
+  otherwise falls back to the Settings default when supported, else Auto), and
+  a 28×28 Clock icon button
   (tooltip "Conversations"; opens the conversations popover above; no title
   text or chevron). Footer right: 28×28 Primary Send (signal accent,
   tooltip "Send", disabled accent_soft/faint) or Secondary Stop (tooltip "Stop")

@@ -77,9 +77,11 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   *Default PDF app → Set as default* (opens Windows Default apps for jpdf). Reading also has
   **Undo/Redo applies on** — a multi-pick of Marks, Zoom, Navigation, Layout and
   Rotation (all on by default) shown as a compact dropdown of checkbox rows.
-  **AI** has two rows — **Providers** (a quiet summary plus **Manage providers**,
-  which opens the in-page **AI providers** subpage) and **Default model** (model picker
-  grouped by provider). The subpage has one flat panel per provider: **ChatGPT plan**
+  **AI** has three rows — **Providers** (a quiet summary plus **Manage providers**,
+  which opens the in-page **AI providers** subpage), **Default model** (model picker
+  grouped by provider), and **Default effort** (Auto or any effort level reported
+  by the loaded models; used for new conversations when the selected model supports
+  it). The subpage has one flat panel per provider: **ChatGPT plan**
   connects with the official **Sign in with ChatGPT** flow (ChatGPT Plus/Pro plan
   usage) and notes that plan usage is managed in ChatGPT settings (with **Manage
   usage**); **OpenCode Go** connects with a personal API key and shows 5-hour, weekly
@@ -219,7 +221,11 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   links Manage usage) and **OpenCode Go** with your personal API key, tagged with
   jpdf's own User-Agent and a stable session id per conversation. No OpenCode
   Desktop/CLI or Codex CLI is needed. Credentials are encrypted for the current
-  Windows user with DPAPI; tokens never live in SQLite.
+  Windows user with DPAPI; tokens never live in SQLite. Model lists provide each
+  model's available reasoning efforts (ChatGPT `supported_reasoning_levels`,
+  OpenCode Go `capabilities.reasoning.effort`); only reported values are offered,
+  and a selected effort is sent as `reasoning: { effort }` on requests for that
+  model (Auto omits it).
 - **Per-book conversations** stored in jpdf's SQLite database: switch,
   rename and delete conversations; each keeps its own model (with image/text
   capability labels), stable session id and temporary overlays. A new chat is
@@ -229,7 +235,10 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   Every model call
   is streamed and can be stopped mid-answer. The compact composer footer holds
   the paperclip **Attach files** button, the model selector (provider / model,
-  grouped by provider) and a Clock **Conversations** button, plus Send/Stop. The
+  grouped by provider), the effort selector when the selected model reports
+  effort levels (Auto or a provider value such as Low/High/Max, persisted per
+  conversation and synced across its tabs) and a Clock **Conversations** button,
+  plus Send/Stop. The
   **Conversations** popover has a live search field over conversation titles and
   full message text (a local SQLite index, updated as messages are saved) with
   title matches ranked first and muted content snippets; rows have aligned
@@ -580,9 +589,9 @@ configurable cache budget in Settings.
   each reordered folder. When `JPDF_DATA_DIR` is set (tests/portable), the Library
   folder lives inside it instead.
 - Reading positions, marks, settings, remembered per-book layouts, AI
-  conversations/overlays/search index (`ai_conversations.search_text`,
-  schema `user_version = 4`, backfilled from stored histories on migration) and
-  the library-migration flag: `%APPDATA%\jpdf\jpdf.db` (SQLite).
+  conversations/overlays/search index (`ai_conversations.effort` and
+  `ai_conversations.search_text`, schema `user_version = 5`, backfilled on
+  migration) and the library-migration flag: `%APPDATA%\jpdf\jpdf.db` (SQLite).
 - AI provider credentials (ChatGPT OAuth tokens and the OpenCode Go key):
   `%APPDATA%\jpdf\ai\credentials.bin`, DPAPI-encrypted for the current Windows
   user; `host.json` holds the installation's stable agent host id.

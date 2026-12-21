@@ -1320,6 +1320,20 @@ fn parse_models(body: &[u8]) -> Result<Vec<ModelInfo>, String> {
             if slug.is_empty() || name.is_empty() || slug.len() > 200 || name.len() > 200 {
                 continue;
             }
+            let reasoning_efforts = entry
+                .get("supported_reasoning_levels")
+                .and_then(Value::as_array)
+                .map(|levels| {
+                    levels
+                        .iter()
+                        .filter_map(|level| {
+                            level.get("effort").and_then(Value::as_str).map(str::trim)
+                        })
+                        .filter(|effort| !effort.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
             models.push(ModelInfo {
                 provider: ProviderId::ChatGpt,
                 id: slug.to_string(),
@@ -1328,6 +1342,7 @@ fn parse_models(body: &[u8]) -> Result<Vec<ModelInfo>, String> {
                 supports_images: true,
                 context_window: None,
                 max_output: None,
+                reasoning_efforts,
             });
         }
     }
@@ -1922,7 +1937,8 @@ mod tests {
     fn parses_list_models() {
         let body = br#"{
             "models": [
-                {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2 Sol", "visibility": "list"},
+                {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2 Sol", "visibility": "list",
+                 "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}, {"effort": "xhigh"}]},
                 {"slug": "hidden-model", "display_name": "Hidden", "visibility": "hidden"},
                 {"slug": "gpt-6.1-sol", "display_name": "GPT-6.1 Sol", "visibility": "list"}
             ]
@@ -1932,6 +1948,8 @@ mod tests {
         assert_eq!(models[0].id, "gpt-6.2-sol");
         assert_eq!(models[0].provider, ProviderId::ChatGpt);
         assert!(models[0].supports_tools && models[0].supports_images);
+        assert_eq!(models[0].reasoning_efforts, vec!["low", "medium", "high", "xhigh"]);
+        assert!(models[1].reasoning_efforts.is_empty());
         assert_eq!(models[1].name, "GPT-6.1 Sol");
     }
 

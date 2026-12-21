@@ -92,7 +92,7 @@ checkout.
 
 ```sh
 cargo check --all-targets          # must finish with 0 warnings
-cargo test                         # 193 tests: 177 lib + 7 engine + 6 perf + 3 real books
+cargo test                         # 194 tests: 178 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 5 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -308,7 +308,14 @@ request, and tools as a developer `additional_tools` input item (never top-level
 fields that the preview route rejects: no `temperature`, `top_p`, `max_output_tokens`,
 `previous_response_id`, `metadata`, `truncation`, `background`, `conversation`);
 OpenCode Go uses standard top-level `tools`, header `User-Agent: jpdf/<version>` and
-a stable per-conversation `x-opencode-session: ses_...`. Sign-in/refresh/error copy
+a stable per-conversation `x-opencode-session: ses_...`. Both providers parse
+reported reasoning efforts into `ModelInfo.reasoning_efforts`: ChatGPT from
+`supported_reasoning_levels[].effort`, OpenCode Go from
+`capabilities.reasoning.effort` (falling back to `reasoning_options` with
+`type:"effort"` and its `values`). When the conversation's selected effort is
+non-empty and still reported for the selected model, the request body adds
+top-level `"reasoning": {"effort": "<value>"}`; empty effort is Auto and omits
+both. Sign-in/refresh/error copy
 stays honest: first sign-in plan notice modal, Manage usage buttons in Settings
 and plan-limit error cards, plan usage errors map to recovery actions, no invented
 pricing. Credentials
@@ -358,6 +365,24 @@ the right. There is no provider/plan context line under the composer; only the
 danger "This model doesn't accept images." warning appears below it when an
 image is attached to a text-only model.
 
+Reasoning effort: each AI conversation/Tab stores an `effort` (empty = Auto,
+persisted as `ai_conversations.effort` in SQLite). When the selected model
+reports `reasoning_efforts`, the composer footer adds an effort selector after
+the model selector (28 px high, friendly label — Auto/Low/Medium/High/Extra
+high/Max/other title-cased — `ChevronDown`, muted for Auto and `accent_text` for
+an explicit value, open/hover tiles like the model selector; tooltip "Effort:
+Max" / "Effort: Auto (model default)"). It opens a narrow `TOP_END` popover
+above with Auto plus the provider-reported values in order (check on current).
+It is hidden for models without reported efforts and drops out when the pane is
+too narrow for model + effort + Clock + Send. Picking a value syncs every tab of
+that conversation and updates the saved SQLite record; changing models keeps
+the current effort if the new model reports it, otherwise falls back to
+`Settings.ai_default_effort` when supported, else Auto (Auto stays Auto).
+Settings → AI's "Default effort" row offers Auto plus the union of efforts
+reported by enabled models (canonical order: Minimal, Low, Medium, High, Extra
+high, Max, then custom names) and seeds new drafts when the selected model
+supports it.
+
 AI image thumbnails (decoded PNGs in transcript user turns or composer chips)
 are clickable: they open a foreground `egui::Modal` over `pal.scrim` showing the
 image fitted to the current window with a 32 px margin (never upscaled, 4 px
@@ -387,12 +412,13 @@ paths loop every matching tab, and a second send in the same conversation is
 blocked with a toast while another tab is running. Multiple conversations per
 book live in SQLite
 (`ai_conversations` + `ai_conversation_state(history, overlays)`,
-`user_version = 4`): create, reopen, rename, delete, and search; each stores its
-own provider/model/session id. The Clock/Conversations popover has an
+`user_version = 5`): create, reopen, rename, delete, and search; each stores its
+own provider/model/effort/session id. The Clock/Conversations popover has an
 always-visible search field (`Search conversations`) matching titles and full
 message text case-insensitively via an SQLite `search_text` column on
-`ai_conversations` (`user_version = 4`, migration adds the column and backfills
-existing conversations from stored history JSON, skipping malformed rows).
+`ai_conversations` (`user_version = 5`, migration adds the `effort` and
+`search_text` columns and backfills search text from stored history JSON,
+skipping malformed rows).
 Index `search_text` is rebuilt by `save_ai_conversation_state` from
 user/assistant message text (including attached file blocks; no
 `input_image`/base64 data, tool calls/outputs, reasoning or JSON keys; capped at
@@ -571,7 +597,7 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/update.rs` | Update rules: GitHub release parsing, strict `vMAJOR.MINOR.PATCH` comparison, bundled release notes, `updates.json` state, verified download + staging, PowerShell updater script + hidden launch. |
 | `src/http.rs` + `src/sha256.rs` | WinHTTP FFI client (TLS, system proxy, redirects, buffered GET/POST, 64 KiB streaming and cancellable SSE streams) and a dependency-free SHA-256 for asset digest checks and OAuth PKCE. Other OSes get a clear error. |
 | `src/engine/` | Worker pool, generation-aware multi-document job queue (`open_document`/`close_generation`/`request_render_for`/`request_text_for`/`retain_desired_multi`), hayro wrapper, compact text layer. |
-| `src/model.rs`, `src/storage.rs` | Marks, rotations, zoom/layout types, SQLite schema/API (books/progress, marks, settings incl. import preference + Recents + AI defaults, per-book layouts `book_layouts`, AI conversations/state `ai_conversations` incl. `search_text` index + `ai_conversation_state`, `user_version = 4` migration/backfill, ranked local conversation search, migration meta). |
+| `src/model.rs`, `src/storage.rs` | Marks, rotations, zoom/layout types, SQLite schema/API (books/progress, marks, settings incl. import preference + Recents + AI defaults, per-book layouts `book_layouts`, AI conversations/state `ai_conversations` incl. `effort` + `search_text` index + `ai_conversation_state`, `user_version = 5` migration/backfill, ranked local conversation search, migration meta). |
 | `build.rs` + `assets/jpdf.ico` + `examples/gen_icon.rs` | Build-time Windows resources (icon + version info via build-only `winresource`); `cargo run --release --example gen_icon` regenerates the multi-size `.ico` from `src/icon.rs`. |
 | `assets/fonts/` | Bundled Source Sans 3 Regular / SemiBold / Bold (OFL, licence in `OFL.txt`) embedded into `jpdf.exe` by `theme::install_fonts`. |
 | `installer/jpdf.iss` + `installer/build.ps1` | Inno Setup 6 per-user installer (PDF handler registration, uninstaller, default-app prompt) and one-command build to `dist/jpdf-setup-<version>.exe`. |
@@ -868,12 +894,18 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   with title + caption and a right-aligned control (`switch`, `segmented`,
   `cache_slider`, `undo_categories_picker`). Group labels are sentence-case
   muted ui_medium, not all-caps.
-  Groups: AI (two rows only: `Providers` with a quiet summary caption ("No
+  Groups: AI (three rows only: `Providers` with a quiet summary caption ("No
   providers connected." / "ChatGPT plan connected." / "OpenCode Go connected." /
   "ChatGPT plan and OpenCode Go connected." / "ChatGPT plan needs sign-in.";
   only the active ChatGPT profile counts as connected when `status == Connected`
-  or sharing is enabled) + Secondary "Manage providers" button, and
-  `Default model` with the provider-grouped picker/Refresh models popover),
+  or sharing is enabled) + Secondary "Manage providers" button, `Default model`
+  with the provider-grouped picker/Refresh models popover, and `Default effort`
+  (160×30 same style dropdown, tooltip-free; summary Auto or friendly effort
+  label, popover Auto + provider-reported effort union with check list and "No
+  effort options reported by providers." when empty; caption "Used for new AI
+  conversations when the model supports it."; stored as
+  `Settings.ai_default_effort`, empty = Auto; legacy Settings JSON without the
+  field loads as Auto)),
   Reading (Reopen where I left off, Remember view for each book,
   Remember tabs and splits for each book, Undo/Redo applies on, Default zoom,
   Default layout, Default scroll direction: Vertical / Horizontal), Library

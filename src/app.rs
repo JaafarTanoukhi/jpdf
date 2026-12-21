@@ -369,6 +369,7 @@ struct AiUiState {
     go_key_error: Option<String>,
     disconnect_busy: bool,
     settings_model_open: bool,
+    settings_effort_open: bool,
     chatgpt_models_open: bool,
     go_models_open: bool,
     /// Settings is showing the dedicated AI providers subpage.
@@ -471,6 +472,8 @@ struct AiTab {
     title: String,
     provider: ProviderId,
     model: String,
+    /// Provider-reported reasoning effort; empty means Auto.
+    effort: String,
     session_id: String,
     history: Vec<serde_json::Value>,
     entries: Vec<ChatEntry>,
@@ -487,6 +490,7 @@ struct AiTab {
     error_usage_limit: bool,
     tool_feedback: HashMap<String, (String, bool)>,
     model_menu_open: bool,
+    effort_menu_open: bool,
     history_menu_open: bool,
     conv_popover: ConversationsPopoverState,
     scroll_to_bottom: bool,
@@ -507,6 +511,7 @@ impl AiTab {
             title: record.title.clone(),
             provider: ProviderId::parse(&record.provider).unwrap_or(ProviderId::ChatGpt),
             model: record.model.clone(),
+            effort: record.effort.clone(),
             session_id: record.session_id.clone(),
             history,
             entries,
@@ -523,6 +528,7 @@ impl AiTab {
             error_usage_limit: false,
             tool_feedback: HashMap::new(),
             model_menu_open: false,
+            effort_menu_open: false,
             history_menu_open: false,
             conv_popover: ConversationsPopoverState::default(),
             scroll_to_bottom: true,
@@ -547,6 +553,7 @@ impl AiTab {
             title: self.title.clone(),
             provider: self.provider,
             model: self.model.clone(),
+            effort: self.effort.clone(),
             session_id: self.session_id.clone(),
             entries: ai_ui::parse_history(&self.history),
             history: self.history.clone(),
@@ -563,6 +570,7 @@ impl AiTab {
             error_usage_limit: false,
             tool_feedback: HashMap::new(),
             model_menu_open: false,
+            effort_menu_open: false,
             history_menu_open: false,
             conv_popover: ConversationsPopoverState::default(),
             scroll_to_bottom: true,
@@ -7821,6 +7829,8 @@ impl JpdfApp {
             })
             .map(ModelInfo::selection);
         let mut updates = Vec::new();
+        let settings = &self.settings;
+        let models = &self.ai_state.models;
         for (tab_id, tab) in self.ai_tabs.iter_mut() {
             if !tab.model.is_empty() {
                 continue;
@@ -7840,18 +7850,25 @@ impl JpdfApp {
                 fallback.clone()
             };
             if let Some(choice) = choice {
+                let effort =
+                    ai_resolve_effort_for_model(settings, models, choice.provider, &choice.model, &tab.effort);
                 tab.provider = choice.provider;
                 tab.model = choice.model.clone();
-                updates.push((*tab_id, tab.conversation_id.clone(), choice));
+                tab.effort = effort.clone();
+                updates.push((*tab_id, tab.conversation_id.clone(), choice, effort));
             }
         }
-        for (_, conversation_id, choice) in updates {
+        for (_, conversation_id, choice, effort) in updates {
+            let now = util::now_unix_secs();
             let _ = self.storage.set_ai_conversation_model(
                 &conversation_id,
                 choice.provider.as_str(),
                 &choice.model,
-                util::now_unix_secs(),
+                now,
             );
+            let _ = self
+                .storage
+                .set_ai_conversation_effort(&conversation_id, &effort, now);
         }
     }
 
@@ -8105,6 +8122,12 @@ impl JpdfApp {
         let id = format!("conv-{}", util::random_uuid_v4().ok()?);
         let session_id = responses::generate_session_id().unwrap_or_else(|_| format!("ses_{}", id));
         let selection = self.ai_default_selection();
+        let effort = ai_default_effort_for(
+            &self.settings,
+            &self.ai_state.models,
+            selection.provider,
+            &selection.model,
+        );
         let now = util::now_unix_secs();
         let record = AiConversationRecord {
             id,
@@ -8113,6 +8136,7 @@ impl JpdfApp {
             title: "New chat".to_string(),
             provider: selection.provider.as_str().to_string(),
             model: selection.model,
+            effort,
             session_id,
             created_at: now,
             updated_at: now,
@@ -8428,6 +8452,13 @@ impl JpdfApp {
         }
         let conversation_id = tab.conversation_id.clone();
         let saved = tab.saved;
+        let effort = ai_resolve_effort_for_model(
+            &self.settings,
+            &self.ai_state.models,
+            selection.provider,
+            &selection.model,
+            &tab.effort,
+        );
         for tab in self
             .ai_tabs
             .values_mut()
@@ -8438,14 +8469,55 @@ impl JpdfApp {
             }
             tab.provider = selection.provider;
             tab.model = selection.model.clone();
+            tab.effort = effort.clone();
             tab.error = None;
             tab.error_usage_limit = false;
         }
         if saved || self.storage.ai_conversation(&conversation_id).is_some() {
+            let now = util::now_unix_secs();
             let _ = self.storage.set_ai_conversation_model(
                 &conversation_id,
                 selection.provider.as_str(),
                 &selection.model,
+                now,
+            );
+            let _ = self
+                .storage
+                .set_ai_conversation_effort(&conversation_id, &effort, now);
+        }
+    }
+
+    fn ai_set_tab_effort(&mut self, tab_id: TabId, effort: String) {
+        let Some(tab) = self.ai_tabs.get(&tab_id) else {
+            return;
+        };
+        if tab.running() {
+            return;
+        }
+        let provider = tab.provider;
+        let model = tab.model.clone();
+        let valid = effort.is_empty()
+            || ai_model_efforts(&self.ai_state.models, provider, &model)
+                .is_some_and(|efforts| efforts.iter().any(|value| value == &effort));
+        if !valid {
+            return;
+        }
+        let conversation_id = tab.conversation_id.clone();
+        let saved = tab.saved;
+        for tab in self
+            .ai_tabs
+            .values_mut()
+            .filter(|tab| tab.conversation_id == conversation_id)
+        {
+            if tab.running() {
+                continue;
+            }
+            tab.effort = effort.clone();
+        }
+        if saved || self.storage.ai_conversation(&conversation_id).is_some() {
+            let _ = self.storage.set_ai_conversation_effort(
+                &conversation_id,
+                &effort,
                 util::now_unix_secs(),
             );
         }
@@ -8504,6 +8576,12 @@ impl JpdfApp {
             title: tab.title.clone(),
             provider: tab.provider.as_str().to_string(),
             model: tab.model.clone(),
+            effort: ai_effective_effort(
+                &self.ai_state.models,
+                tab.provider,
+                &tab.model,
+                &tab.effort,
+            ),
             session_id: tab.session_id.clone(),
             created_at: tab.created_at,
             updated_at: util::now_unix_secs(),
@@ -8593,6 +8671,12 @@ impl JpdfApp {
         }
         let provider = snapshot.provider;
         let model = snapshot.model.clone();
+        let effort = ai_effective_effort(
+            &self.ai_state.models,
+            provider,
+            &model,
+            &snapshot.effort,
+        );
         let supports_images = self
             .ai_model_info(provider, &model)
             .map(|info| info.supports_images)
@@ -8691,6 +8775,7 @@ impl JpdfApp {
             backend: AgentBackend {
                 provider,
                 model,
+                reasoning_effort: effort,
                 store: self.ai_store.clone(),
                 chatgpt_endpoints: None,
                 go_url_override: None,
@@ -9870,12 +9955,25 @@ impl JpdfApp {
         } else {
             format!("{} / {}", provider.label(), model_name)
         };
+        let effort_options = model_info
+            .as_ref()
+            .map(|info| info.reasoning_efforts.clone())
+            .unwrap_or_default();
+        let effort = ai_effective_effort(
+            &self.ai_state.models,
+            provider,
+            &model,
+            &snapshot.effort,
+        );
+        let effort_label = ai_effort_label(&effort);
+        let show_effort = provider_ready && !model.is_empty() && !effort_options.is_empty();
 
         enum Action {
             SelectConversation(String),
             RenameConversation(String, String),
             DeleteConversation(String),
             SetModel(ModelSelection),
+            SetEffort(String),
             Send,
             Stop,
             RemoveImage(usize),
@@ -9889,6 +9987,7 @@ impl JpdfApp {
 
         let composer_side = (((ui.available_width() - 780.0) * 0.5).max(16.0)).min(240.0) as i8;
         let mut model_anchor: Option<Response> = None;
+        let mut effort_anchor: Option<Response> = None;
         let mut history_anchor: Option<Response> = None;
         let composer = egui::Panel::bottom(Id::unique(("jpdf-ai-composer-panel", tab_id)))
             .frame(
@@ -9984,6 +10083,7 @@ impl JpdfApp {
                         }
                     });
                 let mut model_open = tab.model_menu_open;
+                let mut effort_open = tab.effort_menu_open;
                 let mut history_open = tab.history_menu_open;
                 let mut remove_image = None;
                 let mut remove_file = None;
@@ -10087,7 +10187,10 @@ impl JpdfApp {
                         ui.add_space(6.0);
                         let row_w = ui.available_width();
                         let model_label_w = text_width(ui, &model_label, fonts::ui(12.5));
-                        let footer = composer_footer_layout(row_w, model_label_w);
+                        let effort_label_w = show_effort
+                            .then(|| text_width(ui, &effort_label, fonts::ui(12.5)));
+                        let footer =
+                            composer_footer_layout(row_w, model_label_w, effort_label_w);
                         let (row_rect, _) = ui.allocate_exact_size(
                             vec2(row_w, COMPOSER_CONTROL_SIZE),
                             Sense::hover(),
@@ -10126,7 +10229,7 @@ impl JpdfApp {
                                 Id::unique(("jpdf-ai-composer-model", tab_id)),
                                 Sense::click(),
                             );
-                            paint_composer_model_button(
+                            paint_composer_selector_button(
                                 ui,
                                 pal,
                                 rect,
@@ -10141,9 +10244,45 @@ impl JpdfApp {
                             let resp = resp.on_hover_text(format!("Model: {model_label}"));
                             if resp.clicked() {
                                 model_open = !model_open;
+                                effort_open = false;
                                 history_open = false;
                             }
                             model_anchor = Some(resp);
+                        }
+                        if show_effort && footer.effort_w > 0.0 {
+                            let rect = Rect::from_min_size(
+                                origin + vec2(footer.effort_x, 0.0),
+                                vec2(footer.effort_w, COMPOSER_CONTROL_SIZE),
+                            );
+                            let resp = ui.interact(
+                                rect,
+                                Id::unique(("jpdf-ai-composer-effort", tab_id)),
+                                Sense::click(),
+                            );
+                            paint_composer_selector_button(
+                                ui,
+                                pal,
+                                rect,
+                                &resp,
+                                effort_open,
+                                &effort_label,
+                                !effort.is_empty(),
+                            );
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            let tooltip = if effort.is_empty() {
+                                "Effort: Auto (model default)".to_string()
+                            } else {
+                                format!("Effort: {effort_label}")
+                            };
+                            let resp = resp.on_hover_text(tooltip);
+                            if resp.clicked() {
+                                effort_open = !effort_open;
+                                model_open = false;
+                                history_open = false;
+                            }
+                            effort_anchor = Some(resp);
                         }
                         if footer.conversation_w > 0.0 {
                             let rect = Rect::from_min_size(
@@ -10166,6 +10305,7 @@ impl JpdfApp {
                             if resp.clicked() {
                                 history_open = !history_open;
                                 model_open = false;
+                                effort_open = false;
                                 if history_open {
                                     tab.conv_popover = ConversationsPopoverState {
                                         focus_search: true,
@@ -10231,6 +10371,7 @@ impl JpdfApp {
                 }
                 tab.composer_focused = response.has_focus();
                 tab.model_menu_open = model_open;
+                tab.effort_menu_open = effort_open;
                 tab.history_menu_open = history_open;
                 if let Some(index) = remove_image {
                     actions.push(Action::RemoveImage(index));
@@ -10413,6 +10554,65 @@ impl JpdfApp {
                 });
             if let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
                 tab.model_menu_open = is_open;
+            }
+        }
+
+        if let Some(anchor) = effort_anchor {
+            let Some(snapshot) = self.ai_tabs.get(&tab_id) else {
+                return;
+            };
+            let mut is_open = snapshot.effort_menu_open;
+            let current_effort = ai_effective_effort(
+                &self.ai_state.models,
+                snapshot.provider,
+                &snapshot.model,
+                &snapshot.effort,
+            );
+            let options = ai_model_efforts(&self.ai_state.models, snapshot.provider, &snapshot.model)
+                .map(|values| values.to_vec())
+                .unwrap_or_default();
+            Popup::from_response(&anchor)
+                .open_bool(&mut is_open)
+                .kind(PopupKind::Menu)
+                .layout(Layout::top_down_justified(Align::Min))
+                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                .align(RectAlign::TOP_END)
+                .gap(6.0)
+                .width(160.0)
+                .frame(popover_frame(pal))
+                .show(|ui| {
+                    ui.set_width(148.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    if menu_item(
+                        ui,
+                        pal,
+                        None,
+                        "Auto",
+                        None,
+                        Some(current_effort.is_empty()),
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::SetEffort(String::new()));
+                    }
+                    for value in &options {
+                        let label = ai_effort_label(value);
+                        if menu_item(
+                            ui,
+                            pal,
+                            None,
+                            &label,
+                            None,
+                            Some(current_effort == *value),
+                        )
+                        .clicked()
+                        {
+                            actions.push(Action::SetEffort(value.clone()));
+                        }
+                    }
+                });
+            if let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
+                tab.effort_menu_open = is_open;
             }
         }
 
@@ -10874,6 +11074,13 @@ impl JpdfApp {
                     self.ai_set_tab_model(&ctx, tab_id, selection);
                     if let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
                         tab.model_menu_open = false;
+                        tab.effort_menu_open = false;
+                    }
+                }
+                Action::SetEffort(effort) => {
+                    self.ai_set_tab_effort(tab_id, effort);
+                    if let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
+                        tab.effort_menu_open = false;
                     }
                 }
                 Action::Send => self.ai_send_message(&ctx, tab_id),
@@ -11033,6 +11240,130 @@ fn ai_set_model_enabled(settings: &mut Settings, provider: ProviderId, model: &s
     }
 }
 
+/// Friendly label for a provider-reported effort value; empty is Auto.
+fn ai_effort_label(effort: &str) -> String {
+    let trimmed = effort.trim();
+    if trimmed.is_empty() {
+        return "Auto".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "xhigh" {
+        return "Extra high".to_string();
+    }
+    let mut chars = lower.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => "Auto".to_string(),
+    }
+}
+
+fn ai_model_efforts<'a>(
+    models: &'a [ModelInfo],
+    provider: ProviderId,
+    model: &str,
+) -> Option<&'a [String]> {
+    models
+        .iter()
+        .find(|info| info.provider == provider && info.id == model)
+        .map(|info| info.reasoning_efforts.as_slice())
+}
+
+/// Effort that will actually be sent/displayed: only values reported by the
+/// provider for this model survive once the model list is loaded.
+fn ai_effective_effort(
+    models: &[ModelInfo],
+    provider: ProviderId,
+    model: &str,
+    effort: &str,
+) -> String {
+    let effort = effort.trim();
+    if effort.is_empty() {
+        return String::new();
+    }
+    match ai_model_efforts(models, provider, model) {
+        Some(efforts) if efforts.iter().any(|value| value == effort) => effort.to_string(),
+        Some(_) => String::new(),
+        None => effort.to_string(),
+    }
+}
+
+/// Effort to keep when switching this conversation to another model: keep the
+/// current value if still reported, otherwise fall back to the Settings
+/// default when supported, else Auto. Auto stays Auto.
+fn ai_resolve_effort_for_model(
+    settings: &Settings,
+    models: &[ModelInfo],
+    provider: ProviderId,
+    model: &str,
+    current: &str,
+) -> String {
+    let Some(efforts) = ai_model_efforts(models, provider, model) else {
+        return ai_effective_effort(models, provider, model, current);
+    };
+    if efforts.is_empty() {
+        return String::new();
+    }
+    let current = current.trim();
+    if !current.is_empty() && efforts.iter().any(|value| value == current) {
+        return current.to_string();
+    }
+    let default = settings.ai_default_effort.trim();
+    if !current.is_empty() && !default.is_empty() && efforts.iter().any(|value| value == default) {
+        return default.to_string();
+    }
+    String::new()
+}
+
+/// Default effort seeded into a new conversation when its model reports it.
+fn ai_default_effort_for(
+    settings: &Settings,
+    models: &[ModelInfo],
+    provider: ProviderId,
+    model: &str,
+) -> String {
+    let default = settings.ai_default_effort.trim();
+    if default.is_empty() {
+        return String::new();
+    }
+    match ai_model_efforts(models, provider, model) {
+        Some(efforts) if !efforts.iter().any(|value| value == default) => String::new(),
+        _ => default.to_string(),
+    }
+}
+
+fn ai_effort_rank(effort: &str) -> u8 {
+    match effort.to_ascii_lowercase().as_str() {
+        "minimal" => 0,
+        "low" => 1,
+        "medium" => 2,
+        "high" => 3,
+        "xhigh" => 4,
+        "max" => 5,
+        _ => 6,
+    }
+}
+
+/// Union of efforts reported by enabled models, canonical order then name.
+fn ai_collect_reported_efforts(models: &[ModelInfo], settings: &Settings) -> Vec<String> {
+    let mut efforts: Vec<String> = Vec::new();
+    for info in models {
+        if !ai_model_enabled(settings, info.provider, &info.id) {
+            continue;
+        }
+        for effort in &info.reasoning_efforts {
+            if !efforts.contains(effort) {
+                efforts.push(effort.clone());
+            }
+        }
+    }
+    efforts.sort_by(|a, b| {
+        ai_effort_rank(a)
+            .cmp(&ai_effort_rank(b))
+            .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
+    });
+    efforts
+}
+
 /// Inline danger text row inside a provider panel, aligned with the 14 px
 /// horizontal padding of settings rows.
 fn ai_settings_error_line(ui: &mut Ui, pal: &Palette, text: &str) {
@@ -11069,6 +11400,45 @@ fn ai_provider_divider(ui: &mut Ui, pal: &Palette) {
         rect.center().y,
         Stroke::new(1.0, pal.hairline_soft),
     );
+}
+
+/// Secondary-style 30 px dropdown trigger for Settings → AI pickers.
+fn ai_settings_dropdown_button(
+    ui: &mut Ui,
+    pal: &Palette,
+    width: f32,
+    label: &str,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
+    let painter = ui.painter().with_clip_rect(ui.clip_rect());
+    let hovered = response.hovered();
+    let radius = CornerRadius::same(4);
+    painter.rect_filled(rect, radius, if hovered { pal.hover } else { pal.surface });
+    painter.rect_stroke(
+        rect.shrink(0.5),
+        radius,
+        Stroke::new(1.0, pal.hairline),
+        StrokeKind::Inside,
+    );
+    paint_truncated(
+        &painter,
+        pos2(rect.min.x + 10.0, rect.center().y - 8.5),
+        (rect.width() - 20.0 - 18.0 - 4.0).max(0.0),
+        label,
+        fonts::ui_medium(12.5),
+        pal.ink,
+    );
+    paint_icon(
+        &painter,
+        Rect::from_center_size(pos2(rect.max.x - 14.0, rect.center().y), Vec2::splat(13.0)),
+        Icon::ChevronDown,
+        pal.muted,
+        1.6,
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    response
 }
 
 /// Shared secondary-style multi-pick trigger + popover (settings "Undo/Redo
@@ -11309,45 +11679,7 @@ impl JpdfApp {
                 true,
                 236.0,
                 |ui| {
-                    let (rect, response) =
-                        ui.allocate_exact_size(vec2(236.0, 30.0), Sense::click());
-                    {
-                        let painter = ui.painter().with_clip_rect(ui.clip_rect());
-                        let hovered = response.hovered();
-                        let radius = CornerRadius::same(4);
-                        painter.rect_filled(
-                            rect,
-                            radius,
-                            if hovered { pal.hover } else { pal.surface },
-                        );
-                        painter.rect_stroke(
-                            rect.shrink(0.5),
-                            radius,
-                            Stroke::new(1.0, pal.hairline),
-                            StrokeKind::Inside,
-                        );
-                        paint_truncated(
-                            &painter,
-                            pos2(rect.min.x + 10.0, rect.center().y - 8.5),
-                            (rect.width() - 20.0 - 18.0 - 4.0).max(0.0),
-                            &current_label,
-                            fonts::ui_medium(12.5),
-                            pal.ink,
-                        );
-                        paint_icon(
-                            &painter,
-                            Rect::from_center_size(
-                                pos2(rect.max.x - 14.0, rect.center().y),
-                                Vec2::splat(13.0),
-                            ),
-                            Icon::ChevronDown,
-                            pal.muted,
-                            1.6,
-                        );
-                    }
-                    if response.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
+                    let response = ai_settings_dropdown_button(ui, pal, 236.0, &current_label);
                     if response.clicked() {
                         open = !open;
                     }
@@ -11469,6 +11801,91 @@ impl JpdfApp {
             if let Some(selection) = picked_default {
                 settings.ai_default_provider = selection.provider.as_str().to_string();
                 settings.ai_default_model = selection.model;
+            }
+
+            let reported_efforts = ai_collect_reported_efforts(&models, settings);
+            let effort_label = ai_effort_label(&settings.ai_default_effort);
+            let mut effort_open = ai_state.settings_effort_open;
+            let mut picked_effort: Option<String> = None;
+            setting_row(
+                ui,
+                pal,
+                "Default effort",
+                "Used for new AI conversations when the model supports it.",
+                true,
+                160.0,
+                |ui| {
+                    let response = ai_settings_dropdown_button(ui, pal, 160.0, &effort_label);
+                    if response.clicked() {
+                        effort_open = !effort_open;
+                    }
+                    let mut is_open = effort_open;
+                    Popup::from_response(&response)
+                        .open_bool(&mut is_open)
+                        .kind(PopupKind::Menu)
+                        .layout(Layout::top_down_justified(Align::Min))
+                        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                        .align(RectAlign::BOTTOM_END)
+                        .gap(6.0)
+                        .width(176.0)
+                        .frame(popover_frame(pal))
+                        .show(|ui| {
+                            ui.set_width(164.0);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            if menu_item(
+                                ui,
+                                pal,
+                                None,
+                                "Auto",
+                                None,
+                                Some(settings.ai_default_effort.is_empty()),
+                            )
+                            .clicked()
+                            {
+                                picked_effort = Some(String::new());
+                            }
+                            for effort in &reported_efforts {
+                                let label = ai_effort_label(effort);
+                                if menu_item(
+                                    ui,
+                                    pal,
+                                    None,
+                                    &label,
+                                    None,
+                                    Some(settings.ai_default_effort == *effort),
+                                )
+                                .clicked()
+                                {
+                                    picked_effort = Some(effort.clone());
+                                }
+                            }
+                            if reported_efforts.is_empty() {
+                                ui.add_space(4.0);
+                                let message = if loading {
+                                    "Loading models…"
+                                } else {
+                                    "No effort options reported by providers."
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(message)
+                                            .font(fonts::ui(11.5))
+                                            .color(pal.muted),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(4.0);
+                            }
+                        });
+                    if picked_effort.is_some() {
+                        is_open = false;
+                    }
+                    effort_open = is_open;
+                },
+            );
+            ai_state.settings_effort_open = effort_open;
+            if let Some(effort) = picked_effort {
+                settings.ai_default_effort = effort;
             }
         });
     }
@@ -16629,21 +17046,29 @@ const COMPOSER_CONTROL_GAP: f32 = 4.0;
 const COMPOSER_SEND_GAP: f32 = 6.0;
 
 /// Relative geometry of the compact AI composer footer: paperclip Attach files,
-/// model selector, Clock Conversations button and the Send/Stop action pinned
+/// model selector, optional effort selector (only for models that report
+/// effort values), Clock Conversations button and the Send/Stop action pinned
 /// right. The conversation selector is always a 28 px Clock icon button and
-/// drops out in very narrow panes.
+/// drops out in very narrow panes; the effort selector is only laid out when
+/// it fits beside the model selector and Clock button.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct ComposerFooterLayout {
     attach_w: f32,
     model_x: f32,
     model_w: f32,
+    effort_x: f32,
+    effort_w: f32,
     conversation_x: f32,
     conversation_w: f32,
     send_x: f32,
     send_w: f32,
 }
 
-fn composer_footer_layout(width: f32, model_label_w: f32) -> ComposerFooterLayout {
+fn composer_footer_layout(
+    width: f32,
+    model_label_w: f32,
+    effort_label_w: Option<f32>,
+) -> ComposerFooterLayout {
     let width = width.max(0.0);
     let mut layout = ComposerFooterLayout::default();
     if width < COMPOSER_CONTROL_SIZE {
@@ -16659,7 +17084,24 @@ fn composer_footer_layout(width: f32, model_label_w: f32) -> ComposerFooterLayou
     let cursor = COMPOSER_CONTROL_SIZE + COMPOSER_CONTROL_GAP;
     let remaining = (left_end - cursor).max(0.0);
     let model_natural = 29.0 + model_label_w;
-    if remaining >= 80.0 {
+    let effort_natural = effort_label_w.map(|label_w| (29.0 + label_w).clamp(56.0, 120.0));
+    let effort_required = effort_natural.map(|effort_w| {
+        48.0 + COMPOSER_CONTROL_GAP + effort_w + COMPOSER_CONTROL_GAP + COMPOSER_CONTROL_SIZE
+    });
+    if let (Some(effort_w), Some(required)) = (effort_natural, effort_required)
+        && remaining >= required
+    {
+        let conv_w = COMPOSER_CONTROL_SIZE;
+        let model_w = model_natural.min(
+            remaining - COMPOSER_CONTROL_GAP - effort_w - COMPOSER_CONTROL_GAP - conv_w,
+        );
+        layout.model_x = cursor;
+        layout.model_w = model_w;
+        layout.effort_x = cursor + model_w + COMPOSER_CONTROL_GAP;
+        layout.effort_w = effort_w;
+        layout.conversation_x = layout.effort_x + effort_w + COMPOSER_CONTROL_GAP;
+        layout.conversation_w = conv_w;
+    } else if remaining >= 80.0 {
         let conv_w = COMPOSER_CONTROL_SIZE;
         let model_w = model_natural.min(remaining - COMPOSER_CONTROL_GAP - conv_w);
         layout.model_x = cursor;
@@ -16673,7 +17115,7 @@ fn composer_footer_layout(width: f32, model_label_w: f32) -> ComposerFooterLayou
     layout
 }
 
-fn paint_composer_model_button(
+fn paint_composer_selector_button(
     ui: &Ui,
     pal: &Palette,
     rect: Rect,
@@ -18215,6 +18657,7 @@ mod tests {
             title: title.to_string(),
             provider: "chatgpt".to_string(),
             model: "gpt-6.2-sol".to_string(),
+            effort: String::new(),
             session_id: "ses_test".to_string(),
             created_at: 1,
             updated_at: 2,
@@ -18254,7 +18697,7 @@ mod tests {
     fn composer_footer_layout_fits_wide_and_narrow_panes() {
         // Wide desktop composer: attach, model label, Clock Conversations and Send
         // all fit without overlap and Send stays pinned right.
-        let wide = composer_footer_layout(744.0, 160.0);
+        let wide = composer_footer_layout(744.0, 160.0, None);
         assert_eq!(wide.attach_w, 28.0);
         assert_eq!(wide.send_w, 28.0);
         assert_eq!(wide.send_x + wide.send_w, 744.0);
@@ -18265,7 +18708,7 @@ mod tests {
 
         // Half-split pane: the Clock button still fits and the model slot takes
         // the remaining room (truncating its label in paint).
-        let split = composer_footer_layout(338.0, 240.0);
+        let split = composer_footer_layout(338.0, 240.0, None);
         assert_eq!(split.conversation_w, 28.0);
         assert!(split.model_w > 48.0);
         assert!(split.model_x + split.model_w <= split.conversation_x);
@@ -18273,23 +18716,145 @@ mod tests {
         assert!(split.send_x + split.send_w <= 338.0 + 0.001);
 
         // Narrow split: the Clock button keeps its slot while the model shrinks.
-        let narrow = composer_footer_layout(220.0, 240.0);
+        let narrow = composer_footer_layout(220.0, 240.0, None);
         assert_eq!(narrow.conversation_w, 28.0);
         assert!(narrow.model_w >= 48.0);
         assert!(narrow.conversation_x + narrow.conversation_w <= narrow.send_x - COMPOSER_SEND_GAP + 0.001);
         assert!(narrow.model_x + narrow.model_w <= narrow.conversation_x);
 
         // Very narrow: model only, never overlapping the send button.
-        let tiny = composer_footer_layout(120.0, 240.0);
+        let tiny = composer_footer_layout(120.0, 240.0, None);
         assert_eq!(tiny.conversation_w, 0.0);
         assert!(tiny.model_w > 0.0);
         assert!(tiny.model_x + tiny.model_w <= tiny.send_x - COMPOSER_SEND_GAP + 0.001);
 
         // Unusable width: no controls overlap.
-        let zero = composer_footer_layout(10.0, 240.0);
+        let zero = composer_footer_layout(10.0, 240.0, None);
         assert_eq!(zero.attach_w, 0.0);
         assert_eq!(zero.model_w, 0.0);
+        assert_eq!(zero.effort_w, 0.0);
         assert_eq!(zero.send_w, 0.0);
+
+        // Model-reported effort options add a selector between the model and
+        // Clock buttons when everything fits.
+        let wide_effort = composer_footer_layout(744.0, 160.0, Some(24.0));
+        assert_eq!(wide_effort.effort_w, 56.0);
+        assert!(wide_effort.effort_x >= wide_effort.model_x + wide_effort.model_w);
+        assert!(wide_effort.effort_x + wide_effort.effort_w <= wide_effort.conversation_x);
+        assert_eq!(wide_effort.conversation_w, 28.0);
+        assert!(
+            wide_effort.conversation_x + wide_effort.conversation_w
+                <= wide_effort.send_x - COMPOSER_SEND_GAP + 0.001
+        );
+        let split_effort = composer_footer_layout(338.0, 240.0, Some(54.0));
+        assert!(split_effort.effort_w >= 56.0);
+        assert!(split_effort.model_w >= 48.0);
+        assert!(split_effort.model_x + split_effort.model_w <= split_effort.effort_x);
+        assert!(split_effort.effort_x + split_effort.effort_w <= split_effort.conversation_x);
+        assert!(
+            split_effort.conversation_x + split_effort.conversation_w
+                <= split_effort.send_x - COMPOSER_SEND_GAP + 0.001
+        );
+        // Too tight for the effort selector: it drops out while model + Clock stay.
+        let tight_effort = composer_footer_layout(200.0, 240.0, Some(24.0));
+        assert_eq!(tight_effort.effort_w, 0.0);
+        assert_eq!(tight_effort.conversation_w, 28.0);
+        assert!(tight_effort.model_w > 48.0);
+    }
+
+    #[test]
+    fn ai_effort_lists_and_defaults_follow_provider_values() {
+        let mut settings = Settings::default();
+        settings.ai_default_effort = "max".to_string();
+        let models = vec![
+            ModelInfo {
+                provider: ProviderId::OpenCodeGo,
+                id: "deepseek".to_string(),
+                name: "DeepSeek".to_string(),
+                supports_tools: true,
+                supports_images: false,
+                context_window: None,
+                max_output: None,
+                reasoning_efforts: vec!["low".to_string(), "high".to_string(), "max".to_string()],
+            },
+            ModelInfo {
+                provider: ProviderId::ChatGpt,
+                id: "gpt".to_string(),
+                name: "GPT".to_string(),
+                supports_tools: true,
+                supports_images: true,
+                context_window: None,
+                max_output: None,
+                reasoning_efforts: vec![
+                    "minimal".to_string(),
+                    "low".to_string(),
+                    "medium".to_string(),
+                    "high".to_string(),
+                    "xhigh".to_string(),
+                ],
+            },
+            ModelInfo {
+                provider: ProviderId::OpenCodeGo,
+                id: "plain".to_string(),
+                name: "Plain".to_string(),
+                supports_tools: true,
+                supports_images: false,
+                context_window: None,
+                max_output: None,
+                reasoning_efforts: Vec::new(),
+            },
+        ];
+        assert_eq!(ai_effort_label(""), "Auto");
+        assert_eq!(ai_effort_label("max"), "Max");
+        assert_eq!(ai_effort_label("xhigh"), "Extra high");
+        assert_eq!(ai_effort_label("custom-level"), "Custom-level");
+        assert_eq!(
+            ai_effective_effort(&models, ProviderId::OpenCodeGo, "deepseek", "max"),
+            "max"
+        );
+        assert_eq!(
+            ai_effective_effort(&models, ProviderId::OpenCodeGo, "deepseek", "medium"),
+            ""
+        );
+        assert_eq!(
+            ai_default_effort_for(&settings, &models, ProviderId::OpenCodeGo, "deepseek"),
+            "max"
+        );
+        assert_eq!(
+            ai_default_effort_for(&settings, &models, ProviderId::ChatGpt, "gpt"),
+            ""
+        );
+        assert_eq!(
+            ai_default_effort_for(&settings, &models, ProviderId::OpenCodeGo, "plain"),
+            ""
+        );
+        assert_eq!(
+            ai_resolve_effort_for_model(
+                &settings,
+                &models,
+                ProviderId::OpenCodeGo,
+                "deepseek",
+                "high"
+            ),
+            "high"
+        );
+        settings.ai_default_effort = "low".to_string();
+        assert_eq!(
+            ai_resolve_effort_for_model(&settings, &models, ProviderId::ChatGpt, "gpt", "max"),
+            "low"
+        );
+        assert_eq!(
+            ai_resolve_effort_for_model(&settings, &models, ProviderId::OpenCodeGo, "plain", "low"),
+            ""
+        );
+        assert_eq!(
+            ai_resolve_effort_for_model(&settings, &models, ProviderId::OpenCodeGo, "deepseek", ""),
+            ""
+        );
+        assert_eq!(
+            ai_collect_reported_efforts(&models, &settings),
+            vec!["minimal", "low", "medium", "high", "xhigh", "max"]
+        );
     }
 
     #[test]
@@ -18518,6 +19083,7 @@ mod tests {
             title: title.to_string(),
             provider: "chatgpt".to_string(),
             model: "gpt-6.2-sol".to_string(),
+            effort: String::new(),
             session_id: format!("ses_{id}"),
             created_at: 1,
             updated_at,

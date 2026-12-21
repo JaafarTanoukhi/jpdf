@@ -30,6 +30,8 @@ pub struct UserInput {
 pub struct AgentBackend {
     pub provider: ProviderId,
     pub model: String,
+    /// Empty means Auto (omit `reasoning.effort`).
+    pub reasoning_effort: String,
     pub store: CredentialStore,
     /// None uses OpenAI's published discovery endpoints; tests pass local ones.
     pub chatgpt_endpoints: Option<ChatGptEndpoints>,
@@ -413,6 +415,7 @@ pub fn run(job: AgentJob) {
             &instructions,
             &input_for_request,
             offered,
+            (!backend.reasoning_effort.is_empty()).then_some(backend.reasoning_effort.as_str()),
         );
         let mut text_acc = String::new();
         let mut reasoning_acc = String::new();
@@ -735,6 +738,7 @@ mod tests {
             backend: AgentBackend {
                 provider: ProviderId::OpenCodeGo,
                 model: "test-model".to_string(),
+                reasoning_effort: "max".to_string(),
                 store,
                 chatgpt_endpoints: None,
                 go_url_override: Some(server.url.clone()),
@@ -802,6 +806,7 @@ mod tests {
         assert!(first_body["tools"].is_array());
         assert_eq!(first_body["store"], false);
         assert_eq!(first_body["stream"], true);
+        assert_eq!(first_body["reasoning"]["effort"], "max");
         assert_eq!(first_body["input"][0]["role"], "user");
         assert!(first_body["input"][0]["content"].as_array().is_some_and(|parts| {
             parts.iter().any(|part| {
@@ -843,6 +848,7 @@ mod tests {
             backend: AgentBackend {
                 provider: ProviderId::OpenCodeGo,
                 model: "test-model".to_string(),
+                reasoning_effort: String::new(),
                 store,
                 chatgpt_endpoints: None,
                 go_url_override: Some(server.url.clone()),
@@ -919,6 +925,7 @@ mod tests {
             backend: AgentBackend {
                 provider: ProviderId::OpenCodeGo,
                 model: "test-model".to_string(),
+                reasoning_effort: String::new(),
                 store,
                 chatgpt_endpoints: None,
                 go_url_override: Some(server.url.clone()),
@@ -993,6 +1000,7 @@ mod tests {
             backend: AgentBackend {
                 provider: ProviderId::OpenCodeGo,
                 model: "test-model".to_string(),
+                reasoning_effort: String::new(),
                 store,
                 chatgpt_endpoints: None,
                 go_url_override: None,
@@ -1085,6 +1093,7 @@ mod tests {
             backend: AgentBackend {
                 provider: ProviderId::ChatGpt,
                 model: "gpt-6.2-sol".to_string(),
+                reasoning_effort: String::new(),
                 store,
                 chatgpt_endpoints: Some(endpoints),
                 go_url_override: None,

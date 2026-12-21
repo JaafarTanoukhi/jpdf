@@ -94,6 +94,8 @@ pub struct Settings {
     /// Last selected AI provider (`chatgpt` / `opencode-go`) and model.
     pub ai_default_provider: String,
     pub ai_default_model: String,
+    /// Default reasoning effort for new AI conversations (empty = Auto).
+    pub ai_default_effort: String,
     /// Model ids the user hid from each provider's model picker.
     pub ai_chatgpt_disabled_models: Vec<String>,
     pub ai_opencode_go_disabled_models: Vec<String>,
@@ -117,6 +119,7 @@ impl Default for Settings {
             undo_categories: UndoCategories::default(),
             ai_default_provider: String::new(),
             ai_default_model: String::new(),
+            ai_default_effort: String::new(),
             ai_chatgpt_disabled_models: Vec::new(),
             ai_opencode_go_disabled_models: Vec::new(),
         }
@@ -165,6 +168,8 @@ pub struct AiConversationRecord {
     /// Provider id string (`chatgpt` / `opencode-go`).
     pub provider: String,
     pub model: String,
+    /// Provider-reported reasoning effort value; empty means Auto.
+    pub effort: String,
     /// Stable provider session id (sent as `x-opencode-session` for Go).
     pub session_id: String,
     pub created_at: i64,
@@ -266,6 +271,7 @@ CREATE TABLE IF NOT EXISTS ai_conversations (
     title TEXT NOT NULL,
     provider TEXT NOT NULL,
     model TEXT NOT NULL,
+    effort TEXT NOT NULL DEFAULT '',
     session_id TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
@@ -277,7 +283,7 @@ CREATE TABLE IF NOT EXISTS ai_conversation_state (
     history TEXT NOT NULL,
     overlays TEXT NOT NULL DEFAULT '[]'
 );
-PRAGMA user_version = 4;
+PRAGMA user_version = 5;
 ";
 
 pub struct Storage {
@@ -317,7 +323,12 @@ impl Storage {
             )?;
             Self::backfill_ai_search_text(conn)?;
         }
-        conn.execute_batch("PRAGMA user_version = 4;")?;
+        if !Self::column_exists(conn, "ai_conversations", "effort")? {
+            conn.execute_batch(
+                "ALTER TABLE ai_conversations ADD COLUMN effort TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        conn.execute_batch("PRAGMA user_version = 5;")?;
         Ok(())
     }
 
@@ -470,7 +481,7 @@ impl Storage {
 
     pub fn ai_conversations_for_book(&self, book_path: &str) -> Vec<AiConversationRecord> {
         let Ok(mut stmt) = self.conn.prepare(
-            "SELECT id, book_path, book_title, title, provider, model, session_id, created_at, updated_at
+            "SELECT id, book_path, book_title, title, provider, model, effort, session_id, created_at, updated_at
              FROM ai_conversations WHERE book_path = ?1 ORDER BY updated_at DESC, created_at DESC",
         ) else {
             return Vec::new();
@@ -482,7 +493,7 @@ impl Storage {
 
     pub fn ai_all_conversations(&self) -> Vec<AiConversationRecord> {
         let Ok(mut stmt) = self.conn.prepare(
-            "SELECT id, book_path, book_title, title, provider, model, session_id, created_at, updated_at
+            "SELECT id, book_path, book_title, title, provider, model, effort, session_id, created_at, updated_at
              FROM ai_conversations ORDER BY updated_at DESC",
         ) else {
             return Vec::new();
@@ -500,16 +511,17 @@ impl Storage {
             title: row.get(3)?,
             provider: row.get(4)?,
             model: row.get(5)?,
-            session_id: row.get(6)?,
-            created_at: row.get(7)?,
-            updated_at: row.get(8)?,
+            effort: row.get(6)?,
+            session_id: row.get(7)?,
+            created_at: row.get(8)?,
+            updated_at: row.get(9)?,
         })
     }
 
     pub fn ai_conversation(&self, id: &str) -> Option<AiConversationRecord> {
         self.conn
             .query_row(
-                "SELECT id, book_path, book_title, title, provider, model, session_id, created_at, updated_at
+                "SELECT id, book_path, book_title, title, provider, model, effort, session_id, created_at, updated_at
                  FROM ai_conversations WHERE id = ?1",
                 params![id],
                 Self::row_to_ai_conversation,
@@ -521,8 +533,8 @@ impl Storage {
 
     pub fn insert_ai_conversation(&self, record: &AiConversationRecord) -> rusqlite::Result<()> {
         self.conn.execute(
-            "INSERT INTO ai_conversations (id, book_path, book_title, title, provider, model, session_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO ai_conversations (id, book_path, book_title, title, provider, model, effort, session_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 record.id,
                 record.book_path,
@@ -530,6 +542,7 @@ impl Storage {
                 record.title,
                 record.provider,
                 record.model,
+                record.effort,
                 record.session_id,
                 record.created_at,
                 record.updated_at
@@ -560,6 +573,19 @@ impl Storage {
         Ok(())
     }
 
+    pub fn set_ai_conversation_effort(
+        &self,
+        id: &str,
+        effort: &str,
+        updated_at: i64,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE ai_conversations SET effort = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, effort, updated_at],
+        )?;
+        Ok(())
+    }
+
     pub fn touch_ai_conversation(&self, id: &str, updated_at: i64) -> rusqlite::Result<()> {
         self.conn.execute(
             "UPDATE ai_conversations SET updated_at = ?2 WHERE id = ?1",
@@ -586,7 +612,7 @@ impl Storage {
         query: &str,
     ) -> Vec<AiConversationSearchResult> {
         let Ok(mut stmt) = self.conn.prepare(
-            "SELECT id, book_path, book_title, title, provider, model, session_id, created_at, updated_at, search_text
+            "SELECT id, book_path, book_title, title, provider, model, effort, session_id, created_at, updated_at, search_text
              FROM ai_conversations WHERE book_path = ?1 ORDER BY updated_at DESC, created_at DESC",
         ) else {
             return Vec::new();
@@ -595,7 +621,7 @@ impl Storage {
             .query_map(params![book_path], |row| {
                 Ok((
                     Self::row_to_ai_conversation(row)?,
-                    row.get::<_, String>(9)?,
+                    row.get::<_, String>(10)?,
                 ))
             })
             .map(|rows| rows.filter_map(|row| row.ok()).collect())
@@ -1220,6 +1246,7 @@ mod tests {
         custom.import_preference = ImportPreference::Copy;
         custom.ai_default_provider = "opencode-go".to_string();
         custom.ai_default_model = "gpt-6.2-sol".to_string();
+        custom.ai_default_effort = "high".to_string();
         custom.ai_chatgpt_disabled_models = vec!["gpt-6.2-sol".to_string()];
         custom.ai_opencode_go_disabled_models = vec!["glm-5".to_string(), "kimi-k2".to_string()];
         custom.undo_categories.zoom = false;
@@ -1238,6 +1265,7 @@ mod tests {
         assert_eq!(loaded.import_preference, ImportPreference::Copy);
         assert_eq!(loaded.ai_default_provider, "opencode-go");
         assert_eq!(loaded.ai_default_model, "gpt-6.2-sol");
+        assert_eq!(loaded.ai_default_effort, "high");
         assert_eq!(loaded.ai_chatgpt_disabled_models, vec!["gpt-6.2-sol"]);
         assert_eq!(
             loaded.ai_opencode_go_disabled_models,
@@ -1254,6 +1282,7 @@ mod tests {
         assert_eq!(legacy.default_scroll_direction, ScrollDirection::Vertical);
         assert!(legacy.ai_default_provider.is_empty());
         assert!(legacy.ai_default_model.is_empty());
+        assert!(legacy.ai_default_effort.is_empty());
         assert!(legacy.ai_chatgpt_disabled_models.is_empty());
         assert!(legacy.ai_opencode_go_disabled_models.is_empty());
     }
@@ -1269,6 +1298,7 @@ mod tests {
             title: title.to_string(),
             provider: "chatgpt".to_string(),
             model: "gpt-6.2-sol".to_string(),
+            effort: "medium".to_string(),
             session_id: format!("ses_{id}"),
             created_at: 1,
             updated_at,
@@ -1290,11 +1320,13 @@ mod tests {
         s.rename_ai_conversation("conv_1", "Renamed", 30).unwrap();
         s.set_ai_conversation_model("conv_1", "opencode-go", "glm-5", 31)
             .unwrap();
+        s.set_ai_conversation_effort("conv_1", "max", 32).unwrap();
         let renamed = s.ai_conversation("conv_1").unwrap();
         assert_eq!(renamed.title, "Renamed");
         assert_eq!(renamed.provider, "opencode-go");
         assert_eq!(renamed.model, "glm-5");
-        assert_eq!(renamed.updated_at, 31);
+        assert_eq!(renamed.effort, "max");
+        assert_eq!(renamed.updated_at, 32);
         assert_eq!(
             s.ai_conversations_for_book(r"C:\Books\Math.pdf")[0].id,
             "conv_1"
@@ -1376,6 +1408,7 @@ mod tests {
             title: "Question".to_string(),
             provider: "chatgpt".to_string(),
             model: "gpt-6.2-sol".to_string(),
+            effort: String::new(),
             session_id: "ses_old".to_string(),
             created_at: 1,
             updated_at: 2,
@@ -1386,7 +1419,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         drop(s);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("db-wal"));
@@ -1401,6 +1434,7 @@ mod tests {
             title: title.to_string(),
             provider: "chatgpt".to_string(),
             model: "gpt-6.2-sol".to_string(),
+            effort: String::new(),
             session_id: format!("ses_{id}"),
             created_at: 1,
             updated_at,
@@ -1567,10 +1601,11 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         let results = s.ai_search_conversations(r"C:\Books\Old.pdf", "eigenvectors");
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].record.id, "conv_a");
+        assert!(results[0].record.effort.is_empty());
         assert!(results[0].snippet.as_deref().unwrap().contains("eigenvectors"));
         let by_title = s.ai_search_conversations(r"C:\Books\Old.pdf", "title only");
         assert_eq!(by_title.len(), 1);

@@ -305,9 +305,11 @@ pub fn build_request_body(
     instructions: &str,
     input: &[Value],
     tools: &[ToolSpec],
+    reasoning_effort: Option<&str>,
 ) -> Value {
     let functions: Vec<Value> = tools.iter().map(ToolSpec::function_json).collect();
-    match provider {
+    let reasoning_effort = reasoning_effort.map(str::trim).filter(|effort| !effort.is_empty());
+    let mut body = match provider {
         ProviderId::ChatGpt => {
             let mut full_input = Vec::with_capacity(input.len() + 1);
             if !functions.is_empty() {
@@ -341,7 +343,11 @@ pub fn build_request_body(
             }
             body
         }
+    };
+    if let Some(effort) = reasoning_effort {
+        body["reasoning"] = json!({"effort": effort});
     }
+    body
 }
 
 pub struct RequestConfig {
@@ -1135,8 +1141,10 @@ mod tests {
     fn request_bodies_differ_only_in_tool_placement() {
         let tools = tool_specs(true);
         let input = vec![user_input_item("Explain this", &[], &[])];
-        let chatgpt = build_request_body(ProviderId::ChatGpt, "gpt-6.2-sol", "sys", &input, &tools);
+        let chatgpt =
+            build_request_body(ProviderId::ChatGpt, "gpt-6.2-sol", "sys", &input, &tools, None);
         assert!(chatgpt.get("tools").is_none());
+        assert!(chatgpt.get("reasoning").is_none());
         assert_eq!(chatgpt["store"], false);
         assert_eq!(chatgpt["stream"], true);
         let first = &chatgpt["input"][0];
@@ -1144,11 +1152,40 @@ mod tests {
         assert_eq!(first["role"], "developer");
         assert_eq!(first["tools"].as_array().unwrap().len(), tools.len());
         assert_eq!(chatgpt["input"][1]["role"], "user");
-        let go = build_request_body(ProviderId::OpenCodeGo, "gpt-6.2-sol", "sys", &input, &tools);
+        let go = build_request_body(ProviderId::OpenCodeGo, "gpt-6.2-sol", "sys", &input, &tools, None);
         assert_eq!(go["tools"].as_array().unwrap().len(), tools.len());
         assert_eq!(go["input"].as_array().unwrap().len(), 1);
         assert_eq!(go["store"], false);
         assert_eq!(go["stream"], true);
+        assert!(go.get("reasoning").is_none());
+
+        let chatgpt_high = build_request_body(
+            ProviderId::ChatGpt,
+            "gpt-6.2-sol",
+            "sys",
+            &input,
+            &tools,
+            Some("high"),
+        );
+        assert_eq!(chatgpt_high["reasoning"]["effort"], "high");
+        let go_max = build_request_body(
+            ProviderId::OpenCodeGo,
+            "deepseek-v4.1-flash",
+            "sys",
+            &input,
+            &tools,
+            Some("max"),
+        );
+        assert_eq!(go_max["reasoning"]["effort"], "max");
+        let blank = build_request_body(
+            ProviderId::OpenCodeGo,
+            "deepseek-v4.1-flash",
+            "sys",
+            &input,
+            &tools,
+            Some(" "),
+        );
+        assert!(blank.get("reasoning").is_none());
 
         let text_only = tool_specs(false);
         assert!(text_only.iter().all(|tool| tool.name != "render_page" && tool.name != "render_region"));

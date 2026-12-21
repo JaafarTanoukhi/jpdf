@@ -48,6 +48,8 @@ pub struct ModelInfo {
     pub supports_images: bool,
     pub context_window: Option<u32>,
     pub max_output: Option<u32>,
+    /// Provider-reported reasoning effort values, in the provider's order.
+    pub reasoning_efforts: Vec<String>,
 }
 
 impl ModelInfo {

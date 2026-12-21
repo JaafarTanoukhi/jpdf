@@ -135,6 +135,40 @@ pub fn parse_models(body: &[u8]) -> Result<Vec<ModelInfo>, String> {
                     })
                 })
             });
+        let effort_values = |values: Option<&Value>| -> Vec<String> {
+            values
+                .and_then(Value::as_array)
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut reasoning_efforts = {
+            let reasoning = entry.get("capabilities").and_then(|caps| caps.get("reasoning"));
+            let supported = reasoning
+                .and_then(|reasoning| reasoning.get("supported"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if supported {
+                effort_values(reasoning.and_then(|reasoning| reasoning.get("effort")))
+            } else {
+                Vec::new()
+            }
+        };
+        if reasoning_efforts.is_empty()
+            && let Some(options) = entry.get("reasoning_options").and_then(Value::as_array)
+            && let Some(option) = options
+                .iter()
+                .find(|option| option.get("type").and_then(Value::as_str) == Some("effort"))
+        {
+            reasoning_efforts = effort_values(option.get("values"));
+        }
         let limit = entry.get("limit");
         let context_window = limit
             .and_then(|limit| limit.get("context"))
@@ -154,6 +188,7 @@ pub fn parse_models(body: &[u8]) -> Result<Vec<ModelInfo>, String> {
             supports_images,
             context_window,
             max_output,
+            reasoning_efforts,
         });
     }
     Ok(models)
@@ -234,14 +269,15 @@ mod tests {
                     "name": "DeepSeek V4.1 Flash",
                     "type": "chat",
                     "limit": {"context": 128000, "output": 16384},
-                    "capabilities": {"tools": {"supported": true}},
+                    "capabilities": {"tools": {"supported": true}, "reasoning": {"supported": true, "toggle": true, "effort": ["low", "high", "max"]}},
                     "modalities": {"input": ["text"], "output": ["text"]}
                 },
                 {
                     "id": "qwen3.8-omni",
                     "type": "chat",
                     "capabilities": {"tools": {"supported": true}},
-                    "modalities": {"input": ["text", "image/png"], "output": ["text"]}
+                    "modalities": {"input": ["text", "image/png"], "output": ["text"]},
+                    "reasoning_options": [{"type": "effort", "values": ["minimal", "medium", "high"]}]
                 },
                 {"id": "embed-1", "type": "embedding"},
                 {"id": "text-only", "type": "chat", "capabilities": {"tools": {"supported": false}}}
@@ -254,9 +290,12 @@ mod tests {
         assert!(models[0].supports_tools);
         assert!(!models[0].supports_images);
         assert_eq!(models[0].context_window, Some(128000));
+        assert_eq!(models[0].reasoning_efforts, vec!["low", "high", "max"]);
         assert_eq!(models[1].name, "qwen3.8-omni");
         assert!(models[1].supports_images);
+        assert_eq!(models[1].reasoning_efforts, vec!["minimal", "medium", "high"]);
         assert!(!models[2].supports_tools);
+        assert!(models[2].reasoning_efforts.is_empty());
     }
 
     #[test]
