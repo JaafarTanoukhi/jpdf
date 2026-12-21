@@ -70,9 +70,12 @@ pub struct Settings {
     /// defaults below are used for every book.
     pub remember_view: bool,
     /// Reopen each book with its remembered tabs, splits, pop-outs and pages.
-    /// When off, books open as a fresh single view and launch starts at the
-    /// library; remembered layouts are discarded and no longer updated.
+    /// When off, books open as a fresh single view and remembered layouts are
+    /// discarded and no longer updated.
     pub remember_tabs: bool,
+    /// Restore the last open workspace at launch. Off always starts in the
+    /// Library.
+    pub reopen_last_session: bool,
     /// How imports into the Library folder are added by default.
     pub import_preference: ImportPreference,
     /// Keep the Recents folder (shortcuts to quick-opened PDFs). When off the
@@ -107,6 +110,7 @@ impl Default for Settings {
             resume_last_position: true,
             remember_view: true,
             remember_tabs: true,
+            reopen_last_session: false,
             import_preference: ImportPreference::Ask,
             recents_enabled: true,
             default_zoom: DefaultZoom::FitWidth,
@@ -1229,6 +1233,7 @@ mod tests {
         assert!(!s.settings().multiple_bookmarks);
         assert_eq!(s.settings().group_marks_by, MarkGrouping::ByMark);
         assert!(s.settings().remember_tabs);
+        assert!(!s.settings().reopen_last_session);
         assert!(s.settings().recents_enabled);
         assert_eq!(s.settings().import_preference, ImportPreference::Ask);
         assert_eq!(s.settings().undo_categories, UndoCategories::default());
@@ -1242,6 +1247,7 @@ mod tests {
         custom.multiple_bookmarks = true;
         custom.group_marks_by = MarkGrouping::ByPage;
         custom.remember_tabs = false;
+        custom.reopen_last_session = true;
         custom.recents_enabled = false;
         custom.import_preference = ImportPreference::Copy;
         custom.ai_default_provider = "opencode-go".to_string();
@@ -1261,6 +1267,7 @@ mod tests {
         assert!(loaded.multiple_bookmarks);
         assert_eq!(loaded.group_marks_by, MarkGrouping::ByPage);
         assert!(!loaded.remember_tabs);
+        assert!(loaded.reopen_last_session);
         assert!(!loaded.recents_enabled);
         assert_eq!(loaded.import_preference, ImportPreference::Copy);
         assert_eq!(loaded.ai_default_provider, "opencode-go");
@@ -1278,6 +1285,7 @@ mod tests {
         assert!(loaded.undo_categories.rotation);
         // Older settings JSON without newer fields defaults them cleanly.
         let legacy: Settings = serde_json::from_str("{\"theme\":\"dark\"}").unwrap();
+        assert!(!legacy.reopen_last_session);
         assert_eq!(legacy.undo_categories, UndoCategories::default());
         assert_eq!(legacy.default_scroll_direction, ScrollDirection::Vertical);
         assert!(legacy.ai_default_provider.is_empty());

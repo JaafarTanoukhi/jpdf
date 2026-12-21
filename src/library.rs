@@ -458,6 +458,23 @@ pub fn is_recents_dir(path: &Path) -> bool {
     same_path(path, &recents_dir())
 }
 
+/// True when `path` is a PDF stored in the Library folder or the target of a
+/// PDF shortcut inside the Library (excluding the managed Recents folder).
+pub fn book_in_library(path: &Path) -> bool {
+    let root = library_root();
+    let abs = absolute(path);
+    if path_is_within(&abs, &root) && !path_is_within(&abs, &recents_dir()) {
+        return true;
+    }
+    if !std::fs::metadata(&abs).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let normalized = crate::storage::normalize_path(path);
+    walk_books(&root, false).into_iter().any(|book| {
+        crate::storage::normalize_path(&book.entry.target).eq_ignore_ascii_case(&normalized)
+    })
+}
+
 pub fn ensure_recents() -> Result<PathBuf, String> {
     let dir = recents_dir();
     std::fs::create_dir_all(&dir)

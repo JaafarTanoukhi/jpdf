@@ -129,7 +129,8 @@ mark undo/redo (buttons + `Ctrl`+Z / `Ctrl`+Y / `Ctrl`+Shift+Z), text-selection
 highlight bar, marks drawer (By mark default — Bookmarks, Notes, Highlights,
 Drawings — or By page; jump + focus pulse + delete; button hidden until a mark
 exists), settings (resume, remember view, remember tabs and splits per book,
-import default Ask/Shortcut/Copy, Recents folder, default zoom, default layout,
+reopen last session on launch default off, import default Ask/Shortcut/Copy,
+Recents folder, default zoom, default layout,
 default scroll direction, group marks by, multiple bookmarks, Light/Dark/System,
 page-cache budget), drag &
 drop, keyboard shortcuts, multiple app instances, folder-backed Library with
@@ -212,19 +213,27 @@ Quick open / `Ctrl`+`O` / drop / double-click; nothing can be imported, created
 or dragged into it, and Settings → Library → Recents folder can hide/disable it
 (folder stays intact, existing shortcuts preserved). Double-clicking a Library
 card opens that folder or book's workspace (per-book layout restore) replacing the current
-workspace; `+`/Quick open/`Ctrl`+`O`/drop add tabs to the active pane. Multiple
+workspace; the `+` picker adds a tab to the active pane. Quick open / `Ctrl`+`O` /
+drop of a PDF already in the Library (stored there or the target of a
+non-Recents Library shortcut) behaves exactly like double-clicking it in the
+Library. External PDFs open as fresh tabs ignoring Remember tabs and splits,
+add a Recents shortcut, and show an **Add to Library** modal (No / Yes); Yes
+opens the Add PDF import popup (or the Settings importing preference) to save it
+into the Library, after which Remember tabs and splits tracks it. Multiple
 instances are allowed (launch the exe again).
 
-**Workspace:** VS Code-style tabs and recursive splits. The first tab opened for
-each PDF is its **main tab** (crown icon always shown in the close slot with
+**Workspace:** VS Code-style tabs and recursive splits. The workspace has one
+**main tab** (first tab opened; crown icon always shown in the close slot with
 hover tooltip "Main Tab", no close X, cannot be closed via menu; closing a
-pop-out docks main tabs back); it alone defines saved reading
-progress/view and the library card progress/meta, while side tabs keep their
-own pages without overwriting book records. Opening a book from the Library with
+pop-out docks it back); every later tab, including tabs for other PDFs, is a
+closable side tab with X. Each PDF also has one progress-writing tab (its first
+tab) that alone defines saved reading progress/view and the library card
+progress/meta; side tabs keep their own pages without overwriting book records.
+Opening a book from the Library with
 "Remember tabs and splits" on restores that PDF's remembered tabs, splits,
 pop-outs and per-tab pages (SQLite `book_layouts`) and replaces the workspace;
-opening a PDF via `+` picker, `Ctrl`+`O`, drop or Quick open adds a tab to the
-active pane. The tab-strip `+` opens the **Open PDF in new tab** popup, which
+the `+` picker adds tabs to the active pane; Quick open of an external PDF
+ignores Remember tabs and splits (see above). The tab-strip `+` opens the **Open PDF in new tab** popup, which
 embeds the exact same Library browser (full-size folder illustrations/cover
 grid, Folders / All books toggle, clickable title, right-click menus and
 dialogs) inside a responsive modal (~1040 px content max) with a compact heading
@@ -233,7 +242,9 @@ in the active pane, double-click a folder to navigate (single click, Ctrl/Shift,
 marquee, right-click menus and Del follow the Library page), imports/New folder stay in the
 popup (Import file opens the imported PDF in the new tab). It starts in the
 last picker folder of this session, or the active main tab book's Library
-folder; Quick open picks any PDF natively, adds a Recents shortcut and opens it.
+folder; Quick open picks any PDF natively, adds a Recents shortcut and opens it
+(Library books behave like Library opening; external files ignore Remember
+tabs/splits and prompt Add to Library).
 Each pane has its own tab strip above the viewer stage; side tabs can be clicked,
 closed (X), reordered by dragging, moved to another pane (drop in the centre),
 or docked as a recursive side-by-side/top-bottom split (drop on a pane edge).
@@ -286,9 +297,11 @@ Rotation; all on by default) gates both recording and pruning/undo of those
 categories; tab selection stays always recorded. Other document/shared actions
 (adding bookmarks/marks, drawer toggle, fullscreen) still act on the active
 tab/document. Open
-tabs/splits/active pane/pop-outs restore on launch from `workspace.json` when
-"Remember tabs and splits" is on; with it off the app starts at the Library,
-fresh opens are single tabs, and stored layouts are discarded/not updated.
+tabs/splits/active pane/pop-outs are saved to `workspace.json` while "Remember
+tabs and splits" is on and restore on launch only when "Reopen last session on
+launch" is on (default off: launch always starts in the Library); with
+"Remember tabs and splits" off the app starts at the Library, fresh opens are
+single tabs, and stored layouts are discarded/not updated.
 One in-memory `Document` per open PDF holds the marks, mark-history routing
 into the app timeline, page texture LRU, text-layer cache and failed-page sets
 shared by all tabs/panes/pop-out windows showing it; opening the same PDF again
@@ -653,11 +666,12 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   to 2 px `accent` and resize the ratio clamped 12–88%). Every pane has a 32 px
   `surface` tab strip with a bottom hairline, 4 px-radius tabs fitted from
   `TAB_MIN_WIDTH` to `TAB_MAX_WIDTH` (all tabs reserve the 44 px trailing
-  control slot) and shrunk together when crowded. Each PDF's main tab
-  (never closable) paints a 13 px `Crown` icon in the close slot (`accent_text`
+  control slot) and shrunk together when crowded. The workspace's single main
+  tab (never closable) paints a 13 px `Crown` icon in the close slot (`accent_text`
   on the active pane tab, `muted` otherwise) with a hover-only `Sense::hover`
   response and tooltip "Main Tab"; it has no hover wash or pointing-hand cursor
-  so it doesn't read as clickable. Side tabs register a close X
+  so it doesn't read as clickable. Every other tab, including later PDFs, is a
+  closable side tab. Side tabs register a close X
   (`TAB_CLOSE_SIZE`; painted on the active tab and hover/focus, tooltip "Close
   tab") and a trailing 26 px `+` icon button that opens the
   Library tab popup (not the native file dialog) on a PDF-active pane; on an
@@ -722,10 +736,12 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   Bookmarked pages show an accent bookmark badge
   (24 px, radius 4, white bookmark icon) pinned 10 px from the page's displayed
   top-right corner in every view, in addition to the ribbon tick. Splits/tabs empty
-  collapse automatically; closing the last main tab returns to the library (tabs
+  collapse automatically; closing the last tab returns to the library (tabs
   in pop-outs keep those windows alive). Workspace state is saved to
   `workspace.json` in the data folder (debounced by dirty flags, always on exit)
-  and restored on launch: panes/tree/ratios, tab order, active pane/tab, per-tab
+  whenever Remember tabs is on, and restored on launch only when "Reopen last
+  session on launch" is also on (default off: launch always starts in the
+  Library): panes/tree/ratios, tab order, active pane/tab, per-tab
   path/page/zoom/layout/rotation/scroll direction and pop-out windows/bounds.
   Missing files or failed restores are dropped with one toast ("Couldn't reopen N saved tabs.").
 - **Shared document model:** every open PDF has one `Document` (in
@@ -876,7 +892,9 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   Renaming keeps a ranked folder's slot, deleting/moving removes its entry from
   the source folder's order file. Empty states: centered app logo/icon + title + "Right-click to import
   a PDF or create a folder." (Recents: "No recent files yet"; All books: "No
-  books yet"). Dialogs (`egui::Modal`, 430 px): Add PDF / Add folder, Delete
+  books yet"). Dialogs (`egui::Modal`, 430 px): Add to Library (No / Yes; Yes
+  opens the Add PDF import popup or importing preference for the quick-opened
+  external file), Add PDF / Add folder, Delete
   folder/Remove shortcut, Delete book, Delete selection (`Delete N items?` /
   `Remove N shortcuts?` with names), Reset reading progress (single or
   `Return N books to page 1...`; accent Reset + Cancel). "Show in File Explorer" uses `shell::show_in_explorer`
@@ -907,7 +925,9 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   `Settings.ai_default_effort`, empty = Auto; legacy Settings JSON without the
   field loads as Auto)),
   Reading (Reopen where I left off, Remember view for each book,
-  Remember tabs and splits for each book, Undo/Redo applies on, Default zoom,
+  Remember tabs and splits for each book, Reopen last session on launch
+  default off / "Restore open tabs, splits and pop-outs at launch. Off starts in
+  the Library.", Undo/Redo applies on, Default zoom,
   Default layout, Default scroll direction: Vertical / Horizontal), Library
   (When importing: Ask every time default / Shortcut / Copy; Recents folder
   switch default on), Marks (Group marks by: By mark default / By page;

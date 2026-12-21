@@ -249,6 +249,9 @@ struct LibraryUiActions {
 
 /// Small task dialogs for the folder-backed Library.
 enum LibraryDialog {
+    AddToLibrary {
+        path: PathBuf,
+    },
     ImportChoice {
         source: PathBuf,
         is_dir: bool,
@@ -765,6 +768,8 @@ struct SavedWorkspace {
     #[serde(default)]
     tabs: Vec<SavedTab>,
     #[serde(default)]
+    main_tab: Option<TabId>,
+    #[serde(default)]
     ai_tabs: Vec<SavedAiTab>,
     #[serde(default)]
     next_tab_id: TabId,
@@ -869,6 +874,9 @@ pub struct JpdfApp {
     ai_disconnect_dialog: Option<String>,
     ai_notice_modal: bool,
     workspace: Workspace,
+    /// The single crowned, non-closable tab of the open workspace (at most one
+    /// across main panes and pop-outs).
+    main_tab: Option<TabId>,
     /// Remembered tab/split layout per normalized PDF path.
     book_layouts: HashMap<String, SavedBookLayout>,
     next_tab_id: TabId,
@@ -1016,6 +1024,7 @@ impl JpdfApp {
             ai_disconnect_dialog: None,
             ai_notice_modal: false,
             workspace: Workspace::new(),
+            main_tab: None,
             book_layouts: HashMap::new(),
             next_tab_id: 1,
             next_pane_id: 1,
@@ -1063,7 +1072,12 @@ impl JpdfApp {
         app.init_library();
         if app.settings.remember_tabs {
             app.load_book_layouts();
-            app.restore_workspace();
+            if app.settings.reopen_last_session {
+                app.restore_workspace();
+            } else {
+                // Default launch: always start in the Library.
+                app.show_library = true;
+            }
         } else {
             // Disabled: start at the library and discard remembered layouts.
             app.show_library = true;
@@ -1258,6 +1272,7 @@ impl JpdfApp {
             Ok(path) => {
                 self.invalidate_library_previews();
                 self.refresh_all_library_browsers();
+                self.mark_imported_open_doc(&path);
                 self.set_toast(if copy {
                     "Copied into Library."
                 } else {
@@ -1269,6 +1284,29 @@ impl JpdfApp {
                 self.set_toast(error);
                 None
             }
+        }
+    }
+
+    /// Mark any open document for the imported book as Library-tracked so it
+    /// starts following Remember tabs and splits.
+    fn mark_imported_open_doc(&mut self, imported: &Path) {
+        let target = if library::is_pdf(imported) {
+            imported.to_path_buf()
+        } else {
+            library::resolve_shortcut(imported).unwrap_or_else(|| imported.to_path_buf())
+        };
+        let key = crate::storage::normalize_path(&target);
+        let mut changed = false;
+        for doc in self.documents.values() {
+            let mut doc = doc.borrow_mut();
+            if doc.path.eq_ignore_ascii_case(&key) && !doc.in_library {
+                doc.in_library = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.snapshot_open_books();
+            self.workspace_dirty = true;
         }
     }
 
@@ -1482,10 +1520,28 @@ impl JpdfApp {
         }
     }
 
-    /// Quick open / drop / double-click: open this PDF (restoring the book's
-    /// layout if the workspace is empty) and add it to Recents unless disabled.
+    /// Quick open / drop / double-click. A PDF already in the Library opens
+    /// exactly like double-clicking it there. External PDFs open as a fresh
+    /// tab ignoring Remember tabs and splits, land in Recents, and prompt to
+    /// add them to the Library.
     fn open_path(&mut self, ctx: &egui::Context, path: &Path) {
-        self.open_path_inner(ctx, path, true);
+        let normalized = crate::storage::normalize_path(path);
+        if library::book_in_library(Path::new(&normalized)) {
+            self.open_book_from_library(ctx, path);
+            return;
+        }
+        match self.create_tab_for_path(path, None, false) {
+            Ok(tab) => {
+                self.insert_new_tab(tab);
+                self.after_open_book();
+                self.add_recent(path);
+                self.library_dialog = Some(LibraryDialog::AddToLibrary {
+                    path: PathBuf::from(normalized),
+                });
+                ctx.request_repaint();
+            }
+            Err(message) => self.set_toast(message),
+        }
     }
 
     fn open_path_inner(&mut self, ctx: &egui::Context, path: &Path, record_recent: bool) {
@@ -1506,7 +1562,7 @@ impl JpdfApp {
                 }
             }
         }
-        match self.create_tab_for_path(path, None) {
+        match self.create_tab_for_path(path, None, true) {
             Ok(tab) => {
                 self.insert_new_tab(tab);
                 self.after_open_book();
@@ -1633,6 +1689,12 @@ impl JpdfApp {
             .any(|tab| tab.doc.borrow().path == normalized);
         if already_open {
             // Keep this book's live tabs and drop tabs belonging to others.
+            for tab in self.tabs.values() {
+                let mut doc = tab.doc.borrow_mut();
+                if doc.path == normalized {
+                    doc.in_library = true;
+                }
+            }
             self.snapshot_open_books();
             let popouts_before: Vec<PopoutId> =
                 self.workspace.popouts.iter().map(|p| p.id).collect();
@@ -1655,6 +1717,7 @@ impl JpdfApp {
                     self.close_popout_window(ctx, id);
                 }
             }
+            self.crown_document_tab(&normalized);
             self.show_library = self.workspace.is_empty();
             self.after_open_book();
             ctx.request_repaint();
@@ -1673,7 +1736,7 @@ impl JpdfApp {
         }
         // No remembered layout (or all its tabs failed): open one fresh main
         // tab, replacing the current workspace.
-        match self.create_tab_for_path(path, None) {
+        match self.create_tab_for_path(path, None, true) {
             Ok(tab) => {
                 self.snapshot_open_books();
                 self.close_all_tabs(ctx);
@@ -1746,7 +1809,7 @@ impl JpdfApp {
                 scroll_direction: st.scroll_direction,
                 initial_page: st.page.max(1),
             };
-            match self.create_tab_for_path(Path::new(&st.path), Some(config)) {
+            match self.create_tab_for_path(Path::new(&st.path), Some(config), true) {
                 Ok(tab) => {
                     let id = self.next_tab_id;
                     self.next_tab_id += 1;
@@ -1812,8 +1875,11 @@ impl JpdfApp {
 
         self.tabs = created;
         self.workspace = workspace;
-        // Assign each document's main tab (the source of saved reading
-        // progress and view).
+        // The restored main tab is the workspace's single crowned tab; each
+        // document still keeps its own progress-writing tab.
+        self.main_tab = main_local
+            .and_then(|local| tab_map.get(&local).copied())
+            .filter(|live| self.tabs.contains_key(live));
         if let Some(local) = main_local
             && let Some(live) = tab_map.get(&local).copied()
         {
@@ -1834,6 +1900,11 @@ impl JpdfApp {
                     tab.doc.borrow_mut().main_tab = Some(live);
                 }
             }
+        }
+        if self.main_tab.is_none_or(|id| !self.tabs.contains_key(&id)) {
+            let mut live: Vec<TabId> = self.tabs.keys().copied().collect();
+            live.sort_unstable();
+            self.main_tab = live.first().copied();
         }
         self.zoom_focus = None;
         self.show_library = false;
@@ -1895,9 +1966,11 @@ impl JpdfApp {
         &mut self,
         path: &Path,
         restore_view: Option<ViewerConfig>,
+        in_library: bool,
     ) -> Result<Tab, String> {
         let normalized = crate::storage::normalize_path(path);
         if let Some(doc) = self.documents.get(&normalized).cloned() {
+            doc.borrow_mut().in_library = in_library;
             let (title, page_count) = {
                 let doc_ref = doc.borrow();
                 (doc_ref.title.clone(), doc_ref.page_count)
@@ -1936,6 +2009,7 @@ impl JpdfApp {
             info,
             annotations,
         )));
+        doc.borrow_mut().in_library = in_library;
         doc.borrow_mut()
             .attach_history(self.history.clone(), Rc::downgrade(&doc));
         self.documents.insert(normalized, doc.clone());
@@ -1949,11 +2023,16 @@ impl JpdfApp {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         self.tabs.insert(id, tab);
-        if let Some(tab) = self.tabs.get(&id) {
-            let mut doc = tab.doc.borrow_mut();
-            if doc.main_tab.is_none() {
-                doc.main_tab = Some(id);
-            }
+        let needs_writer = self.tabs.get(&id).is_none_or(|tab| {
+            tab.doc
+                .borrow()
+                .main_tab
+                .is_none_or(|main| !self.tabs.contains_key(&main))
+        });
+        if needs_writer
+            && let Some(tab) = self.tabs.get(&id)
+        {
+            tab.doc.borrow_mut().main_tab = Some(id);
         }
         let placed = if self.workspace.is_empty() {
             false
@@ -1967,6 +2046,7 @@ impl JpdfApp {
             self.next_pane_id += 1;
             self.workspace.set_root_pane(pane, id);
         }
+        self.ensure_main_tab();
         self.zoom_focus = Some(id);
         self.workspace_dirty = true;
         id
@@ -2015,6 +2095,21 @@ impl JpdfApp {
         self.workspace.remove_tab(tab_id);
         let doc = tab.doc.clone();
         drop(tab);
+        // If this tab wrote the PDF's saved progress/view, hand that role to
+        // another live tab of the same PDF when one remains.
+        if doc.borrow().main_tab == Some(tab_id) {
+            let mut remaining: Vec<TabId> = self
+                .tabs
+                .iter()
+                .filter(|(_, other)| Rc::ptr_eq(&other.doc, &doc))
+                .map(|(id, _)| *id)
+                .collect();
+            remaining.sort_unstable();
+            doc.borrow_mut().main_tab = remaining.first().copied();
+        }
+        if self.main_tab == Some(tab_id) {
+            self.main_tab = None;
+        }
         // Registry + this local clone are the only remaining references when
         // no other tab/pop-out/viewer still shows this PDF.
         if Rc::strong_count(&doc) <= 2 {
@@ -2033,14 +2128,76 @@ impl JpdfApp {
         let live_popouts: HashSet<PopoutId> =
             self.workspace.popouts.iter().map(|p| p.id).collect();
         self.popout_ui.retain(|id, _| live_popouts.contains(id));
+        self.ensure_main_tab();
     }
 
-    /// First tab opened for this PDF: not closable, and the source of the
-    /// saved reading position, view and library progress.
+    /// The workspace's single crowned main tab: never closable, and closing a
+    /// pop-out that holds it docks it back. At most one across all windows.
     fn is_main_tab_id(&self, tab_id: TabId) -> bool {
+        self.main_tab == Some(tab_id) && self.tabs.contains_key(&tab_id)
+    }
+
+    /// The tab that owns the saved reading position/view for its PDF.
+    fn is_doc_main_tab_id(&self, tab_id: TabId) -> bool {
         self.tabs
             .get(&tab_id)
             .is_some_and(|tab| tab.doc.borrow().main_tab == Some(tab_id))
+    }
+
+    fn ensure_main_tab(&mut self) {
+        if self.main_tab.is_some_and(|id| self.tabs.contains_key(&id)) {
+            return;
+        }
+        self.main_tab = self
+            .workspace
+            .active_tab()
+            .filter(|id| self.tabs.contains_key(id))
+            .or_else(|| {
+                self.workspace
+                    .all_tabs()
+                    .into_iter()
+                    .find(|id| self.tabs.contains_key(id))
+            })
+            .or_else(|| {
+                self.workspace
+                    .popouts
+                    .iter()
+                    .flat_map(|popout| popout.tabs.iter().copied())
+                    .find(|id| self.tabs.contains_key(id))
+            })
+            .or_else(|| {
+                let mut ids: Vec<TabId> = self.tabs.keys().copied().collect();
+                ids.sort_unstable();
+                ids.first().copied()
+            });
+    }
+
+    /// Make the given PDF document's progress-writing tab the single crowned
+    /// main tab.
+    fn crown_document_tab(&mut self, normalized_path: &str) {
+        let mut crown = None;
+        let mut fallback = None;
+        for (id, tab) in &self.tabs {
+            let doc = tab.doc.borrow();
+            if doc.path == normalized_path {
+                if doc.main_tab == Some(*id) {
+                    crown = Some(*id);
+                }
+                fallback = Some(fallback.map_or(*id, |current: TabId| current.min(*id)));
+            }
+        }
+        let chosen = crown.or_else(|| {
+            let id = fallback?;
+            if let Some(tab) = self.tabs.get(&id) {
+                tab.doc.borrow_mut().main_tab = Some(id);
+            }
+            Some(id)
+        });
+        if let Some(id) = chosen {
+            self.main_tab = Some(id);
+        } else {
+            self.ensure_main_tab();
+        }
     }
 
     fn close_popout(&mut self, popout_id: PopoutId) {
@@ -2187,13 +2344,13 @@ impl JpdfApp {
                 }
             }
         }
-        // Book reading progress/library progress and remembered view are
-        // defined by each PDF's main tab only; side tabs keep their own state
-        // in workspace.json but never overwrite the book record.
+        // Book reading progress/library progress and remembered view come from
+        // each document's owning tab; side tabs keep their own state in
+        // workspace.json but never overwrite book records.
         let tab_ids = self.all_tab_ids_in_order();
         let mut changed = false;
         for id in tab_ids {
-            let is_main = self.is_main_tab_id(id);
+            let is_main = self.is_doc_main_tab_id(id);
             let Some(tab) = self.tabs.get_mut(&id) else {
                 continue;
             };
@@ -2383,7 +2540,8 @@ impl JpdfApp {
         })
     }
 
-    /// Update and persist the remembered layout of every open PDF.
+    /// Update and persist the remembered layout of every open Library PDF.
+    /// Quick-opened external files stay untracked until added to the Library.
     fn snapshot_open_books(&mut self) {
         if !self.settings.remember_tabs {
             return;
@@ -2391,6 +2549,7 @@ impl JpdfApp {
         let mut paths: Vec<String> = self
             .tabs
             .values()
+            .filter(|tab| tab.doc.borrow().in_library)
             .map(|tab| tab.doc.borrow().path.clone())
             .collect();
         paths.sort();
@@ -2416,7 +2575,9 @@ impl JpdfApp {
         if saved.version > WORKSPACE_VERSION {
             return;
         }
+        let saved_main_tab = saved.main_tab;
         let mut restored: HashMap<TabId, Tab> = HashMap::new();
+        let mut membership: HashMap<String, bool> = HashMap::new();
         let mut failed = 0usize;
         for st in saved.tabs {
             if restored.contains_key(&st.id) {
@@ -2429,7 +2590,10 @@ impl JpdfApp {
                 scroll_direction: st.scroll_direction,
                 initial_page: st.page,
             };
-            match self.create_tab_for_path(Path::new(&st.path), Some(config)) {
+            let in_library = *membership
+                .entry(st.path.clone())
+                .or_insert_with(|| library::book_in_library(Path::new(&st.path)));
+            match self.create_tab_for_path(Path::new(&st.path), Some(config), in_library) {
                 Ok(tab) => {
                     restored.insert(st.id, tab);
                 }
@@ -2504,6 +2668,18 @@ impl JpdfApp {
                 .insert(tab.book_path.clone(), tab.conversation_id.clone());
         }
         self.workspace = workspace;
+        self.main_tab = saved_main_tab
+            .filter(|id| self.tabs.contains_key(id))
+            .or_else(|| {
+                self.workspace
+                    .active_tab()
+                    .filter(|id| self.tabs.contains_key(id))
+            })
+            .or_else(|| {
+                let mut ids: Vec<TabId> = self.tabs.keys().copied().collect();
+                ids.sort_unstable();
+                ids.first().copied()
+            });
         self.zoom_focus = None;
         self.show_library = saved.show_library || self.workspace.is_empty();
         self.workspace_dirty = false;
@@ -2520,6 +2696,7 @@ impl JpdfApp {
                 version: WORKSPACE_VERSION,
                 workspace: Workspace::new(),
                 tabs: Vec::new(),
+                main_tab: None,
                 ai_tabs: Vec::new(),
                 next_tab_id: 1,
                 next_pane_id: 1,
@@ -2551,6 +2728,7 @@ impl JpdfApp {
             version: WORKSPACE_VERSION,
             workspace: self.workspace.clone(),
             tabs,
+            main_tab: self.main_tab.filter(|id| self.tabs.contains_key(id)),
             ai_tabs: self
                 .ai_tabs
                 .iter()
@@ -4980,7 +5158,7 @@ impl JpdfApp {
                 .set_title("Quick open")
                 .pick_file()
             {
-                self.open_path_inner(ctx, &path, true);
+                self.open_path(ctx, &path);
             }
             return;
         }
@@ -5069,6 +5247,7 @@ impl JpdfApp {
         };
         let mut import_shortcut = false;
         let mut import_copy = false;
+        let mut add_to_library = false;
         let mut confirm_delete = false;
         let mut cancel = false;
 
@@ -5086,6 +5265,36 @@ impl JpdfApp {
                 ui.set_width(430.0);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 match &mut dialog {
+                    LibraryDialog::AddToLibrary { path } => {
+                        let name = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.to_string_lossy().to_string());
+                        ui.label(
+                            RichText::new("Add to Library")
+                                .font(fonts::ui_medium(20.0))
+                                .color(pal.ink),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!("Save \"{name}\" in the Library folder?"))
+                                .font(fonts::ui(12.5))
+                                .color(pal.muted),
+                        );
+                        ui.add_space(20.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if button(ui, pal, "Yes", None, ButtonKind::Primary, true, 0.0)
+                                .clicked()
+                            {
+                                add_to_library = true;
+                            }
+                            ui.add_space(8.0);
+                            if button(ui, pal, "No", None, ButtonKind::Ghost, true, 0.0).clicked()
+                            {
+                                cancel = true;
+                            }
+                        });
+                    }
                     LibraryDialog::ImportChoice {
                         source,
                         is_dir,
@@ -5388,6 +5597,13 @@ impl JpdfApp {
             return;
         }
         match dialog {
+            LibraryDialog::AddToLibrary { path } => {
+                if add_to_library {
+                    self.begin_import(ctx, path, false, false, library::library_root());
+                } else {
+                    self.library_dialog = Some(LibraryDialog::AddToLibrary { path });
+                }
+            }
             LibraryDialog::ImportChoice {
                 source,
                 is_dir,
@@ -5530,6 +5746,7 @@ impl JpdfApp {
                         let resume = &mut settings.resume_last_position;
                         let remember = &mut settings.remember_view;
                         let remember_tabs = &mut settings.remember_tabs;
+                        let reopen_last_session = &mut settings.reopen_last_session;
                         let undo_categories = &mut settings.undo_categories;
                         let default_zoom = &mut settings.default_zoom;
                         let default_layout = &mut settings.default_layout;
@@ -5561,6 +5778,15 @@ impl JpdfApp {
                                 false,
                                 56.0,
                                 |ui| switch(ui, pal, remember_tabs, ""),
+                            );
+                            setting_row(
+                                ui,
+                                pal,
+                                "Reopen last session on launch",
+                                "Restore open tabs, splits and pop-outs at launch. Off starts in the Library.",
+                                false,
+                                56.0,
+                                |ui| switch(ui, pal, reopen_last_session, ""),
                             );
                             setting_row(
                                 ui,
@@ -6338,7 +6564,7 @@ impl JpdfApp {
     }
 
     fn tab_entries(&self, ids: &[TabId]) -> Vec<(TabId, String, bool)> {
-        tab_entries_for(&self.tabs, &self.ai_tabs, ids)
+        tab_entries_for(&self.tabs, &self.ai_tabs, ids, self.main_tab)
     }
 
     fn tab_title(&self, id: TabId) -> Option<String> {
@@ -6887,6 +7113,7 @@ impl JpdfApp {
             tabs,
             ai_tabs,
             workspace,
+            main_tab,
             settings,
             logo_dark,
             logo_light,
@@ -6931,7 +7158,7 @@ impl JpdfApp {
             .frame(Frame::NONE.fill(pal.surface).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
                 let rect = ui.max_rect();
-                let entries = tab_entries_for(tabs, ai_tabs, &popout.tabs);
+                let entries = tab_entries_for(tabs, ai_tabs, &popout.tabs, *main_tab);
                 let accent_active = zoom_focus.is_some_and(|focus| popout.active == Some(focus));
                 let out = tabstrip_paint(
                     ui,
@@ -16021,12 +16248,13 @@ fn tab_entries_for(
     tabs: &HashMap<TabId, Tab>,
     ai_tabs: &HashMap<TabId, AiTab>,
     ids: &[TabId],
+    main_tab: Option<TabId>,
 ) -> Vec<(TabId, String, bool)> {
     ids.iter()
         .filter_map(|id| {
             if let Some(tab) = tabs.get(id) {
                 let doc = tab.doc.borrow();
-                return Some((*id, doc.title.clone(), doc.main_tab == Some(*id)));
+                return Some((*id, doc.title.clone(), main_tab == Some(*id)));
             }
             ai_tabs
                 .get(id)
@@ -18671,12 +18899,18 @@ mod tests {
         let pdf_tab = make_tab(ZoomMode::Width, 1.0);
         pdf_tab.doc.borrow_mut().main_tab = Some(1);
         tabs.insert(1, pdf_tab);
+        let other = make_tab(ZoomMode::Width, 1.0);
+        other.doc.borrow_mut().main_tab = Some(3);
+        tabs.insert(3, other);
         let mut ai_tabs = HashMap::new();
         ai_tabs.insert(2, make_ai_tab("conv_1", r"C:\Books\Math.pdf", "Explain chapter 2"));
-        let entries = tab_entries_for(&tabs, &ai_tabs, &[1, 2, 99]);
-        assert_eq!(entries.len(), 2);
+        let entries = tab_entries_for(&tabs, &ai_tabs, &[1, 2, 3, 99], Some(1));
+        assert_eq!(entries.len(), 3);
         assert_eq!(entries[0], (1, "Test".to_string(), true));
         assert_eq!(entries[1], (2, "Explain chapter 2".to_string(), false));
+        // Only the single workspace main tab is crowned, never another PDF's
+        // own progress-writing tab.
+        assert_eq!(entries[2], (3, "Test".to_string(), false));
     }
 
     #[test]
@@ -18936,6 +19170,7 @@ mod tests {
             version: WORKSPACE_VERSION,
             workspace,
             tabs: Vec::new(),
+            main_tab: Some(3),
             ai_tabs: vec![SavedAiTab {
                 id: 3,
                 conversation_id: "conv_abc".to_string(),
@@ -18948,6 +19183,7 @@ mod tests {
         };
         let json = serde_json::to_string(&saved).unwrap();
         let decoded: SavedWorkspace = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.main_tab, Some(3));
         assert_eq!(decoded.ai_tabs.len(), 1);
         assert_eq!(decoded.ai_tabs[0].id, 3);
         assert_eq!(decoded.ai_tabs[0].conversation_id, "conv_abc");
@@ -18961,6 +19197,7 @@ mod tests {
         // Version 1 workspace files written before AI tabs still load.
         let legacy: SavedWorkspace = serde_json::from_str(r#"{"version":1}"#).unwrap();
         assert_eq!(legacy.version, 1);
+        assert_eq!(legacy.main_tab, None);
         assert!(legacy.ai_tabs.is_empty());
         assert_eq!(WORKSPACE_VERSION, 2);
     }

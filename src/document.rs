@@ -35,9 +35,14 @@ pub struct CachedTexture {
 pub struct Document {
     /// Unique id/generation used by the render engine for this open document.
     pub generation: u64,
-    /// The first tab opened for this PDF; it is not closable and defines the
-    /// saved reading position/view and library progress for the document.
+    /// The tab that owns this PDF's saved reading position/view and library
+    /// progress. Every open PDF has one; it is not necessarily the workspace's
+    /// main/crowned tab.
     pub main_tab: Option<u64>,
+    /// True when the PDF belongs to the Library and therefore follows Remember
+    /// tabs and splits. Quick-opened external files stay untracked until added
+    /// to the Library.
+    pub in_library: bool,
     pub book_id: i64,
     pub path: String,
     pub title: String,
@@ -84,6 +89,7 @@ impl Document {
         Document {
             generation,
             main_tab: None,
+            in_library: false,
             book_id: book.id,
             path: book.path.clone(),
             title: book.title.clone(),

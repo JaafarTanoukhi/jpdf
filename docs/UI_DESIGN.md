@@ -429,12 +429,14 @@ all-caps); concrete numerals for page counts.
   `hairline`): tabs are 4 px-radius controls between `TAB_MIN_WIDTH 64` and
   `TAB_MAX_WIDTH 208` (natural width = title width at `ui_medium` 12.5 + 44 px
   trailing control slot; all tabs reserve the slot and shrink together when
-  crowded). Title truncated; the first tab of each PDF is its
-  **main tab** (plain title; a 13 px `Crown` icon always sits in the close slot
+  crowded). Title truncated; the workspace has one
+  **main tab** (the first tab opened; plain title; a 13 px `Crown` icon always sits in the close slot
   — `accent_text` on the active pane tab, `muted` otherwise — with a hover-only
   response and tooltip "Main Tab", no hover wash or pointing-hand cursor so it
-  doesn't read as clickable; it cannot be closed or popped away permanently and
-  alone writes the book's saved reading page/view and library progress). Side
+  doesn't read as clickable; it cannot be closed or popped away permanently).
+  Every later tab, including tabs for other PDFs, is a closable side tab with X.
+  Each PDF also keeps one progress-writing tab (its first tab) that alone writes
+  the book's saved reading page/view and library progress. Side
   tabs register a 20 px `TAB_CLOSE_SIZE` close hit
   target every frame (painted on the active tab and hover/focus; tooltip "Close
   tab"). A trailing 26 px `+` icon button opens the **Open PDF in new tab**
@@ -523,12 +525,15 @@ all-caps); concrete numerals for page counts.
   caches. Views only keep per-tab camera/tool/transient UI state.
 - Workspace state (split tree/ratios, panes/tabs/active tabs, active pane, pop-out
   windows/bounds and each tab's path/page/zoom/layout/rotation/scroll direction) persists to
-  `workspace.json` in the data folder and restores on launch when Settings →
-  Reading → **Remember tabs and splits for each book** is on (default); missing/
-  failed files are dropped with a toast. The same setting also snapshots each
-  PDF's own tabs/splits/pop-outs/pages in SQLite (`book_layouts`): opening that
+  `workspace.json` in the data folder and restores on launch only when Settings
+  → Reading → **Remember tabs and splits for each book** and **Reopen last
+  session on launch** are both on (the launch switch defaults off, so launch
+  always starts in the Library); missing/failed files are dropped with a toast.
+  Remember tabs also snapshots each Library PDF's own
+  tabs/splits/pop-outs/pages in SQLite (`book_layouts`): opening that
   PDF from the Library restores its saved layout and replaces the workspace.
-  With the setting off the app starts at the Library, opens single fresh views,
+  Quick-opened external PDFs stay untracked until added to the Library.
+  With Remember tabs off the app starts at the Library, opens single fresh views,
   and discards/stops updating stored layouts.
 
 **Library**
@@ -677,7 +682,14 @@ all-caps); concrete numerals for page counts.
   items" / "1 item" / "N items" (or "0 books" / "1 book" / "N books").
 - Double-clicking a Library folder enters it; double-clicking a PDF card opens
   its workspace (restoring the book's remembered layout and replacing the
-  current workspace); single click selects.
+  current workspace); single click selects. Quick open of a PDF already in the
+  Library (stored there or the target of a non-Recents Library shortcut)
+  behaves exactly like that double-click. Quick open of an external PDF opens
+  it as a fresh tab ignoring Remember tabs/splits, adds a Recents shortcut, and
+  shows the Add to Library modal (surface frame, 6 px radius, 20 px title, muted
+  caption `Save "<name>" in the Library folder?`, Ghost No + Primary Yes); Yes
+  opens the existing Add PDF import modal (or applies the importing preference)
+  to save it in the Library.
 - **Settings is a page, not a modal window**: same sidebar (Settings active),
   "Settings" heading in `ui_medium` 24 px + muted tagline "Reading, appearance and
   memory", centred column (max 680 px), groups as flat panels (radius 4, hairline, no
@@ -685,7 +697,8 @@ all-caps); concrete numerals for page counts.
   (ui 12 muted, single line, truncated with tooltip-free ellipsis at the minimum
   window) on the left, right-aligned control on the right.
   - Reading: switches Reopen where I left off, Remember view for each book,
-    Remember tabs and splits for each book (all on by default), **Undo/Redo
+    Remember tabs and splits for each book (all on by default), Reopen last
+    session on launch (default off), **Undo/Redo
     applies on** multi-pick button (caption "Choose which actions undo and redo
     restore.": 220×30 secondary-style button summarizing all/selected categories,
     opening a 224 px popover of 28 px `check_item` rows with 14 px radius-4
@@ -695,7 +708,8 @@ all-caps); concrete numerals for page counts.
     Pages), Default scroll direction segmented (Vertical / Horizontal, default
     Vertical). Captions: "Jump to the last page you were reading.", "Restore zoom,
     layout, rotation and scroll direction per book.", "Reopen each book with its
-    tabs, splits and pop-outs.", "Choose which actions undo and redo restore.",
+    tabs, splits and pop-outs.", "Restore open tabs, splits and pop-outs at
+    launch. Off starts in the Library.", "Choose which actions undo and redo restore.",
     "For new books, and when a book has no saved view.", "Continuous scroll or one
     page at a time.", "Direction for Scroll layout in new books."
   - Library: When importing segmented (Ask every time default / Shortcut / Copy;

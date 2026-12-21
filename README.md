@@ -63,12 +63,17 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   switch back to folder view. Import PDFs/folders with a quick **Add shortcut /
   Copy** prompt (or pick a default in Settings → Library). Existing database
   books are migrated into the Library root as shortcuts once.
-- **Quick open** (`Ctrl`+`O`, drop, or double-clicking a PDF in Windows) opens
-  any PDF without importing it first and adds a shortcut to the managed
-  **Recents** folder (hidden by a Settings switch while the real folder stays
-  intact). Multiple jpdf instances can run side by side.
+- **Quick open** (`Ctrl`+`O`, drop, or double-clicking a PDF in Windows): a PDF
+  already in the Library (stored there or the target of a non-Recents Library
+  shortcut) opens exactly like double-clicking it in the Library. External PDFs
+  open as a fresh tab ignoring Remember tabs and splits, add a shortcut to the
+  managed **Recents** folder (hidden by a Settings switch while the real folder
+  stays intact), and show an **Add to Library** prompt (No / Yes); Yes opens the
+  Add PDF popup (or follows the importing preference) to save it in the Library.
+  Multiple jpdf instances can run side by side.
 - **Settings is a page**, not a modal: Reading (reopen where I left off, remember
-  view per book, remember tabs and splits per book — default on, default zoom,
+  view per book, remember tabs and splits per book — default on, reopen last
+  session on launch — default off, default zoom,
   default layout, default scroll direction), Library (when importing: Ask every
   time / Shortcut / Copy; Recents folder), Marks (group marks by — *By mark* by
   default, or *By page*; multiple bookmarks off by default), Appearance (System /
@@ -88,8 +93,9 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   and monthly usage meters when connected. Each provider panel has a **Models**
   multi-pick (same checkbox dropdown as Undo/Redo applies on) that chooses which
   of that provider's models appear in the composer and Default model pickers.
-- Drop a PDF anywhere or use `Ctrl`+`O` (quick open adds a new tab in the active
-  pane; files opened this way or via Windows double-click land in Recents).
+- Drop a PDF anywhere or use `Ctrl`+`O` (Quick open: Library books open like
+  double-clicking them in the Library; external PDFs open a fresh tab ignoring
+  Remember tabs/splits, add a Recents shortcut and prompt Add to Library).
   Context menus and buttons use plain labels without trailing ellipses.
 
 **Tabs, splits & pop-outs**
@@ -110,10 +116,11 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   ribbon show the main tab's page/% so other documents' tabs stay put until
   explicitly focused. A pop-out window scopes commands to its own tabs when
   focus is in another window.
-- **Main tab per PDF:** the first tab of each PDF shows a crown icon in its
-  close slot (hover tooltip "Main Tab", non-clickable), has no close button and
-  cannot be popped away permanently; it alone defines the book's saved reading
-  position/view and library progress. Side tabs are closable.
+- **Main tab:** the workspace has one crowned main tab (the first tab opened;
+  crown icon in the close slot, non-clickable, hover tooltip "Main Tab", no close
+  button and it cannot be popped away permanently). Every later tab, including
+  tabs for other PDFs, is a closable side tab. Each PDF's first tab alone writes
+  that book's saved reading position/view and library progress.
 - The trailing `+` opens an **Open PDF in new tab** popup that embeds the full
   Library screen (same folder illustrations/cover grid, Folders / All books
   toggle, multi-select marquee, right-click menus and dialogs, compact Quick
@@ -124,9 +131,12 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   folder used by the picker this session, or the active book's Library folder.
 - **Remember tabs and splits for each book** (default on) remembers each PDF's
   tabs, splits, pop-outs and per-tab pages; opening that book from the Library
-  restores its exact layout and replaces the current workspace. Turning it off
-  gives a fresh single view, starts the app at the Library, and discards stored
-  layouts.
+  restores its exact layout and replaces the current workspace. Quick-opened
+  external PDFs ignore and do not update remembered layouts until added to the
+  Library. Turning it off gives a fresh single view, starts the app at the
+  Library, and discards stored layouts.
+- **Reopen last session on launch** (default off) restores the previous open
+  tabs, splits and pop-outs at launch. Off always launches in the Library.
 - Opening the same PDF again (tab picker, `+`, `Ctrl`+`O`, drop) adds another
   tab/view over the **same in-memory document** — no second parse or cache;
   each tab keeps its own page, scroll, zoom, layout, scroll direction, rotation
@@ -140,8 +150,9 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   have no right-click menu; drag a pop-out tab outside its window (or close the
   window) to dock back.
 - The wordmark returns to the library without closing tabs. Open tabs, splits,
-  active tabs, per-tab view state and pop-out windows restore on launch
-  (`workspace.json`).
+  active tabs, per-tab view state and pop-out windows are saved to
+  `workspace.json`; they restore on launch when **Reopen last session on launch**
+  is on (default off starts in the Library).
 
 **Reading**
 
