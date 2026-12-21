@@ -83,7 +83,9 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   connects with the official **Sign in with ChatGPT** flow (ChatGPT Plus/Pro plan
   usage) and notes that plan usage is managed in ChatGPT settings (with **Manage
   usage**); **OpenCode Go** connects with a personal API key and shows 5-hour, weekly
-  and monthly usage meters when connected.
+  and monthly usage meters when connected. Each provider panel has a **Models**
+  multi-pick (same checkbox dropdown as Undo/Redo applies on) that chooses which
+  of that provider's models appear in the composer and Default model pickers.
 - Drop a PDF anywhere or use `Ctrl`+`O` (quick open adds a new tab in the active
   pane; files opened this way or via Windows double-click land in Recents).
   Context menus and buttons use plain labels without trailing ellipses.

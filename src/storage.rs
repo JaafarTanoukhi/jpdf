@@ -94,6 +94,9 @@ pub struct Settings {
     /// Last selected AI provider (`chatgpt` / `opencode-go`) and model.
     pub ai_default_provider: String,
     pub ai_default_model: String,
+    /// Model ids the user hid from each provider's model picker.
+    pub ai_chatgpt_disabled_models: Vec<String>,
+    pub ai_opencode_go_disabled_models: Vec<String>,
 }
 
 impl Default for Settings {
@@ -114,6 +117,8 @@ impl Default for Settings {
             undo_categories: UndoCategories::default(),
             ai_default_provider: String::new(),
             ai_default_model: String::new(),
+            ai_chatgpt_disabled_models: Vec::new(),
+            ai_opencode_go_disabled_models: Vec::new(),
         }
     }
 }
@@ -1215,6 +1220,8 @@ mod tests {
         custom.import_preference = ImportPreference::Copy;
         custom.ai_default_provider = "opencode-go".to_string();
         custom.ai_default_model = "gpt-6.2-sol".to_string();
+        custom.ai_chatgpt_disabled_models = vec!["gpt-6.2-sol".to_string()];
+        custom.ai_opencode_go_disabled_models = vec!["glm-5".to_string(), "kimi-k2".to_string()];
         custom.undo_categories.zoom = false;
         custom.undo_categories.navigation = false;
         s.save_settings(&custom).unwrap();
@@ -1231,6 +1238,11 @@ mod tests {
         assert_eq!(loaded.import_preference, ImportPreference::Copy);
         assert_eq!(loaded.ai_default_provider, "opencode-go");
         assert_eq!(loaded.ai_default_model, "gpt-6.2-sol");
+        assert_eq!(loaded.ai_chatgpt_disabled_models, vec!["gpt-6.2-sol"]);
+        assert_eq!(
+            loaded.ai_opencode_go_disabled_models,
+            vec!["glm-5", "kimi-k2"]
+        );
         assert!(!loaded.undo_categories.zoom);
         assert!(!loaded.undo_categories.navigation);
         assert!(loaded.undo_categories.marks);
@@ -1242,6 +1254,8 @@ mod tests {
         assert_eq!(legacy.default_scroll_direction, ScrollDirection::Vertical);
         assert!(legacy.ai_default_provider.is_empty());
         assert!(legacy.ai_default_model.is_empty());
+        assert!(legacy.ai_chatgpt_disabled_models.is_empty());
+        assert!(legacy.ai_opencode_go_disabled_models.is_empty());
     }
 
     #[test]

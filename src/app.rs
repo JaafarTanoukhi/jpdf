@@ -357,6 +357,8 @@ struct AiUiState {
     models_loading: bool,
     models_loaded: bool,
     models_error: Option<String>,
+    chatgpt_models_error: Option<String>,
+    go_models_error: Option<String>,
     go_usage: Option<GoUsage>,
     go_usage_loading: bool,
     go_usage_error: Option<String>,
@@ -367,6 +369,8 @@ struct AiUiState {
     go_key_error: Option<String>,
     disconnect_busy: bool,
     settings_model_open: bool,
+    chatgpt_models_open: bool,
+    go_models_open: bool,
     /// Settings is showing the dedicated AI providers subpage.
     providers_open: bool,
 }
@@ -7095,6 +7099,8 @@ impl JpdfApp {
         self.ai_state.models_loading = true;
         self.ai_state.models_loaded = false;
         self.ai_state.models_error = None;
+        self.ai_state.chatgpt_models_error = None;
+        self.ai_state.go_models_error = None;
         self.ai_state.go_usage_loading = true;
         self.ai_state.go_usage_error = None;
         let store = self.ai_store.clone();
@@ -7176,6 +7182,7 @@ impl JpdfApp {
         {
             let configured = &self.settings.ai_default_model;
             if !configured.is_empty()
+                && ai_model_enabled(&self.settings, provider, configured)
                 && (self.ai_state.models.is_empty()
                     || self
                         .ai_state
@@ -7192,17 +7199,18 @@ impl JpdfApp {
                 .ai_state
                 .models
                 .iter()
-                .find(|info| info.provider == provider)
+                .find(|info| {
+                    info.provider == provider
+                        && ai_model_enabled(&self.settings, info.provider, &info.id)
+                })
             {
                 return info.selection();
             }
         }
-        if let Some(info) = self
-            .ai_state
-            .models
-            .iter()
-            .find(|info| self.ai_provider_ready(info.provider))
-        {
+        if let Some(info) = self.ai_state.models.iter().find(|info| {
+            self.ai_provider_ready(info.provider)
+                && ai_model_enabled(&self.settings, info.provider, &info.id)
+        }) {
             return info.selection();
         }
         ModelSelection {
@@ -7223,7 +7231,10 @@ impl JpdfApp {
             .ai_state
             .models
             .iter()
-            .find(|info| provider_ready(info.provider))
+            .find(|info| {
+                provider_ready(info.provider)
+                    && ai_model_enabled(&self.settings, info.provider, &info.id)
+            })
             .map(ModelInfo::selection);
         let mut updates = Vec::new();
         for (tab_id, tab) in self.ai_tabs.iter_mut() {
@@ -7232,6 +7243,7 @@ impl JpdfApp {
             }
             let choice = if provider_ready(default.provider)
                 && !default.model.is_empty()
+                && ai_model_enabled(&self.settings, default.provider, &default.model)
                 && (self.ai_state.models.is_empty()
                     || self
                         .ai_state
@@ -7272,11 +7284,14 @@ impl JpdfApp {
                 self.ai_state.models_loaded = true;
                 let mut models = Vec::new();
                 let mut errors = Vec::new();
+                let mut chatgpt_error = None;
+                let mut go_error = None;
                 match chatgpt {
                     Ok(list) => models.extend(list),
                     Err(error) => {
                         if chatgpt_connected {
                             errors.push(format!("ChatGPT models: {error}"));
+                            chatgpt_error = Some(error);
                         }
                     }
                 }
@@ -7285,10 +7300,13 @@ impl JpdfApp {
                     Err(error) => {
                         if go_connected {
                             errors.push(format!("OpenCode Go models: {error}"));
+                            go_error = Some(error);
                         }
                     }
                 }
                 self.ai_state.models = models;
+                self.ai_state.chatgpt_models_error = chatgpt_error;
+                self.ai_state.go_models_error = go_error;
                 self.ai_state.models_error = if errors.is_empty() {
                     None
                 } else {
@@ -9099,7 +9117,13 @@ impl JpdfApp {
         let provider_ready = self.ai_provider_ready(provider);
         let models_loading = self.ai_state.models_loading;
         let models_error = self.ai_state.models_error.clone();
-        let models_snapshot = self.ai_state.models.clone();
+        let models_snapshot: Vec<ModelInfo> = self
+            .ai_state
+            .models
+            .iter()
+            .filter(|info| ai_model_enabled(&self.settings, info.provider, &info.id))
+            .cloned()
+            .collect();
         let chatgpt_ready = self.ai_provider_ready(ProviderId::ChatGpt);
         let go_ready = self.ai_provider_ready(ProviderId::OpenCodeGo);
         let title = snapshot.title.clone();
@@ -9703,7 +9727,7 @@ impl JpdfApp {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
-                                    "No models are available. Connect a provider in Settings → AI.",
+                                    "No models are available. Connect a provider or enable models in Settings → AI.",
                                 )
                                 .font(fonts::ui(12.0))
                                 .color(pal.muted),
@@ -9775,6 +9799,11 @@ impl JpdfApp {
                                                 "Use your ChatGPT Plus or Pro plan or an OpenCode Go API key. Connect providers in Settings → AI."
                                             } else if models_loading {
                                                 "Loading available models…"
+                                            } else if !models_snapshot
+                                                .iter()
+                                                .any(|info| info.provider == provider)
+                                            {
+                                                "No models are enabled for this provider. Choose models in Settings → AI."
                                             } else {
                                                 "Pick a model in the composer, or set a default model in Settings → AI."
                                             };
@@ -10184,6 +10213,11 @@ enum AiSettingsAction {
     RetryModels,
     OpenProviders,
     CloseProviders,
+    SetModelEnabled {
+        provider: ProviderId,
+        model: String,
+        enabled: bool,
+    },
 }
 
 const AI_CHATGPT_USAGE_NOTE: &str =
@@ -10219,6 +10253,34 @@ fn ai_providers_summary(ai_state: &AiUiState) -> String {
         format!("{names} connected; ChatGPT plan needs sign-in.")
     } else {
         format!("{names} connected.")
+    }
+}
+
+/// Model ids the user hid from `provider`'s model picker.
+fn ai_disabled_models(settings: &Settings, provider: ProviderId) -> &Vec<String> {
+    match provider {
+        ProviderId::ChatGpt => &settings.ai_chatgpt_disabled_models,
+        ProviderId::OpenCodeGo => &settings.ai_opencode_go_disabled_models,
+    }
+}
+
+/// Whether `model` may be offered in the pickers for `provider`.
+fn ai_model_enabled(settings: &Settings, provider: ProviderId, model: &str) -> bool {
+    !ai_disabled_models(settings, provider)
+        .iter()
+        .any(|id| id == model)
+}
+
+/// Hide or show one model in `provider`'s model picker.
+fn ai_set_model_enabled(settings: &mut Settings, provider: ProviderId, model: &str, enabled: bool) {
+    let list = match provider {
+        ProviderId::ChatGpt => &mut settings.ai_chatgpt_disabled_models,
+        ProviderId::OpenCodeGo => &mut settings.ai_opencode_go_disabled_models,
+    };
+    if enabled {
+        list.retain(|id| id != model);
+    } else if !list.iter().any(|id| id == model) {
+        list.push(model.to_string());
     }
 }
 
@@ -10258,6 +10320,172 @@ fn ai_provider_divider(ui: &mut Ui, pal: &Palette) {
         rect.center().y,
         Stroke::new(1.0, pal.hairline_soft),
     );
+}
+
+/// Shared secondary-style multi-pick trigger + popover (settings "Undo/Redo
+/// applies on" and each provider's model list). Shows a truncated summary and
+/// opens a checklist menu; `add_rows` builds the popover content.
+fn multi_pick_picker(
+    ui: &mut Ui,
+    pal: &Palette,
+    summary: &str,
+    enabled: bool,
+    open: &mut bool,
+    add_rows: impl FnOnce(&mut Ui),
+) {
+    let width = 220.0_f32;
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(width, 30.0),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    let painter = ui.painter().with_clip_rect(ui.clip_rect());
+    let hovered = enabled && response.hovered();
+    let radius = CornerRadius::same(4);
+    painter.rect_filled(rect, radius, if hovered { pal.hover } else { pal.surface });
+    painter.rect_stroke(
+        rect.shrink(0.5),
+        radius,
+        Stroke::new(1.0, pal.hairline),
+        StrokeKind::Inside,
+    );
+    paint_truncated(
+        &painter,
+        pos2(rect.min.x + 10.0, rect.center().y - 8.5),
+        (rect.width() - 20.0 - 18.0 - 4.0).max(0.0),
+        summary,
+        fonts::ui_medium(12.5),
+        if enabled { pal.ink } else { pal.faint },
+    );
+    paint_icon(
+        &painter,
+        Rect::from_center_size(pos2(rect.max.x - 14.0, rect.center().y), Vec2::splat(13.0)),
+        Icon::ChevronDown,
+        if enabled { pal.muted } else { pal.faint },
+        1.6,
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if enabled && response.clicked() {
+        *open = !*open;
+    }
+    let mut is_open = enabled && *open;
+    if enabled {
+        Popup::from_response(&response)
+            .open_bool(&mut is_open)
+            .kind(PopupKind::Menu)
+            .layout(Layout::top_down_justified(Align::Min))
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .align(RectAlign::BOTTOM_END)
+            .gap(6.0)
+            .width(224.0)
+            .frame(popover_frame(pal))
+            .show(|ui| {
+                ui.set_width(212.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                add_rows(ui);
+            });
+    }
+    *open = is_open;
+}
+
+/// Summary shown on a provider's model picker button, matching the
+/// "Undo/Redo applies on" summary style.
+fn ai_models_picker_summary(models: &[ModelInfo], provider: ProviderId, settings: &Settings) -> String {
+    let names: Vec<&str> = models
+        .iter()
+        .filter(|info| ai_model_enabled(settings, provider, &info.id))
+        .map(|info| info.name.as_str())
+        .collect();
+    if names.is_empty() {
+        "None".to_string()
+    } else if names.len() == models.len() {
+        "All models".to_string()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// Provider model multi-pick: the same control as "Undo/Redo applies on",
+/// backed by the provider's reported models. Unchecked models are hidden from
+/// the composer and Default model pickers.
+#[allow(clippy::too_many_arguments)]
+fn ai_models_picker(
+    ui: &mut Ui,
+    pal: &Palette,
+    provider: ProviderId,
+    models: &[ModelInfo],
+    loading: bool,
+    error: Option<&str>,
+    settings: &Settings,
+    provider_ready: bool,
+    open: &mut bool,
+    actions: &mut Vec<AiSettingsAction>,
+) {
+    let loading_only = provider_ready && loading && models.is_empty();
+    let enabled = provider_ready && !loading_only;
+    let summary = if !provider_ready {
+        "No models".to_string()
+    } else if loading_only {
+        "Loading models…".to_string()
+    } else if models.is_empty() {
+        "No models".to_string()
+    } else {
+        ai_models_picker_summary(models, provider, settings)
+    };
+    multi_pick_picker(ui, pal, &summary, enabled, open, |ui| {
+        if loading {
+            ui.label(
+                RichText::new("Loading models…")
+                    .font(fonts::ui(12.5))
+                    .color(pal.muted),
+            );
+            ui.add_space(4.0);
+        }
+        if let Some(error) = error {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(error)
+                        .font(fonts::ui(11.5))
+                        .color(pal.danger),
+                )
+                .wrap(),
+            );
+            ui.add_space(4.0);
+        }
+        for info in models {
+            let checked = ai_model_enabled(settings, provider, &info.id);
+            if check_item(ui, pal, &info.name, checked).clicked() {
+                actions.push(AiSettingsAction::SetModelEnabled {
+                    provider,
+                    model: info.id.clone(),
+                    enabled: !checked,
+                });
+            }
+        }
+        if !loading && models.is_empty() && error.is_none() {
+            ui.label(
+                RichText::new("No models available.")
+                    .font(fonts::ui(12.0))
+                    .color(pal.muted),
+            );
+            ui.add_space(4.0);
+        }
+        ui.add_space(4.0);
+        if button(
+            ui,
+            pal,
+            "Refresh models",
+            Some(Icon::Refresh),
+            ButtonKind::Ghost,
+            !loading,
+            0.0,
+        )
+        .clicked()
+        {
+            actions.push(AiSettingsAction::RetryModels);
+        }
+    });
 }
 
 impl JpdfApp {
@@ -10412,7 +10640,10 @@ impl JpdfApp {
                                         }
                                         let list: Vec<&ModelInfo> = models
                                             .iter()
-                                            .filter(|info| info.provider == provider)
+                                            .filter(|info| {
+                                                info.provider == provider
+                                                    && ai_model_enabled(settings, provider, &info.id)
+                                            })
                                             .collect();
                                         if list.is_empty() {
                                             continue;
@@ -10491,6 +10722,7 @@ impl JpdfApp {
         ui: &mut Ui,
         pal: &Palette,
         ai_state: &mut AiUiState,
+        settings: &Settings,
         actions: &mut Vec<AiSettingsAction>,
     ) {
         // ---- ChatGPT plan ----
@@ -10658,6 +10890,51 @@ impl JpdfApp {
                     .wrap(),
                 );
             });
+            let chatgpt_ready = active.as_ref().is_some_and(|profile| profile.sharing);
+            let caption = if chatgpt_ready {
+                "Choose which models appear in the model picker."
+            } else if pending {
+                "Finish sign-in to choose models."
+            } else if let Some(profile) = &active {
+                if profile.status == ProfileStatus::Connected {
+                    "Enable plan usage to choose models."
+                } else {
+                    "Sign in to choose models."
+                }
+            } else {
+                "Connect ChatGPT plan to choose models."
+            };
+            let models: Vec<ModelInfo> = ai_state
+                .models
+                .iter()
+                .filter(|info| info.provider == ProviderId::ChatGpt)
+                .cloned()
+                .collect();
+            let loading = ai_state.models_loading;
+            let error = ai_state.chatgpt_models_error.clone();
+            ai_provider_divider(ui, pal);
+            setting_row(
+                ui,
+                pal,
+                "Models",
+                caption,
+                true,
+                220.0,
+                |ui| {
+                    ai_models_picker(
+                        ui,
+                        pal,
+                        ProviderId::ChatGpt,
+                        &models,
+                        loading,
+                        error.as_deref(),
+                        settings,
+                        chatgpt_ready,
+                        &mut ai_state.chatgpt_models_open,
+                        actions,
+                    );
+                },
+            );
         });
 
         // ---- OpenCode Go ----
@@ -10748,6 +11025,37 @@ impl JpdfApp {
                         }
                     });
                 }
+                let models: Vec<ModelInfo> = ai_state
+                    .models
+                    .iter()
+                    .filter(|info| info.provider == ProviderId::OpenCodeGo)
+                    .cloned()
+                    .collect();
+                let loading = ai_state.models_loading;
+                let error = ai_state.go_models_error.clone();
+                ai_provider_divider(ui, pal);
+                setting_row(
+                    ui,
+                    pal,
+                    "Models",
+                    "Choose which models appear in the model picker.",
+                    true,
+                    220.0,
+                    |ui| {
+                        ai_models_picker(
+                            ui,
+                            pal,
+                            ProviderId::OpenCodeGo,
+                            &models,
+                            loading,
+                            error.as_deref(),
+                            settings,
+                            true,
+                            &mut ai_state.go_models_open,
+                            actions,
+                        );
+                    },
+                );
             });
         } else {
             let busy = ai_state.go_key_busy;
@@ -10808,6 +11116,29 @@ impl JpdfApp {
                 if let Some(error) = &key_error {
                     ai_settings_error_line(ui, pal, error);
                 }
+                ai_provider_divider(ui, pal);
+                setting_row(
+                    ui,
+                    pal,
+                    "Models",
+                    "Connect OpenCode Go to choose models.",
+                    true,
+                    220.0,
+                    |ui| {
+                        ai_models_picker(
+                            ui,
+                            pal,
+                            ProviderId::OpenCodeGo,
+                            &[],
+                            false,
+                            None,
+                            settings,
+                            false,
+                            &mut ai_state.go_models_open,
+                            actions,
+                        );
+                    },
+                );
             });
         }
     }
@@ -10815,6 +11146,7 @@ impl JpdfApp {
     fn ai_providers_settings_ui(&mut self, ctx: &egui::Context, ui: &mut Ui, pal: &Palette) {
         let mut ai_actions: Vec<AiSettingsAction> = Vec::new();
         let ai_state = &mut self.ai_state;
+        let settings = &self.settings;
         ScrollArea::vertical()
             .id_salt("jpdf-settings-ai-providers")
             .auto_shrink([false, false])
@@ -10865,7 +11197,13 @@ impl JpdfApp {
                     ui.vertical(|ui| {
                         ui.set_width(content_w);
                         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                        JpdfApp::ai_providers_page_ui(ui, pal, ai_state, &mut ai_actions);
+                        JpdfApp::ai_providers_page_ui(
+                            ui,
+                            pal,
+                            ai_state,
+                            settings,
+                            &mut ai_actions,
+                        );
                         ui.add_space(26.0);
                     });
                 });
@@ -10904,7 +11242,30 @@ impl JpdfApp {
                     self.ai_refresh_models(ctx);
                 }
                 AiSettingsAction::OpenProviders => self.ai_state.providers_open = true,
-                AiSettingsAction::CloseProviders => self.ai_state.providers_open = false,
+                AiSettingsAction::CloseProviders => {
+                    self.ai_state.providers_open = false;
+                    self.ai_state.chatgpt_models_open = false;
+                    self.ai_state.go_models_open = false;
+                }
+                AiSettingsAction::SetModelEnabled {
+                    provider,
+                    model,
+                    enabled,
+                } => {
+                    ai_set_model_enabled(&mut self.settings, provider, &model, enabled);
+                    if !enabled
+                        && self.settings.ai_default_provider == provider.as_str()
+                        && self.settings.ai_default_model == model
+                    {
+                        self.settings.ai_default_provider.clear();
+                        self.settings.ai_default_model.clear();
+                    }
+                    if let Err(error) = self.storage.save_settings(&self.settings) {
+                        self.set_toast(format!("Couldn't save settings: {error}"));
+                    }
+                    self.ai_pick_models_for_empty_tabs();
+                    ctx.request_repaint();
+                }
             }
         }
     }
@@ -11166,6 +11527,8 @@ impl eframe::App for JpdfApp {
         if self.home_page != HomePage::Settings || !self.show_library {
             self.settings_undo_open = false;
             self.ai_state.providers_open = false;
+            self.ai_state.chatgpt_models_open = false;
+            self.ai_state.go_models_open = false;
         }
         self.close_pending_history(&ctx);
         self.tick(&ctx);
@@ -11342,6 +11705,8 @@ impl eframe::App for JpdfApp {
                 });
             if nav_clicked {
                 self.ai_state.providers_open = false;
+                self.ai_state.chatgpt_models_open = false;
+                self.ai_state.go_models_open = false;
                 self.settings_undo_open = false;
             }
             if let Some(c) = side.inner {
@@ -15221,71 +15586,24 @@ fn setting_row<R>(
     add_control(&mut child)
 }
 
-/// Multi-select settings control for "Undo/Redo applies on": a secondary-style
-/// button showing the selected summary, opening a popover of checkbox rows.
+/// Multi-select settings control for "Undo/Redo applies on".
 fn undo_categories_picker(
     ui: &mut Ui,
     pal: &Palette,
     categories: &mut UndoCategories,
     open: &mut bool,
 ) -> bool {
-    let width = 220.0_f32;
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
-    let painter = ui.painter().with_clip_rect(ui.clip_rect());
-    let hovered = response.hovered();
-    let radius = CornerRadius::same(4);
-    painter.rect_filled(rect, radius, if hovered { pal.hover } else { pal.surface });
-    painter.rect_stroke(
-        rect.shrink(0.5),
-        radius,
-        Stroke::new(1.0, pal.hairline),
-        StrokeKind::Inside,
-    );
     let summary = categories.summary();
-    paint_truncated(
-        &painter,
-        pos2(rect.min.x + 10.0, rect.center().y - 8.5),
-        (rect.width() - 20.0 - 18.0 - 4.0).max(0.0),
-        &summary,
-        fonts::ui_medium(12.5),
-        pal.ink,
-    );
-    paint_icon(
-        &painter,
-        Rect::from_center_size(pos2(rect.max.x - 14.0, rect.center().y), Vec2::splat(13.0)),
-        Icon::ChevronDown,
-        pal.muted,
-        1.6,
-    );
-    if hovered {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    if response.clicked() {
-        *open = !*open;
-    }
-    let mut is_open = *open;
     let mut changed = false;
-    Popup::from_response(&response)
-        .open_bool(&mut is_open)
-        .kind(PopupKind::Menu)
-        .layout(Layout::top_down_justified(Align::Min))
-        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-        .align(RectAlign::BOTTOM_END)
-        .gap(6.0)
-        .width(224.0)
-        .frame(popover_frame(pal))
-        .show(|ui| {
-            ui.set_width(212.0);
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for category in UndoCategory::ALL {
-                let checked = categories.enabled(category);
-                if check_item(ui, pal, category.label(), checked).clicked() {
-                    categories.set(category, !checked);
-                    changed = true;
-                }
+    multi_pick_picker(ui, pal, &summary, true, open, |ui| {
+        for category in UndoCategory::ALL {
+            let checked = categories.enabled(category);
+            if check_item(ui, pal, category.label(), checked).clicked() {
+                categories.set(category, !checked);
+                changed = true;
             }
-        });
-    *open = is_open;
+        }
+    });
     changed
 }
 
@@ -16052,13 +16370,13 @@ fn conversations_popover_ui(
             },
         ))
         .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(8, 0))
+        .inner_margin(Margin::symmetric(6, 0))
         .show(ui, |ui| {
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), 30.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 7.0;
                     let (icon_rect, _) =
                         ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                     paint_icon(ui.painter(), icon_rect, Icon::Search, pal.muted, 1.6);
@@ -16070,6 +16388,7 @@ fn conversations_popover_ui(
                             .text_color(pal.ink)
                             .hint_text(RichText::new("Search conversations").color(pal.muted))
                             .frame(Frame::NONE)
+                            .align(Align2::LEFT_CENTER)
                             .desired_width((ui.available_width() - clear_space).max(40.0)),
                     );
                     if state.focus_search {
@@ -17429,6 +17748,22 @@ mod tests {
     fn tab_strip_plus_follows_the_active_tab_kind() {
         assert_eq!(strip_plus_action(true), StripPlusAction::NewAiChat);
         assert_eq!(strip_plus_action(false), StripPlusAction::OpenPdfPicker);
+    }
+
+    #[test]
+    fn provider_model_toggles_hide_and_restore_models() {
+        let mut settings = Settings::default();
+        assert!(ai_model_enabled(&settings, ProviderId::OpenCodeGo, "glm-5"));
+        ai_set_model_enabled(&mut settings, ProviderId::OpenCodeGo, "glm-5", false);
+        assert!(!ai_model_enabled(&settings, ProviderId::OpenCodeGo, "glm-5"));
+        assert!(ai_model_enabled(&settings, ProviderId::ChatGpt, "glm-5"));
+        assert!(ai_model_enabled(&settings, ProviderId::OpenCodeGo, "kimi-k2"));
+        // Repeated hides stay deduplicated.
+        ai_set_model_enabled(&mut settings, ProviderId::OpenCodeGo, "glm-5", false);
+        assert_eq!(settings.ai_opencode_go_disabled_models, vec!["glm-5"]);
+        ai_set_model_enabled(&mut settings, ProviderId::OpenCodeGo, "glm-5", true);
+        assert!(ai_model_enabled(&settings, ProviderId::OpenCodeGo, "glm-5"));
+        assert!(settings.ai_opencode_go_disabled_models.is_empty());
     }
 
     #[test]

@@ -80,7 +80,7 @@ checkout.
 
 ```sh
 cargo check --all-targets          # must finish with 0 warnings
-cargo test                         # 186 tests: 170 lib + 7 engine + 6 perf + 3 real books
+cargo test                         # 187 tests: 171 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 5 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -857,6 +857,21 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   popover (outside click/Esc closes); all five are on by default. Disabling a
   category prunes its undo/redo entries and stops recording it; tab selection
   stays always recorded.
+  Every provider panel ends with a `Models` `setting_row` using the same 220×30
+  `multi_pick_picker` control (shared with "Undo/Redo applies on"): summary
+  "All models" / "None" / truncated comma-separated enabled names, opening a
+  224 px popover of 28 px `check_item` rows for that provider's reported models
+  (toggle in place, plus a Ghost "Refresh models" action; loading, error and
+  "No models available." states render inside the popover). Unchecked models
+  are stored as `Settings.ai_chatgpt_disabled_models` /
+  `ai_opencode_go_disabled_models` and hidden from the composer and Default
+  model pickers and from automatic model selection (disabling the configured
+  default clears it); every model is enabled by default and newly reported
+  models start enabled. When a provider is not ready the picker shows a
+  disabled "No models" button with caption "Connect ChatGPT plan to choose
+  models." / "Enable plan usage to choose models." / "Sign in to choose models."
+  / "Finish sign-in to choose models." / "Connect OpenCode Go to choose
+  models."; loading an empty list shows "Loading models…".
 - **Update modal:** `egui::Modal` (backdrop `pal.scrim`), surface frame with 1 px
   hairline, 6 px radius, 24 px margin, popover shadow, 560 px wide. `ui_medium`
   22 px title + 30 px close X (all states except Downloading, which is not

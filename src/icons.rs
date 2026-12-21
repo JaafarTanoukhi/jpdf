@@ -499,26 +499,13 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
             seg(8.0, 12.0, 16.0, 12.0);
         }
         Icon::Paperclip => {
-            // Tilted upright paperclip: rounded outer loop + shorter inner loop.
-            let angle = 42.0_f32.to_radians();
-            let (s, c) = angle.sin_cos();
-            let center = rect.center();
-            let rot = |pt: Pos2| {
-                let dx = pt.x - center.x;
-                let dy = pt.y - center.y;
-                pos2(center.x + dx * c + dy * s, center.y - dx * s + dy * c)
-            };
-            let mut outer = vec![p(9.0, 6.2), p(9.0, 15.6)];
-            outer.extend(arc(12.0, 15.6, 3.0, 180.0, -180.0));
-            outer.push(p(15.0, 15.6));
-            outer.push(p(15.0, 6.2));
-            outer.extend(arc(12.0, 6.2, 3.0, 0.0, -180.0));
-            line(outer.into_iter().map(rot).collect());
-            let mut inner = vec![p(11.3, 14.8), p(11.3, 7.8)];
-            inner.extend(arc(12.1, 7.8, 0.8, 180.0, -180.0));
-            inner.push(p(12.9, 7.8));
-            inner.push(p(12.9, 14.0));
-            line(inner.into_iter().map(rot).collect());
+            // Upright paperclip: outer bottom loop, top turn and inner arm.
+            let mut path = vec![p(6.5, 8.5), p(6.5, 16.0)];
+            path.extend(arc(11.75, 16.0, 5.25, 180.0, -180.0));
+            path.push(p(17.0, 7.0));
+            path.extend(arc(13.25, 7.0, 3.75, 0.0, -180.0));
+            path.push(p(9.5, 14.5));
+            line(path);
         }
         Icon::FileText => {
             rounded_rect(5.0, 3.2, 19.0, 20.8, 2.4);

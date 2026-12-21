@@ -736,6 +736,15 @@ all-caps); concrete numerals for page counts.
       Weekly limit, Monthly limit; accent fill, danger when limited, "N% used"
       / "N% used · limit reached"), plus "Loading usage…" and inline error
       states.
+    - Both panels end with a `Models` settings row (same 220 px multi-pick
+      dropdown as `Undo/Redo applies on`): summary "All models" / "None" /
+      comma-separated enabled names opens a 224 px popover of `check_item` rows
+      for the provider's models that toggle in place, plus Ghost "Refresh
+      models"; loading, error and "No models available." render inside the
+      popover. Unchecked models are hidden from the composer and Default model
+      pickers and from automatic model selection. Disconnected/not-ready
+      providers show a disabled "No models" button with a caption explaining
+      what to connect/enable first.
   - Appearance: Theme segmented (System / Light / Dark) — changes apply and persist
     immediately.
   - Memory: Page cache log slider (64–2048 MB, step 16, readout box "N MB").
