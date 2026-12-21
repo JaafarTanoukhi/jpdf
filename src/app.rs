@@ -3244,10 +3244,12 @@ impl JpdfApp {
             title_x = div_x + 10.0;
         }
 
-        // ---- Right cluster metrics (undo/redo + zoom + Marks when present) ----
+        // ---- Right cluster metrics (undo/redo + zoom + full screen + Marks) ----
         let zoom_w = 108.0_f32;
         let history_w = 30.0 + 2.0 + 30.0;
         let history_gap = 13.0;
+        let fullscreen_w = 30.0;
+        let fullscreen_gap = 4.0;
         let (marks_count, title, path) = {
             let doc = viewer.doc.borrow();
             (
@@ -3263,7 +3265,8 @@ impl JpdfApp {
             0.0
         };
         let marks_gap = if show_marks { 17.0 } else { 0.0 };
-        let right_total = history_w + history_gap + zoom_w + marks_gap + marks_w;
+        let right_total =
+            history_w + history_gap + zoom_w + fullscreen_gap + fullscreen_w + marks_gap + marks_w;
         let right_start = bar.max.x - 10.0 - right_total;
 
         // ---- Centre cluster metrics (previous + page label/field + next) ----
@@ -3514,24 +3517,38 @@ impl JpdfApp {
             }
             None => {}
         }
+        let fullscreen_rect = Rect::from_min_size(
+            pos2(zoom_rect.max.x + fullscreen_gap, cy - 15.0),
+            vec2(fullscreen_w, 30.0),
+        );
         {
-            let painter = ui.painter().with_clip_rect(ui.clip_rect());
-            let div_hist = history_rect.max.x + 6.0;
-            painter.line_segment(
-                [pos2(div_hist, cy - 10.0), pos2(div_hist, cy + 10.0)],
-                Stroke::new(1.0, pal.hairline),
+            let mut child = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(fullscreen_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
             );
+            let (fs_icon, fs_tip) = if *fullscreen {
+                (Icon::ExitFullscreen, "Exit full screen (F11)")
+            } else {
+                (Icon::Fullscreen, "Full screen (F11)")
+            };
+            if icon_button(&mut child, pal, fs_icon, fs_tip, false, true).clicked() {
+                result.cmd = Some(AppCmd::ToggleFullscreen);
+            }
         }
         if show_marks {
             {
                 let painter = ui.painter().with_clip_rect(ui.clip_rect());
-                let div2 = zoom_rect.max.x + 8.5;
+                let div2 = fullscreen_rect.max.x + 8.5;
                 painter.line_segment(
                     [pos2(div2, cy - 10.0), pos2(div2, cy + 10.0)],
                     Stroke::new(1.0, pal.hairline),
                 );
             }
-            let marks_rect = Rect::from_min_size(pos2(zoom_rect.max.x + 17.0, cy - 15.0), vec2(marks_w, 30.0));
+            let marks_rect = Rect::from_min_size(
+                pos2(fullscreen_rect.max.x + 17.0, cy - 15.0),
+                vec2(marks_w, 30.0),
+            );
             let marks_tip = if *drawer_open {
                 "Hide marks"
             } else {
@@ -3554,7 +3571,7 @@ impl JpdfApp {
             }
         }
 
-        // ---- Zoom menu (with Full screen) ----
+        // ---- Zoom menu ----
         if let Some(MenuId::Zoom) = *open_menu {
             let menu_w = 200.0;
             let mut open = true;
@@ -3612,16 +3629,6 @@ impl JpdfApp {
                     }
                     if menu_item(ui, pal, Some(Icon::Minus), "Zoom out", None, None).clicked() {
                         result.action = Some(ViewerAction::Zoom(ZoomAction::ZoomOut));
-                        picked = true;
-                    }
-                    menu_divider(ui, pal);
-                    let (fs_icon, fs_label) = if *fullscreen {
-                        (Icon::ExitFullscreen, "Exit full screen")
-                    } else {
-                        (Icon::Fullscreen, "Full screen")
-                    };
-                    if menu_item(ui, pal, Some(fs_icon), fs_label, Some("F11"), None).clicked() {
-                        result.cmd = Some(AppCmd::ToggleFullscreen);
                         picked = true;
                     }
                 });
@@ -10434,43 +10441,51 @@ fn ai_models_picker(
         ai_models_picker_summary(models, provider, settings)
     };
     multi_pick_picker(ui, pal, &summary, enabled, open, |ui| {
-        if loading {
-            ui.label(
-                RichText::new("Loading models…")
-                    .font(fonts::ui(12.5))
-                    .color(pal.muted),
-            );
-            ui.add_space(4.0);
-        }
-        if let Some(error) = error {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(error)
-                        .font(fonts::ui(11.5))
-                        .color(pal.danger),
-                )
-                .wrap(),
-            );
-            ui.add_space(4.0);
-        }
-        for info in models {
-            let checked = ai_model_enabled(settings, provider, &info.id);
-            if check_item(ui, pal, &info.name, checked).clicked() {
-                actions.push(AiSettingsAction::SetModelEnabled {
-                    provider,
-                    model: info.id.clone(),
-                    enabled: !checked,
-                });
-            }
-        }
-        if !loading && models.is_empty() && error.is_none() {
-            ui.label(
-                RichText::new("No models available.")
-                    .font(fonts::ui(12.0))
-                    .color(pal.muted),
-            );
-            ui.add_space(4.0);
-        }
+        ScrollArea::vertical()
+            .id_salt(("jpdf-ai-models-picker", provider.as_str()))
+            .max_height(320.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if loading {
+                    ui.label(
+                        RichText::new("Loading models…")
+                            .font(fonts::ui(12.5))
+                            .color(pal.muted),
+                    );
+                    ui.add_space(4.0);
+                }
+                if let Some(error) = error {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(error)
+                                .font(fonts::ui(11.5))
+                                .color(pal.danger),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(4.0);
+                }
+                for info in models {
+                    let checked = ai_model_enabled(settings, provider, &info.id);
+                    if check_item(ui, pal, &info.name, checked).clicked() {
+                        actions.push(AiSettingsAction::SetModelEnabled {
+                            provider,
+                            model: info.id.clone(),
+                            enabled: !checked,
+                        });
+                    }
+                }
+                if !loading && models.is_empty() && error.is_none() {
+                    ui.label(
+                        RichText::new("No models available.")
+                            .font(fonts::ui(12.0))
+                            .color(pal.muted),
+                    );
+                    ui.add_space(4.0);
+                }
+            });
         ui.add_space(4.0);
         if button(
             ui,
@@ -10744,9 +10759,7 @@ impl JpdfApp {
                 if profile.sharing {
                     (
                         format!("{} — ChatGPT plan usage enabled", profile.display_label),
-                        button_width(ui, "Manage usage", None, 0.0)
-                            + 6.0
-                            + button_width(ui, "Disconnect", None, 0.0),
+                        button_width(ui, "Disconnect", None, 0.0),
                     )
                 } else if profile.status == ProfileStatus::Connected {
                     (
@@ -10799,12 +10812,6 @@ impl JpdfApp {
                                 actions.push(AiSettingsAction::RequestDisconnectChatGpt(
                                     profile.id.clone(),
                                 ));
-                            }
-                            ui.add_space(6.0);
-                            if button(ui, pal, "Manage usage", None, ButtonKind::Ghost, true, 0.0)
-                                .clicked()
-                            {
-                                actions.push(AiSettingsAction::OpenUsage);
                             }
                         } else if profile.status == ProfileStatus::Connected {
                             if button(
@@ -10880,15 +10887,38 @@ impl JpdfApp {
                 ai_settings_error_line(ui, pal, error);
                 ai_provider_divider(ui, pal);
             }
+            let manage_usage = active.as_ref().is_some_and(|profile| profile.sharing);
             ai_provider_body(ui, |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(AI_CHATGPT_USAGE_NOTE)
-                            .font(fonts::ui(12.0))
-                            .color(pal.muted),
-                    )
-                    .wrap(),
-                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let action_w = if manage_usage {
+                        button_width(ui, "Manage usage", None, 0.0) + 12.0
+                    } else {
+                        0.0
+                    };
+                    let text_w = (ui.available_width() - action_w).max(120.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(text_w, 0.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_width(text_w);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(AI_CHATGPT_USAGE_NOTE)
+                                        .font(fonts::ui(12.0))
+                                        .color(pal.muted),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
+                    if manage_usage
+                        && button(ui, pal, "Manage usage", None, ButtonKind::Ghost, true, 0.0)
+                            .clicked()
+                    {
+                        actions.push(AiSettingsAction::OpenUsage);
+                    }
+                });
             });
             let chatgpt_ready = active.as_ref().is_some_and(|profile| profile.sharing);
             let caption = if chatgpt_ready {

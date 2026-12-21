@@ -160,14 +160,14 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 - **Top bar**: book title, centred `‹ 4 / 329 ›` page navigator whose number you can
   click and type into, undo/redo buttons, zoom cluster, and the **Marks** drawer
   toggle (shown once the book has at least one mark)
-- Zoom: `− 100% +` cluster and menu (Fit width, Fit height, 100%, zoom steps and
-  Full screen), `Ctrl`+wheel (anchored under the cursor), `Ctrl`+`+`/`-`, pinch,
+- Zoom: `− 100% +` cluster and menu (Fit width, Fit height, 100%, zoom steps),
+  `Ctrl`+wheel (anchored under the cursor), `Ctrl`+`+`/`-`, pinch,
   reset to 100% (`Ctrl`+`0`, 10%–1000%)
 - A **reading ribbon** in the status bar shows reading percentage inside its knob
   and bookmark ticks; click a tick to jump to that bookmark, or click/drag the
   ribbon to jump anywhere
 - Rotate left/right buttons in the status bar; rotation is remembered per book
-- Full screen (`F11`, also in the zoom menu)
+- Full screen (`F11`, or the full-screen button next to the zoom cluster)
 - Text selection with a floating bar: **Copy** or turn the selection into a
   highlight in one click; `Ctrl`+`C` also copies
 - **Undo/redo** buttons in the top bar (`Ctrl`+`Z`, `Ctrl`+`Y` / `Ctrl`+`Shift`+`Z`)

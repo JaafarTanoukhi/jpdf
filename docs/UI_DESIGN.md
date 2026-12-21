@@ -314,15 +314,16 @@ all-caps); concrete numerals for page counts.
   (input bg, 1 px accent border, 4 px radius) that selects the current number so
   typing replaces it; Enter or blur commits and clamps, Esc cancels. Right cluster:
   Undo / Redo 30 px icon buttons (disabled = faint; tooltips include
-  `Ctrl+Z` / `Ctrl+Y`; enabled from the unified app history stack), hairline
-  divider, zoom group `− 100% +` in one 30 px
-  inset control (surface_alt, radius 4), and — only once the book has at least one
-  mark — a hairline divider + Marks toggle (wider bookmark icon with the count
-  inside it, followed by the `Marks` label; active =
+  `Ctrl+Z` / `Ctrl+Y`; enabled from the unified app history stack), no divider,
+  zoom group `− 100% +` in one 30 px
+  inset control (surface_alt, radius 4), a 30 px full-screen icon button right
+  beside it (tooltip "Full screen (F11)" / "Exit full screen (F11)"), and — only
+  once the book has at least one mark — a hairline divider + Marks toggle (wider
+  bookmark icon with the count inside it, followed by the `Marks` label; active =
   accent_soft tile + hairline). There is no View menu.
   - Zoom menu (200 px `popover_frame`): Fit width ✓, Fit height ✓, Actual size
-    (100%) ✓, divider, Zoom in, Zoom out, divider, Full screen (`F11`) /
-    Exit full screen.
+    (100%) ✓, divider, Zoom in, Zoom out. Full screen lives on the dedicated
+    button and `F11`.
 - **Left rail**: Select, Note, Marker (36 px targets, 40 px pitch; active =
   accent-soft tile + 2 px accent bar on the rail's left edge + accent icon), a
   hairline, the Bookmark button (36 px, active when the current page is
@@ -716,17 +717,19 @@ all-caps); concrete numerals for page counts.
     Settings row) returns to the main Settings page. One flat panel per
     provider (`settings_panel` + `setting_row` + 14 px-padded body):
     - `ChatGPT plan`: connected + plan usage enabled — `<email> — ChatGPT plan
-      usage enabled` with Ghost "Manage usage" (opens
-      `chatgpt.com/settings/usage`) and Secondary "Disconnect"; connected with
+      usage enabled` with Secondary "Disconnect" (Manage usage moves to the
+      note row); connected with
       sharing disabled — `<email> — plan usage disabled` with Secondary
       "Disconnect" and Primary "Enable plan usage"; disconnected or reauth
       required — "Use your ChatGPT Plus or Pro plan in jpdf." (or "Sign in to
       use your ChatGPT Plus or Pro plan.") + Primary "Continue with ChatGPT";
       pending sign-in — "Waiting for browser sign-in. Finish in your browser."
       + Secondary "Cancel"; inline danger error line on failure. A muted 12 px
-      body note: "ChatGPT plan usage isn't available through the API. Use
-      Manage usage to open ChatGPT settings." (plan usage is not exposed via
-      the API, so there are no invented meters).
+      body row: "ChatGPT plan usage isn't available through the API. Use
+      Manage usage to open ChatGPT settings." with a right-aligned Ghost
+      "Manage usage" button when plan usage is enabled (opens
+      `chatgpt.com/settings/usage`); plan usage is not exposed via the API, so
+      there are no invented meters.
     - `OpenCode Go`: disconnected — "Use your Go subscription with a personal
       API key from the OpenCode Console." with masked `input_bg` key field
       (`oc_sk_...`) + Secondary "Connect" (disabled "Checking…" while busy) and
@@ -739,12 +742,13 @@ all-caps); concrete numerals for page counts.
     - Both panels end with a `Models` settings row (same 220 px multi-pick
       dropdown as `Undo/Redo applies on`): summary "All models" / "None" /
       comma-separated enabled names opens a 224 px popover of `check_item` rows
-      for the provider's models that toggle in place, plus Ghost "Refresh
-      models"; loading, error and "No models available." render inside the
-      popover. Unchecked models are hidden from the composer and Default model
-      pickers and from automatic model selection. Disconnected/not-ready
-      providers show a disabled "No models" button with a caption explaining
-      what to connect/enable first.
+      for the provider's models (toggled in place inside a 320 px-max vertical
+      scroll list with the Ghost "Refresh models" button pinned below; loading,
+      error and "No models available." render inside the popover). Unchecked
+      models are hidden from the composer and Default model pickers and from
+      automatic model selection. Disconnected/not-ready providers show a
+      disabled "No models" button with a caption explaining what to
+      connect/enable first.
   - Appearance: Theme segmented (System / Light / Dark) — changes apply and persist
     immediately.
   - Memory: Page cache log slider (64–2048 MB, step 16, readout box "N MB").

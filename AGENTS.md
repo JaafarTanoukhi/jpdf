@@ -105,7 +105,7 @@ remembered per book), direction-aware wheel (Scroll scrolls along its axis, with
 vertical wheel/horizontal wheel/Shift+wheel all moving horizontally in horizontal
 Scroll; Pages turns one page per wheel notch or accumulated trackpad swipe,
 clamped at first/last), left-button drag panning from free space in Select tool
-without overriding text selection or other tools, full screen (`F11` and the zoom menu),
+without overriding text selection or other tools, full screen (`F11` and the top-bar button),
 text selection & copy,
 highlights (5 colours, select text then pick a colour), sticky note cards (4 colours;
 hover expands, click pins open, drag moves across pages, Minimize/Edit/Delete on the
@@ -654,8 +654,11 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   are pruned). Each engine generation belongs to one `Document`; it closes only
   when the PDF's last tab/pop-out view closes.
 - **Top bar:** custom-painted absolute layout so the wordmark/title, centred page
-  navigator and right cluster (Undo / Redo · `− 100% +` · Marks when the book has
-  marks) stay aligned at 840 px width. Undo/Redo buttons are enabled from the
+  navigator and right cluster (Undo / Redo · `− 100% +` · Full screen icon
+  button · Marks when the book has marks) stay aligned at 840 px width. There
+  is no divider between Undo/Redo and zoom; the 30 px full-screen toggle sits
+  directly right of the zoom group with tooltip "Full screen (F11)" / "Exit full
+  screen (F11)". Undo/Redo buttons are enabled from the
   app-wide history stack (not per-document mark stacks) and tooltips stay
   "Undo (Ctrl+Z)" / "Redo (Ctrl+Y)". When no tab is focused, the page
   navigator and zoom % read the active document's main tab viewer; navigation
@@ -663,7 +666,7 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   Page number is an inline `TextEdit` that selects the current number on open;
   Enter or blur commits, Esc cancels. There is no View menu; the zoom menu is an
   `egui::Popup` (`popover_frame`, `menu_item`, `menu_divider`) containing Fit
-  width / Fit height / Actual size / Zoom in / Zoom out / Full screen (`F11`).
+  width / Fit height / Actual size / Zoom in / Zoom out (no Full screen item).
   The Marks button is omitted until at least one annotation (or bookmark) exists;
   its count is drawn inside a wider bookmark outline (`paint_bookmark_count` via
   `toolbar_button`) instead of trailing the label.
@@ -830,15 +833,16 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   "Connect providers and review usage.", same centred column and vertical
   scroll, one flat `settings_panel` per provider (`setting_row` header + 14 px
   padded body). ChatGPT plan panel: connected + sharing enabled → `<email> —
-  ChatGPT plan usage enabled` with Ghost "Manage usage" + Secondary
-  "Disconnect"; connected without sharing → `<email> — plan usage disabled` with
+  ChatGPT plan usage enabled` with Secondary "Disconnect" only (Manage usage
+  moves into the note row below); connected without sharing → `<email> — plan usage disabled` with
   Secondary "Disconnect" + Primary "Enable plan usage"; disconnected/reauth →
   "Use your ChatGPT Plus or Pro plan in jpdf." / "Sign in to use your ChatGPT
   Plus or Pro plan." + Primary "Continue with ChatGPT"; pending sign-in →
   "Waiting for browser sign-in. Finish in your browser." + Secondary "Cancel";
-  inline danger error line via `ai_settings_error_line`; muted body note
+  inline danger error line via `ai_settings_error_line`; muted body row
   "ChatGPT plan usage isn't available through the API. Use Manage usage to open
-  ChatGPT settings." OpenCode Go panel: disconnected → caption "Use your Go
+  ChatGPT settings." with a right-aligned Ghost "Manage usage" button while
+  plan usage is enabled. OpenCode Go panel: disconnected → caption "Use your Go
   subscription with a personal API key from the OpenCode Console." with masked
   `oc_sk_...` field + Secondary "Connect" (disabled "Checking…") + inline key
   error; connected → "Connected with a personal API key. Usage counts toward
@@ -861,8 +865,9 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   `multi_pick_picker` control (shared with "Undo/Redo applies on"): summary
   "All models" / "None" / truncated comma-separated enabled names, opening a
   224 px popover of 28 px `check_item` rows for that provider's reported models
-  (toggle in place, plus a Ghost "Refresh models" action; loading, error and
-  "No models available." states render inside the popover). Unchecked models
+  (list capped at 320 px with vertical scrolling and a pinned Ghost "Refresh
+  models" footer; toggling in place, loading, error and "No models available."
+  states render inside the popover). Unchecked models
   are stored as `Settings.ai_chatgpt_disabled_models` /
   `ai_opencode_go_disabled_models` and hidden from the composer and Default
   model pickers and from automatic model selection (disabling the configured
