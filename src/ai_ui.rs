@@ -10,7 +10,7 @@ use eframe::egui::{
 };
 use serde_json::Value;
 
-use crate::ai::responses::ImageAttachment;
+use crate::ai::responses::{FileAttachmentHeader, ImageAttachment, parse_file_attachment_header};
 use crate::icons::{Icon, paint_icon};
 use crate::theme::{self, Palette, fonts};
 use crate::widgets::paint_truncated;
@@ -20,6 +20,7 @@ pub enum ChatEntry {
     User {
         text: String,
         images: Vec<ImageAttachment>,
+        files: Vec<FileAttachmentHeader>,
     },
     Assistant {
         text: String,
@@ -93,6 +94,51 @@ pub fn text_from_content(content: &Value) -> (String, Vec<ImageAttachment>) {
             (texts.join("\n"), images)
         }
         _ => (String::new(), Vec::new()),
+    }
+}
+
+/// Split a persisted user content array into the question text, image
+/// attachments and file attachment chips. Attached-file `input_text` blocks
+/// keep their header for the chip and never dump file contents into the chat.
+pub fn user_content_from_content(
+    content: &Value,
+) -> (String, Vec<ImageAttachment>, Vec<FileAttachmentHeader>) {
+    match content {
+        Value::String(text) => (text.clone(), Vec::new(), Vec::new()),
+        Value::Array(parts) => {
+            let mut texts = Vec::new();
+            let mut images = Vec::new();
+            let mut files = Vec::new();
+            for part in parts {
+                match part.get("type").and_then(Value::as_str) {
+                    Some("input_text") | Some("output_text") | Some("text") => {
+                        if let Some(text) = part.get("text").and_then(Value::as_str) {
+                            if let Some(header) = parse_file_attachment_header(text) {
+                                files.push(header);
+                            } else {
+                                texts.push(text.to_string());
+                            }
+                        }
+                    }
+                    Some("input_image") => {
+                        if let Some(url) = part.get("image_url").and_then(Value::as_str)
+                            && let Some(image) =
+                                ImageAttachment::from_data_url("Attached image", url)
+                        {
+                            images.push(image);
+                        }
+                    }
+                    Some("refusal") => {
+                        if let Some(text) = part.get("refusal").and_then(Value::as_str) {
+                            texts.push(text.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (texts.join("\n"), images, files)
+        }
+        _ => (String::new(), Vec::new(), Vec::new()),
     }
 }
 
@@ -215,9 +261,14 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
         match item.get("role").and_then(Value::as_str) {
             Some("user") => {
                 flush_assistant(&mut entries, &mut assistant_run);
-                let (text, images) = text_from_content(item.get("content").unwrap_or(&Value::Null));
-                if !text.trim().is_empty() || !images.is_empty() {
-                    entries.push(ChatEntry::User { text, images });
+                let (text, images, files) =
+                    user_content_from_content(item.get("content").unwrap_or(&Value::Null));
+                if !text.trim().is_empty() || !images.is_empty() || !files.is_empty() {
+                    entries.push(ChatEntry::User {
+                        text,
+                        images,
+                        files,
+                    });
                 }
             }
             Some("assistant") => {
@@ -2937,5 +2988,67 @@ mod tests {
         assert!(out.contains("Working:"));
         assert!(out.contains("A ∩ B"));
         assert!(!out.contains("\\["));
+    }
+
+    #[test]
+    fn parse_history_separates_file_chips_from_question_text() {
+        let history = vec![
+            serde_json::json!({
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Compare these."},
+                    {"type": "input_text", "text": "Attached file \"notes.md\" (Text · 4 KB):\nsecret file body"},
+                    {"type": "input_text", "text": "Attached file \"chapter.pdf\" (PDF · 3 pages):\npage one text"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}
+                ]
+            }),
+            serde_json::json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "First answer."}]
+            }),
+            serde_json::json!({"role": "user", "content": "Plain legacy question"}),
+            serde_json::json!({
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Attached file \"only.txt\" (Text · 9 B):\ncontents"}
+                ]
+            }),
+        ];
+        let entries = parse_history(&history);
+        assert_eq!(entries.len(), 4);
+        match &entries[0] {
+            ChatEntry::User { text, images, files } => {
+                assert_eq!(text, "Compare these.");
+                assert_eq!(images.len(), 1);
+                assert_eq!(files.len(), 2);
+                assert_eq!(files[0].name, "notes.md");
+                assert_eq!(files[0].kind, "Text");
+                assert_eq!(files[0].detail, "4 KB");
+                assert_eq!(files[1].name, "chapter.pdf");
+                assert_eq!(files[1].detail, "3 pages");
+                assert!(!text.contains("secret file body"));
+                assert!(!text.contains("page one text"));
+            }
+            other => panic!("unexpected first entry: {other:?}"),
+        }
+        assert!(matches!(&entries[1], ChatEntry::Assistant { text, .. } if text == "First answer."));
+        match &entries[2] {
+            ChatEntry::User { text, images, files } => {
+                assert_eq!(text, "Plain legacy question");
+                assert!(images.is_empty());
+                assert!(files.is_empty());
+            }
+            other => panic!("unexpected legacy entry: {other:?}"),
+        }
+        match &entries[3] {
+            ChatEntry::User { text, images, files } => {
+                assert_eq!(text, "");
+                assert!(images.is_empty());
+                assert_eq!(files.len(), 1);
+                assert_eq!(files[0].name, "only.txt");
+            }
+            other => panic!("unexpected file-only entry: {other:?}"),
+        }
     }
 }

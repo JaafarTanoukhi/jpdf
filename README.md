@@ -114,9 +114,11 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   Library screen (same folder illustrations/cover grid, Folders / All books
   toggle, multi-select marquee, right-click menus and dialogs, compact Quick
   open / Cancel footer). Double-click a book to add it to the active pane as a
-  new tab (single click selects; double-click a folder to enter it). It starts
-  in the last folder used by the picker this session, or the active book's
-  Library folder.
+  new tab (single click selects; double-click a folder to enter it). When the
+  pane's active tab is an AI chat, `+` starts a new AI chat instead (empty
+  chat focuses the composer; otherwise a new conversation record replaces it in
+  that tab). It starts in the last folder used by the picker this session, or
+  the active book's Library folder.
 - **Remember tabs and splits for each book** (default on) remembers each PDF's
   tabs, splits, pop-outs and per-tab pages; opening that book from the Library
   restores its exact layout and replaces the current workspace. Turning it off
@@ -214,27 +216,49 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   Windows user with DPAPI; tokens never live in SQLite.
 - **Per-book conversations** stored in jpdf's SQLite database: create, switch,
   rename and delete conversations; each keeps its own model (with image/text
-  capability labels), stable session id and temporary overlays. The compact
-  composer footer holds new chat (`+`), the model selector (provider / model,
-  grouped by provider) and the conversation picker; every model call is streamed
-  and can be stopped mid-answer.
+  capability labels), stable session id and temporary overlays. Every model call
+  is streamed and can be stopped mid-answer. The compact composer footer holds
+  the paperclip **Attach files** button, the model selector (provider / model,
+  grouped by provider) and the conversation picker, plus Send/Stop. The Clock
+  **Conversations** popover has a live search field over conversation titles and
+  full message text (a local SQLite index, updated as messages are saved) with
+  title matches ranked first and muted content snippets; rows have aligned
+  Rename/Delete columns, a check on the current conversation, hover/keyboard
+  highlight (Up/Down to move, Enter to open, Esc to close; typing searches
+  without arrow-key caret jumps). The pane tab-strip `+` starts a new AI chat
+  while an AI tab is active; there is no `+` next to the model.
 - **PDF tools:** the model can list open books, read document info and the outline,
   search the book, extract page text, read your current text selection and saved
   marks, render pages or zoomed regions (vision models only), navigate the viewer
   without saving progress, and draw temporary rectangles, text highlights and
   note cards. Overlays belong to the conversation and never modify the PDF or
   your real marks. Text-only models are not offered image tools.
+- **Attachments beyond images:** the composer paperclip button opens a native
+  multi-select file picker (All supported files / Images / Documents and text),
+  and dropping files onto an active AI tab (or AI pop-out) attaches them too:
+  images (PNG/JPEG/WebP/GIF), UTF-8 text/code/config files (allowlisted types or
+  valid UTF-8 text, up to 256 KB / 100k chars each), and PDFs whose text is
+  extracted locally on the background PDF worker (first 30 pages or 120k chars,
+  truncation noted). Up to 6 files / 300k file characters per message; unsupported
+  binaries show `"<name>" isn't a supported attachment. Attach images, PDFs or
+  text files.` Chips show thumbnails or compact file tokens (filename + kind/size
+  or page count), with a busy `Reading "<name>"…` state while a PDF extracts;
+  Send stays disabled until attachments are ready. Attached text/PDF content is
+  sent as context blocks for both text-only and vision models (text-only models
+  still reject images), and persists in history as file chips on user messages.
 - **Ask about anything on the page:** select text and click **Ask AI**, or use the
   Ask tool (`R`) to drag a rectangle on a page; the cropped region is rendered and
   attached to the prompt. You can also paste an image from the clipboard
-  (`Ctrl`+`V` in the composer) or drop PNG/JPEG/WebP/GIF files onto the AI tab.
+  (`Ctrl`+`V` in the composer), use the composer paperclip, or drop files onto the
+  AI tab.
 - **Chat rendering:** streaming Markdown with inline/display LaTeX math (math
   rendered as readable Unicode/rich text, display math in its own well; headings,
   lists, quotes, tables, code blocks, inline code) with plain assistant prose on
   the chat background, collapsible reasoning and tool calls (arguments, result
-  summary, error state), attached-image thumbnails, error cards with recovery
-  actions, and a compact composer with Send/Stop plus a `Using ChatGPT plan` / Go
-  allowance line and a Manage usage link on plan usage limits.
+  summary, error state), attached-image thumbnails, file attachment chips on
+  user turns, error cards with recovery actions, and a compact composer with
+  Send/Stop plus a `Using ChatGPT plan` / Go allowance line and a Manage usage
+  link on plan usage limits.
 
 ## Keyboard shortcuts
 
@@ -244,6 +268,7 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 | `V` / `N` / `P` / `R` | Select / Note / Marker / Ask AI region tool |
 | `A` | Open the AI chat tab for the active book |
 | `Enter` / `Shift`+`Enter` | Send an AI message / insert a newline in the composer |
+| `Up` / `Down` / `Enter` / `Esc` | Move the highlight / open the highlighted conversation / close the Conversations popover |
 | `Ctrl`+`Z` | Undo mark, zoom, navigation, layout, rotation or tab selection |
 | `Ctrl`+`Y` / `Ctrl`+`Shift`+`Z` | Redo |
 | `Ctrl`+wheel / pinch | Zoom at the pointer |
@@ -419,14 +444,16 @@ assertions are meaningful without a separate benchmark command:
   persistence and the generated updater script, using local loopback HTTP servers
   only (no internet needed). `tests/test_release.py` covers release version/notes
   preparation.
-- AI unit tests (in `src/ai/`) cover the loopback OAuth sign-in flow with a mock
-  discovery/token/JWKS server and real RS256 test keys, refresh-token rotation,
-  invalid-grant recovery, JWKS claim and signature checks, DPAPI/credential storage,
-  Go usage parsing, Responses request shapes and SSE decoding, the agent tool loop
-  and cancellation with mock providers, context trimming/image omitting, the
-  background PDF worker (text, search, page/region PNG renders, highlights), and
-  clipboard DIB decoding. No test contacts a real provider or the real
-  `%APPDATA%\jpdf` folder.
+- AI unit tests (in `src/ai/`, `src/ai_ui.rs`, `src/storage.rs`) cover the loopback
+  OAuth sign-in flow with a mock discovery/token/JWKS server and real RS256 test
+  keys, refresh-token rotation, invalid-grant recovery, JWKS claim and signature
+  checks, DPAPI/credential storage, Go usage parsing, Responses request shapes and
+  SSE decoding, the agent tool loop and cancellation with mock providers, context
+  trimming/image omitting, the hand-rolled Markdown + LaTeX math renderer,
+  conversation search index/ranking/migration, multi-kind attachment encoding and
+  PDF extraction, the background PDF worker (text, search, page/region PNG renders,
+  highlights), and clipboard DIB decoding. No test contacts a real provider or the
+  real `%APPDATA%\jpdf` folder.
 
 - `tests/performance.rs` — builds synthetic PDF fixtures for the three demanding
   page types (dense two-column text, math/graph-heavy vector pages, photo/figure
@@ -541,8 +568,9 @@ configurable cache budget in Settings.
   each reordered folder. When `JPDF_DATA_DIR` is set (tests/portable), the Library
   folder lives inside it instead.
 - Reading positions, marks, settings, remembered per-book layouts, AI
-  conversations/overlays and the library-migration flag:
-  `%APPDATA%\jpdf\jpdf.db` (SQLite).
+  conversations/overlays/search index (`ai_conversations.search_text`,
+  schema `user_version = 4`, backfilled from stored histories on migration) and
+  the library-migration flag: `%APPDATA%\jpdf\jpdf.db` (SQLite).
 - AI provider credentials (ChatGPT OAuth tokens and the OpenCode Go key):
   `%APPDATA%\jpdf\ai\credentials.bin`, DPAPI-encrypted for the current Windows
   user; `host.json` holds the installation's stable agent host id.
@@ -582,18 +610,18 @@ src/
   ai/agent.rs        background agent turn loop: streaming, tools, cancel, errors
   ai/chatgpt.rs      Sign in with ChatGPT OAuth (PKCE loopback, JWKS, refresh rotation)
   ai/go_provider.rs  OpenCode Go key validation, model list and usage meters
-  ai/responses.rs    shared Responses request builder, SSE decoder, image/input helpers
+  ai/responses.rs    shared Responses request builder, SSE decoder, image/file/input helpers
   ai/crypto.rs       Windows CNG RS256 verification/random + DPAPI secret protection
   ai/store.rs        DPAPI-encrypted credential store and install host id
   ai/clipboard.rs    Win32 clipboard image reader (PNG / DIB → PNG) for pasting
-  ai/pdf_worker.rs   background PDF text/search/render/highlight worker for tools
+  ai/pdf_worker.rs   background PDF text/search/render/highlight worker + attachment extraction
   ai/tools.rs        PDF tool schemas, system prompt and tool reply types
   ai/overlay.rs      conversation-scoped temporary overlay marks (rect/highlight/note)
-  ai_ui.rs           chat history parser, Markdown + LaTeX math renderer and image thumbnail cache
+  ai_ui.rs           chat history parser (with file-attachment chips), Markdown + LaTeX math renderer and image thumbnail cache
   engine/mod.rs      document probing, render worker pool, job queue
   engine/text.rs     text-layer extraction through hayro's Device interface
   model.rs           annotations, colors, rotation math, normalized coordinates
-  storage.rs         SQLite storage (books, marks, settings, AI conversations/state)
+  storage.rs         SQLite storage (books, marks, settings, AI conversations/state/search index)
   theme.rs           palette tokens, metrics, fonts, WCAG contrast tests, egui styling
   icons.rs           vector icons drawn with egui shapes (no icon font)
   widgets.rs         buttons, segmented control, switch, swatches, menus, text helpers

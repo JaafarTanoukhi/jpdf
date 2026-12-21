@@ -25,6 +25,25 @@ const MAX_OUTLINE_ENTRIES: usize = 300;
 const MAX_RENDER_DIM: u32 = 4096;
 const MAX_RENDER_PIXELS: u64 = 12_000_000;
 const MAX_SEARCH_RESULTS: usize = 20;
+/// Attachment extraction limits (PDF files attached from the composer).
+pub const MAX_ATTACHMENT_PDF_PAGES: usize = 30;
+pub const MAX_ATTACHMENT_PDF_CHARS: usize = 120_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PdfAttachmentError {
+    Read,
+    Open,
+    NoText,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PdfAttachmentText {
+    pub text: String,
+    /// Pages processed (capped by `MAX_ATTACHMENT_PDF_PAGES`).
+    pub pages_read: usize,
+    pub total_pages: usize,
+    pub truncated: bool,
+}
 
 pub enum PdfJob {
     Outline {
@@ -61,18 +80,22 @@ pub enum PdfJob {
         text: String,
         reply: ToolReplySender,
     },
+    ExtractAttachment {
+        path: String,
+        reply: Sender<Result<PdfAttachmentText, PdfAttachmentError>>,
+    },
 }
 
 impl PdfJob {
-    fn run(self) -> (ToolReplySender, ToolReply) {
+    fn run(self) {
         match self {
             PdfJob::Outline { path, reply } => {
                 let result = job_outline(&path);
-                (reply, result)
+                let _ = reply.send(result);
             }
             PdfJob::PageText { path, page, reply } => {
                 let result = job_page_text(&path, page);
-                (reply, result)
+                let _ = reply.send(result);
             }
             PdfJob::RenderPage {
                 path,
@@ -81,7 +104,7 @@ impl PdfJob {
                 reply,
             } => {
                 let result = job_render_page(&path, page, max_width);
-                (reply, result)
+                let _ = reply.send(result);
             }
             PdfJob::RenderRegion {
                 path,
@@ -91,7 +114,7 @@ impl PdfJob {
                 reply,
             } => {
                 let result = job_render_region(&path, page, rect, max_width);
-                (reply, result)
+                let _ = reply.send(result);
             }
             PdfJob::Search {
                 path,
@@ -100,7 +123,7 @@ impl PdfJob {
                 reply,
             } => {
                 let result = job_search(&path, &query, max_results);
-                (reply, result)
+                let _ = reply.send(result);
             }
             PdfJob::HighlightText {
                 path,
@@ -109,7 +132,11 @@ impl PdfJob {
                 reply,
             } => {
                 let result = job_highlight_text(&path, page, &text);
-                (reply, result)
+                let _ = reply.send(result);
+            }
+            PdfJob::ExtractAttachment { path, reply } => {
+                let result = job_extract_attachment(&path);
+                let _ = reply.send(result);
             }
         }
     }
@@ -128,8 +155,7 @@ impl PdfWorker {
             .name("jpdf-ai-pdf".to_string())
             .spawn(move || {
                 while let Ok(job) = jobs_rx.recv() {
-                    let (reply, result) = job.run();
-                    let _ = reply.send(result);
+                    job.run();
                     wake();
                 }
             })
@@ -194,6 +220,66 @@ fn job_page_text(path: &str, page: usize) -> ToolReply {
         "Page {page} text ({:.0} x {:.0} pt):\n{text}",
         text_page.width, text_page.height
     ))
+}
+
+fn extract_attachment_text_with_limits(
+    path: &str,
+    max_pages: usize,
+    max_chars: usize,
+) -> Result<PdfAttachmentText, PdfAttachmentError> {
+    let bytes = std::fs::read(path).map_err(|_| PdfAttachmentError::Read)?;
+    let pdf = Pdf::new(bytes).map_err(|_| PdfAttachmentError::Open)?;
+    let total_pages = pdf.pages().len();
+    let page_limit = max_pages.min(total_pages);
+    let mut pages: Vec<String> = Vec::new();
+    let mut total_chars = 0usize;
+    let mut pages_read = 0usize;
+    let mut truncated = false;
+    for index in 0..page_limit {
+        pages_read = index + 1;
+        let Some(text_page) = extract_text(&pdf, index) else {
+            continue;
+        };
+        let plain = plain_text(&text_page);
+        let trimmed = plain.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let remaining = max_chars.saturating_sub(total_chars);
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        let char_count = trimmed.chars().count();
+        if char_count > remaining {
+            let piece: String = trimmed.chars().take(remaining).collect();
+            pages.push(piece);
+            truncated = true;
+            break;
+        }
+        pages.push(trimmed.to_string());
+        total_chars += char_count;
+    }
+    if pages.is_empty() {
+        return Err(PdfAttachmentError::NoText);
+    }
+    if pages_read < total_pages {
+        truncated = true;
+    }
+    let mut text = pages.join("\n\n");
+    if truncated {
+        text.push_str("\n[extracted text truncated]");
+    }
+    Ok(PdfAttachmentText {
+        text,
+        pages_read,
+        total_pages,
+        truncated,
+    })
+}
+
+fn job_extract_attachment(path: &str) -> Result<PdfAttachmentText, PdfAttachmentError> {
+    extract_attachment_text_with_limits(path, MAX_ATTACHMENT_PDF_PAGES, MAX_ATTACHMENT_PDF_CHARS)
 }
 
 fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
@@ -831,5 +917,62 @@ mod tests {
         assert!(reply.result.text.contains("Chapter 1"), "{}", reply.result.text);
         assert!(reply.result.text.contains("page 1"), "{}", reply.result.text);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn extracts_attachment_text_with_limits_and_errors() {
+        let path = temp_pdf("attach", &sample_pdf());
+        let extracted = job_extract_attachment(&path).unwrap();
+        assert!(!extracted.truncated);
+        assert_eq!(extracted.pages_read, 2);
+        assert_eq!(extracted.total_pages, 2);
+        assert!(extracted.text.contains("Hello PDF"), "{}", extracted.text);
+        assert!(extracted.text.contains("Second Page"), "{}", extracted.text);
+        assert!(!extracted.text.contains("truncated"));
+
+        // Page cap keeps the first page and notes the rest were skipped.
+        let one_page = extract_attachment_text_with_limits(&path, 1, 120_000).unwrap();
+        assert!(one_page.truncated);
+        assert_eq!(one_page.pages_read, 1);
+        assert_eq!(one_page.total_pages, 2);
+        assert!(one_page.text.contains("Hello PDF"));
+        assert!(!one_page.text.contains("Second Page"));
+        assert!(one_page.text.contains("[extracted text truncated]"));
+
+        // Character cap cuts mid-page and notes truncation.
+        let short = extract_attachment_text_with_limits(&path, 30, 5).unwrap();
+        assert!(short.truncated);
+        assert!(short.text.starts_with("Hello"));
+        assert!(short.text.ends_with("[extracted text truncated]"));
+        let _ = std::fs::remove_file(path);
+
+        // Scanned/image-only PDFs report no text layer.
+        let blank = temp_pdf(
+            "blank",
+            &build_pdf(&[
+                "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] >>".to_string(),
+            ]),
+        );
+        assert_eq!(job_extract_attachment(&blank), Err(PdfAttachmentError::NoText));
+        let _ = std::fs::remove_file(blank);
+
+        // Missing or invalid files have distinct errors.
+        let missing = std::env::temp_dir().join(format!(
+            "jpdf-ai-pdf-missing-{}-{}.pdf",
+            std::process::id(),
+            crate::ai::util::now_unix_millis()
+        ));
+        assert_eq!(
+            job_extract_attachment(&missing.to_string_lossy()),
+            Err(PdfAttachmentError::Read)
+        );
+        let invalid = temp_pdf("invalid", b"not a pdf at all");
+        assert_eq!(
+            job_extract_attachment(&invalid),
+            Err(PdfAttachmentError::Open)
+        );
+        let _ = std::fs::remove_file(invalid);
     }
 }

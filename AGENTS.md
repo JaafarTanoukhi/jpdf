@@ -80,7 +80,7 @@ checkout.
 
 ```sh
 cargo check --all-targets          # must finish with 0 warnings
-cargo test                         # 164 tests: 148 lib + 7 engine + 6 perf + 3 real books
+cargo test                         # 186 tests: 170 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 5 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -316,21 +316,45 @@ and PDF commands scope to that displayed tab when the AI tab is focused; no
 focused tab keeps the normal all-tab / displayed-document rules. An AI-only
 workspace (no PDF tab) shows only a minimal 48 px bar with the wordmark back to
 the library. AI controls live compactly in the composer, not a top bar: 28 px
-footer row with `+` "New chat", a model selector (`Provider / Model`, opens the
-grouped provider model popover above), a conversation picker (Clock + truncated
-title, collapses to a Clock icon button in narrow panes; opens the conversations
-popover with rename/delete), and a 28×28 Primary Send / Secondary Stop action on
-the right; the provider/plan context line (plan + Manage usage link, Go
-allowance, No provider connected, text-only image warning) sits below it. AI
-pop-out windows have only the 32 px tab strip, chat and composer. Multiple
-conversations per book live in SQLite (`ai_conversations` +
-`ai_conversation_state(history, overlays)`): create, reopen, rename, delete; each
-stores its own provider/model/session id. Streaming Markdown with inline/display
-LaTeX math, reasoning and collapsible tool calls with stop/cancel. Assistant prose
-is plain on the desk column (no card; user turns stay right-aligned bubbles); only
-fenced code and display-math blocks are `input_bg` wells. Math in `src/ai_ui.rs`
-is dependency-free LaTeX → Unicode/rich-text runs (`\(…\)`, `$…$`, `\[…\]`,
-`$$…$$`, scripts, fractions, roots, Greek/operators). Tools are PDF-only:
+footer row with a paperclip `Attach files` button, a model selector
+(`Provider / Model`, opens the grouped provider model popover above), a
+conversation picker (Clock + truncated title, collapses to a Clock icon button
+in narrow panes; opens the searchable conversations popover), and a 28×28
+Primary Send / Secondary Stop action on the right; the provider/plan context
+line (plan + Manage usage link, Go allowance, No provider connected, text-only
+image warning) sits below it. There is no new-chat `+` near the model or in the
+composer: the per-pane tab-strip `+` is exclusive to a new AI chat when that
+pane's active tab is an AI tab (`strip_plus_action`: empty history focuses the
+composer, otherwise creates a new conversation record and swaps it into that
+tab), while a PDF-active pane keeps the Open PDF in new tab picker; pop-out AI
+strips keep `+` hidden. AI pop-out windows have only the 32 px tab strip, chat
+and composer. Multiple conversations per book live in SQLite
+(`ai_conversations` + `ai_conversation_state(history, overlays)`,
+`user_version = 4`): create, reopen, rename, delete, and search; each stores its
+own provider/model/session id. The Clock/Conversations popover has an
+always-visible search field (`Search conversations`) matching titles and full
+message text case-insensitively via an SQLite `search_text` column on
+`ai_conversations` (`user_version = 4`, migration adds the column and backfills
+existing conversations from stored history JSON, skipping malformed rows).
+Index `search_text` is rebuilt by `save_ai_conversation_state` from
+user/assistant message text (including attached file blocks; no
+`input_image`/base64 data, tool calls/outputs, reasoning or JSON keys; capped at
+400k chars). Search ranks exact title > title substring > content matches, then
+content match count desc, earliest match position, `updated_at DESC` (cap 50
+results; empty query returns all most-recent-first); snippets are a collapsed
+single-line excerpt around the first content match (title-only matches have no
+snippet). Popover rows are full-row clickable, aligned with a left check slot
+for the current conversation and fixed right Rename/Delete icon columns; Up/Down
+moves a keyboard highlight (starts on the current conversation, else first
+result; mouse hover updates it; arrows are consumed before the single-line field
+so the caret doesn't jump), Enter opens the highlighted result, Esc closes;
+empty states read "No conversations yet." / "No matching conversations.".
+Streaming Markdown with inline/display LaTeX math, reasoning and collapsible
+tool calls with stop/cancel. Assistant prose is plain on the desk column (no
+card; user turns stay right-aligned bubbles); only fenced code and display-math
+blocks are `input_bg` wells. Math in `src/ai_ui.rs` is dependency-free LaTeX →
+Unicode/rich-text runs (`\(…\)`, `$…$`, `\[…\]`, `$$…$$`, scripts, fractions,
+roots, Greek/operators). Tools are PDF-only:
 `list_open_documents`, `get_document_info`, `get_outline`, `search_document`,
 `get_page_text`, `get_selection`, `get_marks`, `navigate_to_page` (transient: never
 writes reading progress), `draw_rectangle`, `highlight_text`, `add_temporary_note`,
@@ -338,19 +362,40 @@ writes reading progress), `draw_rectangle`, `highlight_text`, `add_temporary_not
 `supports_images`. No shell, filesystem, web or coding tools. Temporary overlays
 (rectangles/highlights/notes) are conversation-scoped, painted with tokens only and
 never touch the PDF or saved marks; clear_overlays persists the empty list. Pasted
-clipboard images (`Ctrl`+`V` via `ai::clipboard`) and dropped PNG/JPEG/WebP/GIF files
-attach to the composer; text-only models reject images instead of sending them.
-Requests stream through `http::stream_request` with a `CancelToken`; agent turns run
-on a background thread with UI tool round-trips (max 8 tool rounds, then one
-answer-only request), cancelled/final-step tool calls get replayable synthetic
-outputs, and errors persist partial text. `responses::prepare_input` keeps only the
-newest two images inline, replaces older/user images with text placeholders, strips
-images for text-only models and drops oldest whole user turns over the ~400k-char
-request budget while the local transcript stays complete. PDF tool work uses one
-background `PdfWorker` thread (text/search/render/highlight rects); highlight outputs
-feed the same `ToolReply.overlays` path as direct overlay tools. Tool errors are
-persisted as `Error: ...` outputs so reloaded transcripts show Failed. Go is designed
-for coding agents and monitors abuse: keep jpdf's UA + stable session header intact.
+clipboard images (`Ctrl`+`V` via `ai::clipboard`), the composer paperclip picker
+(all supported files / images / documents and text) and dropping files onto an
+active AI tab (or AI pop-out) attach content: PNG/JPEG/WebP/GIF images (≤ 20 MB),
+UTF-8 text/code/config files (allowlisted extensions plus valid-UTF-8/no-NUL sniff;
+≤ 256 KB bytes and 100k chars, append `[text truncated]`), and PDFs extracted
+locally on the background `PdfWorker` (`PdfJob::ExtractAttachment`: first 30 pages
+or 120k chars, truncation noted, explicit read/open/no-text-layer errors for
+missing, damaged/password-protected and scanned PDFs). Attachments are capped at
+6 non-image files and 300k total file chars per message; unsupported binaries
+(`.docx`, `.xlsx`, `.zip`, `.exe`, …) get the inline error `"<name>" isn't a
+supported attachment. Attach images, PDFs or text files.` and never attach
+gibberish. Text/PDF attachments are sent as `input_text` blocks with a
+recognizable `Attached file "<name>" (<kind> · <detail>):` header line (works for
+text-only and vision models and both providers); images stay `input_image` parts
+and text-only models reject images instead of sending them while still allowing
+text/PDF files. `parse_history` strips the file-block header back into attachment
+chips on user turns so reloaded transcripts never dump file contents into the chat
+bubble. Composer chips show 42 px image thumbnails or compact `surface_alt` file
+tokens (BookOpen/FileText icon, truncated filename, `PDF · N pages` / `Text · N KB`;
+`Reading "<name>"…` busy state while PDF extraction runs, Send disabled until
+ready), with remove X tooltips ("Remove image" / "Remove attachment"); errors use
+the existing error card without blocking other attachments. Requests stream through
+`http::stream_request` with a `CancelToken`; agent turns run on a background thread
+with UI tool round-trips (max 8 tool rounds, then one answer-only request),
+cancelled/final-step tool calls get replayable synthetic outputs, and errors
+persist partial text. `responses::prepare_input` keeps only the newest two images
+inline, replaces older/user images with text placeholders, strips images for
+text-only models, counts file blocks as text and drops oldest whole user turns over
+the ~400k-char request budget while the local transcript stays complete. PDF tool
+work uses one background `PdfWorker` thread (text/search/render/highlight rects/
+attachment extraction); highlight outputs feed the same `ToolReply.overlays` path as
+direct overlay tools. Tool errors are persisted as `Error: ...` outputs so reloaded
+transcripts show Failed. Go is designed for coding agents and monitors abuse: keep
+jpdf's UA + stable session header intact.
 
 Marks are stored in normalized natural-page coordinates; rendering rotation is applied
 at paint time only. The Analysis Book's text layer is garbled because of the PDF's own
@@ -454,9 +499,9 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/theme.rs` | `Palette` tokens, `metrics::*`, `fonts::*` (bundled Source Sans 3 + Consolas hints/code), `install_fonts`, egui `Visuals` + style, WCAG helpers and design-system tests. |
 | `src/widgets.rs` | Standard components: `button`, `icon_button`, `rail_button`, `toolbar_button`, `segmented`, `scroll_layout_switch` (split Scroll button + direction dropdown), `switch`, `swatch_dot`, `menu_item`, `check_item`, `popover_frame`, `paint_truncated`, `paint_clamped`, width helpers. |
 | `src/icons.rs` | 24-unit vector icons painted with egui shapes (includes `Crown` for main tabs). Add new icons here (update `Icon::COUNT`). |
-| `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates and AI); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon, stable across PDF/AI tabs); AI tab chat UI/compact composer, conversation lifecycle, agent-event and PDF-tool dispatch, modals; open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
-| `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction), `agent.rs` (background turn loop + tool round-trips), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/render/highlight worker), `tools.rs` (PDF tool schemas/prompt), `overlay.rs` (temporary overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
-| `src/ai_ui.rs` | AI transcript parser (`parse_history`), hand-rolled Markdown + LaTeX math renderer, PNG thumbnail texture cache, model picker row, tool-name formatting. |
+| `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates, AI, and the AI providers subpage); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing; `+` starts a new AI chat on AI tabs or opens the PDF picker on PDF tabs), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon, stable across PDF/AI tabs); AI chat UI/compact composer, searchable conversations popover, multi-kind attachment pipeline and chips, conversation lifecycle, agent-event and PDF-tool dispatch, modals; open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
+| `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction, attached-file block headers + persistence markers), `agent.rs` (background turn loop + tool round-trips), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/render/highlight worker + attachment text extraction), `tools.rs` (PDF tool schemas/prompt), `overlay.rs` (temporary overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
+| `src/ai_ui.rs` | AI transcript parser (`parse_history`, splitting attached-file blocks into chips), hand-rolled Markdown + LaTeX math renderer, PNG thumbnail texture cache, model picker row, tool-name formatting. |
 | `src/history.rs` | Unified app undo/redo timeline: `HistoryEntry` (shared mark edits, scoped `ViewChange`s with `ViewSnapshot`s, `SelectionSnapshot` for active pane/tab/pop-out + `zoom_focus`), lazy coalescing (`close_pending`), `UndoCategories` ("Undo/Redo applies on") and pruning. |
 | `src/viewer.rs` | One view: stage painting, layout/anchor math, scroll engine, preview lookup, selection, markup tools, note popover, selection bar, scrollbars, per-view requests. |
 | `src/document.rs` | Shared per-PDF `Document` (`Rc<RefCell<Document>>`): book info, normalized marks, shared mark history routed into the app timeline via `attach_history` (fallback document-local undo stacks for tests), shared page texture LRU, text-layer cache, failed-page sets, save state and dirty pages; unions desired render/text sets across views. |
@@ -468,7 +513,7 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/update.rs` | Update rules: GitHub release parsing, strict `vMAJOR.MINOR.PATCH` comparison, bundled release notes, `updates.json` state, verified download + staging, PowerShell updater script + hidden launch. |
 | `src/http.rs` + `src/sha256.rs` | WinHTTP FFI client (TLS, system proxy, redirects, buffered GET/POST, 64 KiB streaming and cancellable SSE streams) and a dependency-free SHA-256 for asset digest checks and OAuth PKCE. Other OSes get a clear error. |
 | `src/engine/` | Worker pool, generation-aware multi-document job queue (`open_document`/`close_generation`/`request_render_for`/`request_text_for`/`retain_desired_multi`), hayro wrapper, compact text layer. |
-| `src/model.rs`, `src/storage.rs` | Marks, rotations, zoom/layout types, SQLite schema/API (books/progress, marks, settings incl. import preference + Recents + AI defaults, per-book layouts `book_layouts`, AI conversations/state `ai_conversations`/`ai_conversation_state`, migration meta). |
+| `src/model.rs`, `src/storage.rs` | Marks, rotations, zoom/layout types, SQLite schema/API (books/progress, marks, settings incl. import preference + Recents + AI defaults, per-book layouts `book_layouts`, AI conversations/state `ai_conversations` incl. `search_text` index + `ai_conversation_state`, `user_version = 4` migration/backfill, ranked local conversation search, migration meta). |
 | `build.rs` + `assets/jpdf.ico` + `examples/gen_icon.rs` | Build-time Windows resources (icon + version info via build-only `winresource`); `cargo run --release --example gen_icon` regenerates the multi-size `.ico` from `src/icon.rs`. |
 | `assets/fonts/` | Bundled Source Sans 3 Regular / SemiBold / Bold (OFL, licence in `OFL.txt`) embedded into `jpdf.exe` by `theme::install_fonts`. |
 | `installer/jpdf.iss` + `installer/build.ps1` | Inno Setup 6 per-user installer (PDF handler registration, uninstaller, default-app prompt) and one-command build to `dist/jpdf-setup-<version>.exe`. |
@@ -531,7 +576,10 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   so it doesn't read as clickable. Side tabs register a close X
   (`TAB_CLOSE_SIZE`; painted on the active tab and hover/focus, tooltip "Close
   tab") and a trailing 26 px `+` icon button that opens the
-  Library tab popup (not the native file dialog). Active
+  Library tab popup (not the native file dialog) on a PDF-active pane; on an
+  AI-active pane it starts a new AI chat instead (`strip_plus_action`: empty
+  history focuses the composer, otherwise creates a new conversation record and
+  swaps it into that tab; tooltip "New chat"). Active
   pane's active tab = `accent_soft` fill, `accent_soft_border`
   hairline, `accent_text` `ui_medium` 12.5 title and a 2 px accent bottom bar;
   an inactive pane's selected tab = `surface_alt` + `hairline_soft` + `ink` (so
@@ -634,7 +682,8 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   combined button. Then Rotate right icon button; reading ribbon fills the middle;
   status text right. `PageUp`/`PageDown` step along the reading axis in Scroll and
   flip pages in Pages.
-- **Tool rail:** 36 px `rail_button`s (Select V, Note N, Marker P), hairline,
+- **Tool rail:** 36 px `rail_button`s (Select V, Note N, Marker P), `Scan`
+  "Ask AI about a region (R)" and `Chat` "AI chat (A)", hairline,
   Bookmark button (click toggles current page, drag onto a page bookmarks it),
   hairline, then 26 px `swatch_dot`s for the active annotation tool only (4 note,
   4 marker).
