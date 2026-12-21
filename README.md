@@ -66,7 +66,9 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 - **Quick open** (`Ctrl`+`O`, drop, or double-clicking a PDF in Windows): a PDF
   already in the Library (stored there or the target of a non-Recents Library
   shortcut) opens exactly like double-clicking it in the Library. External PDFs
-  open as a fresh tab ignoring Remember tabs and splits, add a shortcut to the
+  exactly like double-clicking it in the Library. External PDFs replace the
+  workspace with a single crowned tab ignoring Remember tabs and splits, add a
+  shortcut to the
   managed **Recents** folder (hidden by a Settings switch while the real folder
   stays intact), and show an **Add to Library** prompt (No / Yes); Yes opens the
   Add PDF popup (or follows the importing preference) to save it in the Library.
@@ -94,8 +96,9 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   multi-pick (same checkbox dropdown as Undo/Redo applies on) that chooses which
   of that provider's models appear in the composer and Default model pickers.
 - Drop a PDF anywhere or use `Ctrl`+`O` (Quick open: Library books open like
-  double-clicking them in the Library; external PDFs open a fresh tab ignoring
-  Remember tabs/splits, add a Recents shortcut and prompt Add to Library).
+  double-clicking them in the Library; external PDFs replace the workspace with
+  a single crowned tab ignoring Remember tabs/splits, add a Recents shortcut and
+  prompt Add to Library).
   Context menus and buttons use plain labels without trailing ellipses.
 
 **Tabs, splits & pop-outs**

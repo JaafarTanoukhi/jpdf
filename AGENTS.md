@@ -216,8 +216,9 @@ card opens that folder or book's workspace (per-book layout restore) replacing t
 workspace; the `+` picker adds a tab to the active pane. Quick open / `Ctrl`+`O` /
 drop of a PDF already in the Library (stored there or the target of a
 non-Recents Library shortcut) behaves exactly like double-clicking it in the
-Library. External PDFs open as fresh tabs ignoring Remember tabs and splits,
-add a Recents shortcut, and show an **Add to Library** modal (No / Yes); Yes
+Library. External PDFs replace the workspace with a single crowned tab
+ignoring Remember tabs and splits, add a Recents shortcut, and show an
+**Add to Library** modal (No / Yes); Yes
 opens the Add PDF import popup (or the Settings importing preference) to save it
 into the Library, after which Remember tabs and splits tracks it. Multiple
 instances are allowed (launch the exe again).

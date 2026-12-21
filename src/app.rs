@@ -1521,9 +1521,9 @@ impl JpdfApp {
     }
 
     /// Quick open / drop / double-click. A PDF already in the Library opens
-    /// exactly like double-clicking it there. External PDFs open as a fresh
-    /// tab ignoring Remember tabs and splits, land in Recents, and prompt to
-    /// add them to the Library.
+    /// exactly like double-clicking it there. External PDFs replace the
+    /// workspace with a single crowned tab, ignore Remember tabs and splits,
+    /// land in Recents, and prompt to add them to the Library.
     fn open_path(&mut self, ctx: &egui::Context, path: &Path) {
         let normalized = crate::storage::normalize_path(path);
         if library::book_in_library(Path::new(&normalized)) {
@@ -1532,6 +1532,8 @@ impl JpdfApp {
         }
         match self.create_tab_for_path(path, None, false) {
             Ok(tab) => {
+                self.snapshot_open_books();
+                self.close_all_tabs(ctx);
                 self.insert_new_tab(tab);
                 self.after_open_book();
                 self.add_recent(path);

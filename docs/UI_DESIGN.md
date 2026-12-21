@@ -684,8 +684,9 @@ all-caps); concrete numerals for page counts.
   its workspace (restoring the book's remembered layout and replacing the
   current workspace); single click selects. Quick open of a PDF already in the
   Library (stored there or the target of a non-Recents Library shortcut)
-  behaves exactly like that double-click. Quick open of an external PDF opens
-  it as a fresh tab ignoring Remember tabs/splits, adds a Recents shortcut, and
+  behaves exactly like that double-click. Quick open of an external PDF
+  replaces the workspace with a single crowned tab ignoring Remember
+  tabs/splits, adds a Recents shortcut, and
   shows the Add to Library modal (surface frame, 6 px radius, 20 px title, muted
   caption `Save "<name>" in the Library folder?`, Ghost No + Primary Yes); Yes
   opens the existing Add PDF import modal (or applies the importing preference)
