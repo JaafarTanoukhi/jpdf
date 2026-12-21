@@ -310,7 +310,12 @@ and `A` open the book's AI tab, selection bar "Ask AI" (and the Ask tool `R` reg
 drag) send a crop/prompt to the composer. Multiple conversations per book live in
 SQLite (`ai_conversations` + `ai_conversation_state(history, overlays)`): create,
 reopen, rename, delete; each stores its own provider/model/session id. Streaming
-Markdown/reasoning/collapsible tool calls with stop/cancel. Tools are PDF-only:
+Markdown with inline/display LaTeX math, reasoning and collapsible tool calls with
+stop/cancel. Assistant prose is plain on the desk column (no card; user turns stay
+right-aligned bubbles); only fenced code and display-math blocks are `input_bg`
+wells. Math in `src/ai_ui.rs` is dependency-free LaTeX → Unicode/rich-text runs
+(`\(…\)`, `$…$`, `\[…\]`, `$$…$$`, scripts, fractions, roots, Greek/operators).
+Tools are PDF-only:
 `list_open_documents`, `get_document_info`, `get_outline`, `search_document`,
 `get_page_text`, `get_selection`, `get_marks`, `navigate_to_page` (transient: never
 writes reading progress), `draw_rectangle`, `highlight_text`, `add_temporary_note`,
@@ -436,7 +441,7 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/icons.rs` | 24-unit vector icons painted with egui shapes (includes `Crown` for main tabs). Add new icons here (update `Icon::COUNT`). |
 | `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates and AI); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon); AI tab chrome/chat UI, conversation lifecycle, agent-event and PDF-tool dispatch, modals; open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
 | `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction), `agent.rs` (background turn loop + tool round-trips), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/render/highlight worker), `tools.rs` (PDF tool schemas/prompt), `overlay.rs` (temporary overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
-| `src/ai_ui.rs` | AI transcript parser (`parse_history`), hand-rolled Markdown renderer, PNG thumbnail texture cache, model picker row, tool-name formatting. |
+| `src/ai_ui.rs` | AI transcript parser (`parse_history`), hand-rolled Markdown + LaTeX math renderer, PNG thumbnail texture cache, model picker row, tool-name formatting. |
 | `src/history.rs` | Unified app undo/redo timeline: `HistoryEntry` (shared mark edits, scoped `ViewChange`s with `ViewSnapshot`s, `SelectionSnapshot` for active pane/tab/pop-out + `zoom_focus`), lazy coalescing (`close_pending`), `UndoCategories` ("Undo/Redo applies on") and pruning. |
 | `src/viewer.rs` | One view: stage painting, layout/anchor math, scroll engine, preview lookup, selection, markup tools, note popover, selection bar, scrollbars, per-view requests. |
 | `src/document.rs` | Shared per-PDF `Document` (`Rc<RefCell<Document>>`): book info, normalized marks, shared mark history routed into the app timeline via `attach_history` (fallback document-local undo stacks for tests), shared page texture LRU, text-layer cache, failed-page sets, save state and dirty pages; unions desired render/text sets across views. |

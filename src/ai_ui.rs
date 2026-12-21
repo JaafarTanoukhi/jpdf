@@ -366,6 +366,1747 @@ fn find_single_star(text: &str) -> Option<usize> {
     None
 }
 
+// ---------------------------------------------------------------------------
+// LaTeX math rendering (dependency-free)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MathScript {
+    Super,
+    Sub,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+struct MathRun {
+    text: String,
+    bold: bool,
+    italic: bool,
+    mono: bool,
+    big: bool,
+    script: Option<MathScript>,
+}
+
+impl MathRun {
+    fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AtomKind {
+    Operand,
+    Function,
+    Prefix,
+    Open,
+    Close,
+    Operator,
+    Punct,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SymKind {
+    Operand,
+    Function,
+    Prefix,
+    Open,
+    Close,
+    Operator,
+    Punct,
+    Sign,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SymbolDef {
+    text: &'static str,
+    mono: bool,
+    bold: bool,
+    italic: bool,
+    big: bool,
+    kind: SymKind,
+}
+
+impl SymbolDef {
+    const fn new(text: &'static str, mono: bool, kind: SymKind) -> Self {
+        Self {
+            text,
+            mono,
+            bold: false,
+            italic: false,
+            big: false,
+            kind,
+        }
+    }
+
+    const fn op(text: &'static str) -> Self {
+        Self::new(text, false, SymKind::Operator)
+    }
+
+    const fn op_mono(text: &'static str) -> Self {
+        Self::new(text, true, SymKind::Operator)
+    }
+
+    const fn operand(text: &'static str) -> Self {
+        Self::new(text, false, SymKind::Operand)
+    }
+
+    const fn operand_mono(text: &'static str) -> Self {
+        Self::new(text, true, SymKind::Operand)
+    }
+
+    const fn func(text: &'static str) -> Self {
+        Self::new(text, false, SymKind::Function)
+    }
+
+    const fn prefix(text: &'static str) -> Self {
+        Self::new(text, false, SymKind::Prefix)
+    }
+
+    const fn prefix_mono(text: &'static str) -> Self {
+        Self::new(text, true, SymKind::Prefix)
+    }
+
+    const fn punct(text: &'static str) -> Self {
+        Self::new(text, false, SymKind::Punct)
+    }
+
+    const fn sign(text: &'static str, mono: bool) -> Self {
+        Self::new(text, mono, SymKind::Sign)
+    }
+
+    const fn bold(text: &'static str) -> Self {
+        Self::new(text, false, SymKind::Operand)
+    }
+
+    const fn big_op(text: &'static str, mono: bool) -> Self {
+        Self {
+            text,
+            mono,
+            bold: false,
+            italic: false,
+            big: true,
+            kind: SymKind::Operator,
+        }
+    }
+
+    const fn styled(
+        text: &'static str,
+        mono: bool,
+        bold: bool,
+        italic: bool,
+        kind: SymKind,
+    ) -> Self {
+        Self {
+            text,
+            mono,
+            bold,
+            italic,
+            big: false,
+            kind,
+        }
+    }
+}
+
+/// Symbols that Source Sans 3 and Ubuntu-Light lack but the bundled/shortcut
+/// monospace stack (Consolas, Hack) covers. Everything else is chosen from
+/// glyphs the UI sans stack actually contains.
+const MONO_CHARS: &str = "∪∈∉∋∌∅⊆⊂⊇⊃⊊⊋⊄⊅⊈⊉↦∧∨∓∘⋯∐∬∭∇⊕⊗⊙∠∴∵∼≃≅∝≢≦≧≨≩≺≻≼≽⊀⊁⋃⋂⋄⋅⋆⊤⟂⊎⊍⊏⊐⊑⊒∸∹∺∻∗↚↛≄≇≮≯≰≱≁≉≲≳≴≵≶≷≸≹≔≕≖≗≘≙≚≛≜≝≞≟≭⇔⊔⊓⌊⌋⌈⌉";
+
+fn char_needs_mono(ch: char) -> bool {
+    MONO_CHARS.contains(ch)
+}
+
+fn command_symbol(name: &str) -> Option<SymbolDef> {
+    Some(match name {
+        // Greek
+        "alpha" => SymbolDef::operand("α"),
+        "beta" => SymbolDef::operand("β"),
+        "gamma" => SymbolDef::operand("γ"),
+        "delta" => SymbolDef::operand("δ"),
+        "epsilon" | "varepsilon" => SymbolDef::operand("ε"),
+        "zeta" => SymbolDef::operand("ζ"),
+        "eta" => SymbolDef::operand("η"),
+        "theta" => SymbolDef::operand("θ"),
+        "vartheta" => SymbolDef::operand("ϑ"),
+        "iota" => SymbolDef::operand("ι"),
+        "kappa" | "varkappa" => SymbolDef::operand("κ"),
+        "lambda" => SymbolDef::operand("λ"),
+        "mu" => SymbolDef::operand("μ"),
+        "nu" => SymbolDef::operand("ν"),
+        "xi" => SymbolDef::operand("ξ"),
+        "omicron" => SymbolDef::operand("ο"),
+        "pi" | "varpi" => SymbolDef::operand("π"),
+        "rho" | "varrho" => SymbolDef::operand("ρ"),
+        "sigma" => SymbolDef::operand("σ"),
+        "varsigma" => SymbolDef::operand("ς"),
+        "tau" => SymbolDef::operand("τ"),
+        "upsilon" => SymbolDef::operand("υ"),
+        "phi" | "varphi" => SymbolDef::operand("φ"),
+        "chi" => SymbolDef::operand("χ"),
+        "psi" => SymbolDef::operand("ψ"),
+        "omega" => SymbolDef::operand("ω"),
+        "Gamma" | "varGamma" => SymbolDef::operand("Γ"),
+        "Delta" | "varDelta" => SymbolDef::operand("Δ"),
+        "Theta" | "varTheta" => SymbolDef::operand("Θ"),
+        "Lambda" | "varLambda" => SymbolDef::operand("Λ"),
+        "Xi" | "varXi" => SymbolDef::operand("Ξ"),
+        "Pi" | "varPi" => SymbolDef::operand("Π"),
+        "Sigma" | "varSigma" => SymbolDef::operand("Σ"),
+        "Upsilon" | "varUpsilon" => SymbolDef::operand("Υ"),
+        "Phi" | "varPhi" => SymbolDef::operand("Φ"),
+        "Psi" | "varPsi" => SymbolDef::operand("Ψ"),
+        "Omega" | "varOmega" => SymbolDef::operand("Ω"),
+        // Sets and logic
+        "setminus" | "smallsetminus" => SymbolDef::op("\\"),
+        "cup" => SymbolDef::op_mono("∪"),
+        "cap" => SymbolDef::op("∩"),
+        "bigcup" => SymbolDef::big_op("⋃", true),
+        "bigcap" => SymbolDef::big_op("⋂", true),
+        "bigsqcup" => SymbolDef::big_op("⊔", true),
+        "biguplus" => SymbolDef::big_op("⊎", true),
+        "bigvee" => SymbolDef::big_op("∨", true),
+        "bigwedge" => SymbolDef::big_op("∧", true),
+        "bigoplus" => SymbolDef::big_op("⊕", true),
+        "bigotimes" => SymbolDef::big_op("⊗", true),
+        "bigodot" => SymbolDef::big_op("⊙", true),
+        "sum" => SymbolDef::big_op("∑", false),
+        "prod" => SymbolDef::big_op("∏", false),
+        "coprod" => SymbolDef::big_op("∐", true),
+        "int" | "oint" | "oiint" => SymbolDef::big_op("∫", false),
+        "iint" => SymbolDef::big_op("∬", true),
+        "iiint" => SymbolDef::big_op("∭", true),
+        "in" => SymbolDef::op_mono("∈"),
+        "notin" => SymbolDef::op_mono("∉"),
+        "ni" | "owns" => SymbolDef::op_mono("∋"),
+        "subset" => SymbolDef::op_mono("⊂"),
+        "supset" => SymbolDef::op_mono("⊃"),
+        "subseteq" => SymbolDef::op_mono("⊆"),
+        "supseteq" => SymbolDef::op_mono("⊇"),
+        "subsetneq" => SymbolDef::op_mono("⊊"),
+        "supsetneq" => SymbolDef::op_mono("⊋"),
+        "nsubseteq" => SymbolDef::op_mono("⊈"),
+        "nsupseteq" => SymbolDef::op_mono("⊉"),
+        "nsubset" => SymbolDef::op_mono("⊄"),
+        "nsupset" => SymbolDef::op_mono("⊅"),
+        "emptyset" | "varnothing" => SymbolDef::operand_mono("∅"),
+        "forall" => SymbolDef::prefix("∀"),
+        "exists" => SymbolDef::prefix("∃"),
+        "nexists" => SymbolDef::prefix_mono("∄"),
+        "neg" | "lnot" => SymbolDef::prefix("¬"),
+        "wedge" | "land" => SymbolDef::op_mono("∧"),
+        "vee" | "lor" => SymbolDef::op_mono("∨"),
+        "oplus" => SymbolDef::op_mono("⊕"),
+        "otimes" => SymbolDef::op_mono("⊗"),
+        "odot" => SymbolDef::op_mono("⊙"),
+        // Relations and arrows
+        "times" => SymbolDef::op("×"),
+        "cdot" => SymbolDef::op("·"),
+        "ast" => SymbolDef::op_mono("∗"),
+        "star" => SymbolDef::op_mono("⋆"),
+        "div" => SymbolDef::op("÷"),
+        "pm" => SymbolDef::sign("±", false),
+        "mp" => SymbolDef::sign("∓", true),
+        "to" | "rightarrow" | "longrightarrow" => SymbolDef::op("→"),
+        "leftarrow" | "gets" | "longleftarrow" => SymbolDef::op("←"),
+        "leftrightarrow" | "longleftrightarrow" => SymbolDef::op("↔"),
+        "Rightarrow" | "implies" | "Longrightarrow" => SymbolDef::op("⇒"),
+        "Leftarrow" | "Longleftarrow" => SymbolDef::op("⇐"),
+        "Leftrightarrow" | "iff" | "Longleftrightarrow" => SymbolDef::op_mono("⇔"),
+        "mapsto" | "longmapsto" => SymbolDef::op_mono("↦"),
+        "uparrow" => SymbolDef::op("↑"),
+        "downarrow" => SymbolDef::op("↓"),
+        "Uparrow" => SymbolDef::op("⇑"),
+        "Downarrow" => SymbolDef::op("⇓"),
+        "nrightarrow" => SymbolDef::op_mono("↛"),
+        "nleftarrow" => SymbolDef::op_mono("↚"),
+        "le" | "leq" => SymbolDef::op("≤"),
+        "leqslant" => SymbolDef::op_mono("≦"),
+        "ge" | "geq" => SymbolDef::op("≥"),
+        "geqslant" => SymbolDef::op_mono("≧"),
+        "ne" | "neq" => SymbolDef::op("≠"),
+        "approx" => SymbolDef::op("≈"),
+        "equiv" => SymbolDef::op("≡"),
+        "sim" => SymbolDef::op_mono("∼"),
+        "simeq" => SymbolDef::op_mono("≃"),
+        "cong" => SymbolDef::op_mono("≅"),
+        "propto" => SymbolDef::op_mono("∝"),
+        "ll" => SymbolDef::op("<<"),
+        "gg" => SymbolDef::op(">>"),
+        "prec" => SymbolDef::op_mono("≺"),
+        "succ" => SymbolDef::op_mono("≻"),
+        "preceq" => SymbolDef::op_mono("≼"),
+        "succeq" => SymbolDef::op_mono("≽"),
+        "nless" => SymbolDef::op_mono("≮"),
+        "ngtr" => SymbolDef::op_mono("≯"),
+        "nleq" => SymbolDef::op_mono("≰"),
+        "ngeq" => SymbolDef::op_mono("≱"),
+        "nsim" => SymbolDef::op_mono("≁"),
+        "ncong" => SymbolDef::op_mono("≄"),
+        "napprox" => SymbolDef::op_mono("≉"),
+        "parallel" => SymbolDef::op("‖"),
+        "perp" | "bot" => SymbolDef::op_mono("⟂"),
+        "mid" => SymbolDef::op("|"),
+        "vdash" => SymbolDef::op_mono("⊢"),
+        "dashv" => SymbolDef::op_mono("⊣"),
+        "colon" => SymbolDef::punct(":"),
+        "langle" => SymbolDef::new("⟨", false, SymKind::Open),
+        "rangle" => SymbolDef::new("⟩", false, SymKind::Close),
+        "lbrace" => SymbolDef::new("{", false, SymKind::Open),
+        "rbrace" => SymbolDef::new("}", false, SymKind::Close),
+        "lbrack" => SymbolDef::new("[", false, SymKind::Open),
+        "rbrack" => SymbolDef::new("]", false, SymKind::Close),
+        "lvert" => SymbolDef::new("|", false, SymKind::Open),
+        "rvert" => SymbolDef::new("|", false, SymKind::Close),
+        "lVert" => SymbolDef::new("‖", false, SymKind::Open),
+        "rVert" => SymbolDef::new("‖", false, SymKind::Close),
+        "vert" => SymbolDef::operand("|"),
+        "Vert" => SymbolDef::operand("‖"),
+        "lfloor" => SymbolDef::new("⌊", true, SymKind::Open),
+        "rfloor" => SymbolDef::new("⌋", true, SymKind::Close),
+        "lceil" => SymbolDef::new("⌈", true, SymKind::Open),
+        "rceil" => SymbolDef::new("⌉", true, SymKind::Close),
+        // Misc symbols
+        "infty" => SymbolDef::operand("∞"),
+        "partial" => SymbolDef::prefix("∂"),
+        "nabla" => SymbolDef::prefix_mono("∇"),
+        "ell" => SymbolDef::operand("ℓ"),
+        "hbar" => SymbolDef::operand("ħ"),
+        "Re" => SymbolDef::operand("Re"),
+        "Im" => SymbolDef::operand("Im"),
+        "aleph" => SymbolDef::operand("aleph"),
+        "wp" => SymbolDef::operand("wp"),
+        "angle" => SymbolDef::operand_mono("∠"),
+        "triangle" => SymbolDef::operand("△"),
+        "square" | "Box" => SymbolDef::operand("□"),
+        "diamond" | "lozenge" => SymbolDef::operand_mono("⋄"),
+        "degree" => SymbolDef::operand("°"),
+        "circ" => SymbolDef::op_mono("∘"),
+        "bullet" => SymbolDef::operand("•"),
+        "prime" => SymbolDef::operand("′"),
+        "ldots" | "dots" | "dotsc" | "dotsb" => SymbolDef::operand("…"),
+        "cdots" | "dotsm" => SymbolDef::operand_mono("⋯"),
+        "vdots" | "ddots" => SymbolDef::operand("..."),
+        "top" => SymbolDef::operand_mono("⊤"),
+        // Standard functions
+        "sin" => SymbolDef::func("sin"),
+        "cos" => SymbolDef::func("cos"),
+        "tan" => SymbolDef::func("tan"),
+        "cot" => SymbolDef::func("cot"),
+        "sec" => SymbolDef::func("sec"),
+        "csc" => SymbolDef::func("csc"),
+        "arcsin" => SymbolDef::func("arcsin"),
+        "arccos" => SymbolDef::func("arccos"),
+        "arctan" => SymbolDef::func("arctan"),
+        "sinh" => SymbolDef::func("sinh"),
+        "cosh" => SymbolDef::func("cosh"),
+        "tanh" => SymbolDef::func("tanh"),
+        "coth" => SymbolDef::func("coth"),
+        "log" => SymbolDef::func("log"),
+        "ln" => SymbolDef::func("ln"),
+        "lg" => SymbolDef::func("lg"),
+        "exp" => SymbolDef::func("exp"),
+        "lim" => SymbolDef::func("lim"),
+        "limsup" => SymbolDef::func("lim sup"),
+        "liminf" => SymbolDef::func("lim inf"),
+        "max" => SymbolDef::func("max"),
+        "min" => SymbolDef::func("min"),
+        "sup" => SymbolDef::func("sup"),
+        "inf" => SymbolDef::func("inf"),
+        "det" => SymbolDef::func("det"),
+        "dim" => SymbolDef::func("dim"),
+        "ker" => SymbolDef::func("ker"),
+        "deg" => SymbolDef::func("deg"),
+        "gcd" => SymbolDef::func("gcd"),
+        "arg" => SymbolDef::func("arg"),
+        "hom" => SymbolDef::func("hom"),
+        "Pr" => SymbolDef::func("Pr"),
+        "mod" | "bmod" => SymbolDef::func("mod"),
+        _ => return None,
+    })
+}
+
+fn plain_char_symbol(ch: char) -> Option<SymbolDef> {
+    Some(match ch {
+        '(' => SymbolDef::new("(", false, SymKind::Open),
+        '[' => SymbolDef::new("[", false, SymKind::Open),
+        '⟨' => SymbolDef::new("⟨", false, SymKind::Open),
+        '⟦' => SymbolDef::new("⟦", false, SymKind::Open),
+        ')' => SymbolDef::new(")", false, SymKind::Close),
+        ']' => SymbolDef::new("]", false, SymKind::Close),
+        '⟩' => SymbolDef::new("⟩", false, SymKind::Close),
+        '⟧' => SymbolDef::new("⟧", false, SymKind::Close),
+        '⌊' => SymbolDef::new("⌊", true, SymKind::Open),
+        '⌈' => SymbolDef::new("⌈", true, SymKind::Open),
+        '⌋' => SymbolDef::new("⌋", true, SymKind::Close),
+        '⌉' => SymbolDef::new("⌉", true, SymKind::Close),
+        ',' => SymbolDef::punct(","),
+        ';' => SymbolDef::punct(";"),
+        ':' => SymbolDef::punct(":"),
+        '+' => SymbolDef::sign("+", false),
+        '-' | '−' => SymbolDef::sign("−", false),
+        '±' => SymbolDef::sign("±", false),
+        '∓' => SymbolDef::sign("∓", true),
+        '*' => SymbolDef::op("·"),
+        '×' => SymbolDef::op("×"),
+        '/' => SymbolDef::op("/"),
+        '·' => SymbolDef::op("·"),
+        '⋅' => SymbolDef::op_mono("⋅"),
+        '∙' => SymbolDef::op("∙"),
+        '÷' => SymbolDef::op("÷"),
+        '=' => SymbolDef::op("="),
+        '<' => SymbolDef::op("<"),
+        '>' => SymbolDef::op(">"),
+        '≤' => SymbolDef::op("≤"),
+        '≥' => SymbolDef::op("≥"),
+        '≠' => SymbolDef::op("≠"),
+        '≈' => SymbolDef::op("≈"),
+        '≡' => SymbolDef::op("≡"),
+        '→' => SymbolDef::op("→"),
+        '←' => SymbolDef::op("←"),
+        '↔' => SymbolDef::op("↔"),
+        '⇒' => SymbolDef::op("⇒"),
+        '⇐' => SymbolDef::op("⇐"),
+        '⇔' => SymbolDef::op_mono("⇔"),
+        '↦' => SymbolDef::op_mono("↦"),
+        '∩' => SymbolDef::op("∩"),
+        '∪' => SymbolDef::op_mono("∪"),
+        '∖' => SymbolDef::op("\\"),
+        '∈' => SymbolDef::op_mono("∈"),
+        '∉' => SymbolDef::op_mono("∉"),
+        '∋' => SymbolDef::op_mono("∋"),
+        '∌' => SymbolDef::op_mono("∌"),
+        '⊆' => SymbolDef::op_mono("⊆"),
+        '⊂' => SymbolDef::op_mono("⊂"),
+        '⊇' => SymbolDef::op_mono("⊇"),
+        '⊃' => SymbolDef::op_mono("⊃"),
+        '⊊' => SymbolDef::op_mono("⊊"),
+        '⊋' => SymbolDef::op_mono("⊋"),
+        '⊄' => SymbolDef::op_mono("⊄"),
+        '⊅' => SymbolDef::op_mono("⊅"),
+        '⊈' => SymbolDef::op_mono("⊈"),
+        '⊉' => SymbolDef::op_mono("⊉"),
+        '∧' => SymbolDef::op_mono("∧"),
+        '∨' => SymbolDef::op_mono("∨"),
+        '⊕' => SymbolDef::op_mono("⊕"),
+        '⊗' => SymbolDef::op_mono("⊗"),
+        '⊙' => SymbolDef::op_mono("⊙"),
+        '∘' => SymbolDef::op_mono("∘"),
+        '∼' => SymbolDef::op_mono("∼"),
+        '≃' => SymbolDef::op_mono("≃"),
+        '≅' => SymbolDef::op_mono("≅"),
+        '∝' => SymbolDef::op_mono("∝"),
+        '≢' => SymbolDef::op_mono("≢"),
+        '∥' => SymbolDef::op("‖"),
+        '⊥' => SymbolDef::op_mono("⟂"),
+        '∣' => SymbolDef::op_mono("∣"),
+        '≪' => SymbolDef::op("<<"),
+        '≫' => SymbolDef::op(">>"),
+        '∑' => SymbolDef::big_op("∑", false),
+        '∏' => SymbolDef::big_op("∏", false),
+        '∐' => SymbolDef::big_op("∐", true),
+        '∫' => SymbolDef::big_op("∫", false),
+        '∬' => SymbolDef::big_op("∬", true),
+        '∭' => SymbolDef::big_op("∭", true),
+        '∮' => SymbolDef::big_op("∫", false),
+        '⋃' => SymbolDef::big_op("⋃", true),
+        '⋂' => SymbolDef::big_op("⋂", true),
+        '⋁' => SymbolDef::big_op("∨", true),
+        '⋀' => SymbolDef::big_op("∧", true),
+        '⨆' => SymbolDef::big_op("⊔", true),
+        '⨅' => SymbolDef::big_op("⊓", true),
+        '⨄' => SymbolDef::big_op("⊎", true),
+        '⨁' => SymbolDef::big_op("⊕", true),
+        '⨂' => SymbolDef::big_op("⊗", true),
+        '∅' => SymbolDef::operand_mono("∅"),
+        '∞' => SymbolDef::operand("∞"),
+        '∀' => SymbolDef::operand("∀"),
+        '∃' => SymbolDef::operand("∃"),
+        '∄' => SymbolDef::operand_mono("∄"),
+        '¬' => SymbolDef::operand("¬"),
+        '∂' => SymbolDef::operand("∂"),
+        '∇' => SymbolDef::operand_mono("∇"),
+        'ℓ' => SymbolDef::operand("ℓ"),
+        'ħ' => SymbolDef::operand("ħ"),
+        '…' => SymbolDef::operand("…"),
+        '⋯' => SymbolDef::operand_mono("⋯"),
+        '⋮' | '⋱' => SymbolDef::operand("..."),
+        '√' => SymbolDef::operand("√"),
+        '∠' => SymbolDef::operand_mono("∠"),
+        '△' => SymbolDef::operand("△"),
+        '□' => SymbolDef::operand("□"),
+        '°' => SymbolDef::operand("°"),
+        '•' => SymbolDef::operand("•"),
+        '′' => SymbolDef::operand("′"),
+        '″' => SymbolDef::operand("″"),
+        '‴' => SymbolDef::operand_mono("‴"),
+        '‖' => SymbolDef::operand("‖"),
+        '⊤' => SymbolDef::operand_mono("⊤"),
+        'ℝ' => SymbolDef::bold("R"),
+        'ℕ' => SymbolDef::bold("N"),
+        'ℤ' => SymbolDef::bold("Z"),
+        'ℚ' => SymbolDef::bold("Q"),
+        'ℂ' => SymbolDef::bold("C"),
+        'ℰ' => SymbolDef::styled("E", false, false, true, SymKind::Operand),
+        'ℱ' => SymbolDef::styled("F", false, false, true, SymKind::Operand),
+        'ℒ' => SymbolDef::styled("L", false, false, true, SymKind::Operand),
+        'ℳ' => SymbolDef::styled("M", false, false, true, SymKind::Operand),
+        'ℋ' => SymbolDef::styled("H", false, false, true, SymKind::Operand),
+        'ℬ' => SymbolDef::styled("B", false, false, true, SymKind::Operand),
+        'ℐ' => SymbolDef::styled("I", false, false, true, SymKind::Operand),
+        'ℛ' => SymbolDef::styled("R", false, false, true, SymKind::Operand),
+        _ => return None,
+    })
+}
+
+fn superscript_char(ch: char) -> Option<char> {
+    Some(match ch {
+        '0' => '⁰',
+        '1' => '¹',
+        '2' => '²',
+        '3' => '³',
+        '4' => '⁴',
+        '5' => '⁵',
+        '6' => '⁶',
+        '7' => '⁷',
+        '8' => '⁸',
+        '9' => '⁹',
+        '+' => '⁺',
+        '-' | '−' => '⁻',
+        '=' => '⁼',
+        '(' => '⁽',
+        ')' => '⁾',
+        'a' => 'ᵃ',
+        'b' => 'ᵇ',
+        'c' | 'C' => 'ᶜ',
+        'd' => 'ᵈ',
+        'e' => 'ᵉ',
+        'f' | 'F' => 'ᶠ',
+        'g' => 'ᵍ',
+        'h' => 'ʰ',
+        'i' => 'ⁱ',
+        'j' => 'ʲ',
+        'k' => 'ᵏ',
+        'l' => 'ˡ',
+        'm' => 'ᵐ',
+        'n' | 'N' => 'ⁿ',
+        'o' => 'ᵒ',
+        'p' => 'ᵖ',
+        'r' => 'ʳ',
+        's' | 'S' => 'ˢ',
+        't' => 'ᵗ',
+        'u' => 'ᵘ',
+        'v' => 'ᵛ',
+        'w' => 'ʷ',
+        'x' | 'X' => 'ˣ',
+        'y' => 'ʸ',
+        'z' | 'Z' => 'ᶻ',
+        'A' => 'ᴬ',
+        'B' => 'ᴮ',
+        'D' => 'ᴰ',
+        'E' => 'ᴱ',
+        'G' => 'ᴳ',
+        'H' => 'ᴴ',
+        'I' => 'ᴵ',
+        'J' => 'ᴶ',
+        'K' => 'ᴷ',
+        'L' => 'ᴸ',
+        'M' => 'ᴹ',
+        'O' => 'ᴼ',
+        'P' => 'ᴾ',
+        'R' => 'ᴿ',
+        'T' => 'ᵀ',
+        'U' => 'ᵁ',
+        'V' => 'ⱽ',
+        'W' => 'ᵂ',
+        _ => return None,
+    })
+}
+
+fn subscript_char(ch: char) -> Option<char> {
+    Some(match ch {
+        '0' => '₀',
+        '1' => '₁',
+        '2' => '₂',
+        '3' => '₃',
+        '4' => '₄',
+        '5' => '₅',
+        '6' => '₆',
+        '7' => '₇',
+        '8' => '₈',
+        '9' => '₉',
+        '+' => '₊',
+        '-' | '−' => '₋',
+        '=' => '₌',
+        '(' => '₍',
+        ')' => '₎',
+        _ => return None,
+    })
+}
+
+fn merge_math_runs(runs: Vec<MathRun>) -> Vec<MathRun> {
+    let mut merged: Vec<MathRun> = Vec::new();
+    for run in runs {
+        if run.text.is_empty() {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && last.bold == run.bold
+            && last.italic == run.italic
+            && last.mono == run.mono
+            && last.big == run.big
+            && last.script == run.script
+        {
+            last.text.push_str(&run.text);
+            continue;
+        }
+        merged.push(run);
+    }
+    merged
+}
+
+fn apply_script_style(runs: Vec<MathRun>, sup: bool) -> Vec<MathRun> {
+    if runs.iter().all(|run| run.text.trim().is_empty()) {
+        return Vec::new();
+    }
+    let joined: String = runs.iter().map(|run| run.text.as_str()).collect();
+    let mapped: Option<String> = joined
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .map(|ch| if sup { superscript_char(ch) } else { subscript_char(ch) })
+        .collect();
+    if let Some(mapped) = mapped
+        && !mapped.is_empty()
+    {
+        let first = runs.first();
+        return vec![MathRun {
+            text: mapped,
+            bold: first.is_some_and(|run| run.bold),
+            italic: first.is_some_and(|run| run.italic),
+            mono: false,
+            big: false,
+            script: None,
+        }];
+    }
+    runs.into_iter()
+        .map(|mut run| {
+            run.script = Some(if sup {
+                MathScript::Super
+            } else {
+                MathScript::Sub
+            });
+            run.big = false;
+            run
+        })
+        .collect()
+}
+
+fn runs_text(runs: &[MathRun]) -> String {
+    runs.iter()
+        .map(|run| run.text.as_str())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn wrapped_in_parens(text: &str) -> bool {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('(') || !trimmed.ends_with(')') {
+        return false;
+    }
+    let mut depth = 0i32;
+    for (index, ch) in trimmed.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 && index + ch.len_utf8() != trimmed.len() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+const OPERATOR_CHARS: &str = "+−-=<>≤≥≠≈≡,;/ ";
+
+fn frac_needs_parens(text: &str, denominator: bool) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || wrapped_in_parens(trimmed) {
+        return false;
+    }
+    if trimmed.chars().any(|ch| OPERATOR_CHARS.contains(ch)) {
+        return true;
+    }
+    if denominator
+        && trimmed.chars().count() > 1
+        && trimmed.chars().any(|ch| ch.is_ascii_digit())
+        && trimmed.chars().any(|ch| ch.is_alphabetic())
+    {
+        return true;
+    }
+    false
+}
+
+fn frac_runs(num: Vec<MathRun>, den: Vec<MathRun>) -> Vec<MathRun> {
+    let num_text = runs_text(&num);
+    let den_text = runs_text(&den);
+    let mut runs = Vec::new();
+    if frac_needs_parens(&num_text, false) {
+        runs.push(MathRun::plain("("));
+        runs.extend(num);
+        runs.push(MathRun::plain(")"));
+    } else {
+        runs.extend(num);
+    }
+    runs.push(MathRun::plain("/"));
+    if frac_needs_parens(&den_text, true) {
+        runs.push(MathRun::plain("("));
+        runs.extend(den);
+        runs.push(MathRun::plain(")"));
+    } else {
+        runs.extend(den);
+    }
+    merge_math_runs(runs)
+}
+
+fn is_script_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x02B0..=0x02FF
+            | 0x1D2C..=0x1D6A
+            | 0x1D9B..=0x1DBF
+            | 0x2070..=0x209F
+            | 0x2C7C
+    ) || matches!(ch, '′' | '″')
+}
+
+fn sqrt_needs_parens(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || wrapped_in_parens(trimmed) {
+        return false;
+    }
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if chars.as_str().is_empty() {
+        return false;
+    }
+    if !is_script_char(first) && trimmed.chars().skip(1).all(is_script_char) {
+        return false;
+    }
+    if trimmed.chars().all(|ch| ch.is_ascii_digit() || ch == '.') {
+        return false;
+    }
+    true
+}
+
+fn sqrt_runs(index: Option<Vec<MathRun>>, radicand: Vec<MathRun>) -> Vec<MathRun> {
+    let text = runs_text(&radicand);
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut runs = Vec::new();
+    if let Some(index) = index
+        && !index.is_empty()
+    {
+        runs.extend(apply_script_style(index, true));
+    }
+    runs.push(MathRun::plain("√"));
+    if sqrt_needs_parens(&text) {
+        runs.push(MathRun::plain("("));
+        runs.extend(radicand);
+        runs.push(MathRun::plain(")"));
+    } else {
+        runs.extend(radicand);
+    }
+    merge_math_runs(runs)
+}
+
+fn apply_combining(runs: Vec<MathRun>, mark: char) -> Vec<MathRun> {
+    let runs = runs
+        .into_iter()
+        .map(|mut run| {
+            let mut text = String::new();
+            for ch in run.text.chars() {
+                text.push(ch);
+                if !ch.is_whitespace() {
+                    text.push(mark);
+                }
+            }
+            run.text = text;
+            run
+        })
+        .collect();
+    merge_math_runs(runs)
+}
+
+fn negate_symbol(text: &str) -> Option<SymbolDef> {
+    Some(match text {
+        "=" => SymbolDef::op("≠"),
+        "∈" => SymbolDef::op_mono("∉"),
+        "∋" => SymbolDef::op_mono("∌"),
+        "⊂" => SymbolDef::op_mono("⊄"),
+        "⊃" => SymbolDef::op_mono("⊅"),
+        "⊆" => SymbolDef::op_mono("⊈"),
+        "⊇" => SymbolDef::op_mono("⊉"),
+        "≡" => SymbolDef::op_mono("≢"),
+        "∼" => SymbolDef::op_mono("≁"),
+        "≈" => SymbolDef::op_mono("≉"),
+        "≃" => SymbolDef::op_mono("≄"),
+        "≅" => SymbolDef::op_mono("≇"),
+        "<" => SymbolDef::op_mono("≮"),
+        ">" => SymbolDef::op_mono("≯"),
+        _ => return None,
+    })
+}
+
+fn push_plain_text_run(runs: &mut Vec<MathRun>, plain: &mut String) {
+    if !plain.is_empty() {
+        runs.push(MathRun::plain(std::mem::take(plain)));
+    }
+}
+
+fn text_runs(raw: &str) -> Vec<MathRun> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut runs: Vec<MathRun> = Vec::new();
+    let mut plain = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            index += 1;
+            if index >= chars.len() {
+                break;
+            }
+            let next = chars[index];
+            if next.is_ascii_alphabetic() {
+                let start = index;
+                while index < chars.len() && chars[index].is_ascii_alphabetic() {
+                    index += 1;
+                }
+                let name: String = chars[start..index].iter().collect();
+                if let Some(def) = command_symbol(&name) {
+                    push_plain_text_run(&mut runs, &mut plain);
+                    runs.push(MathRun {
+                        text: def.text.to_string(),
+                        mono: def.mono,
+                        ..Default::default()
+                    });
+                } else {
+                    plain.push_str(&name);
+                }
+            } else {
+                index += 1;
+                match next {
+                    '{' | '}' | '%' | '$' | '_' | '&' | '#' => plain.push(next),
+                    ',' | ';' | ':' | ' ' => plain.push(' '),
+                    '!' => {}
+                    '\\' => plain.push(' '),
+                    other => plain.push(other),
+                }
+            }
+        } else if ch == '~' {
+            plain.push(' ');
+            index += 1;
+        } else {
+            plain.push(ch);
+            index += 1;
+        }
+    }
+    push_plain_text_run(&mut runs, &mut plain);
+    merge_math_runs(runs)
+}
+
+struct MathBuilder {
+    out: Vec<MathRun>,
+    last: Option<AtomKind>,
+    pending_space: bool,
+}
+
+impl MathBuilder {
+    fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            last: None,
+            pending_space: false,
+        }
+    }
+
+    fn needs_space_before(&self, kind: AtomKind) -> bool {
+        let Some(last) = self.last else {
+            return false;
+        };
+        match kind {
+            AtomKind::Close | AtomKind::Punct => false,
+            AtomKind::Open => matches!(last, AtomKind::Operator | AtomKind::Punct),
+            AtomKind::Operator => !matches!(last, AtomKind::Open),
+            AtomKind::Prefix => !matches!(last, AtomKind::Open),
+            AtomKind::Function => !matches!(last, AtomKind::Open | AtomKind::Prefix),
+            AtomKind::Operand => match last {
+                AtomKind::Open | AtomKind::Prefix => false,
+                AtomKind::Operator | AtomKind::Punct | AtomKind::Function => true,
+                AtomKind::Operand | AtomKind::Close => self.pending_space,
+            },
+        }
+    }
+
+    fn ensure_gap(&mut self, count: usize) {
+        if self.out.is_empty() {
+            return;
+        }
+        let ends_space = self
+            .out
+            .last()
+            .is_some_and(|run| run.text.ends_with(char::is_whitespace));
+        if !ends_space {
+            self.out.push(MathRun::plain(" ".repeat(count.max(1))));
+        }
+    }
+
+    fn push_space(&mut self, count: usize) {
+        self.ensure_gap(count);
+    }
+
+    fn push_symbol(
+        &mut self,
+        kind: AtomKind,
+        text: &str,
+        mono: bool,
+        big: bool,
+        bold: bool,
+        italic: bool,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        if self.needs_space_before(kind) {
+            self.ensure_gap(1);
+        }
+        self.out.push(MathRun {
+            text: text.to_string(),
+            bold,
+            italic,
+            mono,
+            big,
+            script: None,
+        });
+        self.last = Some(kind);
+        self.pending_space = false;
+    }
+
+    fn push_def(&mut self, def: SymbolDef) {
+        let kind = match def.kind {
+            SymKind::Sign => match self.last {
+                Some(AtomKind::Operand | AtomKind::Close | AtomKind::Function) => AtomKind::Operator,
+                _ => AtomKind::Operand,
+            },
+            SymKind::Operand => AtomKind::Operand,
+            SymKind::Function => AtomKind::Function,
+            SymKind::Prefix => AtomKind::Prefix,
+            SymKind::Open => AtomKind::Open,
+            SymKind::Close => AtomKind::Close,
+            SymKind::Operator => AtomKind::Operator,
+            SymKind::Punct => AtomKind::Punct,
+        };
+        self.push_symbol(kind, def.text, def.mono, def.big, def.bold, def.italic);
+    }
+
+    fn push_atomic(&mut self, kind: AtomKind, runs: Vec<MathRun>) {
+        if runs.is_empty() {
+            return;
+        }
+        if self.needs_space_before(kind) {
+            self.ensure_gap(1);
+        }
+        self.out.extend(runs);
+        self.last = Some(kind);
+        self.pending_space = false;
+    }
+
+    fn attach_script(&mut self, runs: Vec<MathRun>, sup: bool) {
+        let runs = apply_script_style(runs, sup);
+        if runs.is_empty() {
+            return;
+        }
+        if let Some(last) = self.out.last_mut() {
+            while last.text.ends_with(' ') {
+                last.text.pop();
+            }
+        }
+        self.out.extend(runs);
+        self.pending_space = false;
+    }
+
+    fn push_newline(&mut self) {
+        if let Some(last) = self.out.last_mut() {
+            while last.text.ends_with(' ') {
+                last.text.pop();
+            }
+        }
+        if !self.out.is_empty() {
+            self.out.push(MathRun::plain("\n"));
+        }
+        self.last = None;
+        self.pending_space = false;
+    }
+
+    fn finish(mut self) -> Vec<MathRun> {
+        if let Some(first) = self.out.first_mut() {
+            first.text = first.text.trim_start().to_string();
+        }
+        if let Some(last) = self.out.last_mut() {
+            last.text = last.text.trim_end().to_string();
+        }
+        merge_math_runs(self.out)
+    }
+}
+
+fn push_plain_char(b: &mut MathBuilder, ch: char) {
+    if let Some(def) = plain_char_symbol(ch) {
+        b.push_def(def);
+    } else {
+        b.push_symbol(
+            AtomKind::Operand,
+            &ch.to_string(),
+            char_needs_mono(ch),
+            false,
+            false,
+            false,
+        );
+    }
+}
+
+struct MathParser {
+    chars: Vec<char>,
+    pos: usize,
+    display: bool,
+}
+
+impl MathParser {
+    fn new(input: &str, display: bool) -> Self {
+        Self {
+            chars: input.chars().collect(),
+            pos: 0,
+            display,
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn skip_spaces(&mut self) {
+        while self.peek().is_some_and(char::is_whitespace) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_into(&mut self, b: &mut MathBuilder, stop: Option<char>) {
+        while let Some(ch) = self.peek() {
+            if Some(ch) == stop {
+                self.pos += 1;
+                break;
+            }
+            match ch {
+                '\\' => {
+                    self.pos += 1;
+                    self.parse_command(b);
+                }
+                '{' => {
+                    self.pos += 1;
+                    self.parse_into(b, Some('}'));
+                }
+                '}' => {
+                    self.pos += 1;
+                }
+                '^' | '_' => {
+                    self.pos += 1;
+                    let runs = self.parse_argument();
+                    if !runs.is_empty() {
+                        b.attach_script(runs, ch == '^');
+                    }
+                }
+                '&' | '~' => {
+                    self.pos += 1;
+                    b.pending_space = true;
+                }
+                '$' => {
+                    self.pos += 1;
+                }
+                '\'' => {
+                    self.pos += 1;
+                    b.push_symbol(AtomKind::Operand, "′", false, false, false, false);
+                }
+                c if c.is_whitespace() => {
+                    self.pos += 1;
+                    b.pending_space = true;
+                }
+                _ => {
+                    self.pos += 1;
+                    push_plain_char(b, ch);
+                }
+            }
+        }
+    }
+
+    fn parse_argument(&mut self) -> Vec<MathRun> {
+        self.skip_spaces();
+        let mut builder = MathBuilder::new();
+        match self.peek() {
+            Some('{') => {
+                self.pos += 1;
+                self.parse_into(&mut builder, Some('}'));
+            }
+            Some('\\') => {
+                self.pos += 1;
+                self.parse_command(&mut builder);
+            }
+            Some(ch) => {
+                self.pos += 1;
+                push_plain_char(&mut builder, ch);
+            }
+            None => {}
+        }
+        builder.finish()
+    }
+
+    fn parse_optional_bracket_math(&mut self) -> Option<Vec<MathRun>> {
+        let saved = self.pos;
+        self.skip_spaces();
+        if self.peek() != Some('[') {
+            self.pos = saved;
+            return None;
+        }
+        self.pos += 1;
+        let start = self.pos;
+        let mut depth = 1usize;
+        while let Some(ch) = self.peek() {
+            match ch {
+                '[' => {
+                    depth += 1;
+                    self.pos += 1;
+                }
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                _ => self.pos += 1,
+            }
+        }
+        let end = self.pos;
+        if self.peek() == Some(']') {
+            self.pos += 1;
+        }
+        let raw: String = self.chars[start..end].iter().collect();
+        Some(parse_math(&raw, self.display))
+    }
+
+    fn parse_raw_group(&mut self) -> Option<String> {
+        self.skip_spaces();
+        if self.peek() != Some('{') {
+            return None;
+        }
+        self.pos += 1;
+        let mut depth = 1usize;
+        let mut out = String::new();
+        while let Some(ch) = self.peek() {
+            self.pos += 1;
+            match ch {
+                '{' => {
+                    depth += 1;
+                    out.push(ch);
+                }
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(out);
+                    }
+                    out.push(ch);
+                }
+                _ => out.push(ch),
+            }
+        }
+        Some(out)
+    }
+
+    fn parse_command(&mut self, b: &mut MathBuilder) {
+        let Some(first) = self.peek() else {
+            return;
+        };
+        if !first.is_ascii_alphabetic() {
+            self.pos += 1;
+            match first {
+                ',' | ';' | ':' | ' ' => b.push_space(1),
+                '!' => {}
+                '{' => b.push_symbol(AtomKind::Operand, "{", false, false, false, false),
+                '}' => b.push_symbol(AtomKind::Operand, "}", false, false, false, false),
+                '|' => b.push_symbol(AtomKind::Operand, "‖", false, false, false, false),
+                '%' | '$' | '#' | '&' | '_' => {
+                    b.push_symbol(
+                        AtomKind::Operand,
+                        &first.to_string(),
+                        false,
+                        false,
+                        false,
+                        false,
+                    );
+                }
+                '\\' => {
+                    if self.display {
+                        b.push_newline();
+                    } else {
+                        b.pending_space = true;
+                    }
+                }
+                other => {
+                    b.push_symbol(
+                        AtomKind::Operand,
+                        &other.to_string(),
+                        char_needs_mono(other),
+                        false,
+                        false,
+                        false,
+                    );
+                }
+            }
+            return;
+        }
+        let start = self.pos;
+        while self.peek().is_some_and(|ch| ch.is_ascii_alphabetic()) {
+            self.pos += 1;
+        }
+        let name: String = self.chars[start..self.pos].iter().collect();
+        if matches!(
+            name.as_str(),
+            "operatorname" | "lim" | "limsup" | "liminf" | "max" | "min" | "sup" | "inf"
+        ) && self.peek() == Some('*')
+        {
+            self.pos += 1;
+        }
+        match name.as_str() {
+            "left" | "right" | "middle" => {
+                self.skip_spaces();
+                if self.peek() == Some('.') {
+                    self.pos += 1;
+                }
+            }
+            "big" | "Big" | "bigg" | "Bigg" | "bigl" | "bigr" | "bigm" | "Bigl" | "Bigr"
+            | "Bigm" | "biggl" | "biggr" | "biggm" | "Biggl" | "Biggr" | "Biggm" => {}
+            "limits" | "nolimits" | "displaystyle" | "textstyle" | "scriptstyle"
+            | "scriptscriptstyle" | "nonumber" | "notag" | "hline" | "allowbreak"
+            | "mathstrut" | "strut" => {}
+            "quad" => b.push_space(2),
+            "qquad" => b.push_space(4),
+            "frac" | "dfrac" | "tfrac" | "cfrac" => {
+                let num = self.parse_argument();
+                let den = self.parse_argument();
+                let runs = frac_runs(num, den);
+                b.push_atomic(AtomKind::Operand, runs);
+            }
+            "sqrt" => {
+                let index = self.parse_optional_bracket_math();
+                let radicand = self.parse_argument();
+                let runs = sqrt_runs(index, radicand);
+                b.push_atomic(AtomKind::Operand, runs);
+            }
+            "binom" | "dbinom" | "tbinom" => {
+                let n = self.parse_argument();
+                let k = self.parse_argument();
+                let mut runs = vec![MathRun::plain("(")];
+                runs.extend(n);
+                runs.push(MathRun::plain(" choose "));
+                runs.extend(k);
+                runs.push(MathRun::plain(")"));
+                b.push_atomic(AtomKind::Operand, merge_math_runs(runs));
+            }
+            "text" | "textrm" | "textnormal" | "mbox" | "operatorname" => {
+                if let Some(raw) = self.parse_raw_group() {
+                    let runs = text_runs(raw.trim());
+                    b.push_atomic(AtomKind::Operand, runs);
+                }
+            }
+            "mathrm" | "mathup" | "mathit" | "textit" | "mathbf" | "textbf" | "boldsymbol"
+            | "bm" | "mathbb" | "mathcal" | "mathscr" | "mathfrak" | "mathsf" | "mathtt" => {
+                let mut runs = self.parse_argument();
+                match name.as_str() {
+                    "mathrm" | "mathup" => {
+                        for run in &mut runs {
+                            run.bold = false;
+                            run.italic = false;
+                        }
+                    }
+                    "mathit" | "textit" => {
+                        for run in &mut runs {
+                            run.bold = false;
+                            run.italic = true;
+                        }
+                    }
+                    "mathbf" | "textbf" | "boldsymbol" | "bm" | "mathbb" => {
+                        for run in &mut runs {
+                            run.bold = true;
+                            run.italic = false;
+                        }
+                    }
+                    "mathcal" | "mathscr" | "mathfrak" => {
+                        for run in &mut runs {
+                            run.bold = false;
+                            run.italic = true;
+                        }
+                    }
+                    "mathtt" => {
+                        for run in &mut runs {
+                            run.mono = true;
+                        }
+                    }
+                    _ => {}
+                }
+                b.push_atomic(AtomKind::Operand, merge_math_runs(runs));
+            }
+            "hat" | "widehat" | "check" => {
+                let runs = self.parse_argument();
+                b.push_atomic(AtomKind::Operand, apply_combining(runs, '\u{0302}'));
+            }
+            "bar" => {
+                let runs = self.parse_argument();
+                b.push_atomic(AtomKind::Operand, apply_combining(runs, '\u{0304}'));
+            }
+            "overline" => {
+                let runs = self.parse_argument();
+                b.push_atomic(AtomKind::Operand, apply_combining(runs, '\u{0305}'));
+            }
+            "tilde" | "widetilde" => {
+                let runs = self.parse_argument();
+                b.push_atomic(AtomKind::Operand, apply_combining(runs, '\u{0303}'));
+            }
+            "dot" => {
+                let runs = self.parse_argument();
+                b.push_atomic(AtomKind::Operand, apply_combining(runs, '\u{0307}'));
+            }
+            "ddot" => {
+                let runs = self.parse_argument();
+                b.push_atomic(AtomKind::Operand, apply_combining(runs, '\u{0308}'));
+            }
+            "acute" => {
+                let runs = self.parse_argument();
+                b.push_atomic(AtomKind::Operand, apply_combining(runs, '\u{0301}'));
+            }
+            "grave" => {
+                let runs = self.parse_argument();
+                b.push_atomic(AtomKind::Operand, apply_combining(runs, '\u{0300}'));
+            }
+            "breve" => {
+                let runs = self.parse_argument();
+                b.push_atomic(AtomKind::Operand, apply_combining(runs, '\u{0306}'));
+            }
+            "vec" => {
+                let mut runs = self.parse_argument();
+                for run in &mut runs {
+                    if !run.mono && !run.text.trim().is_empty() {
+                        run.bold = true;
+                    }
+                }
+                b.push_atomic(AtomKind::Operand, merge_math_runs(runs));
+            }
+            "begin" => {
+                if let Some(env) = self.parse_raw_group() {
+                    match env.trim() {
+                        "pmatrix" => b.push_symbol(AtomKind::Open, "(", false, false, false, false),
+                        "bmatrix" => b.push_symbol(AtomKind::Open, "[", false, false, false, false),
+                        "Bmatrix" => b.push_symbol(AtomKind::Open, "{", false, false, false, false),
+                        "vmatrix" => b.push_symbol(AtomKind::Open, "|", false, false, false, false),
+                        "Vmatrix" => b.push_symbol(AtomKind::Open, "‖", false, false, false, false),
+                        "cases" => b.push_symbol(AtomKind::Open, "{", false, false, false, false),
+                        _ => {}
+                    }
+                }
+            }
+            "end" => {
+                if let Some(env) = self.parse_raw_group() {
+                    match env.trim() {
+                        "pmatrix" => b.push_symbol(AtomKind::Close, ")", false, false, false, false),
+                        "bmatrix" => b.push_symbol(AtomKind::Close, "]", false, false, false, false),
+                        "Bmatrix" | "cases" => {
+                            b.push_symbol(AtomKind::Close, "}", false, false, false, false)
+                        }
+                        "vmatrix" => b.push_symbol(AtomKind::Close, "|", false, false, false, false),
+                        "Vmatrix" => b.push_symbol(AtomKind::Close, "‖", false, false, false, false),
+                        _ => {}
+                    }
+                }
+            }
+            "label" => {
+                let _ = self.parse_raw_group();
+            }
+            "tag" => {
+                if let Some(raw) = self.parse_raw_group() {
+                    b.push_atomic(
+                        AtomKind::Operand,
+                        vec![MathRun::plain(format!(" ({})", raw.trim()))],
+                    );
+                }
+            }
+            "color" | "phantom" | "hphantom" | "vphantom" => {
+                if name == "color" {
+                    let _ = self.parse_raw_group();
+                } else {
+                    let _ = self.parse_argument();
+                }
+            }
+            "textcolor" => {
+                let _ = self.parse_raw_group();
+                let runs = self.parse_argument();
+                b.push_atomic(AtomKind::Operand, runs);
+            }
+            "boxed" | "fbox" | "substack" => {
+                let runs = self.parse_argument();
+                b.push_atomic(AtomKind::Operand, runs);
+            }
+            "overset" | "underset" | "stackrel" => {
+                let top = self.parse_argument();
+                let base = self.parse_argument();
+                let mut runs = top;
+                runs.push(MathRun::plain(" "));
+                runs.extend(base);
+                b.push_atomic(AtomKind::Operand, merge_math_runs(runs));
+            }
+            "pmod" => {
+                let arg = self.parse_argument();
+                let mut runs = vec![MathRun::plain("(mod ")];
+                runs.extend(arg);
+                runs.push(MathRun::plain(")"));
+                b.push_atomic(AtomKind::Operand, merge_math_runs(runs));
+            }
+            "not" => {
+                let arg = self.parse_argument();
+                let plain = runs_text(&arg);
+                if let Some(def) = negate_symbol(&plain) {
+                    b.push_def(def);
+                } else {
+                    let mut runs = vec![MathRun::plain("¬")];
+                    runs.extend(arg);
+                    b.push_atomic(AtomKind::Operand, merge_math_runs(runs));
+                }
+            }
+            "cr" => {
+                if self.display {
+                    b.push_newline();
+                } else {
+                    b.pending_space = true;
+                }
+            }
+            _ => {
+                if let Some(def) = command_symbol(&name) {
+                    b.push_def(def);
+                } else {
+                    b.push_symbol(AtomKind::Function, &name, false, false, false, false);
+                }
+            }
+        }
+    }
+}
+
+fn parse_math(input: &str, display: bool) -> Vec<MathRun> {
+    let mut parser = MathParser::new(input, display);
+    let mut builder = MathBuilder::new();
+    parser.parse_into(&mut builder, None);
+    builder.finish()
+}
+
+fn append_math_runs(
+    job: &mut egui::text::LayoutJob,
+    runs: &[MathRun],
+    base_size: f32,
+    color: Color32,
+    display: bool,
+) {
+    for run in runs {
+        if run.text.is_empty() {
+            continue;
+        }
+        let mut size = base_size;
+        if run.script.is_some() {
+            size *= 0.72;
+        } else if display && run.big {
+            size *= 1.25;
+        }
+        let font_id = if run.mono {
+            fonts::mono(size)
+        } else if run.bold {
+            fonts::ui_medium(size)
+        } else {
+            fonts::ui(size)
+        };
+        let valign = match run.script {
+            Some(MathScript::Super) => egui::Align::TOP,
+            _ => egui::Align::BOTTOM,
+        };
+        job.append(
+            &run.text,
+            0.0,
+            TextFormat {
+                font_id,
+                color,
+                italics: run.italic,
+                valign,
+                ..Default::default()
+            },
+        );
+    }
+}
+
+fn math_block_ui(ui: &mut Ui, pal: &Palette, latex: &str) {
+    let runs = parse_math(latex, true);
+    if runs.is_empty() {
+        return;
+    }
+    egui::Frame::NONE
+        .fill(pal.input_bg)
+        .stroke(egui::Stroke::new(1.0, pal.hairline_soft))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let mut job = egui::text::LayoutJob::default();
+            append_math_runs(&mut job, &runs, 15.0, pal.text, true);
+            job.halign = egui::Align::Center;
+            ui.add(egui::Label::new(job).selectable(true).wrap());
+        });
+    ui.add_space(6.0);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MathDelim {
+    Paren,
+    Bracket,
+    Dollar,
+    DoubleDollar,
+}
+
+impl MathDelim {
+    fn open_len(self) -> usize {
+        match self {
+            Self::Dollar => 1,
+            _ => 2,
+        }
+    }
+
+    fn close_len(self) -> usize {
+        match self {
+            Self::Dollar => 1,
+            _ => 2,
+        }
+    }
+
+    fn find_close(self, after: &str) -> Option<usize> {
+        match self {
+            Self::Paren => after.find("\\)"),
+            Self::Bracket => after.find("\\]"),
+            Self::DoubleDollar => after.find("$$"),
+            Self::Dollar => find_dollar_close(after),
+        }
+    }
+}
+
+fn find_dollar_close(after: &str) -> Option<usize> {
+    let mut chars = after.char_indices();
+    let mut prev: Option<char> = None;
+    while let Some((index, ch)) = chars.next() {
+        if ch == '\\' {
+            let _ = chars.next();
+            prev = Some('\\');
+            continue;
+        }
+        if ch == '$' {
+            let next = chars.clone().next().map(|(_, c)| c);
+            let previous_ok = prev.is_some_and(|c| !c.is_whitespace());
+            let next_ok = !next.is_some_and(|c| c.is_ascii_digit() || c == '$');
+            if previous_ok && next_ok {
+                return Some(index);
+            }
+            return None;
+        }
+        prev = Some(ch);
+    }
+    None
+}
+
+fn find_math_open(text: &str) -> Option<(usize, MathDelim)> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => {
+                if index + 1 < bytes.len() {
+                    match bytes[index + 1] {
+                        b'(' => return Some((index, MathDelim::Paren)),
+                        b'[' => return Some((index, MathDelim::Bracket)),
+                        _ => {
+                            let ch = text[index + 1..].chars().next().unwrap();
+                            index += 1 + ch.len_utf8();
+                            continue;
+                        }
+                    }
+                }
+                index += 1;
+            }
+            b'$' => {
+                if text[index..].starts_with("$$") {
+                    return Some((index, MathDelim::DoubleDollar));
+                }
+                let next = text[index + 1..].chars().next();
+                if next.is_some_and(|c| !c.is_whitespace() && c != '$') {
+                    return Some((index, MathDelim::Dollar));
+                }
+                index += 1;
+            }
+            b'`' => {
+                if let Some(end) = text[index + 1..].find('`') {
+                    index = index + 1 + end + 1;
+                } else {
+                    index += 1;
+                }
+            }
+            _ => {
+                let ch = text[index..].chars().next().unwrap();
+                index += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DisplayDelim {
+    Bracket,
+    DoubleDollar,
+}
+
+impl DisplayDelim {
+    fn open(self) -> &'static str {
+        match self {
+            Self::Bracket => "\\[",
+            Self::DoubleDollar => "$$",
+        }
+    }
+
+    fn close(self) -> &'static str {
+        match self {
+            Self::Bracket => "\\]",
+            Self::DoubleDollar => "$$",
+        }
+    }
+
+    fn close_len(self) -> usize {
+        self.close().len()
+    }
+}
+
+fn find_display_math(line: &str) -> Option<(usize, DisplayDelim)> {
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'`' => {
+                if let Some(end) = line[index + 1..].find('`') {
+                    index = index + 1 + end + 1;
+                } else {
+                    index += 1;
+                }
+            }
+            b'\\' => {
+                if index + 1 < bytes.len() && bytes[index + 1] == b'[' {
+                    return Some((index, DisplayDelim::Bracket));
+                }
+                if index + 1 < bytes.len() {
+                    let ch = line[index + 1..].chars().next().unwrap();
+                    index += 1 + ch.len_utf8();
+                } else {
+                    index += 1;
+                }
+            }
+            b'$' => {
+                if index + 1 < bytes.len() && bytes[index + 1] == b'$' {
+                    return Some((index, DisplayDelim::DoubleDollar));
+                }
+                index += 1;
+            }
+            _ => {
+                let ch = line[index..].chars().next().unwrap();
+                index += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+fn find_display_close(text: &str, delim: DisplayDelim) -> Option<usize> {
+    text.find(delim.close())
+}
+
+fn collect_display_math<'a, I: Iterator<Item = &'a str>>(
+    segment: &str,
+    open_index: usize,
+    delim: DisplayDelim,
+    lines: &mut I,
+) -> (String, Option<String>) {
+    let after_open = &segment[open_index + delim.open().len()..];
+    if let Some(close_index) = find_display_close(after_open, delim) {
+        let content = after_open[..close_index].to_string();
+        let trailing = &after_open[close_index + delim.close_len()..];
+        let trailing = (!trailing.trim().is_empty()).then(|| trailing.to_string());
+        return (content, trailing);
+    }
+    let mut content = after_open.to_string();
+    while let Some(next_line) = lines.next() {
+        content.push('\n');
+        if let Some(close_index) = find_display_close(next_line, delim) {
+            content.push_str(&next_line[..close_index]);
+            let trailing = &next_line[close_index + delim.close_len()..];
+            let trailing = (!trailing.trim().is_empty()).then(|| trailing.to_string());
+            return (content, trailing);
+        }
+        content.push_str(next_line);
+    }
+    (content, None)
+}
+
+fn append_text_with_math(
+    job: &mut egui::text::LayoutJob,
+    text: &str,
+    text_format: &TextFormat,
+    math_size: f32,
+    color: Color32,
+) {
+    let mut rest = text;
+    while !rest.is_empty() {
+        let Some((index, delim)) = find_math_open(rest) else {
+            job.append(rest, 0.0, text_format.clone());
+            break;
+        };
+        if index > 0 {
+            job.append(&rest[..index], 0.0, text_format.clone());
+        }
+        let after = &rest[index + delim.open_len()..];
+        if let Some(end) = delim.find_close(after) {
+            let runs = parse_math(&after[..end], false);
+            append_math_runs(job, &runs, math_size, color, false);
+            rest = &after[end + delim.close_len()..];
+        } else {
+            let lit_end = index + delim.open_len();
+            job.append(&rest[index..lit_end], 0.0, text_format.clone());
+            rest = &rest[lit_end..];
+        }
+    }
+}
+
 fn inline_layout_job(
     text: &str,
     base_font: FontId,
@@ -373,44 +2114,41 @@ fn inline_layout_job(
     color: Color32,
     code_color: Color32,
     code_bg: Color32,
+    code_stroke: Color32,
     mono_font: FontId,
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
+    let base_size = base_font.size;
+    let base_format = || TextFormat {
+        font_id: base_font.clone(),
+        color,
+        ..Default::default()
+    };
     let mut rest = text;
     while !rest.is_empty() {
         let bold = rest.find("**");
         let code = rest.find('`');
         let italic = find_single_star(rest);
-        let mut next: Option<(&str, usize)> = None;
+        let math = find_math_open(rest);
+        let mut next: Option<(&str, usize, Option<MathDelim>)> = None;
         for (kind, candidate) in [("**", bold), ("`", code), ("*", italic)] {
             if let Some(index) = candidate
-                && next.is_none_or(|(_, best)| index < best)
+                && next.as_ref().is_none_or(|(_, best, _)| index < *best)
             {
-                next = Some((kind, index));
+                next = Some((kind, index, None));
             }
         }
-        let Some((kind, index)) = next else {
-            job.append(
-                rest,
-                0.0,
-                TextFormat {
-                    font_id: base_font.clone(),
-                    color,
-                    ..Default::default()
-                },
-            );
+        if let Some((index, delim)) = math
+            && next.as_ref().is_none_or(|(_, best, _)| index < *best)
+        {
+            next = Some(("math", index, Some(delim)));
+        }
+        let Some((kind, index, delim)) = next else {
+            job.append(rest, 0.0, base_format());
             break;
         };
         if index > 0 {
-            job.append(
-                &rest[..index],
-                0.0,
-                TextFormat {
-                    font_id: base_font.clone(),
-                    color,
-                    ..Default::default()
-                },
-            );
+            job.append(&rest[..index], 0.0, base_format());
         }
         if kind == "`" {
             let after = &rest[index + 1..];
@@ -422,71 +2160,63 @@ fn inline_layout_job(
                         font_id: mono_font.clone(),
                         color: code_color,
                         background: code_bg,
+                        background_margin: egui::Margin::symmetric(4, 1),
+                        background_corner_radius: egui::CornerRadius::same(4),
+                        background_stroke: egui::Stroke::new(1.0, code_stroke),
                         ..Default::default()
                     },
                 );
                 rest = &after[end + 1..];
             } else {
-                job.append(
-                    &rest[index..],
-                    0.0,
-                    TextFormat {
-                        font_id: base_font.clone(),
-                        color,
-                        ..Default::default()
-                    },
-                );
-                break;
+                job.append("`", 0.0, base_format());
+                rest = after;
             }
         } else if kind == "**" {
             let after = &rest[index + 2..];
             if let Some(end) = after.find("**") {
-                job.append(
+                let strong_format = TextFormat {
+                    font_id: strong_font.clone(),
+                    color,
+                    ..Default::default()
+                };
+                append_text_with_math(
+                    &mut job,
                     &after[..end],
-                    0.0,
-                    TextFormat {
-                        font_id: strong_font.clone(),
-                        color,
-                        ..Default::default()
-                    },
+                    &strong_format,
+                    strong_font.size,
+                    color,
                 );
                 rest = &after[end + 2..];
             } else {
-                job.append(
-                    &rest[index..],
-                    0.0,
-                    TextFormat {
-                        font_id: base_font.clone(),
-                        color,
-                        ..Default::default()
-                    },
-                );
-                break;
+                job.append("**", 0.0, base_format());
+                rest = after;
             }
-        } else {
+        } else if kind == "*" {
             let after = &rest[index + 1..];
             if let Some(end) = find_single_star(after) {
-                job.append(
+                append_text_with_math(
+                    &mut job,
                     &after[..end],
-                    0.0,
-                    TextFormat {
-                        font_id: base_font.clone(),
-                        color,
-                        ..Default::default()
-                    },
+                    &base_format(),
+                    base_size,
+                    color,
                 );
                 rest = &after[end + 1..];
             } else {
-                job.append(
-                    &rest[index..],
-                    0.0,
-                    TextFormat {
-                        font_id: base_font.clone(),
-                        color,
-                        ..Default::default()
-                    },
-                );
-                break;
+                job.append("*", 0.0, base_format());
+                rest = after;
+            }
+        } else {
+            let delim = delim.unwrap_or(MathDelim::Dollar);
+            let after = &rest[index + delim.open_len()..];
+            if let Some(end) = delim.find_close(after) {
+                let runs = parse_math(&after[..end], false);
+                append_math_runs(&mut job, &runs, base_size, color, false);
+                rest = &after[end + delim.close_len()..];
+            } else {
+                let lit_end = index + delim.open_len();
+                job.append(&rest[index..lit_end], 0.0, base_format());
+                rest = &rest[lit_end..];
             }
         }
     }
@@ -511,7 +2241,8 @@ fn inline_label_fonts(
         strong_font,
         color,
         pal.ink,
-        pal.surface_alt,
+        pal.input_bg,
+        pal.hairline_soft,
         theme::fonts::mono((size - 1.0).max(10.0)),
     );
     ui.add(egui::Label::new(job).selectable(true).wrap());
@@ -586,6 +2317,7 @@ fn is_block_start(line: &str) -> bool {
         || trimmed.contains('|')
         || is_horizontal_rule(trimmed)
         || ordered_list_item(trimmed).is_some()
+        || find_display_math(trimmed).is_some()
 }
 
 fn hairline_ui(ui: &mut Ui, color: Color32) {
@@ -808,6 +2540,34 @@ pub fn markdown_ui(ui: &mut Ui, pal: &Palette, text: &str) {
             });
             continue;
         }
+        if find_display_math(stripped).is_some() {
+            let mut segment = stripped.to_string();
+            loop {
+                let Some((open_index, delim)) = find_display_math(&segment) else {
+                    let prose = segment.trim();
+                    if !prose.is_empty() {
+                        inline_label(ui, pal, prose, 13.0, 13.0, pal.text);
+                        ui.add_space(4.0);
+                    }
+                    break;
+                };
+                let prefix = segment[..open_index].trim();
+                if !prefix.is_empty() {
+                    inline_label(ui, pal, prefix, 13.0, 13.0, pal.text);
+                    ui.add_space(4.0);
+                }
+                let (content, trailing) =
+                    collect_display_math(&segment, open_index, delim, &mut lines);
+                if !content.trim().is_empty() {
+                    math_block_ui(ui, pal, &content);
+                }
+                match trailing {
+                    Some(next) => segment = next,
+                    None => break,
+                }
+            }
+            continue;
+        }
         let mut paragraph = vec![stripped.to_string()];
         while let Some(next) = lines.peek() {
             let next_trimmed = next.trim();
@@ -897,5 +2657,285 @@ pub fn humanize_tool_name(name: &str) -> String {
         "add_temporary_note" => "Add temporary note".to_string(),
         "clear_overlays" => "Clear temporary overlays".to_string(),
         other => other.replace('_', " "),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn math_text(input: &str, display: bool) -> String {
+        runs_text(&parse_math(input, display))
+    }
+
+    fn collect_shape_text(shape: &egui::epaint::Shape, out: &mut String) {
+        match shape {
+            egui::epaint::Shape::Text(text) => {
+                out.push_str(&text.galley.job.text);
+                out.push('\n');
+            }
+            egui::epaint::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_shape_text(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_shape_rects(
+        shape: &egui::epaint::Shape,
+        out: &mut Vec<(Color32, Color32, f32)>,
+    ) {
+        match shape {
+            egui::epaint::Shape::Rect(rect) => {
+                out.push((rect.fill, rect.stroke.color, rect.stroke.width));
+            }
+            egui::epaint::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_shape_rects(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render_markdown_full(
+        pal: &Palette,
+        text: &str,
+    ) -> (String, Vec<(Color32, Color32, f32)>) {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(780.0, 2400.0),
+        ));
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.set_width(780.0);
+            markdown_ui(ui, pal, text);
+        });
+        let mut out = String::new();
+        let mut rects = Vec::new();
+        for clipped in &output.shapes {
+            collect_shape_text(&clipped.shape, &mut out);
+            collect_shape_rects(&clipped.shape, &mut rects);
+        }
+        output.textures_delta.clear();
+        (out, rects)
+    }
+
+    fn render_markdown(pal: &Palette, text: &str) -> String {
+        render_markdown_full(pal, text).0
+    }
+
+    #[test]
+    fn math_handles_set_identities_and_big_operators() {
+        let runs = parse_math(r"\mathcal E", false);
+        assert_eq!(runs_text(&runs), "E");
+        assert!(runs.iter().all(|run| run.italic));
+
+        let runs = parse_math(r"A\setminus B=A\cap B^c=\bigsqcup_{j} (A\cap C_j).", true);
+        let text = runs_text(&runs);
+        assert_eq!(text, "A \\ B = A ∩ Bᶜ = ⊔j (A ∩ Cj).");
+        assert!(runs.iter().any(|run| run.text == "⊔" && run.mono && run.big));
+        assert!(
+            runs.iter()
+                .any(|run| run.text == "j" && run.script == Some(MathScript::Sub))
+        );
+        for raw in ["\\setminus", "\\cap", "\\bigsqcup", "^", "_", "{", "}"] {
+            assert!(!text.contains(raw), "raw LaTeX leaked: {raw} in {text}");
+        }
+
+        assert_eq!(math_text(r"x\in A\cup\varnothing", false), "x ∈ A ∪ ∅");
+        assert_eq!(math_text(r"\mathbb{R}^n", false), "Rⁿ");
+        let runs = parse_math(r"\mathbb{R}", false);
+        assert!(runs.iter().any(|run| run.text == "R" && run.bold));
+    }
+
+    #[test]
+    fn math_handles_scripts_fracs_and_sqrt() {
+        let text = math_text(
+            r"x^2 + y^{-1} + A_{n} + C_j + \frac{a+b}{2x} + \sqrt{x^2+1}",
+            false,
+        );
+        assert_eq!(
+            text,
+            "x² + y⁻¹ + An + Cj + (a + b)/(2x) + √(x² + 1)"
+        );
+        assert!(!text.contains('^') && !text.contains('_') && !text.contains('{'));
+        assert_eq!(math_text(r"\frac{1}{2}", false), "1/2");
+        assert_eq!(math_text(r"\sqrt{x}", false), "√x");
+        assert_eq!(math_text(r"\sqrt[3]{x}", false), "³√x");
+        assert_eq!(math_text(r"\bigsqcup_{j}", true), "⊔j");
+
+        let runs = parse_math(r"A_{ij}", false);
+        assert!(
+            runs.iter()
+                .any(|run| run.text == "ij" && run.script == Some(MathScript::Sub))
+        );
+        let runs = parse_math(r"x^{2n+1}", false);
+        assert_eq!(runs_text(&runs), "x²ⁿ⁺¹");
+        assert!(runs.iter().all(|run| run.script.is_none()));
+    }
+
+    #[test]
+    fn math_handles_greek_text_and_unknown_commands() {
+        assert_eq!(math_text(r"\alpha + \beta = \Gamma", false), "α + β = Γ");
+        assert_eq!(math_text(r"\text{if } x > 0", false), "if x > 0");
+        assert_eq!(math_text(r"\foo{bar}", false), "foo bar");
+        assert_eq!(math_text(r"\hat{x}", false), "x\u{0302}");
+        let runs = parse_math(r"\vec{F}", false);
+        assert!(runs.iter().any(|run| run.text == "F" && run.bold));
+        assert_eq!(math_text(r"\frac{\partial f}{\partial x}", true), "∂f/∂x");
+    }
+
+    #[test]
+    fn inline_layout_renders_inline_math_and_keeps_markdown() {
+        let pal = theme::palette(false);
+        let job = inline_layout_job(
+            r"Let \(\mathcal E\) be a set, $A\setminus B=A\cap B^c$ and $x^2_1$ with **bold**, *italic*, and `code`.",
+            fonts::ui(13.0),
+            fonts::ui_medium(13.0),
+            pal.text,
+            pal.ink,
+            pal.input_bg,
+            pal.hairline_soft,
+            fonts::mono(12.0),
+        );
+        assert_eq!(
+            job.text,
+            "Let E be a set, A \\ B = A ∩ Bᶜ and x²₁ with bold, italic, and code."
+        );
+        for raw in ["\\(", "\\)", "$", "\\setminus", "\\cap"] {
+            assert!(!job.text.contains(raw), "raw token {raw} in {}", job.text);
+        }
+        assert!(
+            job.sections
+                .iter()
+                .any(|section| section.format.font_id == fonts::ui_medium(13.0))
+        );
+        assert!(
+            job.sections
+                .iter()
+                .any(|section| section.format.background == pal.input_bg)
+        );
+    }
+
+    #[test]
+    fn inline_layout_keeps_currency_and_unmatched_markers() {
+        let pal = theme::palette(false);
+        let job = inline_layout_job(
+            "It costs $5 and $10 for $x^2$ (2 * 3), then $y$.",
+            fonts::ui(13.0),
+            fonts::ui_medium(13.0),
+            pal.text,
+            pal.ink,
+            pal.input_bg,
+            pal.hairline_soft,
+            fonts::mono(12.0),
+        );
+        assert_eq!(job.text, "It costs $5 and $10 for x² (2 * 3), then y.");
+    }
+
+    #[test]
+    fn display_math_collection_handles_same_line_and_multiline() {
+        let mut lines = ["x + y", "\\]", "after"].into_iter();
+        let (content, trailing) =
+            collect_display_math("\\[", 0, DisplayDelim::Bracket, &mut lines);
+        assert_eq!(content.trim(), "x + y");
+        assert_eq!(trailing, None);
+        assert_eq!(lines.next(), Some("after"));
+
+        let mut no_lines = std::iter::empty();
+        let (content, trailing) = collect_display_math(
+            "Result \\[ x = 1 \\] done",
+            7,
+            DisplayDelim::Bracket,
+            &mut no_lines,
+        );
+        assert_eq!(content.trim(), "x = 1");
+        assert_eq!(trailing.as_deref(), Some(" done"));
+
+        let mut lines = ["a = b", "c = d", "$$", "tail"].into_iter();
+        let (content, trailing) =
+            collect_display_math("$$", 0, DisplayDelim::DoubleDollar, &mut lines);
+        assert_eq!(content.trim(), "a = b\nc = d");
+        assert_eq!(trailing, None);
+        assert_eq!(lines.next(), Some("tail"));
+    }
+
+    #[test]
+    fn markdown_renders_display_math_and_plain_prose() {
+        let pal = theme::palette(false);
+        let out = render_markdown(
+            &pal,
+            "Here is the identity:\n\\[ A\\setminus B=A\\cap B^c=\\bigsqcup_{j} (A\\cap C_j). \\]\nAfter.",
+        );
+        assert!(out.contains("Here is the identity:"));
+        assert!(out.contains("A \\ B = A ∩ Bᶜ = ⊔j (A ∩ Cj)."));
+        assert!(out.contains("After."));
+        assert!(!out.contains("\\["));
+        assert!(!out.contains("\\bigsqcup"));
+
+        let out = render_markdown(
+            &pal,
+            "Compute:\n$$\nA\\setminus B\n= A\\cap B^c\n$$\nDone.",
+        );
+        assert!(out.contains("Compute:"));
+        assert!(out.contains("A \\ B = A ∩ Bᶜ"));
+        assert!(out.contains("Done."));
+        assert!(!out.contains("$$"));
+
+        let out = render_markdown(&pal, "Before \\[ x^2 + y^2 = z^2 \\] after.");
+        assert!(out.contains("Before"));
+        assert!(out.contains("x² + y² = z²"));
+        assert!(out.contains("after."));
+        assert!(!out.contains("\\["));
+
+        let (out, rects) = render_markdown_full(&pal, "\\[ x^2 + y^2 = z^2 \\]");
+        assert!(out.contains("x² + y² = z²"));
+        assert!(
+            rects.iter().any(|(fill, stroke, width)| {
+                *fill == pal.input_bg
+                    && *stroke == pal.hairline_soft
+                    && (*width - 1.0).abs() < 0.01
+            }),
+            "display math should sit in an input_bg well with a hairline_soft border"
+        );
+
+        let (out, rects) = render_markdown_full(&pal, "Plain assistant prose with no box.");
+        assert!(out.contains("Plain assistant prose with no box."));
+        assert!(
+            !rects.iter().any(|(fill, _, _)| {
+                *fill == pal.input_bg || *fill == pal.surface || *fill == pal.surface_alt
+            }),
+            "plain assistant prose must not be wrapped in a card"
+        );
+    }
+
+    #[test]
+    fn markdown_keeps_code_blocks_tables_and_quotes() {
+        let pal = theme::palette(false);
+        let markdown = "| Set | Symbol |\n| --- | --- |\n| Union | $\\cup$ |\n\n```\n\\(not math\\)\n```\n\n> quote with $x^2$\n\n- item $\\alpha$\n1. first $\\beta$";
+        let out = render_markdown(&pal, markdown);
+        assert!(out.contains("Set"));
+        assert!(out.contains("Symbol"));
+        assert!(out.contains("Union"));
+        assert!(out.contains("∪"));
+        assert!(!out.contains("---"));
+        assert!(out.contains("\\(not math\\)"));
+        assert!(out.contains("quote with x²"));
+        assert!(out.contains("item α"));
+        assert!(out.contains("first β"));
+    }
+
+    #[test]
+    fn markdown_streams_unclosed_display_math() {
+        let pal = theme::palette(false);
+        let out = render_markdown(&pal, "Working:\n\\[\nA\\cap B");
+        assert!(out.contains("Working:"));
+        assert!(out.contains("A ∩ B"));
+        assert!(!out.contains("\\["));
     }
 }
