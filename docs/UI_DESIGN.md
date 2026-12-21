@@ -812,8 +812,9 @@ all-caps); concrete numerals for page counts.
   conversation may run at a time.
   The stage is `desk` with a 780 px content column (up to 240 px side padding):
   user turns are right-aligned `surface_alt` + `hairline` cards with 4 px radius
-  and 10 px padding (text via Markdown, attached-image thumbnails up to 220 ×
-  180, attached files as non-removable 42 px `surface_alt` + `hairline_soft`
+  and 10 px padding (text via Markdown, clickable attached-image thumbnails up
+  to 220 × 180 that open the image lightbox, attached files as non-removable
+  42 px `surface_alt` + `hairline_soft`
   chips with a 16 px `BookOpen` (PDF) / `FileText` icon, truncated 12 px
   `ui_medium` filename and muted 11 px `kind · detail` caption such as
   `PDF · 12 pages` / `Text · 4 KB`); assistant turns render plainly on the desk
@@ -861,12 +862,13 @@ all-caps); concrete numerals for page counts.
   The composer is a `surface` bottom panel with a 1 px top hairline and up to
   780 px content width. Its `input_bg` container (1 px `hairline_soft`, `accent`
   when focused, 4 px radius, 8 px padding) holds attachment chips (`surface_alt`,
-  `hairline_soft`, 4 px radius: 42 px image thumbnails with a 28 px X "Remove
-  image", or compact file tokens with a 16 px `BookOpen` / `FileText` icon,
+  `hairline_soft`, 4 px radius: clickable 42 px image thumbnails with a 28 px X
+  "Remove image", or compact file tokens with a 16 px `BookOpen` / `FileText` icon,
   truncated 12 px `ui_medium` name, muted 11 px kind/size caption and 28 px X
   "Remove attachment"; PDFs extracting show `Reading "<name>"…` and disable Send
-  until ready), a multiline 13 px text box ("Ask about this book", 2 rows), a
-  compact 28 px footer row and a provider context line. Footer left: 28×28
+  until ready), a multiline 13 px text box ("Ask about this book", 2 rows), and
+  a compact 28 px footer row. There is no provider/plan context line. Footer
+  left: 28×28
   `Paperclip` "Attach files" icon button (native multi-select dialog: All
   supported files / Images / Documents and text; disabled while a turn runs), a
   compact model selector (`Provider / Model` in `ui` 12.5 px — muted "Choose
@@ -879,17 +881,25 @@ all-caps); concrete numerals for page counts.
   tooltip "Send", disabled accent_soft/faint) or Secondary Stop (tooltip "Stop")
   while a turn runs. There is no new-chat `+` in the composer. Widths adapt and
   labels truncate so narrow 840×560 windows and split panes never clip. Below
-  the footer the muted 11.5 px context line reads "Using ChatGPT plan" +
-  `accent_text` underlined "Manage usage" link or "No provider connected" (no
-  context line for a connected OpenCode Go provider), plus danger "This model
-  doesn't accept images." when an image is attached to a text-only model (which
-  still accepts text/PDF files). Files can also be dropped onto an active AI tab
+  the footer, only danger "This model doesn't accept images." appears when an
+  image is attached to a text-only model (which still accepts text/PDF files).
+  Files can also be dropped onto an active AI tab
   or AI pop-out; images can be pasted with Ctrl+V. Empty/unconnected states use
   a flat `surface` setup card with "Open AI settings". First ChatGPT sign-in shows a 430 px
   `egui::Modal` ("You're using your ChatGPT plan", "Got it" Primary + "Manage
   usage" Ghost); rename/delete conversations use 430 px modals with 24 px
   padding, 6 px radius, `popover_shadow`. No pills, gradients, spinners or
   entrance animations.
+  - **AI image lightbox**: clicking a decodable PNG image thumbnail (transcript
+    user turn or composer attachment chip) opens a foreground `egui::Modal` over
+    `pal.scrim` (`ai_image_lightbox_ui`, tracked per window/tab) showing the
+    image fitted inside the current window with 32 px padding and capped at its
+    native display size, 4 px radius + 1 px `hairline`. Content wraps the image
+    tightly: clicking the image itself does nothing; clicking the dimmed backdrop
+    outside it or pressing Esc closes. While open it blocks stage/PDF pointer
+    input and keyboard/wheel shortcuts in that window; AI pop-out windows render
+    it in the pop-out viewport. Undecodable/non-PNG thumbnails keep their flat
+    placeholder and are not clickable.
 - **AI overlays & Ask tool**: temporary conversation overlays are painted on
   the shared stage after marks using only tokens — rectangles use 2 px `accent`
   stroke + 8% accent fill with an optional `surface` label chip

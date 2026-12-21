@@ -251,11 +251,13 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   extracted locally on the background PDF worker (first 30 pages or 120k chars,
   truncation noted). Up to 6 files / 300k file characters per message; unsupported
   binaries show `"<name>" isn't a supported attachment. Attach images, PDFs or
-  text files.` Chips show thumbnails or compact file tokens (filename + kind/size
+  text files.` Chips show clickable image thumbnails or compact file tokens (filename + kind/size
   or page count), with a busy `Reading "<name>"…` state while a PDF extracts;
   Send stays disabled until attachments are ready. Attached text/PDF content is
   sent as context blocks for both text-only and vision models (text-only models
   still reject images), and persists in history as file chips on user messages.
+  Click any image thumbnail in a user turn or composer chip to view it full-size
+  over the window; clicking outside the image or pressing Esc returns to the chat.
 - **Ask about anything on the page:** select text and click **Ask AI**, or use the
   Ask tool (`R`) to drag a rectangle on a page; the cropped region is rendered and
   attached to the prompt. You can also paste an image from the clipboard
@@ -265,10 +267,10 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   rendered as readable Unicode/rich text, display math in its own well; headings,
   lists, quotes, tables, code blocks, inline code) with plain assistant prose on
   the chat background, collapsible reasoning and tool calls (arguments, result
-  summary, error state), attached-image thumbnails, file attachment chips on
-  user turns, error cards with recovery actions, and a compact composer with
-  Send/Stop plus a `Using ChatGPT plan` / `No provider connected` context line
-  and a Manage usage link on plan usage limits.
+  summary, error state), clickable attached-image thumbnails, file attachment
+  chips on user turns, error cards with recovery actions, and a compact composer
+  with Send/Stop. There is no provider/plan line under the composer; a danger
+  warning appears when an image is attached to a text-only model.
 
 ## Keyboard shortcuts
 

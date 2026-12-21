@@ -367,7 +367,7 @@ pub fn paint_image_thumbnail(
     image: &ImageAttachment,
     max_width: f32,
     max_height: f32,
-) {
+) -> bool {
     if let Some(texture) = image_texture(ctx, cache, image) {
         let size = texture.resolution_vec2();
         let scale = (max_width / size.x.max(1.0))
@@ -375,10 +375,15 @@ pub fn paint_image_thumbnail(
             .min(1.0)
             .max(0.05);
         let display = size * scale;
-        ui.add(
+        let response = ui.add(
             egui::Image::new(egui::load::SizedTexture::new(texture.id(), display))
-                .corner_radius(2.0),
+                .corner_radius(2.0)
+                .sense(Sense::click()),
         );
+        response
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("View image")
+            .clicked()
     } else {
         let label = format!("{} · {}", image.name, format_bytes(image.approx_bytes()));
         egui::Frame::NONE
@@ -388,6 +393,7 @@ pub fn paint_image_thumbnail(
             .show(ui, |ui| {
                 ui.label(RichText::new(label).font(theme::fonts::ui(11.5)).color(theme::active_palette(ctx).muted));
             });
+        false
     }
 }
 

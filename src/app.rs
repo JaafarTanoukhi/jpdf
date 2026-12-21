@@ -570,6 +570,14 @@ impl AiTab {
     }
 }
 
+/// Full-window image viewer opened by clicking an AI image thumbnail.
+#[derive(Clone)]
+struct AiImageLightbox {
+    tab_id: TabId,
+    popout: Option<PopoutId>,
+    image: ImageAttachment,
+}
+
 struct PendingCrop {
     conversation_id: String,
     page: usize,
@@ -838,6 +846,7 @@ pub struct JpdfApp {
     /// Conversation whose temporary overlays are shown on each book's pages.
     ai_active_conversation: HashMap<String, String>,
     ai_image_textures: HashMap<u64, Option<TextureHandle>>,
+    ai_image_lightbox: Option<AiImageLightbox>,
     ai_pending_crops: Vec<PendingCrop>,
     ai_pending_attachments: Vec<PendingAttachment>,
     ai_next_attachment_id: u64,
@@ -984,6 +993,7 @@ impl JpdfApp {
             ai_overlays: HashMap::new(),
             ai_active_conversation: HashMap::new(),
             ai_image_textures: HashMap::new(),
+            ai_image_lightbox: None,
             ai_pending_crops: Vec::new(),
             ai_pending_attachments: Vec::new(),
             ai_next_attachment_id: 1,
@@ -1704,6 +1714,9 @@ impl JpdfApp {
     }
 
     fn close_popout_window(&mut self, ctx: &egui::Context, id: PopoutId) {
+        if self.ai_image_lightbox_in_popout(id) {
+            self.ai_image_lightbox = None;
+        }
         self.popout_ui.remove(&id);
         ctx.send_viewport_cmd_to(
             ViewportId::from_hash_of(("jpdf-popout-window", id)),
@@ -1956,6 +1969,13 @@ impl JpdfApp {
     /// shared in-memory document (textures/marks/text caches included).
     fn close_tab(&mut self, tab_id: TabId) {
         if let Some(tab) = self.ai_tabs.remove(&tab_id) {
+            if self
+                .ai_image_lightbox
+                .as_ref()
+                .is_some_and(|lightbox| lightbox.tab_id == tab_id)
+            {
+                self.ai_image_lightbox = None;
+            }
             if self.zoom_focus == Some(tab_id) {
                 self.zoom_focus = None;
             }
@@ -2016,6 +2036,9 @@ impl JpdfApp {
     }
 
     fn close_popout(&mut self, popout_id: PopoutId) {
+        if self.ai_image_lightbox_in_popout(popout_id) {
+            self.ai_image_lightbox = None;
+        }
         let Some(popout) = self.workspace.popout(popout_id).cloned() else {
             return;
         };
@@ -2041,6 +2064,9 @@ impl JpdfApp {
 
     /// Dock every tab of a pop-out back into the main workspace.
     fn dock_popout(&mut self, popout_id: PopoutId) {
+        if self.ai_image_lightbox_in_popout(popout_id) {
+            self.ai_image_lightbox = None;
+        }
         let was_empty = self.workspace.is_empty();
         let candidate = self.next_pane_id;
         let moved = self.workspace.dock_popout(popout_id, candidate);
@@ -3134,6 +3160,12 @@ impl JpdfApp {
                 } else if self.ai_disconnect_dialog.is_some() {
                     self.ai_disconnect_dialog = None;
                 }
+            }
+            return;
+        }
+        if self.ai_image_lightbox_in_main() {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.ai_image_lightbox = None;
             }
             return;
         }
@@ -6396,7 +6428,11 @@ impl JpdfApp {
         let ctx = ui.ctx().clone();
         let rect = ui.max_rect();
         let layout = self.workspace.layout(rect, metrics::SPLIT_GAP);
-        let zoom_input = ui.input(|i| i.zoom_delta());
+        let zoom_input = if self.ai_image_lightbox_in_main() {
+            1.0
+        } else {
+            ui.input(|i| i.zoom_delta())
+        };
         let overlays_by_book = self.ai_current_overlays_by_book();
         let history = self.history.clone();
         let selection_before =
@@ -6573,7 +6609,7 @@ impl JpdfApp {
                             .layout(Layout::top_down(Align::Min)),
                     );
                     child.set_clip_rect(stage_rect);
-                    self.ai_stage_ui(&mut child, pal, active_tab_id);
+                    self.ai_stage_ui(&mut child, pal, active_tab_id, None);
                 } else if let Some(tab) = self.tabs.get_mut(&active_tab_id) {
                     let before_zoom = tab.viewer.zoom;
                     let before_view = (allow_local_zoom && (zoom_input - 1.0).abs() > 0.0005)
@@ -7546,18 +7582,24 @@ impl JpdfApp {
         if !self.ai_tabs.contains_key(&active) {
             return;
         }
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .filter(|file| !file.path().as_os_str().is_empty())
-                .map(|file| file.path().to_path_buf())
-                .collect()
-        });
+        let lightbox_open = self.ai_image_lightbox_in_popout(popout.id);
+        let dropped: Vec<PathBuf> = if lightbox_open {
+            Vec::new()
+        } else {
+            ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .filter(|file| !file.path().as_os_str().is_empty())
+                    .map(|file| file.path().to_path_buf())
+                    .collect()
+            })
+        };
         if !dropped.is_empty() {
             self.ai_attach_files_to_tab(active, &dropped);
         }
-        if let Some(cmd) = JpdfApp::consume_ai_scroll_shortcuts(&ctx)
+        if !lightbox_open
+            && let Some(cmd) = JpdfApp::consume_ai_scroll_shortcuts(&ctx)
             && let Some(tab) = self.ai_tabs.get_mut(&active)
         {
             tab.scroll_command = Some(cmd);
@@ -7565,7 +7607,11 @@ impl JpdfApp {
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(pal.desk).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
-                let zoom_input = ui.input(|i| i.zoom_delta());
+                let zoom_input = if lightbox_open {
+                    1.0
+                } else {
+                    ui.input(|i| i.zoom_delta())
+                };
                 if (zoom_input - 1.0).abs() > 0.0005 {
                     let mut changed = false;
                     if let Some(tab) = self.ai_tabs.get_mut(&active) {
@@ -7579,8 +7625,11 @@ impl JpdfApp {
                         self.workspace_dirty = true;
                     }
                 }
-                self.ai_stage_ui(ui, pal, active);
+                self.ai_stage_ui(ui, pal, active, Some(popout.id));
             });
+        if self.ai_image_lightbox_in_popout(popout.id) {
+            self.ai_image_lightbox_ui(&ctx, pal);
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -9782,7 +9831,13 @@ impl JpdfApp {
         self.ai_ensure_loaded(ctx);
     }
 
-    fn ai_stage_ui(&mut self, ui: &mut Ui, pal: &Palette, tab_id: TabId) {
+    fn ai_stage_ui(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        tab_id: TabId,
+        window_popout: Option<PopoutId>,
+    ) {
         self.ai_ensure_loaded(ui.ctx());
         let Some(snapshot) = self.ai_tabs.get(&tab_id) else {
             ui.allocate_space(ui.available_size());
@@ -9828,6 +9883,7 @@ impl JpdfApp {
             AttachFiles,
             OpenSettings,
             OpenUsage,
+            ViewImage(ImageAttachment),
         }
         let mut actions: Vec<Action> = Vec::new();
 
@@ -9917,7 +9973,6 @@ impl JpdfApp {
                     && !files_reading
                     && images_ok
                     && has_content;
-                let chatgpt_plan = provider == ProviderId::ChatGpt && provider_ready;
                 let send_enter = was_focused
                     && can_send
                     && ui.input_mut(|input| {
@@ -9956,9 +10011,11 @@ impl JpdfApp {
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
                                                 ui.spacing_mut().item_spacing.x = 2.0;
-                                                ai_ui::paint_image_thumbnail(
+                                                if ai_ui::paint_image_thumbnail(
                                                     ui, &ctx, textures, image, 42.0, 42.0,
-                                                );
+                                                ) {
+                                                    actions.push(Action::ViewImage(image.clone()));
+                                                }
                                                 if compact_icon_button(
                                                     ui,
                                                     pal,
@@ -10154,59 +10211,8 @@ impl JpdfApp {
                                 actions.push(Action::Send);
                             }
                         }
-                        let show_context = chatgpt_plan || !provider_ready;
-                        if show_context {
-                            ui.add_space(6.0);
-                            let context_text = if chatgpt_plan {
-                                "Using ChatGPT plan"
-                            } else {
-                                "No provider connected"
-                            };
-                            let avail_w = ui.available_width();
-                            let context_font = fonts::ui(11.5);
-                            let link_w = if chatgpt_plan {
-                                text_width(ui, "Manage usage", fonts::ui(11.5))
-                            } else {
-                                0.0
-                            };
-                            let link_gap = if chatgpt_plan { 8.0 } else { 0.0 };
-                            let (context_rect, _) =
-                                ui.allocate_exact_size(vec2(avail_w, 18.0), Sense::hover());
-                            let cy = context_rect.center().y;
-                            let link_only = chatgpt_plan && avail_w < link_w + 24.0;
-                            if !link_only {
-                                let text_max = if chatgpt_plan {
-                                    (avail_w - link_w - link_gap).max(0.0)
-                                } else {
-                                    avail_w
-                                };
-                                let painter = ui.painter().with_clip_rect(ui.clip_rect());
-                                let painted = paint_truncated(
-                                    &painter,
-                                    pos2(context_rect.min.x, cy - 8.0),
-                                    text_max,
-                                    context_text,
-                                    context_font,
-                                    pal.muted,
-                                );
-                                if chatgpt_plan {
-                                    let link_x = context_rect.min.x + painted.x + link_gap;
-                                    let link_rect = Rect::from_min_size(
-                                        pos2(link_x, context_rect.min.y),
-                                        vec2(link_w.max(1.0), context_rect.height()),
-                                    );
-                                    if link_x + link_w <= context_rect.max.x + 0.5
-                                        && paint_usage_link(ui, pal, link_rect)
-                                    {
-                                        actions.push(Action::OpenUsage);
-                                    }
-                                }
-                            } else if paint_usage_link(ui, pal, context_rect) {
-                                actions.push(Action::OpenUsage);
-                            }
-                        }
                         if !images_ok && provider_ready {
-                            ui.add_space(if show_context { 2.0 } else { 6.0 });
+                            ui.add_space(6.0);
                             ui.add(
                                 egui::Label::new(
                                     RichText::new("This model doesn't accept images.")
@@ -10548,10 +10554,14 @@ impl JpdfApp {
                                                             ui.horizontal_wrapped(|ui| {
                                                                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                                                                 for image in images {
-                                                                    ai_ui::paint_image_thumbnail(
+                                                                    if ai_ui::paint_image_thumbnail(
                                                                         ui, &ctx, textures, image,
                                                                         220.0, 180.0,
-                                                                    );
+                                                                    ) {
+                                                                        actions.push(
+                                                                            Action::ViewImage(image.clone()),
+                                                                        );
+                                                                    }
                                                                 }
                                                             });
                                                             if !text.is_empty() || !files.is_empty() {
@@ -10883,7 +10893,57 @@ impl JpdfApp {
                 Action::AttachFiles => self.ai_pick_attachment_files(tab_id),
                 Action::OpenSettings => self.open_ai_settings(&ctx),
                 Action::OpenUsage => crate::shell::open_url(chatgpt::USAGE_URL),
+                Action::ViewImage(image) => {
+                    self.ai_image_lightbox = Some(AiImageLightbox {
+                        tab_id,
+                        popout: window_popout,
+                        image,
+                    });
+                }
             }
+        }
+    }
+
+    fn ai_image_lightbox_in_main(&self) -> bool {
+        self.ai_image_lightbox
+            .as_ref()
+            .is_some_and(|lightbox| lightbox.popout.is_none())
+    }
+
+    fn ai_image_lightbox_in_popout(&self, popout_id: PopoutId) -> bool {
+        self.ai_image_lightbox
+            .as_ref()
+            .is_some_and(|lightbox| lightbox.popout == Some(popout_id))
+    }
+
+    fn ai_image_lightbox_ui(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let Some(lightbox) = self.ai_image_lightbox.clone() else {
+            return;
+        };
+        let Some(texture) = ai_ui::image_texture(ctx, &mut self.ai_image_textures, &lightbox.image)
+        else {
+            self.ai_image_lightbox = None;
+            return;
+        };
+        let display =
+            ai_lightbox_display_size(texture.resolution_vec2(), ctx.content_rect().size());
+        let modal = egui::Modal::new(Id::unique(("jpdf-ai-image-lightbox", lightbox.tab_id)))
+            .backdrop_color(pal.scrim)
+            .frame(Frame::NONE)
+            .show(ctx, |ui| {
+                let response = ui.add(
+                    egui::Image::new(egui::load::SizedTexture::new(texture.id(), display))
+                        .corner_radius(CornerRadius::same(4)),
+                );
+                ui.painter().rect_stroke(
+                    response.rect,
+                    CornerRadius::same(4),
+                    Stroke::new(1.0, pal.hairline),
+                    StrokeKind::Inside,
+                );
+            });
+        if modal.should_close() {
+            self.ai_image_lightbox = None;
         }
     }
 }
@@ -12367,7 +12427,10 @@ impl eframe::App for JpdfApp {
                 // Overlays that sit above the stage must not let pointer events
                 // fall through to the document.
                 let mut blocked: Vec<Rect> = drawer_rect.into_iter().collect();
-                if self.update_dialog.is_some() || self.ai_modal_open() {
+                if self.update_dialog.is_some()
+                    || self.ai_modal_open()
+                    || self.ai_image_lightbox_in_main()
+                {
                     blocked.push(ctx.content_rect());
                 }
                 let central = egui::CentralPanel::default()
@@ -12393,7 +12456,10 @@ impl eframe::App for JpdfApp {
                     Stroke::new(1.0, pal.hairline),
                 );
                 let mut blocked = Vec::new();
-                if self.update_dialog.is_some() || self.ai_modal_open() {
+                if self.update_dialog.is_some()
+                    || self.ai_modal_open()
+                    || self.ai_image_lightbox_in_main()
+                {
                     blocked.push(ctx.content_rect());
                 }
                 let central = egui::CentralPanel::default()
@@ -12467,6 +12533,9 @@ impl eframe::App for JpdfApp {
         }
         if let Some(cmd) = cmd {
             self.handle_cmd(&ctx, cmd);
+        }
+        if self.ai_image_lightbox_in_main() {
+            self.ai_image_lightbox_ui(&ctx, &pal);
         }
         self.toast_ui(&ctx, &pal);
         self.tab_picker_ui(&ctx, &pal);
@@ -16541,6 +16610,20 @@ fn reading_ribbon(
     action
 }
 
+const AI_LIGHTBOX_PAD: f32 = 32.0;
+
+/// Fit an image's native pixel size inside the window with a 32 px margin on
+/// every side. Small images keep their native size instead of being upscaled.
+fn ai_lightbox_display_size(native: Vec2, viewport: Vec2) -> Vec2 {
+    if native.x <= 0.0 || native.y <= 0.0 {
+        return Vec2::ZERO;
+    }
+    let max_w = (viewport.x - AI_LIGHTBOX_PAD * 2.0).max(1.0);
+    let max_h = (viewport.y - AI_LIGHTBOX_PAD * 2.0).max(1.0);
+    let scale = (max_w / native.x).min(max_h / native.y).min(1.0).max(0.05);
+    native * scale
+}
+
 const COMPOSER_CONTROL_SIZE: f32 = 28.0;
 const COMPOSER_CONTROL_GAP: f32 = 4.0;
 const COMPOSER_SEND_GAP: f32 = 6.0;
@@ -16629,24 +16712,6 @@ fn paint_composer_model_button(
         chevron_color,
         1.6,
     );
-}
-
-fn paint_usage_link(ui: &mut Ui, pal: &Palette, rect: Rect) -> bool {
-    let mut child = ui.new_child(
-        UiBuilder::new()
-            .max_rect(rect)
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    let link = child.add(
-        egui::Label::new(
-            RichText::new("Manage usage")
-                .font(fonts::ui(11.5))
-                .color(pal.accent_text)
-                .underline(),
-        )
-        .sense(Sense::click()),
-    );
-    link.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
 const MAX_ATTACHMENT_IMAGE_BYTES: usize = 20 * 1024 * 1024;
@@ -18169,6 +18234,20 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0], (1, "Test".to_string(), true));
         assert_eq!(entries[1], (2, "Explain chapter 2".to_string(), false));
+    }
+
+    #[test]
+    fn ai_lightbox_image_fits_without_upscaling() {
+        let large = ai_lightbox_display_size(vec2(1920.0, 1080.0), vec2(1440.0, 900.0));
+        assert!(large.x <= 1440.0 - AI_LIGHTBOX_PAD * 2.0 + 0.01);
+        assert!(large.y <= 900.0 - AI_LIGHTBOX_PAD * 2.0 + 0.01);
+        assert!((large.x / large.y - 1920.0 / 1080.0).abs() < 0.001);
+        let small = ai_lightbox_display_size(vec2(220.0, 120.0), vec2(1440.0, 900.0));
+        assert_eq!(small, vec2(220.0, 120.0));
+        let portrait = ai_lightbox_display_size(vec2(800.0, 2400.0), vec2(1440.0, 900.0));
+        assert!((portrait.y - (900.0 - AI_LIGHTBOX_PAD * 2.0)).abs() < 0.01);
+        assert!((portrait.x / portrait.y - 800.0 / 2400.0).abs() < 0.001);
+        assert_eq!(ai_lightbox_display_size(vec2(0.0, 100.0), vec2(1440.0, 900.0)), Vec2::ZERO);
     }
 
     #[test]

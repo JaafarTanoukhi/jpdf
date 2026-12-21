@@ -92,7 +92,7 @@ checkout.
 
 ```sh
 cargo check --all-targets          # must finish with 0 warnings
-cargo test                         # 192 tests: 176 lib + 7 engine + 6 perf + 3 real books
+cargo test                         # 193 tests: 177 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 5 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -309,8 +309,9 @@ fields that the preview route rejects: no `temperature`, `top_p`, `max_output_to
 `previous_response_id`, `metadata`, `truncation`, `background`, `conversation`);
 OpenCode Go uses standard top-level `tools`, header `User-Agent: jpdf/<version>` and
 a stable per-conversation `x-opencode-session: ses_...`. Sign-in/refresh/error copy
-stays honest: "Using ChatGPT plan" with a Manage usage link, first sign-in plan notice
-modal, plan usage errors map to recovery actions, no invented pricing. Credentials
+stays honest: first sign-in plan notice modal, Manage usage buttons in Settings
+and plan-limit error cards, plan usage errors map to recovery actions, no invented
+pricing. Credentials
 live only in DPAPI-encrypted `%APPDATA%\jpdf\ai\credentials.bin` (+ `host.json` host
 id); tokens and API keys never go into SQLite, logs or UI. `shell::open_url` is
 HTTPS-only. Tests use local mock servers and `JPDF_AI_GO_BASE_URL` only; never call
@@ -353,9 +354,17 @@ footer row with a paperclip `Attach files` button, a model selector
 (`Provider / Model`, opens the grouped provider model popover above), a 28×28
 Clock `Conversations` icon button (opens the searchable conversations popover;
 no title text or chevron), and a 28×28 Primary Send / Secondary Stop action on
-the right; the provider/plan context line ("Using ChatGPT plan" + Manage usage
-link, or "No provider connected"; omitted for a connected OpenCode Go provider,
-plus the text-only image warning) sits below it.
+the right. There is no provider/plan context line under the composer; only the
+danger "This model doesn't accept images." warning appears below it when an
+image is attached to a text-only model.
+
+AI image thumbnails (decoded PNGs in transcript user turns or composer chips)
+are clickable: they open a foreground `egui::Modal` over `pal.scrim` showing the
+image fitted to the current window with a 32 px margin (never upscaled, 4 px
+radius + 1 px `hairline`). The modal content wraps the image tightly so clicking
+the image itself does nothing while clicking outside or pressing Esc closes it;
+it blocks stage input and shortcuts in that window and works in AI pop-outs too.
+Non-PNG/undecodable attachments keep their flat placeholder and are not clickable.
 
 Conversations are deferred drafts until the AI replies: a new AI chat lives only
 in memory (`AiTab.saved = false`, generated conversation id + session id) and is
@@ -548,9 +557,9 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/theme.rs` | `Palette` tokens, `metrics::*`, `fonts::*` (bundled Source Sans 3 + Consolas hints/code), `install_fonts`, egui `Visuals` + style, WCAG helpers and design-system tests. |
 | `src/widgets.rs` | Standard components: `button`, `icon_button`, `rail_button`, `toolbar_button`, `segmented`, `scroll_layout_switch` (split Scroll button + direction dropdown), `switch`, `swatch_dot`, `menu_item`, `check_item`, `popover_frame`, `paint_truncated`, `paint_clamped`, width helpers. |
 | `src/icons.rs` | 24-unit vector icons painted with egui shapes (includes `Crown` for main tabs). Add new icons here (update `Icon::COUNT`). |
-| `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates, AI, and the AI providers subpage); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing; `+` duplicates the conversation into another AI tab on AI panes or opens the PDF picker on PDF tabs), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon for PDF panes; conversation-title top bar with AI transcript zoom and a quiet AI status bar on AI panes), AI chat UI/compact composer, searchable conversations popover, deferred draft conversations + AI title tool, duplicate-tab sync, multi-kind attachment pipeline and chips, conversation lifecycle, agent-event and PDF-tool dispatch, modals; open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
+| `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates, AI, and the AI providers subpage); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing; `+` duplicates the conversation into another AI tab on AI panes or opens the PDF picker on PDF tabs), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon for PDF panes; conversation-title top bar with AI transcript zoom and a quiet AI status bar on AI panes), AI chat UI/compact composer, click-to-view image lightbox modal, searchable conversations popover, deferred draft conversations + AI title tool, duplicate-tab sync, multi-kind attachment pipeline and chips, conversation lifecycle, agent-event and PDF-tool dispatch, modals; open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
 | `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction, attached-file block headers + persistence markers), `agent.rs` (background turn loop + tool round-trips, hidden first-turn title tool/event), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/render/highlight worker + attachment text extraction), `tools.rs` (PDF tool schemas/prompt, title tool + sanitizer), `overlay.rs` (temporary overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
-| `src/ai_ui.rs` | AI transcript parser (`parse_history`, splitting attached-file blocks into chips), hand-rolled Markdown + LaTeX math renderer, PNG thumbnail texture cache, model picker row, tool-name formatting. |
+| `src/ai_ui.rs` | AI transcript parser (`parse_history`, splitting attached-file blocks into chips), hand-rolled Markdown + LaTeX math renderer, PNG thumbnail texture cache with clickable thumbnails, model picker row, tool-name formatting. |
 | `src/history.rs` | Unified app undo/redo timeline: `HistoryEntry` (shared mark edits, scoped `ViewChange`s with `ViewSnapshot`s, `SelectionSnapshot` for active pane/tab/pop-out + `zoom_focus`), lazy coalescing (`close_pending`), `UndoCategories` ("Undo/Redo applies on") and pruning. |
 | `src/viewer.rs` | One view: stage painting, layout/anchor math, scroll engine, preview lookup, selection, markup tools, note popover, selection bar, scrollbars, per-view requests. |
 | `src/document.rs` | Shared per-PDF `Document` (`Rc<RefCell<Document>>`): book info, normalized marks, shared mark history routed into the app timeline via `attach_history` (fallback document-local undo stacks for tests), shared page texture LRU, text-layer cache, failed-page sets, save state and dirty pages; unions desired render/text sets across views. |
