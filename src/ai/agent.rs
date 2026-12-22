@@ -11,7 +11,6 @@ use serde_json::Value;
 
 use super::chatgpt::{self, ChatGptEndpoints};
 use super::models::ProviderId;
-use super::overlay::OverlayMark;
 use super::responses::{
     self, FileAttachment, ImageAttachment, ProviderError, ProviderErrorKind, RequestConfig,
     StreamEvent,
@@ -54,7 +53,7 @@ pub struct AgentJob {
     /// Maximum tool-call rounds before the final answer-only request.
     pub max_tool_rounds: usize,
     /// Offer only the read-only PDF tools (workflow and quiz turns never touch
-    /// the user's live viewer or overlays).
+    /// the user's live viewer or saved marks).
     pub read_only_pdf_tools: bool,
     pub history: Vec<Value>,
     pub user_input: Option<UserInput>,
@@ -111,10 +110,6 @@ pub enum AgentEvent {
         conversation_id: String,
         turn_id: u64,
         title: String,
-    },
-    Overlays {
-        conversation_id: String,
-        marks: Vec<OverlayMark>,
     },
     Completed {
         conversation_id: String,
@@ -341,12 +336,6 @@ fn execute_tool_call(
             }
         }
     };
-    if !reply.overlays.is_empty() {
-        sink.send(AgentEvent::Overlays {
-            conversation_id: sink.conversation_id.to_string(),
-            marks: reply.overlays.clone(),
-        });
-    }
     sink.send(AgentEvent::ToolFinished {
         conversation_id: sink.conversation_id.to_string(),
         turn_id: sink.turn_id,

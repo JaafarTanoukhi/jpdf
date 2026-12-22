@@ -289,8 +289,7 @@ CREATE TABLE IF NOT EXISTS ai_conversations (
 CREATE INDEX IF NOT EXISTS idx_ai_conversations_book ON ai_conversations(book_path, updated_at DESC);
 CREATE TABLE IF NOT EXISTS ai_conversation_state (
     conversation_id TEXT PRIMARY KEY REFERENCES ai_conversations(id) ON DELETE CASCADE,
-    history TEXT NOT NULL,
-    overlays TEXT NOT NULL DEFAULT '[]'
+    history TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS ai_workflow_state (
     conversation_id TEXT NOT NULL,
@@ -298,6 +297,10 @@ CREATE TABLE IF NOT EXISTS ai_workflow_state (
     kind TEXT NOT NULL,
     state TEXT NOT NULL,
     PRIMARY KEY (conversation_id, workflow_id)
+);
+CREATE TABLE IF NOT EXISTS ai_mark_proposals (
+    conversation_id TEXT PRIMARY KEY REFERENCES ai_conversations(id) ON DELETE CASCADE,
+    proposals TEXT NOT NULL
 );
 ";
 
@@ -531,8 +534,53 @@ impl Storage {
             "DELETE FROM ai_workflow_state WHERE conversation_id = ?1",
             params![id],
         )?;
+        self.conn.execute(
+            "DELETE FROM ai_mark_proposals WHERE conversation_id = ?1",
+            params![id],
+        )?;
         self.conn
             .execute("DELETE FROM ai_conversations WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Persisted AI mark proposal groups for one conversation.
+    pub fn load_ai_mark_proposals(
+        &self,
+        conversation_id: &str,
+    ) -> Vec<crate::ai::marks::AiMarkProposal> {
+        let row: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT proposals FROM ai_mark_proposals WHERE conversation_id = ?1",
+                params![conversation_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        row.and_then(|raw| serde_json::from_str::<Vec<crate::ai::marks::AiMarkProposal>>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_ai_mark_proposals(
+        &self,
+        conversation_id: &str,
+        proposals: &[crate::ai::marks::AiMarkProposal],
+    ) -> rusqlite::Result<()> {
+        if proposals.is_empty() {
+            self.conn.execute(
+                "DELETE FROM ai_mark_proposals WHERE conversation_id = ?1",
+                params![conversation_id],
+            )?;
+            return Ok(());
+        }
+        let raw = serde_json::to_string(proposals).unwrap_or_else(|_| "[]".to_string());
+        self.conn.execute(
+            "INSERT INTO ai_mark_proposals (conversation_id, proposals)
+             VALUES (?1, ?2)
+             ON CONFLICT(conversation_id) DO UPDATE SET proposals = excluded.proposals",
+            params![conversation_id, raw],
+        )?;
         Ok(())
     }
 
@@ -703,45 +751,35 @@ impl Storage {
             .collect()
     }
 
-    pub fn load_ai_conversation_state(
-        &self,
-        id: &str,
-    ) -> (Vec<serde_json::Value>, Vec<crate::ai::overlay::OverlayMark>) {
-        let row: Option<(String, String)> = self
+    pub fn load_ai_conversation_state(&self, id: &str) -> Vec<serde_json::Value> {
+        let row: Option<String> = self
             .conn
             .query_row(
-                "SELECT history, overlays FROM ai_conversation_state WHERE conversation_id = ?1",
+                "SELECT history FROM ai_conversation_state WHERE conversation_id = ?1",
                 params![id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )
             .optional()
             .ok()
             .flatten();
-        let Some((history, overlays)) = row else {
-            return (Vec::new(), Vec::new());
-        };
-        let history = serde_json::from_str::<Vec<serde_json::Value>>(&history).unwrap_or_default();
-        let overlays = serde_json::from_str::<Vec<crate::ai::overlay::OverlayMark>>(&overlays)
-            .unwrap_or_default();
-        (history, overlays)
+        row.and_then(|history| serde_json::from_str::<Vec<serde_json::Value>>(&history).ok())
+            .unwrap_or_default()
     }
 
     pub fn save_ai_conversation_state(
         &self,
         id: &str,
         history: &[serde_json::Value],
-        overlays: &[crate::ai::overlay::OverlayMark],
         updated_at: i64,
     ) -> rusqlite::Result<()> {
         let search_text = search_text_from_history(history);
         let history = serde_json::to_string(history).unwrap_or_else(|_| "[]".to_string());
-        let overlays = serde_json::to_string(overlays).unwrap_or_else(|_| "[]".to_string());
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "INSERT INTO ai_conversation_state (conversation_id, history, overlays)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(conversation_id) DO UPDATE SET history = excluded.history, overlays = excluded.overlays",
-            params![id, history, overlays],
+            "INSERT INTO ai_conversation_state (conversation_id, history)
+             VALUES (?1, ?2)
+             ON CONFLICT(conversation_id) DO UPDATE SET history = excluded.history",
+            params![id, history],
         )?;
         tx.execute(
             "UPDATE ai_conversations SET search_text = ?2 WHERE id = ?1",
@@ -896,6 +934,33 @@ impl Storage {
                 "UPDATE ai_conversations SET book_path = ?2 WHERE book_path = ?1",
                 params![old_path, new_path],
             )?;
+            let proposal_rows: Vec<(String, String)> = {
+                let mut stmt =
+                    tx.prepare("SELECT conversation_id, proposals FROM ai_mark_proposals")?;
+                let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                rows.filter_map(|row| row.ok()).collect()
+            };
+            for (conversation_id, raw) in proposal_rows {
+                let Ok(mut groups) =
+                    serde_json::from_str::<Vec<crate::ai::marks::AiMarkProposal>>(&raw)
+                else {
+                    continue;
+                };
+                let mut changed = false;
+                for item in groups.iter_mut().flat_map(|group| group.marks.iter_mut()) {
+                    if item.document_path.eq_ignore_ascii_case(old_path) {
+                        item.document_path = new_path.to_string();
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let raw = serde_json::to_string(&groups).unwrap_or_else(|_| "[]".to_string());
+                    tx.execute(
+                        "UPDATE ai_mark_proposals SET proposals = ?2 WHERE conversation_id = ?1",
+                        params![conversation_id, raw],
+                    )?;
+                }
+            }
         }
         tx.commit()?;
         self.book_by_path(new_path)
@@ -961,6 +1026,34 @@ impl Storage {
             let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
             rows.filter_map(|row| row.ok()).collect()
         };
+        let proposal_rows: Vec<(String, String)> = {
+            let mut stmt =
+                tx.prepare("SELECT conversation_id, proposals FROM ai_mark_proposals")?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.filter_map(|row| row.ok()).collect()
+        };
+        for (conversation_id, raw) in proposal_rows {
+            let Ok(mut groups) =
+                serde_json::from_str::<Vec<crate::ai::marks::AiMarkProposal>>(&raw)
+            else {
+                continue;
+            };
+            let mut changed = false;
+            for item in groups.iter_mut().flat_map(|group| group.marks.iter_mut()) {
+                if let Some(updated) = replace_prefix(&item.document_path, &old_prefix, &new_prefix)
+                {
+                    item.document_path = updated;
+                    changed = true;
+                }
+            }
+            if changed {
+                let raw = serde_json::to_string(&groups).unwrap_or_else(|_| "[]".to_string());
+                tx.execute(
+                    "UPDATE ai_mark_proposals SET proposals = ?2 WHERE conversation_id = ?1",
+                    params![conversation_id, raw],
+                )?;
+            }
+        }
         for (id, path) in conversation_rows {
             if let Some(updated) = replace_prefix(&path, &old_prefix, &new_prefix) {
                 tx.execute(
@@ -1592,39 +1685,20 @@ mod tests {
             serde_json::json!({"role": "user", "content": "Explain page 2"}),
             serde_json::json!({"role": "assistant", "content": "Page 2 covers ..."}),
         ];
-        let overlays = vec![
-            crate::ai::overlay::OverlayMark {
-                page: 2,
-                kind: crate::ai::overlay::OverlayKind::Rectangle {
-                    rect: crate::model::NormRect::new(0.1, 0.2, 0.3, 0.1),
-                    label: Some("Key equation".to_string()),
-                },
-            },
-            crate::ai::overlay::OverlayMark {
-                page: 2,
-                kind: crate::ai::overlay::OverlayKind::Note {
-                    point: crate::model::NormPoint { x: 0.5, y: 0.5 },
-                    text: "Remember this".to_string(),
-                },
-            },
-        ];
-        assert_eq!(s.load_ai_conversation_state("conv_1").0.len(), 0);
-        s.save_ai_conversation_state("conv_1", &history, &overlays, 40)
+        assert!(s.load_ai_conversation_state("conv_1").is_empty());
+        s.save_ai_conversation_state("conv_1", &history, 40)
             .unwrap();
-        let (loaded_history, loaded_overlays) = s.load_ai_conversation_state("conv_1");
-        assert_eq!(loaded_history, history);
-        assert_eq!(loaded_overlays, overlays);
+        assert_eq!(s.load_ai_conversation_state("conv_1"), history);
         assert_eq!(s.ai_conversation("conv_1").unwrap().updated_at, 40);
 
-        s.save_ai_conversation_state("conv_1", &history[..1], &[], 41)
+        s.save_ai_conversation_state("conv_1", &history[..1], 41)
             .unwrap();
-        let (loaded_history, loaded_overlays) = s.load_ai_conversation_state("conv_1");
+        let loaded_history = s.load_ai_conversation_state("conv_1");
         assert_eq!(loaded_history.len(), 1);
-        assert!(loaded_overlays.is_empty());
 
         s.delete_ai_conversation("conv_1").unwrap();
         assert!(s.ai_conversation("conv_1").is_none());
-        assert_eq!(s.load_ai_conversation_state("conv_1").0.len(), 0);
+        assert!(s.load_ai_conversation_state("conv_1").is_empty());
         assert_eq!(s.ai_conversations_for_book(r"C:\Books\Math.pdf").len(), 1);
     }
 
@@ -1683,21 +1757,18 @@ mod tests {
                 ),
                 ("More derivative talk", "Yes, derivative.", vec![]),
             ]),
-            &[],
             31,
         )
         .unwrap();
         s.save_ai_conversation_state(
             "one",
             &history(vec![("A derivative appears once.", "Okay.", vec![])]),
-            &[],
             41,
         )
         .unwrap();
         s.save_ai_conversation_state(
             "image",
             &history(vec![("Pictures", "Attached.", vec![image])]),
-            &[],
             51,
         )
         .unwrap();
@@ -1760,7 +1831,6 @@ mod tests {
                 "No old word here.",
                 vec![],
             )]),
-            &[],
             70,
         )
         .unwrap();
@@ -1967,5 +2037,68 @@ mod tests {
     fn normalize_path_strips_verbatim_prefix() {
         let p = normalize_path(Path::new(r"\\?\C:\Books\Math.pdf"));
         assert_eq!(p, r"C:\Books\Math.pdf");
+    }
+
+    #[test]
+    fn ai_mark_proposals_round_trip_cascade_and_follow_book_paths() {
+        use crate::ai::marks::{AiMarkProposal, AiMarkStatus};
+        let s = Storage::open_in_memory().unwrap();
+        let old = r"C:\OldLibrary\Math.pdf";
+        let _book = s.touch_book(old, "Math", 10).unwrap();
+        s.insert_ai_conversation(&AiConversationRecord {
+            id: "conv_marks".to_string(),
+            book_path: old.to_string(),
+            book_title: "Math".to_string(),
+            title: "Marks".to_string(),
+            provider: "chatgpt".to_string(),
+            model: "gpt".to_string(),
+            effort: String::new(),
+            session_id: "ses".to_string(),
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+        let mut proposal = AiMarkProposal {
+            id: "marks-1".to_string(),
+            call_ids: vec!["call_1".to_string()],
+            status: AiMarkStatus::Pending,
+            marks: sample_annotations()[..2]
+                .iter()
+                .map(|mark| crate::ai::marks::AiMarkProposalItem {
+                    document_path: old.to_string(),
+                    mark: mark.clone(),
+                })
+                .collect(),
+        };
+        assert!(s.load_ai_mark_proposals("conv_marks").is_empty());
+        s.save_ai_mark_proposals("conv_marks", std::slice::from_ref(&proposal))
+            .unwrap();
+        assert_eq!(
+            s.load_ai_mark_proposals("conv_marks"),
+            vec![proposal.clone()]
+        );
+        proposal.status = AiMarkStatus::Confirmed;
+        s.save_ai_mark_proposals("conv_marks", std::slice::from_ref(&proposal))
+            .unwrap();
+        assert_eq!(
+            s.load_ai_mark_proposals("conv_marks")
+                .first()
+                .unwrap()
+                .status,
+            AiMarkStatus::Confirmed
+        );
+        let new = r"C:\NewLibrary\Math.pdf";
+        s.move_library_paths(Path::new(r"C:\OldLibrary"), Path::new(r"C:\NewLibrary"))
+            .unwrap();
+        assert_eq!(
+            s.load_ai_mark_proposals("conv_marks")[0].marks[0].document_path,
+            new
+        );
+        s.save_ai_mark_proposals("conv_marks", &[]).unwrap();
+        assert!(s.load_ai_mark_proposals("conv_marks").is_empty());
+        s.save_ai_mark_proposals("conv_marks", std::slice::from_ref(&proposal))
+            .unwrap();
+        s.delete_ai_conversation("conv_marks").unwrap();
+        assert!(s.load_ai_mark_proposals("conv_marks").is_empty());
     }
 }

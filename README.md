@@ -295,7 +295,7 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   for a book starts a fresh conversation (new id, session and history); switch,
   reopen, rename and delete saved conversations from the Clock popover, or use
   its bottom **New chat** row to start a fresh draft in the same tab; each keeps its own model (with image/text
-  capability labels), stable session id and temporary overlays. The pane
+  capability labels) and stable session id. The pane
   tab-strip `+` starts a fresh unsaved draft conversation in a new AI chat tab in
   the same pane. A new chat is
   only a draft until its first reply arrives: the AI names the conversation
@@ -320,13 +320,22 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 - **PDF tools:** the model can list open books, read document info and the outline,
   search the book, extract page text, read your current text selection and saved
   marks, render pages or zoomed regions (vision models only), navigate the viewer
-  without saving progress, and draw temporary rectangles, text highlights and
-  note cards. Overlays belong to the conversation and never modify the PDF or
-  your real marks. Text-only models are not offered image tools. In a
+  without saving progress, and create **real saved highlights and sticky notes** —
+  only when you explicitly ask (never proactively). It picks from the existing
+  palettes with Yellow as the default, and a note without coordinates is placed
+  near the page's upper right. New AI marks appear immediately in the viewer and
+  Marks drawer, with **Confirm AI Marks** and **Discard** buttons under that reply;
+  Confirm saves them, Discard removes them. If you continue the chat or come back
+  after a restart without deciding, the row shows **View changes** instead, which
+  re-spawns the marks and swaps back to Confirm AI Marks / Discard. Confirmed and
+  Discarded stay as bold text and survive restarts. The PDF file itself is never
+  modified. Text-only models are not offered image tools. In a
   `@presentation` turn it also gets `presentation_start`,
   `presentation_add_slides` and `presentation_finish`; in `@quiz` it gets
   `quiz_create`, and live attempt turns get `quiz_ask_question` and
-  `quiz_record_grade` with PDF page/region images for quiz questions.
+  `quiz_record_grade` with PDF page/region images for quiz questions. Workflow
+  and quiz turns only receive read-only PDF tools, so they can never navigate the
+  viewer or create highlights or notes.
 - **Attachments beyond images:** the composer paperclip button opens a native
   multi-select file picker (All supported files / Images / Documents and text),
   and dropping files onto an active AI tab (or AI pop-out) attaches them too:
@@ -744,7 +753,8 @@ src/
   ai/clipboard.rs    Win32 clipboard image reader (PNG / DIB → PNG) for pasting
   ai/pdf_worker.rs   background PDF text/search/render/highlight worker, slide resolver, quiz image renderer
   ai/tools.rs        PDF + workflow tool schemas, system/workflow prompts and tool reply types
-  ai/overlay.rs      conversation-scoped temporary overlay marks (rect/highlight/note)
+  ai/marks.rs        persisted AI mark proposal groups, statuses and review UI types
+  ai/overlay.rs      @presentation slide overlay marks (robot tab only)
   ai_ui.rs           chat history parser (attachments, workflow cards, hidden turns), Markdown + LaTeX math renderer and image thumbnail cache
   ai_workflow_ui.rs  presentation and quiz cards in the AI transcript
   engine/mod.rs      document probing, render worker pool, job queue

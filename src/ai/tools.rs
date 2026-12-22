@@ -5,27 +5,23 @@ use std::sync::mpsc::Sender;
 
 use serde_json::{Value, json};
 
-use super::overlay::OverlayMark;
 use super::responses::ToolResultContent;
 
 /// Result sent back to a waiting agent worker when a tool call completes.
 pub struct ToolReply {
     pub result: ToolResultContent,
-    pub overlays: Vec<OverlayMark>,
 }
 
 impl ToolReply {
     pub fn text(text: impl Into<String>) -> Self {
         Self {
             result: ToolResultContent::text(text),
-            overlays: Vec::new(),
         }
     }
 
     pub fn error(message: impl Into<String>) -> Self {
         Self {
             result: ToolResultContent::error(message),
-            overlays: Vec::new(),
         }
     }
 }
@@ -65,19 +61,9 @@ fn page_property() -> Value {
     })
 }
 
-fn rect_properties() -> (Value, Value, Value, Value) {
-    (
-        json!({"type": "number", "description": "Left edge as a fraction (0 to 1) of the page width, measured from the left."}),
-        json!({"type": "number", "description": "Top edge as a fraction (0 to 1) of the page height, measured from the top."}),
-        json!({"type": "number", "description": "Width as a fraction (0 to 1) of the page width."}),
-        json!({"type": "number", "description": "Height as a fraction (0 to 1) of the page height."}),
-    )
-}
-
 /// Tool catalog for a conversation. Image rendering tools are only offered to
 /// models that accept image input.
 pub fn tool_specs(supports_images: bool) -> Vec<ToolSpec> {
-    let (rect_x, rect_y, rect_w, rect_h) = rect_properties();
     let mut specs = vec![
         ToolSpec {
             name: "list_open_documents",
@@ -142,7 +128,7 @@ pub fn tool_specs(supports_images: bool) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "navigate_to_page",
-            description: "Scroll the PDF viewer to a page so the user can follow your explanation. Does not change saved reading progress.",
+            description: "Scroll the user's PDF viewer to a page. Call this ONLY when the user explicitly asks you to navigate, jump, go to or show a page or place in the PDF. Never call it proactively as part of an explanation. Does not change saved reading progress.",
             parameters: json!({
                 "type": "object",
                 "properties": {"page": page_property(), "document": doc_property()},
@@ -151,31 +137,14 @@ pub fn tool_specs(supports_images: bool) -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "draw_rectangle",
-            description: "Draw a temporary rectangle overlay in this conversation's document view around an important equation, term or region. Overlays are not saved marks; the original PDF is untouched. Coordinates are fractions (0 to 1) of the page, top-left origin.",
+            name: "add_highlight",
+            description: "Add a real highlight over an exact text phrase on a page, shown immediately in the viewer and saved after the user confirms it with Confirm AI Marks (the user can Discard it). Call this ONLY when the user explicitly asks you to highlight or mark that text. The highlight appears in every open tab and in the Marks drawer; the PDF file itself is never modified.",
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "page": page_property(),
-                    "x": rect_x,
-                    "y": rect_y,
-                    "width": rect_w,
-                    "height": rect_h,
-                    "label": {"type": "string", "description": "Optional short label shown with the rectangle."},
-                    "document": doc_property()
-                },
-                "required": ["page", "x", "y", "width", "height"],
-                "additionalProperties": false
-            }),
-        },
-        ToolSpec {
-            name: "highlight_text",
-            description: "Temporarily highlight a text phrase on a page of the document. Coordinates and page geometry are handled by jpdf; the highlight is part of this conversation's temporary overlays, not a saved annotation.",
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "page": page_property(),
-                    "text": {"type": "string", "description": "Exact text phrase to highlight on that page."},
+                    "text": {"type": "string", "description": "Exact text phrase on that page to highlight."},
+                    "color": {"type": "string", "enum": ["yellow", "green", "blue", "pink", "orange"], "description": "Optional highlight colour. Defaults to yellow."},
                     "document": doc_property()
                 },
                 "required": ["page", "text"],
@@ -183,25 +152,21 @@ pub fn tool_specs(supports_images: bool) -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "add_temporary_note",
-            description: "Place a temporary note card on a page in this conversation's document view. Coordinates are fractions (0 to 1) of the page, top-left origin.",
+            name: "add_note",
+            description: "Add a real sticky note to a page, shown immediately in the viewer and saved after the user confirms it with Confirm AI Marks (the user can Discard it). Call this ONLY when the user explicitly asks you to add, leave or save a note. The note appears in every open tab and in the Marks drawer; the PDF file itself is never modified.",
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "page": page_property(),
-                    "x": {"type": "number", "description": "Left position as a fraction (0 to 1) of the page width."},
-                    "y": {"type": "number", "description": "Top position as a fraction (0 to 1) of the page height."},
-                    "text": {"type": "string", "description": "Note text (short)."},
+                    "text": {"type": "string", "description": "Note text."},
+                    "color": {"type": "string", "enum": ["yellow", "green", "blue", "pink"], "description": "Optional note colour. Defaults to yellow."},
+                    "x": {"type": "number", "description": "Optional left position as a fraction (0 to 1) of the page width. Omit (with y) to place near the upper right of the page."},
+                    "y": {"type": "number", "description": "Optional top position as a fraction (0 to 1) of the page height. Omit (with x) to place near the upper right of the page."},
                     "document": doc_property()
                 },
-                "required": ["page", "x", "y", "text"],
+                "required": ["page", "text"],
                 "additionalProperties": false
             }),
-        },
-        ToolSpec {
-            name: "clear_overlays",
-            description: "Remove all temporary rectangles, highlights and notes created by the AI in this conversation.",
-            parameters: json!({"type": "object", "properties": {}, "additionalProperties": false}),
         },
     ];
     if supports_images {
@@ -255,14 +220,15 @@ pub fn system_prompt(book_title: &str, images_supported: bool) -> String {
     };
     format!(
         "You are the AI reading assistant inside the jpdf PDF reader.\n\
-         The user is reading \"{book_title}\". You have tools to inspect the open PDFs, read text, look at rendered pages, search the book, navigate the viewer and draw temporary overlays.\n\n\
+         The user is reading \"{book_title}\". You have tools to inspect the open PDFs, read text, look at rendered pages, search the book, and - only when the user explicitly asks - navigate the viewer or create highlights and notes that wait for the user's confirmation.\n\n\
          How to work:\n\
          - Explore the document on your own when needed: search for relevant earlier passages, inspect nearby pages, and look at equations or diagrams.\n\
          - {image_guidance}\n\
          - When walking the user through material, cite concrete page numbers and keep the explanation close to the book's wording and notation.\n\
-         - Use navigate_to_page to bring the relevant page into view, draw_rectangle to frame key parts, highlight_text to point at a phrase, and add_temporary_note for a short callout. Overlays are temporary and do not modify the PDF or the user's saved marks.\n\
+         - Respect the user's PDF and saved marks: do NOT navigate the viewer and do NOT add highlights or notes unless the user explicitly asks for that specific action in their message. Never call navigate_to_page, add_highlight or add_note proactively or from implied intent. Call navigate_to_page only when the user explicitly asks you to go to, jump to, show or navigate to a page or place. Call add_highlight only when the user explicitly asks you to highlight or mark text. Call add_note only when the user explicitly asks you to add, leave or save a note. If a request is ambiguous, explain or ask first instead of changing the viewer or marks.\n\
+         - navigate_to_page only scrolls the live viewer to a page and never changes saved reading progress. add_highlight and add_note create real highlights and sticky notes that appear immediately in the viewer and Marks drawer, with Confirm AI Marks / Discard buttons in the reply; they are saved only after the user confirms them. The PDF file itself is never modified.\n\
          - If the user attached a cropped region, it is a rectangle they drew on a page; use its page and region information and call render_region if you need a clearer or wider look.\n\
-         - Be precise and concise. If something cannot be determined from the PDF, say so. Do not claim you changed the document or saved marks."
+         - Be precise and concise. If something cannot be determined from the PDF, say so. Never claim you changed the viewer or saved marks unless the tool call succeeded, and remember highlights and notes are saved only after the user clicks Confirm AI Marks."
     )
 }
 
@@ -280,18 +246,17 @@ pub const QUIZ_CREATE_TOOL: &str = "quiz_create";
 pub const QUIZ_ASK_QUESTION_TOOL: &str = "quiz_ask_question";
 pub const QUIZ_RECORD_GRADE_TOOL: &str = "quiz_record_grade";
 
-/// Tools that change the user's live viewer or conversation overlays. Workflow
-/// turns (and quiz turns) only get read-only PDF tools so they can never touch
-/// the user's current tab or marks.
+/// Tools that change the user's live viewer or saved marks. Workflow turns
+/// (and quiz turns) only get read-only PDF tools so they can never touch the
+/// user's current tab, marks or notes.
 pub fn is_viewer_mutating_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "navigate_to_page"
-            | "draw_rectangle"
-            | "highlight_text"
-            | "add_temporary_note"
-            | "clear_overlays"
-    )
+    matches!(name, "navigate_to_page" | "add_highlight" | "add_note")
+}
+
+/// AI tools that propose new saved marks (highlight/note). UI detects these
+/// to show the Confirm AI Marks / Discard action row for the turn.
+pub fn is_mark_creation_tool(name: &str) -> bool {
+    matches!(name, "add_highlight" | "add_note")
 }
 
 /// Read-only subset of the PDF tools for workflow/quiz turns.
@@ -622,22 +587,37 @@ mod title_tests {
     use super::*;
 
     #[test]
-    fn read_only_pdf_tools_exclude_viewer_and_overlay_mutations() {
+    fn read_only_pdf_tools_exclude_viewer_and_mark_mutations() {
         let read_only = read_only_tool_specs(true);
         let names: Vec<&str> = read_only.iter().map(|tool| tool.name).collect();
-        for banned in [
-            "navigate_to_page",
+        for banned in ["navigate_to_page", "add_highlight", "add_note"] {
+            assert!(!names.contains(&banned), "{banned} should be excluded");
+        }
+        for removed in [
             "draw_rectangle",
             "highlight_text",
             "add_temporary_note",
             "clear_overlays",
         ] {
-            assert!(!names.contains(&banned), "{banned} should be excluded");
+            assert!(!names.contains(&removed), "{removed} should be removed");
         }
         assert!(names.contains(&"get_page_text"));
         assert!(names.contains(&"render_region"));
         let all = tool_specs(true);
-        assert!(all.iter().any(|tool| tool.name == "navigate_to_page"));
+        let all_names: Vec<&str> = all.iter().map(|tool| tool.name).collect();
+        assert!(all_names.contains(&"navigate_to_page"));
+        assert!(all_names.contains(&"add_highlight"));
+        assert!(all_names.contains(&"add_note"));
+        assert!(!all_names.contains(&"draw_rectangle"));
+        assert!(!all_names.contains(&"highlight_text"));
+        assert!(!all_names.contains(&"add_temporary_note"));
+        assert!(!all_names.contains(&"clear_overlays"));
+        let prompt = system_prompt("Book", true);
+        assert!(prompt.contains("explicitly asks"));
+        assert!(!prompt.contains("temporary overlay"));
+        assert!(is_mark_creation_tool("add_highlight"));
+        assert!(is_mark_creation_tool("add_note"));
+        assert!(!is_mark_creation_tool("navigate_to_page"));
         assert!(is_hidden_tool(PRESENTATION_ADD_SLIDES_TOOL));
         assert!(is_hidden_tool(QUIZ_RECORD_GRADE_TOOL));
         assert!(!is_hidden_tool("get_page_text"));

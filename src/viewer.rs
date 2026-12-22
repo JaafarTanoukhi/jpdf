@@ -2384,7 +2384,7 @@ impl Viewer {
                 }
             }
 
-            // Temporary AI overlays (conversation-scoped; never stored as marks).
+            // AI presentation slide overlays (robot tab; never stored as marks).
             paint_ai_overlays(&painter, pal, &layout, stage, overlays);
 
             // In-progress Ask AI region rectangle.

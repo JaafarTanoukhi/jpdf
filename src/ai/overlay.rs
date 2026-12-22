@@ -1,5 +1,5 @@
-//! Ephemeral AI annotations drawn over the PDF in a conversation's temporary
-//! document view. They are never written to the PDF or saved as user marks.
+//! Presentation slide overlays drawn over the temporary AI presentation tab.
+//! They are never written to the PDF or saved as user marks.
 
 use serde::{Deserialize, Serialize};
 
@@ -28,17 +28,4 @@ pub struct OverlayMark {
     pub page: usize,
     #[serde(flatten)]
     pub kind: OverlayKind,
-}
-
-impl OverlayMark {
-    pub fn from_input(page: usize, rect: NormRect, label: Option<String>) -> Option<Self> {
-        let rect = crate::model::clamp_to_page(rect)?;
-        Some(Self {
-            page,
-            kind: OverlayKind::Rectangle {
-                rect,
-                label: label.filter(|label| !label.trim().is_empty()),
-            },
-        })
-    }
 }

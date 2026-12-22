@@ -6,6 +6,7 @@ pub mod chatgpt;
 pub mod clipboard;
 pub mod crypto;
 pub mod go_provider;
+pub mod marks;
 pub mod models;
 pub mod overlay;
 pub mod pdf_worker;

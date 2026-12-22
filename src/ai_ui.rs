@@ -3026,10 +3026,8 @@ pub fn humanize_tool_name(name: &str) -> String {
         "get_selection" => "Read selection".to_string(),
         "get_marks" => "Read marks".to_string(),
         "navigate_to_page" => "Go to page".to_string(),
-        "draw_rectangle" => "Draw rectangle".to_string(),
-        "highlight_text" => "Highlight text".to_string(),
-        "add_temporary_note" => "Add temporary note".to_string(),
-        "clear_overlays" => "Clear temporary overlays".to_string(),
+        "add_highlight" => "Add highlight".to_string(),
+        "add_note" => "Add note".to_string(),
         other => other.replace('_', " "),
     }
 }

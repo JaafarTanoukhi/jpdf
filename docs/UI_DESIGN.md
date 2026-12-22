@@ -882,7 +882,7 @@ all-caps); concrete numerals for page counts.
   suppressed from live/parsed tool rows, and `TitleSuggested` updates every tab
   of that conversation (no prompt-derived fallback; manual rename wins). On
   `Completed` the draft is inserted into `ai_conversations` with that AI title
-  and saved with its history/overlays; if the first turn finishes without a
+  and saved with its history and AI mark proposals; if the first turn finishes without a
   title tool call, the agent performs one hidden title-only follow-up request
   before `Completed` so the draft still gets an AI title (never added to the
   visible history); cancelled/failed drafts stay unsaved.
@@ -904,7 +904,15 @@ all-caps); concrete numerals for page counts.
   completion the final Markdown answer renders below `Worked for Ns`
   (expandable to the same work log; duration persisted as a local-only
   `jpdf_turn_timing` history item stripped from provider requests; turns without
-  a timing item show `Worked`). Inside work, reasoning sections are collapsible
+  a timing item show `Worked`). When a turn used an AI mark-creation tool, a row
+  sits below the reply: while the pending marks are spawned it shows a Primary
+  `Confirm AI Marks` button next to a Secondary `Discard` button; if the marks
+  were unspawned (after continuing the chat, closing the book or restarting) it
+  shows a Secondary `View changes` button instead. Clicking View changes re-spawns
+  the pending marks as real marks and swaps back to Confirm AI Marks / Discard.
+  Confirmed renders bold `accent_text` "Confirmed"; Discarded renders bold muted
+  "Discarded". Pending AI marks are visible in the viewer/drawer but excluded
+  from SQLite until confirmed; Discard removes them as one undoable step. Inside work, reasoning sections are collapsible
   (`Reasoning`, muted 12 px, closed by default) and tool calls
   are collapsible rows (`Tool name · Done/Failed/Running…`, danger header on
   errors) whose body shows pretty JSON `mono` arguments and the result summary
@@ -1005,12 +1013,13 @@ all-caps); concrete numerals for page counts.
     input and keyboard/wheel shortcuts in that window; AI pop-out windows render
     it in the pop-out viewport. Undecodable/non-PNG thumbnails keep their flat
     placeholder and are not clickable.
-- **AI overlays & Ask tool**: temporary conversation overlays are painted on
-  the shared stage after marks using only tokens — rectangles use 2 px `accent`
+- **AI presentation overlays & Ask tool**: `@presentation` slide overlays are the
+  only temporary overlays left; they are painted on the robot presentation tab's
+  shared stage after marks using only tokens — rectangles use 2 px `accent`
   stroke + 8% accent fill with an optional `surface` label chip
   (`ui_medium` 11.5, `accent_soft_border`), highlights use 20% accent fills,
   notes use `surface` cards with `ui` 12 px `ink` and an `accent` hairline.
-  They live only in the conversation's stage view and never enter the PDF or
+  They live only in the presentation robot tab and never enter the PDF or
   saved marks. The rail adds a 36 px `Chat` button "AI chat (A)" followed by a
   36 px `Scan` button "Ask AI about a region (R)" after Bookmark, both hidden
   (with their trailing hairline) when no provider is connected; the selection bar

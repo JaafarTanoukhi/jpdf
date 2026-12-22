@@ -72,6 +72,9 @@ pub struct Document {
 
     // Persistence signals for the app.
     dirty_pages: Vec<usize>,
+    /// Annotation ids spawned from unconfirmed AI mark proposals: visible in
+    /// memory but excluded from SQLite until the user confirms them.
+    pending_ai_marks: HashSet<String>,
     pub save_state: SaveStatus,
     save_saved_at: Option<Instant>,
 }
@@ -106,6 +109,7 @@ impl Document {
             desired_render: HashSet::new(),
             desired_text_pages: HashSet::new(),
             dirty_pages: Vec::new(),
+            pending_ai_marks: HashSet::new(),
             save_state: SaveStatus::Idle,
             save_saved_at: None,
         }
@@ -214,6 +218,67 @@ impl Document {
         self.annotations.push(annotation);
         self.mark_page_dirty(page);
         true
+    }
+
+    /// Add an unconfirmed AI mark: visible in memory like a real mark but
+    /// excluded from SQLite persistence until confirmed.
+    pub fn add_pending_ai_annotation(&mut self, annotation: Annotation) -> bool {
+        let id = annotation.id.clone();
+        if !self.add_annotation(annotation) {
+            return false;
+        }
+        self.pending_ai_marks.insert(id);
+        true
+    }
+
+    /// Let pending AI marks be written to SQLite on the next save.
+    pub fn confirm_ai_annotations(&mut self, ids: &[String]) {
+        for id in ids {
+            if self.pending_ai_marks.remove(id)
+                && let Some(annotation) = self.annotations.iter().find(|a| &a.id == id)
+            {
+                let page = annotation.page;
+                self.mark_page_dirty(page);
+            }
+        }
+    }
+
+    /// Drop pending AI marks without recording undo history.
+    pub fn remove_ai_annotations_now(&mut self, ids: &[String]) -> bool {
+        let mut removed = false;
+        for id in ids {
+            self.pending_ai_marks.remove(id);
+            if self.remove_annotation_now(id).is_some() {
+                removed = true;
+            }
+        }
+        removed
+    }
+
+    /// Drop AI marks as one undoable step (used by Discard).
+    pub fn remove_ai_annotations(&mut self, ids: &[String]) -> bool {
+        let exists = ids
+            .iter()
+            .any(|id| self.annotations.iter().any(|a| &a.id == id));
+        if !exists {
+            for id in ids {
+                self.pending_ai_marks.remove(id);
+            }
+            return false;
+        }
+        self.record_history();
+        self.remove_ai_annotations_now(ids);
+        true
+    }
+
+    /// Marks on a page that should be written to SQLite (excludes unconfirmed
+    /// AI marks).
+    pub fn persisted_annotations_on_page(&self, page: usize) -> Vec<Annotation> {
+        self.annotations
+            .iter()
+            .filter(|a| a.page == page && !self.pending_ai_marks.contains(&a.id))
+            .cloned()
+            .collect()
     }
 
     /// Remove a mark without touching undo history.
@@ -489,5 +554,76 @@ impl Document {
 
     pub fn text_count(&self) -> usize {
         self.text_pages.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{DocumentInfo, PageInfo};
+    use crate::model::{LayoutMode, NormRect, Rotation, ScrollDirection, ZoomMode};
+    use crate::storage::BookRecord;
+
+    fn test_document() -> Document {
+        let book = BookRecord {
+            id: 1,
+            path: r"C:\Books\Math.pdf".to_string(),
+            title: "Math".to_string(),
+            page_count: 2,
+            last_page: 1,
+            zoom: ZoomMode::Width,
+            layout: LayoutMode::Scroll,
+            rotation: Rotation::ZERO,
+            scroll_direction: ScrollDirection::Vertical,
+            added_at: 0,
+            last_opened_at: 0,
+        };
+        let info = DocumentInfo {
+            pages: vec![
+                PageInfo {
+                    width: 612.0,
+                    height: 792.0,
+                };
+                2
+            ],
+        };
+        Document::new(1, &book, info, Vec::new())
+    }
+
+    #[test]
+    fn pending_ai_marks_are_hidden_from_persistence_until_confirmed() {
+        let mut doc = test_document();
+        let highlight = Annotation {
+            id: "ai-h".to_string(),
+            page: 1,
+            color: MarkColor::Yellow,
+            kind: AnnotationKind::Highlight {
+                rects: vec![NormRect::new(0.1, 0.2, 0.3, 0.05)],
+                text: "Term".to_string(),
+            },
+        };
+        let note = Annotation {
+            id: "ai-n".to_string(),
+            page: 1,
+            color: MarkColor::Green,
+            kind: AnnotationKind::Note {
+                x: 0.68,
+                y: 0.08,
+                text: "Remember".to_string(),
+            },
+        };
+        assert!(doc.add_pending_ai_annotation(highlight.clone()));
+        assert!(doc.add_pending_ai_annotation(note.clone()));
+        assert_eq!(doc.annotations.len(), 2);
+        assert!(doc.persisted_annotations_on_page(1).is_empty());
+        doc.confirm_ai_annotations(std::slice::from_ref(&highlight.id));
+        let persisted = doc.persisted_annotations_on_page(1);
+        assert_eq!(persisted, vec![highlight]);
+        doc.confirm_ai_annotations(std::slice::from_ref(&note.id));
+        assert_eq!(doc.persisted_annotations_on_page(1).len(), 2);
+        let removed = doc.remove_ai_annotations(std::slice::from_ref(&note.id));
+        assert!(removed);
+        assert_eq!(doc.annotations.len(), 1);
+        assert_eq!(doc.persisted_annotations_on_page(1).len(), 1);
     }
 }

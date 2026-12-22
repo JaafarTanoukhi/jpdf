@@ -76,11 +76,11 @@ pub enum PdfJob {
         max_results: usize,
         reply: ToolReplySender,
     },
-    HighlightText {
+    ResolveHighlightText {
         path: String,
         page: usize,
         text: String,
-        reply: ToolReplySender,
+        reply: Sender<Result<Vec<NormRect>, String>>,
     },
     ExtractAttachment {
         path: String,
@@ -144,13 +144,13 @@ impl PdfJob {
                 let result = job_search(cache, &path, &query, max_results);
                 let _ = reply.send(result);
             }
-            PdfJob::HighlightText {
+            PdfJob::ResolveHighlightText {
                 path,
                 page,
                 text,
                 reply,
             } => {
-                let result = job_highlight_text(cache, &path, page, &text);
+                let result = job_resolve_highlight_text(cache, &path, page, &text);
                 let _ = reply.send(result);
             }
             PdfJob::ExtractAttachment { path, reply } => {
@@ -492,7 +492,6 @@ fn job_render_page(
                         images: vec![image],
                         is_error: false,
                     },
-                    overlays: Vec::new(),
                 }
             }
             Err(message) => ToolReply::error(message),
@@ -561,7 +560,6 @@ fn job_render_region(
                             images: vec![image],
                             is_error: false,
                         },
-                        overlays: Vec::new(),
                     }
                 }
                 Err(message) => ToolReply::error(message),
@@ -811,40 +809,27 @@ fn job_resolve_slides(
         .collect()
 }
 
-fn job_highlight_text(cache: &mut WorkerCache, path: &str, page: usize, needle: &str) -> ToolReply {
+fn job_resolve_highlight_text(
+    cache: &mut WorkerCache,
+    path: &str,
+    page: usize,
+    needle: &str,
+) -> Result<Vec<NormRect>, String> {
     let needle = needle.trim();
     if needle.is_empty() {
-        return ToolReply::error("No text was given to highlight.");
+        return Err("No text was given to highlight.".to_string());
     }
-    if let Err(message) = cache.ensure_pdf(path) {
-        return ToolReply::error(message);
-    }
+    cache.ensure_pdf(path)?;
     let WorkerCache { pdf, text, .. } = cache;
     let pdf = pdf.as_ref().expect("cached PDF");
-    let index = match page_index(pdf, page) {
-        Ok(index) => index,
-        Err(message) => return ToolReply::error(message),
-    };
+    let index = page_index(pdf, page)?;
     let Some(text_page) = text.get(pdf, index) else {
-        return ToolReply::error(format!("Page {page} couldn't be read."));
+        return Err(format!("Page {page} couldn't be read."));
     };
     if text_page.is_empty() {
-        return ToolReply::error(format!("Page {page} has no text layer to highlight."));
+        return Err(format!("Page {page} has no text layer to highlight."));
     }
-    let rects = match highlight_text_rects(&text_page, page, needle) {
-        Ok(rects) => rects,
-        Err(message) => return ToolReply::error(message),
-    };
-    ToolReply {
-        result: ToolResultContent::text(format!(
-            "Highlighted \"{}\" on page {page}.",
-            needle.split_whitespace().collect::<Vec<_>>().join(" ")
-        )),
-        overlays: vec![OverlayMark {
-            page,
-            kind: OverlayKind::Highlight { rects },
-        }],
-    }
+    highlight_text_rects(&text_page, page, needle)
 }
 
 fn highlight_text_rects(
@@ -1209,16 +1194,9 @@ mod tests {
             reply.result.text
         );
 
-        let reply = job_highlight_text(&mut cache, &path, 1, "Hello PDF");
-        assert!(!reply.result.is_error, "{}", reply.result.text);
-        assert_eq!(reply.overlays.len(), 1);
-        assert_eq!(reply.overlays[0].page, 1);
-        match &reply.overlays[0].kind {
-            OverlayKind::Highlight { rects } => assert!(!rects.is_empty()),
-            other => panic!("unexpected overlay {other:?}"),
-        }
-        let reply = job_highlight_text(&mut cache, &path, 1, "not there");
-        assert!(reply.result.is_error);
+        let rects = job_resolve_highlight_text(&mut cache, &path, 1, "Hello PDF").unwrap();
+        assert!(!rects.is_empty());
+        assert!(job_resolve_highlight_text(&mut cache, &path, 1, "not there").is_err());
         let _ = std::fs::remove_file(path);
     }
 

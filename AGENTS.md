@@ -385,8 +385,8 @@ conversation's context), selection bar "Ask AI" (and the Ask tool `R` region
 drag) open it and send a crop/prompt to the composer. Existing conversations are
 reopened explicitly from the Clock Conversations popover; its bottom "New chat"
 row starts a fresh draft in the same tab like switching history rows (closes the
-popover, focuses the composer, keeps the tab/pane/split, clears the active
-overlays and refuses with a toast while a response is running). The tab-strip
+popover, focuses the composer, keeps the tab/pane/split and refuses with a toast
+while a response is running). The tab-strip
 `+` on an AI-active pane opens a fresh unsaved draft conversation in a new AI
 tab right after the source tab in the same pane (new conversation/session id,
 default model/effort, empty history/composer; tooltip "Start a new chat"), not
@@ -474,7 +474,7 @@ request before emitting `Completed` (never added to the visible history), so
 drafts still get an AI title. On `AgentEvent::Completed` for a
 draft, `ai_ensure_conversation_saved` inserts the SQLite record using the AI
 title, book/tab provider+model+session+created_at, marks all matching tabs
-saved and persists history/overlays; cancelled or failed drafts stay unsaved and
+saved and persists history and AI mark proposals; cancelled or failed drafts stay unsaved and
 later saved turns persist normally. Duplicate AI tabs on one conversation stay
 in sync and share the parsed `history`/`entries` through `Arc` snapshots
 (`HistoryUpdated` parses once and reuses it across matching tabs): `HistoryUpdated`
@@ -483,7 +483,7 @@ paths loop every matching tab, and a second send in the same conversation is
 blocked with a toast while another tab is running. Different conversations
 never share history or parsed entries; restored duplicates reuse the first
 restored tab's history/entries. Multiple conversations per book live in SQLite
-(`ai_conversations` + `ai_conversation_state(history, overlays)`):
+(`ai_conversations` + `ai_conversation_state(history)` + `ai_mark_proposals`):
 create, reopen, rename, delete, and search; each stores its own
 provider/model/effort/session id. The Clock/Conversations popover has an
 always-visible search field (`Search conversations`) matching titles and full
@@ -528,11 +528,32 @@ roots, Greek/operators). Tools are PDF-only plus the first-turn-only hidden
 `list_open_documents`, `get_document_info`, `get_outline`, `search_document`,
 `get_page_text`, `get_selection`, `get_marks`, `navigate_to_page` (transient:
 changes only the live viewer `page`; never updates `workspace_page`,
-`workspace.json`, remembered book layouts or saved reading progress), `draw_rectangle`, `highlight_text`, `add_temporary_note`,
-`clear_overlays`, plus `render_page`/`render_region` only when the selected model
-`supports_images`. No shell, filesystem, web or coding tools. Temporary overlays
-(rectangles/highlights/notes) are conversation-scoped, painted with tokens only and
-never touch the PDF or saved marks; clear_overlays persists the empty list. Pasted
+`workspace.json`, remembered book layouts or saved reading progress), `add_highlight`
+(real highlight over an exact text phrase; color from the 5-color highlight palette,
+default Yellow), `add_note` (real sticky note; color from the 4-color note palette,
+default Yellow; omitted x/y auto-place near the page's upper right), plus
+`render_page`/`render_region` only when the selected model
+`supports_images`. No shell, filesystem, web or coding tools. The old temporary
+overlay tools (`draw_rectangle`, `highlight_text`, `add_temporary_note`,
+`clear_overlays`) and conversation overlay rendering/persistence are removed;
+`OverlayMark`/`OverlayKind` remain only for `@presentation` slide overlays in the
+robot tab. Prompt policy requires explicit user requests for navigation, highlights
+and notes; workflow/quiz turns get `read_only_tool_specs()` (no navigation or
+mark-creation tools). AI mark creation is staged per assistant turn: a group
+(`AiMarkProposal` keyed by conversation + turn call_ids) records real annotations
+created through `Document::add_pending_ai_annotation` (calls `add_annotation`, visible
+immediately in every view/Marks drawer, excluded from SQLite via
+`Document::persisted_annotations_on_page` until confirmed). Under that turn's reply
+the transcript shows a compact action row: while active/spawned it offers Primary
+`Confirm AI Marks` (persist marks, status `Confirmed`, bold accent `Confirmed` text)
+and Secondary `Discard` (remove the marks as one undoable step, status `Discarded`,
+bold muted `Discarded` text); if the user starts another turn, closes the book or
+restarts the app before deciding, the pending marks are unspawned and the row shows
+a Secondary `View changes` button instead (clicking it re-spawns the marks and swaps
+back to Confirm AI Marks / Discard). Proposal statuses are persisted in
+`ai_mark_proposals` (fresh schema, cascade on conversation delete) so Confirmed /
+Discarded stay as bold text and unresolved turns still show View changes after a
+restart. Pasted
 clipboard images (`Ctrl`+`V` via `ai::clipboard`), the composer paperclip picker
 (all supported files / images / documents and text) and dropping files onto an
 active AI tab (or AI pop-out) attach content: PNG/JPEG/WebP/GIF images (≤ 20 MB),
@@ -568,8 +589,8 @@ text, counts image parts as a small fixed size (not base64 chars) so large
 renders never evict earlier turns, and drops oldest whole user turns over the
 ~400k-char request budget while the local transcript stays complete. PDF tool
 work uses one background `PdfWorker` thread (text/search/render/highlight rects/
-attachment extraction); highlight outputs feed the same `ToolReply.overlays` path as
-direct overlay tools. Tool errors are persisted as `Error: ...` outputs so reloaded
+attachment extraction); `PdfJob::ResolveHighlightText` returns resolved rects so the
+AI `add_highlight` tool can create a real pending mark. Tool errors are persisted as `Error: ...` outputs so reloaded
 transcripts show Failed. Go is designed for coding agents and monitors abuse: keep
 jpdf's UA + stable session header intact.
 
@@ -609,7 +630,8 @@ presentation tab" and the tab cannot be dragged, closed or popped out. It
 never becomes the document's main/progress-writing tab, never overwrites saved
 reading progress, views or `workspace.json` / `book_layouts`, and renders only
 the current slide's overlays through `ai_active_presentation_overlays()` (the
-other tabs of the same PDF keep their normal conversation overlays). The slide
+only conversation-independent overlays left; other tabs of the same PDF show their
+normal marks only). The slide
 target calls `Viewer::go_to_presentation_target(page, focus)`, which
 deterministically re-centers the page/focus on every slide change; navigating
 from the chat card while another tab is active updates the presentation tab's
@@ -769,7 +791,7 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/widgets.rs` | Standard components: `button`, `icon_button`, `rail_button`, `toolbar_button`, `segmented`, `scroll_layout_switch` (split Scroll button + direction dropdown), `switch`, `swatch_dot`, `menu_item`, `check_item`, `popover_frame`, `paint_truncated`, `paint_clamped`, width helpers. |
 | `src/icons.rs` | 24-unit vector icons painted with egui shapes (includes `Crown` for main tabs and `Robot` for the AI presentation tab). Add new icons here (update `Icon::COUNT`). |
 | `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates, AI, and the AI providers subpage); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing; `+` starts a fresh unsaved AI chat tab on AI panes or opens the PDF picker on PDF tabs), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon for PDF panes; conversation-title top bar with AI transcript zoom and a quiet AI status bar on AI panes), AI chat UI/compact composer, click-to-view image lightbox modal, searchable conversations popover, deferred draft conversations + AI title tool, duplicate-tab sync, multi-kind attachment pipeline and chips, conversation lifecycle, agent-event and PDF-tool dispatch, modals; open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
-| `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction, attached-file block headers + persistence markers, local workflow item stripping/hidden prompt conversion), `agent.rs` (background turn loop + tool round-trips, hidden first-turn title tool/event, extra workflow tools + configurable tool-round limit), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/render/highlight worker, presentation slide resolver and quiz image renderer + attachment text extraction), `tools.rs` (PDF tool schemas/prompt, title tool + sanitizer, presentation/quiz workflow tool schemas and prompts, custom instruction prompt helpers), `workflow.rs` (presentation/quiz state structs, history marker types, workflow argument parsers and tests), `overlay.rs` (temporary overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
+| `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction, attached-file block headers + persistence markers, local workflow item stripping/hidden prompt conversion), `agent.rs` (background turn loop + tool round-trips, hidden first-turn title tool/event, extra workflow tools + configurable tool-round limit), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/render/highlight worker, presentation slide resolver and quiz image renderer + attachment text extraction), `tools.rs` (PDF tool schemas/prompt, title tool + sanitizer, presentation/quiz workflow tool schemas and prompts, custom instruction prompt helpers), `marks.rs` (persisted AI mark proposal groups and statuses), `workflow.rs` (presentation/quiz state structs, history marker types, workflow argument parsers and tests), `overlay.rs` (presentation slide overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
 | `src/ai_workflow_ui.rs` | `@presentation` and `@quiz` transcript cards (presentation Previous/Next/Done/Replay card, permanent Start quiz setup card, interactive quiz attempt card with inputs, options, images, tick/wrong feedback, Try again / Show answer, Previous/Next/Finish quiz and finished review) plus `QuizInputDraft`. |
 | `src/ai_ui.rs` | AI transcript parser (`parse_history`, splitting attached-file blocks into chips, workflow cards and hidden turns), hand-rolled Markdown + LaTeX math renderer, background PNG decode + bounded LRU thumbnail texture cache with clickable thumbnails, model picker row, tool-name formatting. |
 | `src/history.rs` | Unified app undo/redo timeline: `HistoryEntry` (shared mark edits, scoped `ViewChange`s with `ViewSnapshot`s, `SelectionSnapshot` for active pane/tab/pop-out + `zoom_focus`), lazy coalescing (`close_pending`), `UndoCategories` ("Undo/Redo applies on") and pruning. |
@@ -783,7 +805,7 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/update.rs` | Update rules: GitHub release parsing, strict `vMAJOR.MINOR.PATCH` comparison, bundled release notes, `updates.json` state, verified download + staging, PowerShell updater script + hidden launch. |
 | `src/http.rs` + `src/sha256.rs` | WinHTTP FFI client (TLS, system proxy, redirects, buffered GET/POST, 64 KiB streaming and cancellable SSE streams) and a dependency-free SHA-256 for asset digest checks and OAuth PKCE. Windows-only (no cfg stubs). |
 | `src/engine/` | Worker pool, generation-aware multi-document job queue (`open_document`/`close_generation`/`request_render_for`/`request_text_for`/`retain_desired_multi`/`drain_limited`), hayro wrapper, compact text layer. |
-| `src/model.rs`, `src/storage.rs` | Marks, rotations, zoom/layout types, SQLite schema/API (books/progress, marks, settings incl. import preference + Recents + shortcut-change safety + custom Library folder + AI defaults/custom instructions, per-book layouts `book_layouts`, AI conversations/state `ai_conversations` incl. `effort` + `search_text` index + `ai_conversation_state`, workflow persistence `ai_workflow_state`, fresh schema creation with no migrations, ranked local conversation search, `rekey_book` and `move_library_paths`). |
+| `src/model.rs`, `src/storage.rs` | Marks, rotations, zoom/layout types, SQLite schema/API (books/progress, marks, settings incl. import preference + Recents + shortcut-change safety + custom Library folder + AI defaults/custom instructions, per-book layouts `book_layouts`, AI conversations/state `ai_conversations` incl. `effort` + `search_text` index + `ai_conversation_state`, workflow persistence `ai_workflow_state`, AI mark proposal persistence `ai_mark_proposals`, fresh schema creation with no migrations, ranked local conversation search, `rekey_book` and `move_library_paths`). |
 | `build.rs` + `assets/jpdf.ico` + `examples/gen_icon.rs` | Build-time Windows resources (icon + version info via build-only `winresource`); `cargo run --release --example gen_icon` regenerates the multi-size `.ico` from `src/icon.rs`. |
 | `assets/fonts/` | Bundled Source Sans 3 Regular / SemiBold / Bold (OFL, licence in `OFL.txt`) embedded into `jpdf.exe` by `theme::install_fonts`. |
 | `installer/jpdf.iss` + `installer/build.ps1` | Inno Setup 6.3+ per-user installer (PDF handler registration, uninstaller, default-app prompt) and one-command build to `dist\jpdf.exe` + `dist\jpdf-setup-<version>.exe`. |

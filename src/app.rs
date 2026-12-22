@@ -8,8 +8,9 @@
 use crate::ai::agent::{self, AgentBackend, AgentEvent, AgentJob, UserInput};
 use crate::ai::chatgpt;
 use crate::ai::go_provider::{self, GoUsage};
+use crate::ai::marks::{AiMarkProposal, AiMarkProposalItem, AiMarkStatus};
 use crate::ai::models::{ModelInfo, ModelSelection, ProviderId};
-use crate::ai::overlay::{OverlayKind, OverlayMark};
+use crate::ai::overlay::OverlayMark;
 use crate::ai::pdf_worker::{PdfAttachmentError, PdfAttachmentText, PdfJob, PdfWorker};
 use crate::ai::responses::{self, FileAttachment, ImageAttachment};
 use crate::ai::store::{CredentialStore, ProfileStatus};
@@ -33,7 +34,8 @@ use crate::icon;
 use crate::icons::{Icon, paint_icon};
 use crate::library::{self, LibraryEntry};
 use crate::model::{
-    Annotation, LayoutMode, MarkColor, NormPoint, NormRect, Rotation, ScrollDirection, ZoomMode,
+    Annotation, AnnotationKind, LayoutMode, MarkColor, NormRect, Rotation, ScrollDirection,
+    ZoomMode, new_mark_id,
 };
 use crate::shell;
 use crate::storage::{
@@ -700,6 +702,73 @@ fn ai_work_entry_ui(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn ai_mark_proposal_row_ui(
+    ui: &mut Ui,
+    pal: &Palette,
+    zoom: f32,
+    group: &AiMarkProposal,
+    spawned: bool,
+) -> Option<(String, AiMarkProposalButton)> {
+    let mut clicked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+        match group.status {
+            AiMarkStatus::Confirmed => {
+                ui.label(
+                    RichText::new("Confirmed")
+                        .font(fonts::ui_medium(12.5 * zoom))
+                        .color(pal.accent_text),
+                );
+            }
+            AiMarkStatus::Discarded => {
+                ui.label(
+                    RichText::new("Discarded")
+                        .font(fonts::ui_medium(12.5 * zoom))
+                        .color(pal.muted),
+                );
+            }
+            AiMarkStatus::Pending => {
+                if spawned {
+                    if button(
+                        ui,
+                        pal,
+                        "Confirm AI Marks",
+                        None,
+                        ButtonKind::Primary,
+                        true,
+                        0.0,
+                    )
+                    .clicked()
+                    {
+                        clicked = Some((group.id.clone(), AiMarkProposalButton::Confirm));
+                    }
+                    if button(ui, pal, "Discard", None, ButtonKind::Secondary, true, 0.0).clicked()
+                    {
+                        clicked = Some((group.id.clone(), AiMarkProposalButton::Discard));
+                    }
+                } else if button(
+                    ui,
+                    pal,
+                    "View changes",
+                    None,
+                    ButtonKind::Secondary,
+                    true,
+                    0.0,
+                )
+                .clicked()
+                {
+                    clicked = Some((group.id.clone(), AiMarkProposalButton::View));
+                }
+            }
+        }
+    });
+    if clicked.is_some() {
+        ui.add_space(4.0);
+    }
+    clicked
+}
+
+#[allow(clippy::too_many_arguments)]
 fn ai_assistant_turn_ui(
     ui: &mut Ui,
     pal: &Palette,
@@ -710,6 +779,9 @@ fn ai_assistant_turn_ui(
     start: usize,
     end: usize,
     tool_feedback: &HashMap<String, (String, bool)>,
+    mark_proposals: &[AiMarkProposal],
+    mark_spawned: &HashSet<String>,
+    mark_actions: &mut Vec<(String, AiMarkProposalButton)>,
 ) {
     if start >= end {
         return;
@@ -783,6 +855,34 @@ fn ai_assistant_turn_ui(
             ui.set_width(content_w);
             ai_ui::markdown_ui_scaled(ui, pal, text, zoom);
         });
+    }
+    let mut call_ids: HashSet<&str> = HashSet::new();
+    for entry in &entries[start..end] {
+        if let ChatEntry::ToolCall { call_id, .. } = entry {
+            call_ids.insert(call_id.as_str());
+        }
+    }
+    if !call_ids.is_empty() {
+        let mut rendered: HashSet<&str> = HashSet::new();
+        let mut spaced = false;
+        for group in mark_proposals {
+            if group
+                .call_ids
+                .iter()
+                .any(|call_id| call_ids.contains(call_id.as_str()))
+                && rendered.insert(group.id.as_str())
+            {
+                if !spaced {
+                    ui.add_space(4.0);
+                    spaced = true;
+                }
+                if let Some(action) =
+                    ai_mark_proposal_row_ui(ui, pal, zoom, group, mark_spawned.contains(&group.id))
+                {
+                    mark_actions.push(action);
+                }
+            }
+        }
     }
     ui.add_space(8.0);
 }
@@ -1105,6 +1205,25 @@ struct PendingQuizQuestion {
     receivers: Vec<Receiver<Result<ImageAttachment, String>>>,
     images: Vec<ImageAttachment>,
     error: Option<String>,
+}
+
+struct PendingAiHighlight {
+    conversation_id: String,
+    turn_id: u64,
+    call_id: String,
+    document_path: String,
+    page: usize,
+    text: String,
+    color: MarkColor,
+    reply: Sender<ToolReply>,
+    receiver: Receiver<Result<Vec<NormRect>, String>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AiMarkProposalButton {
+    View,
+    Confirm,
+    Discard,
 }
 
 struct AiTab {
@@ -1502,9 +1621,14 @@ pub struct JpdfApp {
     ai_tabs: HashMap<TabId, AiTab>,
     ai_store: CredentialStore,
     ai_state: AiUiState,
-    ai_overlays: HashMap<String, Vec<OverlayMark>>,
-    /// Conversation whose temporary overlays are shown on each book's pages.
-    ai_active_conversation: HashMap<String, String>,
+    /// Persisted AI mark proposals per conversation, in creation order.
+    ai_mark_proposals: HashMap<String, Vec<AiMarkProposal>>,
+    ai_mark_proposals_loaded: HashSet<String>,
+    /// The proposal group currently receiving marks for (conversation, turn).
+    ai_mark_active_groups: HashMap<(String, u64), String>,
+    /// Proposal groups whose marks are currently spawned in the live Document.
+    ai_mark_spawned: HashSet<String>,
+    ai_pending_highlights: Vec<PendingAiHighlight>,
     ai_image_textures: ai_ui::ImageTextureCache,
     ai_image_lightbox: Option<AiImageLightbox>,
     ai_pending_crops: Vec<PendingCrop>,
@@ -1666,8 +1790,11 @@ impl JpdfApp {
             ai_tabs: HashMap::new(),
             ai_store,
             ai_state: AiUiState::default(),
-            ai_overlays: HashMap::new(),
-            ai_active_conversation: HashMap::new(),
+            ai_mark_proposals: HashMap::new(),
+            ai_mark_proposals_loaded: HashSet::new(),
+            ai_mark_active_groups: HashMap::new(),
+            ai_mark_spawned: HashSet::new(),
+            ai_pending_highlights: Vec::new(),
             ai_image_textures: ai_ui::ImageTextureCache::default(),
             ai_image_lightbox: None,
             ai_pending_crops: Vec::new(),
@@ -1843,13 +1970,23 @@ impl JpdfApp {
                     tab.book_path = updated;
                 }
             }
-            let active_keys: Vec<String> = self.ai_active_conversation.keys().cloned().collect();
-            for key in active_keys {
-                if let Some(updated) = replace_library_path_prefix(&key, &old_norm, &new_norm)
-                    && let Some(conversation) = self.ai_active_conversation.remove(&key)
-                {
-                    self.ai_active_conversation.insert(updated, conversation);
+            let mut moved_conversations: Vec<String> = Vec::new();
+            for (conversation_id, groups) in self.ai_mark_proposals.iter_mut() {
+                let mut changed = false;
+                for item in groups.iter_mut().flat_map(|group| group.marks.iter_mut()) {
+                    if let Some(updated) =
+                        replace_library_path_prefix(&item.document_path, &old_norm, &new_norm)
+                    {
+                        item.document_path = updated;
+                        changed = true;
+                    }
                 }
+                if changed {
+                    moved_conversations.push(conversation_id.clone());
+                }
+            }
+            for conversation_id in moved_conversations {
+                self.ai_save_mark_proposals(&conversation_id);
             }
         } else {
             for doc in self.documents.values() {
@@ -2139,14 +2276,26 @@ impl JpdfApp {
         if let Some(layout) = self.book_layouts.remove(source_key) {
             self.book_layouts.insert(target_key.to_string(), layout);
         }
-        if let Some(conversation) = self.ai_active_conversation.remove(source_key) {
-            self.ai_active_conversation
-                .insert(target_key.to_string(), conversation);
-        }
         for tab in self.ai_tabs.values_mut() {
             if tab.book_path.eq_ignore_ascii_case(source_key) {
                 tab.book_path = target_key.to_string();
             }
+        }
+        let mut updated_conversations: Vec<String> = Vec::new();
+        for (conversation_id, groups) in self.ai_mark_proposals.iter_mut() {
+            let mut changed = false;
+            for item in groups.iter_mut().flat_map(|group| group.marks.iter_mut()) {
+                if item.document_path.eq_ignore_ascii_case(source_key) {
+                    item.document_path = target_key.to_string();
+                    changed = true;
+                }
+            }
+            if changed {
+                updated_conversations.push(conversation_id.clone());
+            }
+        }
+        for conversation_id in updated_conversations {
+            self.ai_save_mark_proposals(&conversation_id);
         }
     }
 
@@ -3017,8 +3166,7 @@ impl JpdfApp {
                 .values()
                 .any(|other| other.conversation_id == tab.conversation_id)
             {
-                self.ai_active_conversation
-                    .retain(|_, conversation| conversation != &tab.conversation_id);
+                self.ai_unspawn_pending_marks(&tab.conversation_id);
             }
             self.workspace.remove_tab(tab_id);
             self.workspace_dirty = true;
@@ -3071,8 +3219,10 @@ impl JpdfApp {
         // no other tab/pop-out/viewer still shows this PDF.
         if Rc::strong_count(&doc) <= 2 {
             let generation = doc.borrow().generation;
+            let closed_path = doc.borrow().path.clone();
             self.documents.retain(|_, d| !Rc::ptr_eq(d, &doc));
             self.engine.close_generation(generation);
+            self.ai_unspawn_doc_groups(&closed_path);
         }
         self.workspace_dirty = true;
         self.open_menu = None;
@@ -3300,14 +3450,7 @@ impl JpdfApp {
                 (doc.book_id, doc.take_dirty_pages())
             };
             for page in dirty {
-                let marks: Vec<Annotation> = {
-                    let doc = doc_rc.borrow();
-                    doc.annotations
-                        .iter()
-                        .filter(|a| a.page == page)
-                        .cloned()
-                        .collect()
-                };
+                let marks: Vec<Annotation> = doc_rc.borrow().persisted_annotations_on_page(page);
                 match self.storage.replace_page_annotations(book_id, page, &marks) {
                     Ok(()) => doc_rc.borrow_mut().set_saved(),
                     Err(error) => {
@@ -3608,9 +3751,9 @@ impl JpdfApp {
                 restored_ai.insert(saved_ai.id, tab);
                 continue;
             }
-            let (history, overlays) = self.storage.load_ai_conversation_state(&record.id);
+            let history = self.storage.load_ai_conversation_state(&record.id);
             self.ai_load_workflow_states(&record.id);
-            self.ai_overlays.insert(record.id.clone(), overlays);
+            self.ai_load_mark_proposals(&record.id);
             let mut tab = AiTab::from_record(&record, history);
             tab.zoom = ai_zoom_clamp(saved_ai.zoom);
             restored_ai.insert(saved_ai.id, tab);
@@ -3663,10 +3806,6 @@ impl JpdfApp {
         }
         self.tabs = restored;
         self.ai_tabs = restored_ai;
-        for tab in self.ai_tabs.values() {
-            self.ai_active_conversation
-                .insert(tab.book_path.clone(), tab.conversation_id.clone());
-        }
         self.workspace = workspace;
         self.main_tab = saved_main_tab
             .filter(|id| self.tabs.contains_key(id))
@@ -3861,6 +4000,7 @@ impl JpdfApp {
         }
         self.ai_poll_pending_crops();
         self.ai_poll_pending_attachments();
+        self.ai_poll_mark_jobs();
         self.ai_poll_workflow_jobs();
         self.ai_image_textures.poll(ctx);
         if self.update_closing {
@@ -7941,7 +8081,6 @@ impl JpdfApp {
         } else {
             ui.input(|i| i.zoom_delta())
         };
-        let overlays_by_book = self.ai_current_overlays_by_book();
         let robot_overlays = self.ai_active_presentation_overlays();
         let history = self.history.clone();
         let selection_before = SelectionSnapshot::capture(&self.workspace, self.zoom_focus, None);
@@ -8063,10 +8202,6 @@ impl JpdfApp {
             if let Some(tab) = out.activate {
                 self.workspace.set_active_tab(pane_id, tab);
                 self.zoom_focus = Some(tab);
-                if let Some(ai_tab) = self.ai_tabs.get(&tab) {
-                    self.ai_active_conversation
-                        .insert(ai_tab.book_path.clone(), ai_tab.conversation_id.clone());
-                }
                 self.after_tab_focus_change();
                 self.workspace_dirty = true;
                 selection_interaction = true;
@@ -8119,14 +8254,10 @@ impl JpdfApp {
                             .layout(Layout::top_down(Align::Min)),
                     );
                     child.set_clip_rect(stage_rect);
-                    let path = tab.doc.borrow().path.clone();
                     let overlays: &[OverlayMark] = if tab.robot.is_some() {
                         robot_overlays.as_slice()
                     } else {
-                        overlays_by_book
-                            .get(&path)
-                            .map(Vec::as_slice)
-                            .unwrap_or(&[])
+                        &[]
                     };
                     zoom_handled =
                         tab.viewer
@@ -8369,7 +8500,6 @@ impl JpdfApp {
         let ctx = ui.ctx().clone();
         self.close_pending_history(&ctx);
         let screen_rect = ui.max_rect();
-        let overlays_by_book = self.ai_current_overlays_by_book();
         let ai_available = self.ai_state.any_provider_connected();
         let JpdfApp {
             tabs,
@@ -8849,12 +8979,7 @@ impl JpdfApp {
                     let before_zoom = tab.viewer.zoom;
                     let before_view = (allow && (zoom_input - 1.0).abs() > 0.0005)
                         .then(|| tab.viewer.view_snapshot());
-                    let path = tab.doc.borrow().path.clone();
-                    let overlays = overlays_by_book
-                        .get(&path)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    let handled = tab.viewer.stage_ui(ui, pal, &[], allow, overlays);
+                    let handled = tab.viewer.stage_ui(ui, pal, &[], allow, &[]);
                     if allow
                         && let Some(before_view) = before_view
                         && tab.viewer.zoom != before_zoom
@@ -9023,10 +9148,6 @@ impl JpdfApp {
             popout.active = Some(tab);
             self.zoom_focus = Some(tab);
             outcome.changed = true;
-            if let Some(ai_tab) = self.ai_tabs.get(&tab) {
-                self.ai_active_conversation
-                    .insert(ai_tab.book_path.clone(), ai_tab.conversation_id.clone());
-            }
             selection_interaction = true;
         }
         if selection_interaction {
@@ -9676,10 +9797,6 @@ impl JpdfApp {
         self.show_library = false;
         self.home_page = HomePage::Library;
         self.workspace_dirty = true;
-        if let Some(tab) = self.ai_tabs.get(&id) {
-            self.ai_active_conversation
-                .insert(tab.book_path.clone(), tab.conversation_id.clone());
-        }
         id
     }
 
@@ -9731,10 +9848,6 @@ impl JpdfApp {
         self.home_page = HomePage::Library;
         self.after_tab_focus_change();
         self.workspace_dirty = true;
-        if let Some(tab) = self.ai_tabs.get(&tab_id) {
-            self.ai_active_conversation
-                .insert(tab.book_path.clone(), tab.conversation_id.clone());
-        }
     }
 
     /// Open a fresh AI chat for a book. Existing conversations stay available
@@ -9788,7 +9901,8 @@ impl JpdfApp {
             return;
         };
         self.ai_load_workflow_states(conversation_id);
-        let (history, overlays) = self.storage.load_ai_conversation_state(conversation_id);
+        self.ai_load_mark_proposals(conversation_id);
+        let history = self.storage.load_ai_conversation_state(conversation_id);
         let tab = AiTab::from_record(&record, history);
         if let Some(tab_id) = target_tab {
             let Some(existing) = self.ai_tabs.get(&tab_id) else {
@@ -9798,11 +9912,16 @@ impl JpdfApp {
                 self.set_toast("Finish or stop the current response first.".to_string());
                 return;
             }
+            let old_conversation = existing.conversation_id.clone();
             self.ai_tabs.insert(tab_id, tab);
-            self.ai_overlays
-                .insert(conversation_id.to_string(), overlays);
-            self.ai_active_conversation
-                .insert(record.book_path.clone(), conversation_id.to_string());
+            if old_conversation != conversation_id
+                && !self
+                    .ai_tabs
+                    .values()
+                    .any(|other| other.conversation_id == old_conversation)
+            {
+                self.ai_unspawn_pending_marks(&old_conversation);
+            }
             self.zoom_focus = Some(tab_id);
             self.workspace_dirty = true;
             if let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
@@ -9810,8 +9929,6 @@ impl JpdfApp {
             }
         } else {
             let id = self.ai_insert_tab_in_own_pane(tab);
-            self.ai_overlays
-                .insert(conversation_id.to_string(), overlays);
             if let Some(tab) = self.ai_tabs.get_mut(&id) {
                 tab.focus_composer_frames = 2;
             }
@@ -9831,15 +9948,20 @@ impl JpdfApp {
         }
         let book_path = existing.book_path.clone();
         let book_title = existing.book_title.clone();
+        let old_conversation = existing.conversation_id.clone();
         let Some(mut tab) = self.ai_create_draft_tab(&book_path, &book_title) else {
             return;
         };
         tab.focus_composer_frames = 2;
         tab.scroll_to_bottom = true;
-        let conversation_id = tab.conversation_id.clone();
         self.ai_tabs.insert(tab_id, tab);
-        self.ai_active_conversation
-            .insert(book_path, conversation_id);
+        if !self
+            .ai_tabs
+            .values()
+            .any(|other| other.conversation_id == old_conversation)
+        {
+            self.ai_unspawn_pending_marks(&old_conversation);
+        }
         self.zoom_focus = Some(tab_id);
         self.workspace_dirty = true;
     }
@@ -9875,10 +9997,6 @@ impl JpdfApp {
         self.show_library = false;
         self.home_page = HomePage::Library;
         self.workspace_dirty = true;
-        if let Some(tab) = self.ai_tabs.get(&id) {
-            self.ai_active_conversation
-                .insert(tab.book_path.clone(), tab.conversation_id.clone());
-        }
         Some(id)
     }
 
@@ -9908,9 +10026,9 @@ impl JpdfApp {
             return;
         }
         self.ai_drop_conversation_workflows(id);
-        self.ai_overlays.remove(id);
-        self.ai_active_conversation
-            .retain(|_, conversation| conversation != id);
+        self.ai_abandon_mark_proposals(id);
+        self.ai_mark_proposals.remove(id);
+        self.ai_mark_proposals_loaded.remove(id);
         let tab_ids: Vec<TabId> = self
             .ai_tabs
             .iter()
@@ -10040,18 +10158,369 @@ impl JpdfApp {
         }
         let history = match tab {
             Some(tab) => (*tab.history).clone(),
-            None => self.storage.load_ai_conversation_state(conversation_id).0,
-        };
-        let overlays = match self.ai_overlays.get(conversation_id) {
-            Some(overlays) => overlays.clone(),
-            None => self.storage.load_ai_conversation_state(conversation_id).1,
+            None => self.storage.load_ai_conversation_state(conversation_id),
         };
         let _ = self.storage.save_ai_conversation_state(
             conversation_id,
             &history,
-            &overlays,
             util::now_unix_secs(),
         );
+        self.ai_save_mark_proposals(conversation_id);
+    }
+
+    // ---------------------------------------------------------------------
+    // AI mark proposals (Confirm AI Marks / Discard / View changes)
+    // ---------------------------------------------------------------------
+
+    fn ai_load_mark_proposals(&mut self, conversation_id: &str) {
+        if !self
+            .ai_mark_proposals_loaded
+            .insert(conversation_id.to_string())
+        {
+            return;
+        }
+        let groups = self.storage.load_ai_mark_proposals(conversation_id);
+        self.ai_mark_proposals
+            .insert(conversation_id.to_string(), groups);
+    }
+
+    fn ai_save_mark_proposals(&self, conversation_id: &str) {
+        if self.storage.ai_conversation(conversation_id).is_none() {
+            return;
+        }
+        let groups = self
+            .ai_mark_proposals
+            .get(conversation_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let _ = self.storage.save_ai_mark_proposals(conversation_id, groups);
+    }
+
+    fn ai_set_mark_status(&mut self, conversation_id: &str, group_id: &str, status: AiMarkStatus) {
+        if let Some(groups) = self.ai_mark_proposals.get_mut(conversation_id)
+            && let Some(group) = groups.iter_mut().find(|group| group.id == group_id)
+        {
+            group.status = status;
+        }
+    }
+
+    /// Register one AI-created highlight/note in the current turn's proposal
+    /// group and spawn it immediately as a pending (unsaved) real mark.
+    fn ai_record_mark_proposal(
+        &mut self,
+        conversation_id: &str,
+        turn_id: u64,
+        call_id: &str,
+        document_path: &str,
+        mark: Annotation,
+    ) -> Result<(), String> {
+        let Some(doc_rc) = self.documents.get(document_path).cloned() else {
+            return Err("This book isn't open in a viewer right now.".to_string());
+        };
+        {
+            let mut doc = doc_rc.borrow_mut();
+            if !doc.annotations.iter().any(|a| a.id == mark.id)
+                && !doc.add_pending_ai_annotation(mark.clone())
+            {
+                return Err(format!(
+                    "Page {} has reached the maximum number of marks.",
+                    mark.page
+                ));
+            }
+        }
+        let item = AiMarkProposalItem {
+            document_path: document_path.to_string(),
+            mark,
+        };
+        let key = (conversation_id.to_string(), turn_id);
+        let existing_id = self.ai_mark_active_groups.get(&key).cloned();
+        let groups = self
+            .ai_mark_proposals
+            .entry(conversation_id.to_string())
+            .or_default();
+        let mut group_id = None;
+        if let Some(id) = existing_id
+            && let Some(group) = groups
+                .iter_mut()
+                .find(|group| group.id == id && group.status == AiMarkStatus::Pending)
+        {
+            if !group.call_ids.iter().any(|existing| existing == call_id) {
+                group.call_ids.push(call_id.to_string());
+            }
+            group.marks.push(item.clone());
+            group_id = Some(group.id.clone());
+        }
+        let group_id = match group_id {
+            Some(id) => id,
+            None => {
+                let id = format!(
+                    "marks-{}",
+                    util::random_uuid_v4().unwrap_or_else(|_| format!("{}", util::now_unix_secs()))
+                );
+                groups.push(AiMarkProposal {
+                    id: id.clone(),
+                    call_ids: vec![call_id.to_string()],
+                    status: AiMarkStatus::Pending,
+                    marks: vec![item],
+                });
+                self.ai_mark_active_groups.insert(key, id.clone());
+                id
+            }
+        };
+        self.ai_mark_spawned.insert(group_id);
+        self.ai_save_mark_proposals(conversation_id);
+        Ok(())
+    }
+
+    fn ai_spawn_mark_group(&mut self, group: &AiMarkProposal) -> Result<(), String> {
+        let mut by_doc: Vec<(Rc<RefCell<Document>>, Vec<&Annotation>)> = Vec::new();
+        for item in &group.marks {
+            let Some(doc_rc) = self.documents.get(&item.document_path).cloned() else {
+                return Err("Open the book to view these changes.".to_string());
+            };
+            if let Some((_, marks)) = by_doc.iter_mut().find(|(doc, _)| Rc::ptr_eq(doc, &doc_rc)) {
+                marks.push(&item.mark);
+            } else {
+                by_doc.push((doc_rc, vec![&item.mark]));
+            }
+        }
+        let mut added: Vec<(Rc<RefCell<Document>>, Vec<String>)> = Vec::new();
+        for (doc_rc, marks) in by_doc {
+            let mut doc = doc_rc.borrow_mut();
+            let mut doc_added = Vec::new();
+            for mark in marks {
+                if doc.annotations.iter().any(|a| a.id == mark.id) {
+                    continue;
+                }
+                if !doc.add_pending_ai_annotation(mark.clone()) {
+                    for id in &doc_added {
+                        doc.remove_ai_annotations_now(std::slice::from_ref(id));
+                    }
+                    let page = mark.page;
+                    drop(doc);
+                    for (prev_rc, ids) in &added {
+                        prev_rc.borrow_mut().remove_ai_annotations_now(ids);
+                    }
+                    return Err(format!(
+                        "Page {page} has reached the maximum number of marks."
+                    ));
+                }
+                doc_added.push(mark.id.clone());
+            }
+            drop(doc);
+            added.push((doc_rc, doc_added));
+        }
+        Ok(())
+    }
+
+    fn ai_unspawn_mark_group(&mut self, group_id: &str) {
+        if !self.ai_mark_spawned.remove(group_id) {
+            return;
+        }
+        let Some(group) = self
+            .ai_mark_proposals
+            .values()
+            .flatten()
+            .find(|group| group.id == group_id)
+            .cloned()
+        else {
+            return;
+        };
+        for item in &group.marks {
+            if let Some(doc_rc) = self.documents.get(&item.document_path) {
+                doc_rc
+                    .borrow_mut()
+                    .remove_ai_annotations_now(std::slice::from_ref(&item.mark.id));
+            }
+        }
+    }
+
+    /// Unspawn every pending proposal of a conversation (when another turn
+    /// starts, so the old row falls back to View changes).
+    fn ai_unspawn_pending_marks(&mut self, conversation_id: &str) {
+        let group_ids: Vec<String> = self
+            .ai_mark_proposals
+            .get(conversation_id)
+            .into_iter()
+            .flatten()
+            .filter(|group| group.status == AiMarkStatus::Pending)
+            .map(|group| group.id.clone())
+            .collect();
+        for group_id in group_ids {
+            self.ai_unspawn_mark_group(&group_id);
+        }
+    }
+
+    fn ai_abandon_mark_proposals(&mut self, conversation_id: &str) {
+        let groups = self
+            .ai_mark_proposals
+            .get(conversation_id)
+            .cloned()
+            .unwrap_or_default();
+        for group in groups {
+            self.ai_unspawn_mark_group(&group.id);
+        }
+        self.ai_mark_active_groups
+            .retain(|(conversation, _), _| conversation != conversation_id);
+    }
+
+    /// A closed document loses its in-memory pending marks, so mark any
+    /// spawned proposals for that book as unspawned (View changes).
+    fn ai_unspawn_doc_groups(&mut self, document_path: &str) {
+        let group_ids: Vec<String> = self
+            .ai_mark_proposals
+            .values()
+            .flatten()
+            .filter(|group| {
+                group.status == AiMarkStatus::Pending
+                    && group
+                        .marks
+                        .iter()
+                        .any(|item| item.document_path.eq_ignore_ascii_case(document_path))
+            })
+            .map(|group| group.id.clone())
+            .collect();
+        for group_id in group_ids {
+            self.ai_mark_spawned.remove(&group_id);
+        }
+    }
+
+    fn ai_confirm_mark_proposal(&mut self, conversation_id: &str, group: &AiMarkProposal) {
+        let mut by_doc: Vec<(String, Vec<&Annotation>)> = Vec::new();
+        for item in &group.marks {
+            if let Some((_, marks)) = by_doc
+                .iter_mut()
+                .find(|(path, _)| path.eq_ignore_ascii_case(&item.document_path))
+            {
+                marks.push(&item.mark);
+            } else {
+                by_doc.push((item.document_path.clone(), vec![&item.mark]));
+            }
+        }
+        for (path, _) in &by_doc {
+            if !self.documents.contains_key(path) && self.storage.book_by_path(path).is_none() {
+                self.set_toast("Open the book to confirm these marks.".to_string());
+                return;
+            }
+        }
+        for (path, marks) in by_doc {
+            if let Some(doc_rc) = self.documents.get(&path).cloned() {
+                let mut doc = doc_rc.borrow_mut();
+                for mark in marks {
+                    if !doc.annotations.iter().any(|a| a.id == mark.id)
+                        && !doc.add_annotation(mark.clone())
+                    {
+                        let page = mark.page;
+                        drop(doc);
+                        self.set_toast(format!(
+                            "Page {page} has reached the maximum number of marks."
+                        ));
+                        return;
+                    }
+                }
+                let ids = group.mark_ids_for_document(&path);
+                doc.confirm_ai_annotations(&ids);
+            } else if let Some(book) = self.storage.book_by_path(&path) {
+                let mut all = self.storage.annotations_for_book(book.id);
+                let mut changed_pages = HashSet::new();
+                for mark in marks {
+                    if !all.iter().any(|existing| existing.id == mark.id) {
+                        all.push(mark.clone());
+                        changed_pages.insert(mark.page);
+                    }
+                }
+                for page in changed_pages {
+                    let page_marks: Vec<Annotation> = all
+                        .iter()
+                        .filter(|mark| mark.page == page)
+                        .cloned()
+                        .collect();
+                    if let Err(error) =
+                        self.storage
+                            .replace_page_annotations(book.id, page, &page_marks)
+                    {
+                        self.set_toast(format!("Couldn't save the AI marks: {error}"));
+                        return;
+                    }
+                }
+            }
+        }
+        self.ai_mark_spawned.remove(&group.id);
+        self.ai_set_mark_status(conversation_id, &group.id, AiMarkStatus::Confirmed);
+        self.ai_save_mark_proposals(conversation_id);
+    }
+
+    fn ai_discard_mark_proposal(&mut self, conversation_id: &str, group: &AiMarkProposal) {
+        let mut by_doc: Vec<(String, Vec<String>)> = Vec::new();
+        for item in &group.marks {
+            if let Some((_, ids)) = by_doc
+                .iter_mut()
+                .find(|(path, _)| path.eq_ignore_ascii_case(&item.document_path))
+            {
+                ids.push(item.mark.id.clone());
+            } else {
+                by_doc.push((item.document_path.clone(), vec![item.mark.id.clone()]));
+            }
+        }
+        for (path, ids) in by_doc {
+            if let Some(doc_rc) = self.documents.get(&path).cloned() {
+                doc_rc.borrow_mut().remove_ai_annotations(&ids);
+            } else if let Some(book) = self.storage.book_by_path(&path) {
+                let all = self.storage.annotations_for_book(book.id);
+                let mut pages = HashSet::new();
+                for mark in &all {
+                    if ids.contains(&mark.id) {
+                        pages.insert(mark.page);
+                    }
+                }
+                for page in pages {
+                    let remaining: Vec<Annotation> = all
+                        .iter()
+                        .filter(|mark| mark.page == page && !ids.contains(&mark.id))
+                        .cloned()
+                        .collect();
+                    let _ = self
+                        .storage
+                        .replace_page_annotations(book.id, page, &remaining);
+                }
+            }
+        }
+        self.ai_mark_spawned.remove(&group.id);
+        self.ai_set_mark_status(conversation_id, &group.id, AiMarkStatus::Discarded);
+        self.ai_save_mark_proposals(conversation_id);
+    }
+
+    fn ai_handle_mark_proposal_action(&mut self, group_id: &str, action: AiMarkProposalButton) {
+        let Some((conversation_id, group)) =
+            self.ai_mark_proposals
+                .iter()
+                .find_map(|(conversation_id, groups)| {
+                    groups
+                        .iter()
+                        .find(|group| group.id == group_id)
+                        .map(|group| (conversation_id.clone(), group.clone()))
+                })
+        else {
+            return;
+        };
+        if group.status != AiMarkStatus::Pending {
+            return;
+        }
+        match action {
+            AiMarkProposalButton::View => {
+                if let Err(message) = self.ai_spawn_mark_group(&group) {
+                    self.set_toast(message);
+                    return;
+                }
+                self.ai_mark_spawned.insert(group.id.clone());
+            }
+            AiMarkProposalButton::Confirm => {
+                self.ai_confirm_mark_proposal(&conversation_id, &group);
+            }
+            AiMarkProposalButton::Discard => {
+                self.ai_discard_mark_proposal(&conversation_id, &group);
+            }
+        }
     }
 
     /// Create the SQLite conversation record for a draft once its first reply
@@ -10102,6 +10571,7 @@ impl JpdfApp {
         {
             tab.saved = true;
         }
+        self.ai_save_mark_proposals(conversation_id);
         true
     }
 
@@ -10120,18 +10590,6 @@ impl JpdfApp {
             }
         }
         fallback
-    }
-
-    fn ai_current_overlays_by_book(&self) -> HashMap<String, Vec<OverlayMark>> {
-        let mut out = HashMap::new();
-        for (book_path, conversation_id) in &self.ai_active_conversation {
-            if let Some(overlays) = self.ai_overlays.get(conversation_id)
-                && !overlays.is_empty()
-            {
-                out.insert(book_path.clone(), overlays.clone());
-            }
-        }
-        out
     }
 }
 
@@ -10272,7 +10730,7 @@ impl JpdfApp {
         self.ai_next_turn_id += 1;
         let (
             conversation_id,
-            book_path,
+            _book_path,
             book_title,
             session_id,
             history,
@@ -10284,11 +10742,10 @@ impl JpdfApp {
             explicit_mode,
             workflow_mode,
         ) = job_info;
+        self.ai_unspawn_pending_marks(&conversation_id);
         if explicit_mode.is_some() {
             self.ai_set_pending_workflow(&conversation_id, None);
         }
-        self.ai_active_conversation
-            .insert(book_path, conversation_id.clone());
         let mut instructions = tools::system_prompt(&book_title, supports_images);
         instructions.push_str(&tools::general_custom_instructions_prompt(
             &self.settings.ai_custom_instructions,
@@ -10725,7 +11182,7 @@ impl JpdfApp {
                     let _ = reply.send(ToolReply::error("The AI conversation is no longer open."));
                     return;
                 };
-                self.ai_handle_tool_request(ctx, tab_id, call_id, name, arguments, reply);
+                self.ai_handle_tool_request(ctx, tab_id, turn_id, call_id, name, arguments, reply);
             }
             AgentEvent::ToolFinished {
                 conversation_id,
@@ -10771,28 +11228,6 @@ impl JpdfApp {
                     );
                 }
                 self.workspace_dirty = true;
-            }
-            AgentEvent::Overlays {
-                conversation_id,
-                marks,
-            } => {
-                let book_path = {
-                    let Some(tab) = self
-                        .ai_tabs
-                        .values()
-                        .find(|tab| tab.conversation_id == conversation_id)
-                    else {
-                        return;
-                    };
-                    tab.book_path.clone()
-                };
-                self.ai_overlays
-                    .entry(conversation_id.clone())
-                    .or_default()
-                    .extend(marks);
-                self.ai_active_conversation
-                    .insert(book_path, conversation_id.clone());
-                self.ai_persist_conversation(&conversation_id);
             }
             AgentEvent::Completed {
                 conversation_id,
@@ -11668,15 +12103,10 @@ impl JpdfApp {
             .map(|info| info.supports_images)
             .unwrap_or(true);
         let session_id = tab.session_id.clone();
-        let book_path = tab.book_path.clone();
         let book_title = tab.book_title.clone();
         let saved = tab.saved;
-        let overlays = self
-            .ai_overlays
-            .get(&conversation_id)
-            .cloned()
-            .unwrap_or_default();
         let mut history = (*tab.history).clone();
+        self.ai_unspawn_pending_marks(&conversation_id);
         history.push(workflow::hidden_turn_history_item());
         history.push(workflow::hidden_user_history_item(prompt));
         let history = Arc::new(history);
@@ -11707,12 +12137,9 @@ impl JpdfApp {
             let _ = self.storage.save_ai_conversation_state(
                 &conversation_id,
                 &history,
-                &overlays,
                 util::now_unix_secs(),
             );
         }
-        self.ai_active_conversation
-            .insert(book_path, conversation_id.clone());
         let mut instructions = tools::system_prompt(&book_title, supports_images);
         instructions.push_str(&tools::general_custom_instructions_prompt(
             &self.settings.ai_custom_instructions,
@@ -12235,6 +12662,67 @@ impl JpdfApp {
         }
     }
 
+    fn ai_poll_mark_jobs(&mut self) {
+        let mut index = 0;
+        while index < self.ai_pending_highlights.len() {
+            let received = match self.ai_pending_highlights[index].receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("The highlight couldn't be resolved.".to_string()))
+                }
+            };
+            let Some(result) = received else {
+                index += 1;
+                continue;
+            };
+            let pending = self.ai_pending_highlights.remove(index);
+            if !self.ai_tabs.values().any(|tab| {
+                tab.conversation_id == pending.conversation_id
+                    && tab.active_turn_id == Some(pending.turn_id)
+            }) {
+                let _ = pending
+                    .reply
+                    .send(ToolReply::error("The AI conversation is no longer open."));
+                continue;
+            }
+            let rects = match result {
+                Ok(rects) => rects,
+                Err(message) => {
+                    let _ = pending.reply.send(ToolReply::error(message));
+                    continue;
+                }
+            };
+            let mark = Annotation {
+                id: new_mark_id(),
+                page: pending.page,
+                color: pending.color,
+                kind: AnnotationKind::Highlight {
+                    rects,
+                    text: pending.text.clone(),
+                },
+            };
+            match self.ai_record_mark_proposal(
+                &pending.conversation_id,
+                pending.turn_id,
+                &pending.call_id,
+                &pending.document_path,
+                mark,
+            ) {
+                Ok(()) => {
+                    let _ = pending.reply.send(ToolReply::text(format!(
+                        "Created a {} highlight on page {}. It is waiting for the user to confirm or discard it in the chat.",
+                        pending.color.name(),
+                        pending.page
+                    )));
+                }
+                Err(message) => {
+                    let _ = pending.reply.send(ToolReply::error(message));
+                }
+            }
+        }
+    }
+
     fn ai_poll_workflow_jobs(&mut self) {
         let mut index = 0;
         while index < self.ai_pending_slide_batches.len() {
@@ -12386,10 +12874,12 @@ impl JpdfApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ai_handle_tool_request(
         &mut self,
         _ctx: &egui::Context,
         tab_id: TabId,
+        turn_id: u64,
         call_id: String,
         name: String,
         arguments: serde_json::Value,
@@ -12466,7 +12956,7 @@ impl JpdfApp {
                 });
             }
             "get_outline" | "search_document" | "get_page_text" | "render_page"
-            | "render_region" | "highlight_text" => {
+            | "render_region" => {
                 let resolved = self.ai_resolve_document(&book_path, &book_title, &arguments);
                 let (path, _title, _pages, _open) = match resolved {
                     Ok(value) => value,
@@ -12538,29 +13028,6 @@ impl JpdfApp {
                             page,
                             rect: NormRect::new(x, y, width, height),
                             max_width,
-                            reply,
-                        })
-                    }
-                    "highlight_text" => {
-                        let Some(page) = Self::ai_arg_usize(&arguments, "page") else {
-                            let _ = reply.send(ToolReply::error("Page number is missing."));
-                            return;
-                        };
-                        let Some(text) = Self::ai_arg_str(&arguments, "text")
-                            .map(str::trim)
-                            .filter(|text| !text.is_empty())
-                        else {
-                            let _ = reply.send(ToolReply::error("Text to highlight is missing."));
-                            return;
-                        };
-                        if self.documents.contains_key(&path) {
-                            self.ai_active_conversation
-                                .insert(book_path.clone(), conversation_id.clone());
-                        }
-                        Some(PdfJob::HighlightText {
-                            path,
-                            page,
-                            text: text.to_string(),
                             reply,
                         })
                     }
@@ -12683,83 +13150,199 @@ impl JpdfApp {
                     ));
                     return;
                 }
-                self.ai_active_conversation
-                    .insert(book_path.clone(), conversation_id.clone());
                 let _ = reply.send(ToolReply::text(format!("Moved the viewer to page {page}.")));
             }
-            "draw_rectangle" => {
-                let (Some(page), Some(x), Some(y), Some(width), Some(height)) = (
-                    Self::ai_arg_usize(&arguments, "page"),
-                    Self::ai_arg_f32(&arguments, "x"),
-                    Self::ai_arg_f32(&arguments, "y"),
-                    Self::ai_arg_f32(&arguments, "width"),
-                    Self::ai_arg_f32(&arguments, "height"),
-                ) else {
-                    let _ = reply.send(ToolReply::error(
-                        "Rectangle needs page, x, y, width and height.",
-                    ));
+            "add_note" => {
+                let Some(page) = Self::ai_arg_usize(&arguments, "page") else {
+                    let _ = reply.send(ToolReply::error("Page number is missing."));
                     return;
                 };
-                let label = Self::ai_arg_str(&arguments, "label").map(str::to_string);
-                let Some(mark) =
-                    OverlayMark::from_input(page, NormRect::new(x, y, width, height), label)
+                let Some(text) = Self::ai_arg_str(&arguments, "text")
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
                 else {
+                    let _ = reply.send(ToolReply::error("Note text is missing."));
+                    return;
+                };
+                let text: String = text
+                    .chars()
+                    .take(crate::storage::limits::MAX_NOTE_CHARS)
+                    .collect();
+                let color = match Self::ai_arg_str(&arguments, "color")
+                    .map(str::trim)
+                    .filter(|color| !color.is_empty())
+                {
+                    None => MarkColor::Yellow,
+                    Some(name) => match MarkColor::parse(&name.to_ascii_lowercase()) {
+                        Some(color) if MarkColor::note_palette().contains(&color) => color,
+                        _ => {
+                            let _ = reply.send(ToolReply::error(
+                                "Note colour must be yellow, green, blue or pink.",
+                            ));
+                            return;
+                        }
+                    },
+                };
+                let resolved = self.ai_resolve_document(&book_path, &book_title, &arguments);
+                let (path, _title, _pages, _open) = match resolved {
+                    Ok(value) => value,
+                    Err(message) => {
+                        let _ = reply.send(ToolReply::error(message));
+                        return;
+                    }
+                };
+                let Some(doc_rc) = self.documents.get(&path).cloned() else {
                     let _ = reply.send(ToolReply::error(
-                        "The rectangle coordinates are outside the page.",
+                        "This book isn't open in a viewer right now.",
                     ));
                     return;
                 };
-                self.ai_overlays
-                    .entry(conversation_id.clone())
-                    .or_default()
-                    .push(mark);
-                self.ai_active_conversation
-                    .insert(book_path.clone(), conversation_id.clone());
-                self.ai_persist_conversation(&conversation_id);
-                let _ = reply.send(ToolReply::text(format!(
-                    "Drew a temporary rectangle on page {page}."
-                )));
-            }
-            "add_temporary_note" => {
-                let (Some(page), Some(x), Some(y), Some(text)) = (
-                    Self::ai_arg_usize(&arguments, "page"),
-                    Self::ai_arg_f32(&arguments, "x"),
-                    Self::ai_arg_f32(&arguments, "y"),
-                    Self::ai_arg_str(&arguments, "text")
-                        .map(str::trim)
-                        .filter(|text| !text.is_empty()),
-                ) else {
-                    let _ = reply.send(ToolReply::error(
-                        "A temporary note needs page, x, y and text.",
-                    ));
+                let page_count = doc_rc.borrow().page_count();
+                if page == 0 || page > page_count {
+                    let _ = reply.send(ToolReply::error(format!(
+                        "Page {page} is out of range (the document has {page_count} pages)."
+                    )));
                     return;
+                }
+                let x_arg = arguments.get("x").filter(|value| !value.is_null());
+                let y_arg = arguments.get("y").filter(|value| !value.is_null());
+                let (x, y) = match (x_arg, y_arg) {
+                    (None, None) => {
+                        let existing_notes = doc_rc
+                            .borrow()
+                            .annotations
+                            .iter()
+                            .filter(|annotation| {
+                                annotation.page == page
+                                    && matches!(annotation.kind, AnnotationKind::Note { .. })
+                            })
+                            .count();
+                        (
+                            0.68,
+                            (0.08 + existing_notes as f32 * 0.06).clamp(0.04, 0.84),
+                        )
+                    }
+                    (Some(_), Some(_)) => {
+                        let (Some(x), Some(y)) = (
+                            Self::ai_arg_f32(&arguments, "x"),
+                            Self::ai_arg_f32(&arguments, "y"),
+                        ) else {
+                            let _ = reply.send(ToolReply::error(
+                                "Note position x and y must be numbers between 0 and 1.",
+                            ));
+                            return;
+                        };
+                        if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+                            let _ = reply.send(ToolReply::error(
+                                "Note position x and y must be between 0 and 1.",
+                            ));
+                            return;
+                        }
+                        (x, y)
+                    }
+                    _ => {
+                        let _ = reply.send(ToolReply::error(
+                            "Provide both x and y, or omit both to place the note automatically.",
+                        ));
+                        return;
+                    }
                 };
-                let text: String = text.chars().take(600).collect();
-                let mark = OverlayMark {
+                let mark = Annotation {
+                    id: new_mark_id(),
                     page,
-                    kind: OverlayKind::Note {
-                        point: NormPoint {
-                            x: x.clamp(0.0, 0.98),
-                            y: y.clamp(0.0, 0.98),
-                        },
+                    color,
+                    kind: AnnotationKind::Note {
+                        x: crate::storage::round_norm(x),
+                        y: crate::storage::round_norm(y),
                         text,
                     },
                 };
-                self.ai_overlays
-                    .entry(conversation_id.clone())
-                    .or_default()
-                    .push(mark);
-                self.ai_active_conversation
-                    .insert(book_path.clone(), conversation_id.clone());
-                self.ai_persist_conversation(&conversation_id);
-                let _ = reply.send(ToolReply::text(format!(
-                    "Added a temporary note on page {page}."
-                )));
+                match self.ai_record_mark_proposal(&conversation_id, turn_id, &call_id, &path, mark)
+                {
+                    Ok(()) => {
+                        let _ = reply.send(ToolReply::text(format!(
+                            "Created a {} note on page {page}. It is waiting for the user to confirm or discard it in the chat.",
+                            color.name()
+                        )));
+                    }
+                    Err(message) => {
+                        let _ = reply.send(ToolReply::error(message));
+                    }
+                }
             }
-            "clear_overlays" => {
-                self.ai_overlays.insert(conversation_id.clone(), Vec::new());
-                self.ai_persist_conversation(&conversation_id);
-                let _ = reply.send(ToolReply::text("Cleared the temporary AI overlays."));
+            "add_highlight" => {
+                let Some(page) = Self::ai_arg_usize(&arguments, "page") else {
+                    let _ = reply.send(ToolReply::error("Page number is missing."));
+                    return;
+                };
+                let Some(text) = Self::ai_arg_str(&arguments, "text")
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                else {
+                    let _ = reply.send(ToolReply::error("Text to highlight is missing."));
+                    return;
+                };
+                let text: String = text
+                    .chars()
+                    .take(crate::storage::limits::MAX_HIGHLIGHT_TEXT)
+                    .collect();
+                let color = match Self::ai_arg_str(&arguments, "color")
+                    .map(str::trim)
+                    .filter(|color| !color.is_empty())
+                {
+                    None => MarkColor::Yellow,
+                    Some(name) => match MarkColor::parse(&name.to_ascii_lowercase()) {
+                        Some(color) if MarkColor::highlight_palette().contains(&color) => color,
+                        _ => {
+                            let _ = reply.send(ToolReply::error(
+                                "Highlight colour must be yellow, green, blue, pink or orange.",
+                            ));
+                            return;
+                        }
+                    },
+                };
+                let resolved = self.ai_resolve_document(&book_path, &book_title, &arguments);
+                let (path, _title, _pages, _open) = match resolved {
+                    Ok(value) => value,
+                    Err(message) => {
+                        let _ = reply.send(ToolReply::error(message));
+                        return;
+                    }
+                };
+                let Some(doc_rc) = self.documents.get(&path).cloned() else {
+                    let _ = reply.send(ToolReply::error(
+                        "This book isn't open in a viewer right now.",
+                    ));
+                    return;
+                };
+                let page_count = doc_rc.borrow().page_count();
+                if page == 0 || page > page_count {
+                    let _ = reply.send(ToolReply::error(format!(
+                        "Page {page} is out of range (the document has {page_count} pages)."
+                    )));
+                    return;
+                }
+                let (tx, rx) = mpsc::channel();
+                self.ai_pending_highlights.push(PendingAiHighlight {
+                    conversation_id: conversation_id.clone(),
+                    turn_id,
+                    call_id: call_id.clone(),
+                    document_path: path.clone(),
+                    page,
+                    text,
+                    color,
+                    reply,
+                    receiver: rx,
+                });
+                self.ai_pdf.request(PdfJob::ResolveHighlightText {
+                    path,
+                    page,
+                    text: Self::ai_arg_str(&arguments, "text")
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_string(),
+                    reply: tx,
+                });
             }
             "presentation_start" => {
                 let active_draft = self.ai_tabs.get(&tab_id).is_some_and(|tab| {
@@ -13403,6 +13986,7 @@ impl JpdfApp {
             QuizStep(String, QuizCardAction),
         }
         let mut actions: Vec<Action> = Vec::new();
+        let mut mark_actions: Vec<(String, AiMarkProposalButton)> = Vec::new();
 
         let composer_side = ((ui.available_width() - 780.0) * 0.5).clamp(16.0, 240.0) as i8;
         let mut model_anchor: Option<Response> = None;
@@ -14240,6 +14824,12 @@ impl JpdfApp {
                 };
                 let textures = &mut self.ai_image_textures;
                 let presentation_progress = &self.ai_presentation_progress;
+                let mark_proposals = self
+                    .ai_mark_proposals
+                    .get(&conversation_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let mark_spawned = &self.ai_mark_spawned;
                 let quiz_setups = &self.ai_quiz_setups;
                 let quiz_attempts = &mut self.ai_quiz_attempts;
                 let quiz_inputs = &mut self.ai_quiz_inputs;
@@ -14550,6 +15140,9 @@ impl JpdfApp {
                                                     start,
                                                     index,
                                                     &tab.tool_feedback,
+                                                    mark_proposals,
+                                                    mark_spawned,
+                                                    &mut mark_actions,
                                                 );
                                             }
                                         }
@@ -14639,6 +15232,9 @@ impl JpdfApp {
             });
 
         let ctx = ui.ctx().clone();
+        for (group_id, button) in mark_actions {
+            self.ai_handle_mark_proposal_action(&group_id, button);
+        }
         for action in actions {
             match action {
                 Action::SelectConversation(id) => {
@@ -16580,12 +17176,6 @@ impl eframe::App for JpdfApp {
 
         let workspace_visible = !self.show_library && !self.workspace.is_empty();
         let active_tab_id = self.workspace.active_tab();
-        if let Some(ai_id) = active_tab_id.filter(|id| self.ai_tabs.contains_key(id))
-            && let Some(tab) = self.ai_tabs.get(&ai_id)
-        {
-            self.ai_active_conversation
-                .insert(tab.book_path.clone(), tab.conversation_id.clone());
-        }
         if !workspace_visible {
             self.scroll_menu_open = false;
         }
@@ -23405,7 +23995,6 @@ mod tests {
                     serde_json::json!({"role": "user", "content": "Explain partial fractions"}),
                     serde_json::json!({"role": "assistant", "content": "Use decomposition."}),
                 ],
-                &[],
                 25,
             )
             .unwrap();
@@ -23697,5 +24286,177 @@ mod tests {
             &tab.composer_text,
             tab.mention.unwrap()
         ));
+    }
+
+    #[test]
+    fn ai_mark_proposal_row_shows_review_states_headless() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let pal = crate::theme::palette(false);
+        let mark = Annotation {
+            id: "ai-h".to_string(),
+            page: 1,
+            color: MarkColor::Yellow,
+            kind: AnnotationKind::Highlight {
+                rects: vec![NormRect::new(0.1, 0.2, 0.3, 0.04)],
+                text: "Term".to_string(),
+            },
+        };
+        let proposal = AiMarkProposal {
+            id: "marks-1".to_string(),
+            call_ids: vec!["call_1".to_string()],
+            status: AiMarkStatus::Pending,
+            marks: vec![AiMarkProposalItem {
+                document_path: r"C:\Books\Math.pdf".to_string(),
+                mark,
+            }],
+        };
+        let run = |proposal: &AiMarkProposal,
+                   spawned: bool|
+         -> (Option<(String, AiMarkProposalButton)>, Vec<String>) {
+            let mut clicked = None;
+            let mut texts = Vec::new();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 300.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                clicked = ai_mark_proposal_row_ui(ui, &pal, 1.0, proposal, spawned);
+            });
+            let mut shapes = output.shapes;
+            fn collect(shape: &egui::epaint::Shape, texts: &mut Vec<String>) {
+                match shape {
+                    egui::epaint::Shape::Text(text) => texts.push(text.galley.job.text.clone()),
+                    egui::epaint::Shape::Vec(list) => {
+                        for child in list {
+                            collect(child, texts);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for clipped in &shapes {
+                collect(&clipped.shape, &mut texts);
+            }
+            output.textures_delta.clear();
+            let _ = &mut shapes;
+            (clicked, texts)
+        };
+        let (clicked, texts) = run(&proposal, true);
+        assert!(clicked.is_none());
+        assert!(texts.iter().any(|text| text == "Confirm AI Marks"));
+        assert!(texts.iter().any(|text| text == "Discard"));
+        assert!(!texts.iter().any(|text| text == "View changes"));
+
+        let (clicked, texts) = run(&proposal, false);
+        assert!(clicked.is_none());
+        assert!(texts.iter().any(|text| text == "View changes"));
+        assert!(!texts.iter().any(|text| text == "Confirm AI Marks"));
+
+        let mut confirmed = proposal.clone();
+        confirmed.status = AiMarkStatus::Confirmed;
+        let (clicked, texts) = run(&confirmed, false);
+        assert!(clicked.is_none());
+        assert!(texts.iter().any(|text| text == "Confirmed"));
+        assert!(!texts.iter().any(|text| text == "View changes"));
+
+        let mut discarded = proposal;
+        discarded.status = AiMarkStatus::Discarded;
+        let (_, texts) = run(&discarded, false);
+        assert!(texts.iter().any(|text| text == "Discarded"));
+    }
+
+    #[test]
+    fn assistant_turn_shows_mark_review_row_only_for_mark_tools() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let pal = crate::theme::palette(false);
+        let entries = vec![
+            ChatEntry::Assistant {
+                text: "Here is the result.".to_string(),
+                reasoning: String::new(),
+                duration_ms: Some(1200),
+            },
+            ChatEntry::ToolCall {
+                call_id: "call_marks".to_string(),
+                name: "add_highlight".to_string(),
+                arguments: "{}".to_string(),
+                output_text: Some("Created a highlight.".to_string()),
+                output_images: 0,
+                is_error: false,
+            },
+        ];
+        let proposal = AiMarkProposal {
+            id: "marks-1".to_string(),
+            call_ids: vec!["call_marks".to_string()],
+            status: AiMarkStatus::Pending,
+            marks: Vec::new(),
+        };
+        let run = |entries: &[ChatEntry],
+                   proposals: &[AiMarkProposal],
+                   spawned: &HashSet<String>|
+         -> (Vec<(String, AiMarkProposalButton)>, Vec<String>) {
+            let mut actions = Vec::new();
+            let mut texts = Vec::new();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                ..Default::default()
+            };
+            let tool_feedback = HashMap::new();
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ai_assistant_turn_ui(
+                        ui,
+                        &pal,
+                        1.0,
+                        1,
+                        700.0,
+                        entries,
+                        0,
+                        entries.len(),
+                        &tool_feedback,
+                        proposals,
+                        spawned,
+                        &mut actions,
+                    );
+                });
+            });
+            fn collect(shape: &egui::epaint::Shape, texts: &mut Vec<String>) {
+                match shape {
+                    egui::epaint::Shape::Text(text) => texts.push(text.galley.job.text.clone()),
+                    egui::epaint::Shape::Vec(list) => {
+                        for child in list {
+                            collect(child, texts);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for clipped in &output.shapes {
+                collect(&clipped.shape, &mut texts);
+            }
+            output.textures_delta.clear();
+            (actions, texts)
+        };
+        let spawned = HashSet::from(["marks-1".to_string()]);
+        let (actions, texts) = run(&entries, std::slice::from_ref(&proposal), &spawned);
+        assert!(actions.is_empty());
+        assert!(texts.iter().any(|text| text == "Confirm AI Marks"));
+        assert!(texts.iter().any(|text| text == "Discard"));
+
+        let other_tool = vec![
+            entries[0].clone(),
+            ChatEntry::ToolCall {
+                call_id: "call_other".to_string(),
+                name: "get_page_text".to_string(),
+                arguments: "{}".to_string(),
+                output_text: Some("Text".to_string()),
+                output_images: 0,
+                is_error: false,
+            },
+        ];
+        let (_, texts) = run(&other_tool, std::slice::from_ref(&proposal), &spawned);
+        assert!(!texts.iter().any(|text| text == "Confirm AI Marks"));
+        assert!(!texts.iter().any(|text| text == "View changes"));
     }
 }

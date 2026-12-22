@@ -1,6 +1,7 @@
 What's new in jpdf v0.1.2
 
 - feat: @presentation and @quiz AI workflows with robot presentation tab, slide cards, endless live-graded quiz attempts and saved review cards
+- feat: AI-requested highlights and notes with Confirm AI Marks, Discard and persisted View changes review
 - feat: composer @ workflow picker with highlighted selected mentions and Settings → AI → Custom instructions subpage
 - fix: compare shortcut targets by canonical path in test
 - fix: clean up refresh icon arrowhead
