@@ -1219,14 +1219,14 @@ The installer is part of the product; keep it in sync with the app.
   The in-app Settings → Windows → "Set as default" button opens the same page.
 - **Uninstall:** Inno removes files, unins000.*, shortcut, registry keys and the
   Apps & Features entry (`UninstallDisplayIcon={app}\jpdf.exe`). Non-silent
-  uninstalls show a custom modal form (`CreateCustomForm`) with two
-  unchecked-by-default checkboxes — `Delete app data (...)` for
-  `%APPDATA%\jpdf` and `Delete Library folder` showing the effective Library path
-  read from `%APPDATA%\jpdf\library-path.txt` (falling back to
-  `{userdocs}\jpdf\Library`) — plus Uninstall (default) / Cancel;
+  uninstalls show a custom modal form (`CreateCustomForm`) with two checkboxes —
+  `Delete app data (...)` for `%APPDATA%\jpdf` is **checked by default** and
+  `Delete Library folder` showing the effective Library path read from
+  `%APPDATA%\jpdf\library-path.txt` (falling back to `{userdocs}\jpdf\Library`)
+  is **unchecked by default** — plus Uninstall (default) / Cancel;
   `CurUninstallStepChanged(usUninstall)` deletes only what was checked. Silent
   uninstalls (`UninstallSilent`) skip the form and delete neither app data nor
-  the Library folder. Never make data deletion the default.
+  the Library folder. The Library folder is never deleted unless explicitly checked.
 - **Icon pipeline:** edit `src/icon.rs`, run `cargo run --release --example gen_icon`
   (writes `assets/jpdf.ico`: DIB entries 16–128 px + PNG 256 px), commit the `.ico`,
   rebuild release (build.rs embeds icon + version fields) and rebuild the installer
@@ -1244,7 +1244,9 @@ The installer is part of the product; keep it in sync with the app.
   DisplayVersion, Publisher, DisplayIcon, UninstallString, QuietUninstallString);
   launch the installed app with a throw-away `JPDF_DATA_DIR`; verify
   `jpdf.exe --default-apps` / the in-app button opens Settings → Default apps → jpdf;
-  uninstall and confirm app/shortcut/registry gone and `%APPDATA%\jpdf` kept.
+  uninstall (silent) and confirm app/shortcut/registry gone and `%APPDATA%\jpdf`
+  and the Library kept; an interactive uninstall checks Delete app data by
+  default and leaves Delete Library folder unchecked.
   Automated tests must never launch the app against the real `%APPDATA%\jpdf`.
 
 ## Updates & releases

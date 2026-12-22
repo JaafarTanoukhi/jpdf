@@ -5,9 +5,9 @@
 ;   shortcuts  Start Menu (plus optional Desktop task, unchecked by default)
 ;   registry   HKCU only (no admin prompt / UAC)
 ;   uninstall  Settings > Apps > Installed apps (or the Start Menu's right-click
-;              Uninstall); a dialog offers unchecked-by-default checkboxes to
-;              also remove app data and the Library folder (silent uninstalls
-;              delete neither).
+;              Uninstall); a dialog offers two checkboxes: delete app data is
+;              checked by default and delete Library folder is unchecked by
+;              default (silent uninstalls delete neither).
 ;
 ; Build with installer\build.ps1 (passes AppVersion / AppVersion4 from Cargo.toml).
 ; Windows does not allow installers to set the default PDF handler silently, so
@@ -178,7 +178,7 @@ begin
     DataCheck.Height := ScaleY(20);
     DataCheck.Caption :=
       'Delete app data (settings, reading positions, highlights, notes and AI credentials)';
-    DataCheck.Checked := False;
+    DataCheck.Checked := True;
 
     DataPathLabel := TNewStaticText.Create(Form);
     DataPathLabel.Parent := Form;

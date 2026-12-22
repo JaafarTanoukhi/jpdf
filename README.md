@@ -359,12 +359,13 @@ wizard. It is a **per-user install** - no administrator rights or UAC prompt:
   jpdf, or right-click a PDF → *Open with* → jpdf → *Always*.
 - **Uninstall**: Settings → Apps → Installed apps → jpdf → Uninstall (or right-click
   the Start Menu shortcut). The uninstaller removes the app, shortcut, registry
-  entries and file-type registration. A dialog offers two checkboxes, both
-  unchecked by default: delete app data (`%APPDATA%\jpdf`: settings, reading
-  positions, highlights, notes and AI credentials) and delete the Library folder
+  entries and file-type registration. A dialog offers two checkboxes: delete app
+  data (`%APPDATA%\jpdf`: settings, reading positions, highlights, notes and AI
+  credentials) is checked by default, and delete the Library folder
   (`Documents\jpdf\Library` or the custom folder remembered in
-  `%APPDATA%\jpdf\library-path.txt`). Silent uninstalls (`unins000.exe
-  /VERYSILENT`) never prompt and delete neither app data nor the Library folder.
+  `%APPDATA%\jpdf\library-path.txt`) is unchecked by default. Silent uninstalls
+  (`unins000.exe /VERYSILENT`) never prompt and delete neither app data nor the
+  Library folder.
 
 Rebuild the installer after changing the app (requires Rust and
 [Inno Setup 6.3+](https://jrsoftware.org/isdl.php)):
