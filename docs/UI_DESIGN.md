@@ -744,11 +744,14 @@ all-caps); concrete numerals for page counts.
     `Name` + `Images` / `Text` caption and a Ghost "Refresh models" action),
     and `Default effort` (caption "Used for new AI conversations when the model
     supports it."; 160 px same-style dropdown showing Auto or the friendly
-    effort label, opening a 176 px popover of menu rows: Auto + the union of
-    efforts reported by enabled models in canonical order Minimal, Low, Medium,
-    High, Extra high, Max then custom names, checked current; empty state "No
-    effort options reported by providers."; stored as `Settings.ai_default_effort`,
-    empty = Auto and seeds new drafts only when the selected model reports that
+    effort label, opening a 176 px popover of menu rows: Auto + the efforts
+    reported by the selected Default model in canonical order Minimal, Low,
+    Medium, High, Extra high, Max then custom names, checked current; empty
+    state "No effort options reported for this model."; disabled/greyed with
+    hover tooltip "Choose a default model first." when no default model is
+    selected; changing Default model clears an unsupported effort; stored as
+    `Settings.ai_default_effort`, empty = Auto and seeds new drafts only when
+    the draft's model matches the selected Default model and reports that
     effort).
     Connecting Go verifies the key against models + usage before saving.
   - AI providers subpage (in-page Settings screen, not a modal; same sidebar,

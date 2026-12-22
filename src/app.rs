@@ -12219,6 +12219,16 @@ fn ai_model_efforts<'a>(
         .map(|info| info.reasoning_efforts.as_slice())
 }
 
+/// The explicitly selected Settings  AI Default model, if any.
+fn ai_selected_default_model(settings: &Settings) -> Option<(ProviderId, &str)> {
+    let model = settings.ai_default_model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    let provider = ProviderId::parse(&settings.ai_default_provider)?;
+    Some((provider, model))
+}
+
 /// Effort that will actually be sent/displayed: only values reported by the
 /// provider for this model survive once the model list is loaded.
 fn ai_effective_effort(
@@ -12265,13 +12275,17 @@ fn ai_resolve_effort_for_model(
     String::new()
 }
 
-/// Default effort seeded into a new conversation when its model reports it.
+/// Default effort seeded into a new conversation when the selected Default
+/// model matches and reports it.
 fn ai_default_effort_for(
     settings: &Settings,
     models: &[ModelInfo],
     provider: ProviderId,
     model: &str,
 ) -> String {
+    if ai_selected_default_model(settings) != Some((provider, model)) {
+        return String::new();
+    }
     let default = settings.ai_default_effort.trim();
     if default.is_empty() {
         return String::new();
@@ -12294,14 +12308,29 @@ fn ai_effort_rank(effort: &str) -> u8 {
     }
 }
 
-/// Union of efforts reported by enabled models, canonical order then name.
-fn ai_collect_reported_efforts(models: &[ModelInfo], settings: &Settings) -> Vec<String> {
+/// Apply a picked Default model, keeping the current default effort only when
+/// the new model reports it.
+fn ai_set_default_model(settings: &mut Settings, models: &[ModelInfo], selection: ModelSelection) {
+    settings.ai_default_provider = selection.provider.as_str().to_string();
+    settings.ai_default_model = selection.model;
+    let effort = ai_default_effort_for(
+        settings,
+        models,
+        selection.provider,
+        &settings.ai_default_model,
+    );
+    settings.ai_default_effort = effort;
+}
+
+/// Efforts reported by one model, canonical order then name.
+fn ai_collect_reported_efforts(
+    models: &[ModelInfo],
+    provider: ProviderId,
+    model: &str,
+) -> Vec<String> {
     let mut efforts: Vec<String> = Vec::new();
-    for info in models {
-        if !ai_model_enabled(settings, info.provider, &info.id) {
-            continue;
-        }
-        for effort in &info.reasoning_efforts {
+    if let Some(reported) = ai_model_efforts(models, provider, model) {
+        for effort in reported {
             if !efforts.contains(effort) {
                 efforts.push(effort.clone());
             }
@@ -12354,10 +12383,23 @@ fn ai_provider_divider(ui: &mut Ui, pal: &Palette) {
 }
 
 /// Secondary-style 30 px dropdown trigger for Settings → AI pickers.
-fn ai_settings_dropdown_button(ui: &mut Ui, pal: &Palette, width: f32, label: &str) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
+fn ai_settings_dropdown_button(
+    ui: &mut Ui,
+    pal: &Palette,
+    width: f32,
+    label: &str,
+    enabled: bool,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(width, 30.0),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
     let painter = ui.painter().with_clip_rect(ui.clip_rect());
-    let hovered = response.hovered();
+    let hovered = enabled && response.hovered();
     let radius = CornerRadius::same(4);
     painter.rect_filled(rect, radius, if hovered { pal.hover } else { pal.surface });
     painter.rect_stroke(
@@ -12372,13 +12414,13 @@ fn ai_settings_dropdown_button(ui: &mut Ui, pal: &Palette, width: f32, label: &s
         (rect.width() - 20.0 - 18.0 - 4.0).max(0.0),
         label,
         fonts::ui_medium(12.5),
-        pal.ink,
+        if enabled { pal.ink } else { pal.faint },
     );
     paint_icon(
         &painter,
         Rect::from_center_size(pos2(rect.max.x - 14.0, rect.center().y), Vec2::splat(13.0)),
         Icon::ChevronDown,
-        pal.muted,
+        if enabled { pal.muted } else { pal.faint },
         1.6,
     );
     if hovered {
@@ -12623,7 +12665,8 @@ impl JpdfApp {
                 true,
                 236.0,
                 |ui| {
-                    let response = ai_settings_dropdown_button(ui, pal, 236.0, &current_label);
+                    let response =
+                        ai_settings_dropdown_button(ui, pal, 236.0, &current_label, true);
                     if response.clicked() {
                         open = !open;
                     }
@@ -12745,13 +12788,21 @@ impl JpdfApp {
             );
             ai_state.settings_model_open = open;
             if let Some(selection) = picked_default {
-                settings.ai_default_provider = selection.provider.as_str().to_string();
-                settings.ai_default_model = selection.model;
+                ai_set_default_model(settings, &models, selection);
             }
 
-            let reported_efforts = ai_collect_reported_efforts(&models, settings);
-            let effort_label = ai_effort_label(&settings.ai_default_effort);
-            let mut effort_open = ai_state.settings_effort_open;
+            let default_model = ai_selected_default_model(settings);
+            let effort_enabled = default_model.is_some();
+            let reported_efforts = default_model
+                .map(|(provider, model)| ai_collect_reported_efforts(&models, provider, model))
+                .unwrap_or_default();
+            let effective_effort = default_model
+                .map(|(provider, model)| {
+                    ai_effective_effort(&models, provider, model, &settings.ai_default_effort)
+                })
+                .unwrap_or_default();
+            let effort_label = ai_effort_label(&effective_effort);
+            let mut effort_open = effort_enabled && ai_state.settings_effort_open;
             let mut picked_effort: Option<String> = None;
             setting_row(
                 ui,
@@ -12761,68 +12812,76 @@ impl JpdfApp {
                 true,
                 160.0,
                 |ui| {
-                    let response = ai_settings_dropdown_button(ui, pal, 160.0, &effort_label);
-                    if response.clicked() {
+                    let response =
+                        ai_settings_dropdown_button(ui, pal, 160.0, &effort_label, effort_enabled);
+                    let response = if effort_enabled {
+                        response
+                    } else {
+                        response.on_hover_text("Choose a default model first.")
+                    };
+                    if effort_enabled && response.clicked() {
                         effort_open = !effort_open;
                     }
-                    let mut is_open = effort_open;
-                    Popup::from_response(&response)
-                        .open_bool(&mut is_open)
-                        .kind(PopupKind::Menu)
-                        .layout(Layout::top_down_justified(Align::Min))
-                        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-                        .align(RectAlign::BOTTOM_END)
-                        .gap(6.0)
-                        .width(176.0)
-                        .frame(popover_frame(pal))
-                        .show(|ui| {
-                            ui.set_width(164.0);
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            if menu_item(
-                                ui,
-                                pal,
-                                None,
-                                "Auto",
-                                None,
-                                Some(settings.ai_default_effort.is_empty()),
-                            )
-                            .clicked()
-                            {
-                                picked_effort = Some(String::new());
-                            }
-                            for effort in &reported_efforts {
-                                let label = ai_effort_label(effort);
+                    let mut is_open = effort_enabled && effort_open;
+                    if effort_enabled {
+                        Popup::from_response(&response)
+                            .open_bool(&mut is_open)
+                            .kind(PopupKind::Menu)
+                            .layout(Layout::top_down_justified(Align::Min))
+                            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                            .align(RectAlign::BOTTOM_END)
+                            .gap(6.0)
+                            .width(176.0)
+                            .frame(popover_frame(pal))
+                            .show(|ui| {
+                                ui.set_width(164.0);
+                                ui.spacing_mut().item_spacing.y = 0.0;
                                 if menu_item(
                                     ui,
                                     pal,
                                     None,
-                                    &label,
+                                    "Auto",
                                     None,
-                                    Some(settings.ai_default_effort == *effort),
+                                    Some(effective_effort.is_empty()),
                                 )
                                 .clicked()
                                 {
-                                    picked_effort = Some(effort.clone());
+                                    picked_effort = Some(String::new());
                                 }
-                            }
-                            if reported_efforts.is_empty() {
-                                ui.add_space(4.0);
-                                let message = if loading {
-                                    "Loading models…"
-                                } else {
-                                    "No effort options reported by providers."
-                                };
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(message)
-                                            .font(fonts::ui(11.5))
-                                            .color(pal.muted),
+                                for effort in &reported_efforts {
+                                    let label = ai_effort_label(effort);
+                                    if menu_item(
+                                        ui,
+                                        pal,
+                                        None,
+                                        &label,
+                                        None,
+                                        Some(effective_effort == *effort),
                                     )
-                                    .wrap(),
-                                );
-                                ui.add_space(4.0);
-                            }
-                        });
+                                    .clicked()
+                                    {
+                                        picked_effort = Some(effort.clone());
+                                    }
+                                }
+                                if reported_efforts.is_empty() {
+                                    ui.add_space(4.0);
+                                    let message = if loading {
+                                        "Loading models…"
+                                    } else {
+                                        "No effort options reported for this model."
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(message)
+                                                .font(fonts::ui(11.5))
+                                                .color(pal.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add_space(4.0);
+                                }
+                            });
+                    }
                     if picked_effort.is_some() {
                         is_open = false;
                     }
@@ -13376,6 +13435,7 @@ impl JpdfApp {
                     {
                         self.settings.ai_default_provider.clear();
                         self.settings.ai_default_model.clear();
+                        self.settings.ai_default_effort.clear();
                     }
                     if let Err(error) = self.storage.save_settings(&self.settings) {
                         self.set_toast(format!("Couldn't save settings: {error}"));
@@ -19985,6 +20045,8 @@ mod tests {
     #[test]
     fn ai_effort_lists_and_defaults_follow_provider_values() {
         let mut settings = Settings {
+            ai_default_provider: ProviderId::OpenCodeGo.as_str().to_string(),
+            ai_default_model: "deepseek".to_string(),
             ai_default_effort: "max".to_string(),
             ..Default::default()
         };
@@ -20050,6 +20112,18 @@ mod tests {
             ai_default_effort_for(&settings, &models, ProviderId::OpenCodeGo, "plain"),
             ""
         );
+        let mut no_default_model = settings.clone();
+        no_default_model.ai_default_provider.clear();
+        no_default_model.ai_default_model.clear();
+        assert_eq!(
+            ai_default_effort_for(
+                &no_default_model,
+                &models,
+                ProviderId::OpenCodeGo,
+                "deepseek"
+            ),
+            ""
+        );
         assert_eq!(
             ai_resolve_effort_for_model(
                 &settings,
@@ -20073,10 +20147,46 @@ mod tests {
             ai_resolve_effort_for_model(&settings, &models, ProviderId::OpenCodeGo, "deepseek", ""),
             ""
         );
-        assert_eq!(
-            ai_collect_reported_efforts(&models, &settings),
-            vec!["minimal", "low", "medium", "high", "xhigh", "max"]
+        let mut picked = settings.clone();
+        picked.ai_default_effort = "max".to_string();
+        ai_set_default_model(
+            &mut picked,
+            &models,
+            ModelSelection {
+                provider: ProviderId::ChatGpt,
+                model: "gpt".to_string(),
+            },
         );
+        assert_eq!(picked.ai_default_effort, "");
+        picked.ai_default_effort = "low".to_string();
+        ai_set_default_model(
+            &mut picked,
+            &models,
+            ModelSelection {
+                provider: ProviderId::OpenCodeGo,
+                model: "deepseek".to_string(),
+            },
+        );
+        assert_eq!(picked.ai_default_effort, "low");
+        ai_set_default_model(
+            &mut picked,
+            &models,
+            ModelSelection {
+                provider: ProviderId::OpenCodeGo,
+                model: "plain".to_string(),
+            },
+        );
+        assert_eq!(picked.ai_default_effort, "");
+        assert_eq!(
+            ai_collect_reported_efforts(&models, ProviderId::OpenCodeGo, "deepseek"),
+            vec!["low", "high", "max"]
+        );
+        assert_eq!(
+            ai_collect_reported_efforts(&models, ProviderId::ChatGpt, "gpt"),
+            vec!["minimal", "low", "medium", "high", "xhigh"]
+        );
+        assert!(ai_collect_reported_efforts(&models, ProviderId::OpenCodeGo, "plain").is_empty());
+        assert!(ai_collect_reported_efforts(&models, ProviderId::OpenCodeGo, "missing").is_empty());
     }
 
     #[test]

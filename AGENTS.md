@@ -432,10 +432,13 @@ too narrow for model + effort + Clock + Send. Picking a value syncs every tab of
 that conversation and updates the saved SQLite record; changing models keeps
 the current effort if the new model reports it, otherwise falls back to
 `Settings.ai_default_effort` when supported, else Auto (Auto stays Auto).
-Settings → AI's "Default effort" row offers Auto plus the union of efforts
-reported by enabled models (canonical order: Minimal, Low, Medium, High, Extra
-high, Max, then custom names) and seeds new drafts when the selected model
-supports it.
+Settings → AI's "Default effort" row offers Auto plus the efforts reported by
+the model selected in Default model (canonical order: Minimal, Low, Medium,
+High, Extra high, Max, then custom names). When no default model is selected
+the control is disabled/greyed and shows the hover tooltip "Choose a default
+model first."; changing Default model clears an effort the new model does not
+report, and the stored default effort seeds new drafts only when the draft's
+model matches the selected Default model and reports it.
 
 AI image thumbnails (decoded PNGs in transcript user turns or composer chips)
 are clickable: they open a foreground `egui::Modal` over `pal.scrim` showing the
@@ -978,11 +981,13 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   only the active ChatGPT profile counts as connected when `status == Connected`
   or sharing is enabled) + Secondary "Manage providers" button, `Default model`
   with the provider-grouped picker/Refresh models popover, and `Default effort`
-  (160×30 same style dropdown, tooltip-free; summary Auto or friendly effort
-  label, popover Auto + provider-reported effort union with check list and "No
-  effort options reported by providers." when empty; caption "Used for new AI
-  conversations when the model supports it."; stored as
-  `Settings.ai_default_effort`, empty = Auto)),
+  (160×30 same style dropdown; summary Auto or friendly effort label, popover
+  Auto + efforts reported by the selected Default model in canonical order with
+  check list and "No effort options reported for this model." when empty;
+  disabled/greyed with hover tooltip "Choose a default model first." when no
+  default model is selected; caption "Used for new AI conversations when the
+  model supports it."; stored as `Settings.ai_default_effort`, empty = Auto;
+  changing Default model clears an effort the new model does not report)),
   Reading (Reopen where I left off, Remember view for each book,
   Remember tabs and splits for each book, Reopen last session on launch
   default off / "Restore open tabs, splits and pop-outs at launch. Off starts in

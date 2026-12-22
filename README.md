@@ -94,8 +94,9 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   **AI** has three rows — **Providers** (a quiet summary plus **Manage providers**,
   which opens the in-page **AI providers** subpage), **Default model** (model picker
   grouped by provider), and **Default effort** (Auto or any effort level reported
-  by the loaded models; used for new conversations when the selected model supports
-  it). The subpage has one flat panel per provider: **ChatGPT plan**
+  by the model selected in Default model; used for new conversations when the
+  selected model supports it; disabled with a tooltip when no default model is
+  selected). The subpage has one flat panel per provider: **ChatGPT plan**
   connects with the official **Sign in with ChatGPT** flow (ChatGPT Plus/Pro plan
   usage) and notes that plan usage is managed in ChatGPT settings (with **Manage
   usage**); **OpenCode Go** connects with a personal API key and shows 5-hour, weekly
