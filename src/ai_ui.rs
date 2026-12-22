@@ -231,6 +231,7 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
                 continue;
             }
             let (text, _) = text_from_content(item.get("content").unwrap_or(&Value::Null));
+            let text = crate::ai::responses::strip_dsml_tool_markup(&text);
             if text.trim().is_empty() {
                 continue;
             }
@@ -314,6 +315,7 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
             }
             Some("assistant") => {
                 let (text, _) = text_from_content(item.get("content").unwrap_or(&Value::Null));
+                let text = crate::ai::responses::strip_dsml_tool_markup(&text);
                 if !text.trim().is_empty() {
                     if let Some((_, existing_text)) = assistant_run.as_mut() {
                         if !existing_text.is_empty() {
@@ -3204,6 +3206,25 @@ mod tests {
         assert_eq!(format_elapsed_ms(7_400), "7s");
         assert_eq!(format_elapsed_ms(65_000), "1m 5s");
         assert_eq!(format_elapsed_ms(3_600_000), "1h 0m");
+    }
+
+    #[test]
+    fn parse_history_strips_legacy_dsml_tool_markup() {
+        let p = "<\u{ff5c}\u{ff5c}DSML\u{ff5c}\u{ff5c}";
+        let c = "</\u{ff5c}\u{ff5c}DSML\u{ff5c}\u{ff5c}";
+        let markup = format!(
+            "{p} calls>\n{p} invoke name=\"get_page_text\">\n{p} parameter name=\"page\" string=\"false\">11{c} parameter>\n{c} invoke>\n{c} calls>"
+        );
+        let history = vec![
+            serde_json::json!({"role": "user", "content": "question"}),
+            serde_json::json!({
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": markup}]
+            }),
+        ];
+        let entries = parse_history(&history);
+        assert_eq!(entries.len(), 1);
+        assert!(matches!(&entries[0], ChatEntry::User { .. }));
     }
 
     #[test]

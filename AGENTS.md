@@ -92,7 +92,7 @@ checkout.
 
 ```sh
 cargo check --all-targets          # must finish with 0 warnings
-cargo test                         # 196 tests: 180 lib + 7 engine + 6 perf + 3 real books
+cargo test                         # 199 tests: 183 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 5 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -492,12 +492,18 @@ tokens (BookOpen/FileText icon, truncated filename, `PDF · N pages` / `Text · 
 ready), with remove X tooltips ("Remove image" / "Remove attachment"); errors use
 the existing error card without blocking other attachments. Requests stream through
 `http::stream_request` with a `CancelToken`; agent turns run on a background thread
-with UI tool round-trips (max 8 tool rounds, then one answer-only request),
-cancelled/final-step tool calls get replayable synthetic outputs, and errors
-persist partial text. `responses::prepare_input` keeps only the newest two images
+with UI tool round-trips (max 8 tool rounds, then one answer-only request whose
+instructions explicitly disable tools and tool-call markup), cancelled/final-step
+tool calls get replayable synthetic outputs, and errors persist partial text.
+DeepSeek/OpenCode Go DSML tool-call markup emitted inside assistant text is
+stripped from visible/stored messages and converted into synthetic
+`function_call` items (legacy raw-DSML assistant messages are stripped when
+loading/sending); `responses::prepare_input` keeps only the newest two images
 inline, replaces older/user images with text placeholders, strips images for
-text-only models, counts file blocks as text and drops oldest whole user turns over
-the ~400k-char request budget while the local transcript stays complete. PDF tool
+text-only models, counts file blocks as text, counts image parts as a small
+fixed size (not base64 chars) so large renders never evict earlier turns, and
+drops oldest whole user turns over the ~400k-char request budget while the local
+transcript stays complete. PDF tool
 work uses one background `PdfWorker` thread (text/search/render/highlight rects/
 attachment extraction); highlight outputs feed the same `ToolReply.overlays` path as
 direct overlay tools. Tool errors are persisted as `Error: ...` outputs so reloaded
@@ -1085,8 +1091,9 @@ Previous memory work is load-bearing; keep it intact:
   `user32.dll` clipboard reads). Agent turns run on a spawned thread; PDF tool work
   runs on one `PdfWorker` thread (its own short-lived hayro parse per job, no caches
   retained); sign-in/model/key checks run on background threads. Requests only carry
-  the newest two images inline and drop the oldest turns over budget while SQLite
-  keeps the full transcript. Never keep rendered tool images/PDFs alive in extra
+  the newest two images inline and drop the oldest turns over budget (image parts
+  count as a small fixed size, not base64 chars) while SQLite keeps the full
+  transcript. Never keep rendered tool images/PDFs alive in extra
   caches beyond the transcript/store.
 - Release binary budget: keep `jpdf.exe` around 19.5 MB (17.1 MB before AI + ~2.4 MB
   for the native AI harness UI/agent code and strings), `jpdf-cli` around 6.5 MB. Do

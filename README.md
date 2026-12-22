@@ -555,8 +555,9 @@ other. For ad-hoc profiling on any PDF use `jpdf-cli bench <pdf> [pages] [width_
   and `serde_json`, Windows CNG for random/OAuth signature verification and DPAPI
   for credentials. PDF tool work (text, search, renders, highlights) runs on one
   background worker thread; requests keep only the newest two images inline and
-  drop the oldest whole turns when over budget while the local transcript stays
-  complete.
+  drop the oldest whole turns when the text budget is exceeded (image payloads
+  count as a small fixed size, not base64 chars) while the local transcript
+  stays complete.
 - **Compact text layers**: glyph strings are packed into one buffer per page and glyph records
   are fixed 32-byte entries (a 5,700-glyph page is ~184 KB instead of ~0.5 MB with thousands
   of tiny allocations). The text-layer cache is bounded to 64 pages, so long reading sessions

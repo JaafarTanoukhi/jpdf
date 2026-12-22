@@ -201,6 +201,303 @@ pub fn turn_timing_item(duration_ms: u64) -> Value {
     json!({ "type": TURN_TIMING_ITEM_TYPE, "duration_ms": duration_ms })
 }
 
+fn dsml_tag_name(body: &str) -> String {
+    body.split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn dsml_is_calls_tag(name: &str) -> bool {
+    matches!(name, "calls" | "function_calls" | "tool_calls")
+}
+
+fn dsml_tag_attr(body: &str, key: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let needle = format!("{key}={quote}");
+        if let Some(pos) = body.find(&needle) {
+            let rest = &body[pos + needle.len()..];
+            if let Some(end) = rest.find(quote) {
+                return Some(rest[..end].to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parse a DeepSeek DSML tag at byte offset `start`, returning the offset after
+/// `>`, whether it is closing, and the trimmed tag body.
+fn parse_dsml_tag(text: &str, start: usize) -> Option<(usize, bool, String)> {
+    let after_lt = text.get(start..)?.strip_prefix('<')?;
+    let (closing, after_slash) = match after_lt.strip_prefix('/') {
+        Some(rest) => (true, rest),
+        None => (false, after_lt),
+    };
+    let marker = [
+        "\u{ff5c}\u{ff5c}DSML\u{ff5c}\u{ff5c}",
+        "||DSML||",
+        "|DSML|",
+    ]
+    .iter()
+    .find(|marker| after_slash.starts_with(**marker))?;
+    let body_start = start + 1 + if closing { 1 } else { 0 } + marker.len();
+    let rel_end = text.get(body_start..)?.find('>')?;
+    let body = text[body_start..body_start + rel_end].trim().to_string();
+    Some((body_start + rel_end + 1, closing, body))
+}
+
+fn parse_dsml_invokes(block: &str) -> Vec<ToolCallRequest> {
+    let mut calls = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = block[cursor..].find('<') {
+        let tag_start = cursor + rel;
+        let Some((tag_end, closing, body)) = parse_dsml_tag(block, tag_start) else {
+            let ch = block[tag_start..].chars().next().unwrap_or('<');
+            cursor = tag_start + ch.len_utf8();
+            continue;
+        };
+        if closing || dsml_tag_name(&body) != "invoke" {
+            cursor = tag_end;
+            continue;
+        }
+        let Some(name) = dsml_tag_attr(&body, "name").filter(|name| !name.trim().is_empty())
+        else {
+            cursor = tag_end;
+            continue;
+        };
+        let mut params = serde_json::Map::new();
+        let mut scan = tag_end;
+        let mut invoke_end = block.len();
+        while let Some(rel2) = block[scan..].find('<') {
+            let pos = scan + rel2;
+            let Some((end2, closing2, body2)) = parse_dsml_tag(block, pos) else {
+                scan = pos + 1;
+                continue;
+            };
+            let tag2 = dsml_tag_name(&body2);
+            if closing2 && tag2 == "invoke" {
+                invoke_end = end2;
+                break;
+            }
+            if !closing2
+                && tag2 == "parameter"
+                && let Some(param_name) = dsml_tag_attr(&body2, "name")
+            {
+                let mut value_scan = end2;
+                let mut value_end = None;
+                while let Some(rel3) = block[value_scan..].find('<') {
+                    let pos3 = value_scan + rel3;
+                    if let Some((end3, closing3, body3)) = parse_dsml_tag(block, pos3) {
+                        if closing3 && dsml_tag_name(&body3) == "parameter" {
+                            value_end = Some((pos3, end3));
+                            break;
+                        }
+                        value_scan = end3;
+                    } else {
+                        value_scan = pos3 + 1;
+                    }
+                }
+                if let Some((raw_end, after)) = value_end {
+                    let raw = &block[end2..raw_end];
+                    let value = match dsml_tag_attr(&body2, "string").as_deref() {
+                        Some("false") => serde_json::from_str::<Value>(raw.trim())
+                            .unwrap_or_else(|_| Value::String(raw.to_string())),
+                        _ => Value::String(raw.to_string()),
+                    };
+                    params.insert(param_name, value);
+                    scan = after;
+                    continue;
+                }
+            }
+            scan = end2;
+        }
+        calls.push(ToolCallRequest {
+            call_id: format!("dsml_{}", calls.len()),
+            name,
+            arguments: Value::Object(params).to_string(),
+        });
+        cursor = invoke_end.max(tag_end);
+    }
+    calls
+}
+
+/// Some providers (DeepSeek via OpenCode Go) may emit tool calls as DSML
+/// markup inside assistant text, especially when tools are withheld on the
+/// final answer-only request. Strip those blocks from visible text and turn
+/// them into ordinary tool call requests.
+pub fn extract_dsml_tool_calls(text: &str) -> (String, Vec<ToolCallRequest>) {
+    let mut cleaned = String::with_capacity(text.len());
+    let mut calls = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = text[cursor..].find('<') {
+        let start = cursor + rel;
+        if let Some((tag_end, closing, body)) = parse_dsml_tag(text, start) {
+            if !closing && dsml_is_calls_tag(&dsml_tag_name(&body)) {
+                let mut scan = tag_end;
+                let mut close = None;
+                while let Some(rel2) = text[scan..].find('<') {
+                    let pos = scan + rel2;
+                    if let Some((end2, closing2, body2)) = parse_dsml_tag(text, pos) {
+                        if closing2 && dsml_is_calls_tag(&dsml_tag_name(&body2)) {
+                            close = Some((pos, end2));
+                            break;
+                        }
+                    }
+                    scan = pos + 1;
+                }
+                cleaned.push_str(&text[cursor..start]);
+                if let Some((block_end, after_close)) = close {
+                    calls.extend(parse_dsml_invokes(&text[tag_end..block_end]));
+                    cursor = after_close;
+                } else {
+                    calls.extend(parse_dsml_invokes(&text[tag_end..]));
+                    cursor = text.len();
+                }
+                continue;
+            }
+        }
+        let ch = text[start..].chars().next().unwrap_or('<');
+        cleaned.push_str(&text[cursor..start]);
+        cleaned.push(ch);
+        cursor = start + ch.len_utf8();
+    }
+    cleaned.push_str(&text[cursor..]);
+    let cleaned = if calls.is_empty() {
+        text.to_string()
+    } else {
+        cleaned.trim().to_string()
+    };
+    (cleaned, calls)
+}
+
+pub fn strip_dsml_tool_markup(text: &str) -> String {
+    extract_dsml_tool_calls(text).0
+}
+
+fn clean_dsml_from_message_item(item: &mut Value) -> (Vec<ToolCallRequest>, bool) {
+    let mut calls = Vec::new();
+    let mut remove = false;
+    let Some(content) = item.get_mut("content") else {
+        return (calls, remove);
+    };
+    match content {
+        Value::String(text) => {
+            if text.contains("DSML") {
+                let (clean, extracted) = extract_dsml_tool_calls(text);
+                if !extracted.is_empty() {
+                    calls.extend(extracted);
+                    if clean.trim().is_empty() {
+                        remove = true;
+                    } else {
+                        *text = clean;
+                    }
+                }
+            }
+        }
+        Value::Array(parts) => {
+            let has_dsml = parts.iter().any(|part| {
+                part.get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.contains("DSML"))
+            });
+            if has_dsml {
+                let old = std::mem::take(parts);
+                let mut kept = Vec::with_capacity(old.len());
+                for mut part in old {
+                    let part_type = part.get("type").and_then(Value::as_str).unwrap_or("");
+                    let key = if part_type == "refusal" { "refusal" } else { "text" };
+                    let is_text = matches!(
+                        part_type,
+                        "output_text" | "text" | "input_text" | "refusal"
+                    );
+                    if is_text
+                        && let Some(text) = part.get(key).and_then(Value::as_str).map(str::to_string)
+                    {
+                        let (clean, extracted) = extract_dsml_tool_calls(&text);
+                        if !extracted.is_empty() {
+                            calls.extend(extracted);
+                            if clean.trim().is_empty() {
+                                continue;
+                            }
+                            part[key] = Value::String(clean);
+                        }
+                    }
+                    kept.push(part);
+                }
+                if kept.is_empty() {
+                    remove = true;
+                } else {
+                    *parts = kept;
+                }
+            }
+        }
+        _ => {}
+    }
+    (calls, remove)
+}
+
+/// Strip DSML tool-call markup from assistant output items and append synthetic
+/// `function_call` items so they are replayed and executed like native calls.
+pub fn extract_dsml_output_tool_calls(output_items: &mut Vec<Value>) -> Vec<ToolCallRequest> {
+    let mut calls = Vec::new();
+    let mut index = 0usize;
+    while index < output_items.len() {
+        if output_items[index].get("role").and_then(Value::as_str) != Some("assistant") {
+            index += 1;
+            continue;
+        }
+        let (item_calls, remove_item) =
+            clean_dsml_from_message_item(&mut output_items[index]);
+        if item_calls.is_empty() && !remove_item {
+            index += 1;
+            continue;
+        }
+        let insert_at = if remove_item {
+            output_items.remove(index);
+            index
+        } else {
+            index + 1
+        };
+        let mut inserted = 0usize;
+        for mut call in item_calls {
+            call.call_id = format!(
+                "dsml_{}",
+                util::random_uuid_v4().unwrap_or_else(|_| call.call_id.clone())
+            );
+            output_items.insert(
+                insert_at + inserted,
+                json!({
+                    "type": "function_call",
+                    "id": format!("dsml_fc_{}", call.call_id),
+                    "call_id": call.call_id,
+                    "name": call.name,
+                    "arguments": call.arguments,
+                }),
+            );
+            calls.push(call);
+            inserted += 1;
+        }
+        index = insert_at + inserted;
+    }
+    calls
+}
+
+fn strip_legacy_dsml_from_items(items: &mut Vec<Value>) {
+    let mut index = 0usize;
+    while index < items.len() {
+        if items[index].get("role").and_then(Value::as_str) != Some("assistant") {
+            index += 1;
+            continue;
+        }
+        let (_, remove) = clean_dsml_from_message_item(&mut items[index]);
+        if remove {
+            items.remove(index);
+        } else {
+            index += 1;
+        }
+    }
+}
+
 /// Approximate character budget for one request's input history (roughly
 /// 100k tokens). Older user turns are omitted before sending once the input
 /// exceeds this; the full transcript stays in the local database for display.
@@ -237,10 +534,25 @@ fn sanitize_images(item: &mut Value, supports_images: bool, keep: &mut usize) {
     }
 }
 
-fn json_size(item: &Value) -> usize {
-    serde_json::to_string(item)
-        .map(|text| text.chars().count())
-        .unwrap_or(0)
+fn json_size(value: &Value) -> usize {
+    match value {
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some("input_image") {
+                // Images are tokenized by dimensions; counting their base64
+                // payload as text chars would evict earlier conversation turns.
+                return 16;
+            }
+            map.iter()
+                .map(|(key, value)| key.chars().count() + 1 + json_size(value) + 1)
+                .sum::<usize>()
+                + 2
+        }
+        Value::Array(items) => items.iter().map(|item| json_size(item) + 1).sum::<usize>() + 2,
+        Value::String(text) => text.chars().count() + 2,
+        Value::Number(number) => number.to_string().len(),
+        Value::Bool(_) => 4,
+        Value::Null => 4,
+    }
 }
 
 /// Build the request input from the persisted transcript: keep only the newest
@@ -263,6 +575,7 @@ fn prepare_input_with_budget(
         })
         .cloned()
         .collect();
+    strip_legacy_dsml_from_items(&mut items);
     let mut keep = RECENT_IMAGE_LIMIT;
     for item in items.iter_mut().rev() {
         sanitize_images(item, supports_images, &mut keep);
@@ -1336,6 +1649,94 @@ mod tests {
         assert_eq!(prepared[0]["role"], "user");
         assert_eq!(prepared[1]["content"], "Answer");
         assert_eq!(prepared[2]["role"], "user");
+    }
+
+    #[test]
+    fn prepare_input_keeps_history_when_latest_images_are_large() {
+        let big = ImageAttachment {
+            name: "page.png".to_string(),
+            media_type: "image/png".to_string(),
+            base64: "A".repeat(600_000),
+        };
+        let history = vec![
+            user_input_item("first question", &[], &[]),
+            json!({"role": "assistant", "content": "first answer"}),
+            user_input_item("second question", std::slice::from_ref(&big), &[]),
+            function_call_output_item(
+                "call_big",
+                &ToolResultContent {
+                    text: "Rendered page.".to_string(),
+                    images: vec![big.clone()],
+                    is_error: false,
+                },
+            ),
+        ];
+        let prepared = prepare_input(&history, true);
+        assert_eq!(prepared.len(), history.len());
+        assert_eq!(prepared[0]["content"], "first question");
+        assert!(prepared.iter().all(|item| {
+            item.get("content")
+                .and_then(Value::as_str)
+                .is_none_or(|text| !text.contains("omitted"))
+        }));
+        let has_image = |item: &Value| {
+            item.get("content")
+                .or_else(|| item.get("output"))
+                .and_then(Value::as_array)
+                .is_some_and(|parts| {
+                    parts.iter().any(|part| {
+                        part.get("type").and_then(Value::as_str) == Some("input_image")
+                    })
+                })
+        };
+        assert!(has_image(&prepared[2]));
+        assert!(has_image(&prepared[3]));
+    }
+
+    #[test]
+    fn extract_dsml_tool_calls_recovers_deepseek_tool_markup() {
+        let p = "<\u{ff5c}\u{ff5c}DSML\u{ff5c}\u{ff5c}";
+        let c = "</\u{ff5c}\u{ff5c}DSML\u{ff5c}\u{ff5c}";
+        let markup = format!(
+            "{p} calls>\n{p} invoke name=\"get_page_text\">\n{p} parameter name=\"page\" string=\"false\">11{c} parameter>\n{c} invoke>\n{p} invoke name=\"render_page\">\n{p} parameter name=\"page\" string=\"false\">5{c} parameter>\n{p} parameter name=\"label\" string=\"true\">cover{c} parameter>\n{c} invoke>\n{c} calls>"
+        );
+        let (clean, calls) = extract_dsml_tool_calls(&format!("Before.\n{markup}\nAfter."));
+        assert!(!clean.contains("DSML"));
+        assert!(clean.contains("Before."));
+        assert!(clean.contains("After."));
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "get_page_text");
+        let args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(args["page"], 11);
+        assert_eq!(calls[1].name, "render_page");
+        let args: Value = serde_json::from_str(&calls[1].arguments).unwrap();
+        assert_eq!(args["page"], 5);
+        assert_eq!(args["label"], "cover");
+
+        let mut output_items = vec![json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": format!("Checking pages.\n{markup}")}]
+        })];
+        let calls = extract_dsml_output_tool_calls(&mut output_items);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(output_items.len(), 3);
+        assert_eq!(output_items[0]["role"], "assistant");
+        let text = output_items[0]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(text, "Checking pages.");
+        assert_eq!(output_items[1]["type"], "function_call");
+        assert_eq!(output_items[1]["name"], "get_page_text");
+        assert_eq!(output_items[2]["type"], "function_call");
+        assert_ne!(output_items[1]["call_id"], output_items[2]["call_id"]);
+
+        // Legacy raw-DSML assistant messages are stripped from requests (and
+        // empty ones are dropped) so old conversations stay usable.
+        let legacy = vec![
+            user_input_item("question", &[], &[]),
+            json!({"role": "assistant", "content": markup}),
+        ];
+        let prepared = prepare_input(&legacy, true);
+        assert_eq!(prepared.len(), 1);
     }
 
     #[test]

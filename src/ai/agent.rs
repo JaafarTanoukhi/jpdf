@@ -401,6 +401,11 @@ pub fn run(job: AgentJob) {
         }
         let offer_tools = tool_rounds < MAX_TOOL_STEPS;
         let offered: &[ToolSpec] = if offer_tools { &tool_specs } else { &[] };
+        let final_instructions = (!offer_tools).then(|| {
+            format!(
+                "{instructions}\n\nAll tool calls are disabled for this final response. Do not call tools or emit tool-call markup. Answer the user's question now using the information already gathered."
+            )
+        });
         let config = match resolve_request(&backend, &session_id) {
             Ok(config) => config,
             Err(error) => {
@@ -412,7 +417,7 @@ pub fn run(job: AgentJob) {
         let body = responses::build_request_body(
             backend.provider,
             &backend.model,
-            &instructions,
+            final_instructions.as_deref().unwrap_or(&instructions),
             &input_for_request,
             offered,
             (!backend.reasoning_effort.is_empty()).then_some(backend.reasoning_effort.as_str()),
@@ -503,11 +508,12 @@ pub fn run(job: AgentJob) {
                 output_items.push(responses::assistant_partial_item(&text));
             }
         }
+        let mut tool_calls = responses::response_tool_calls(&response);
+        tool_calls.extend(responses::extract_dsml_output_tool_calls(&mut output_items));
         history.extend(output_items);
         if !sink.history(&history) {
             return;
         }
-        let tool_calls = responses::response_tool_calls(&response);
         if tool_calls.is_empty() {
             sink.completed();
             return;
