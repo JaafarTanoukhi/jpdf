@@ -854,7 +854,10 @@ all-caps); concrete numerals for page counts.
   suppressed from live/parsed tool rows, and `TitleSuggested` updates every tab
   of that conversation (no prompt-derived fallback; manual rename wins). On
   `Completed` the draft is inserted into `ai_conversations` with that AI title
-  and saved with its history/overlays; cancelled/failed drafts stay unsaved.
+  and saved with its history/overlays; if the first turn finishes without a
+  title tool call, the agent performs one hidden title-only follow-up request
+  before `Completed` so the draft still gets an AI title (never added to the
+  visible history); cancelled/failed drafts stay unsaved.
   Duplicate tabs of one conversation keep the same history/title/saved state
   live across `HistoryUpdated`/`Completed`/title events; only one turn in that
   conversation may run at a time.

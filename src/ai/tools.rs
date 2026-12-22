@@ -292,7 +292,7 @@ pub fn title_tool_spec() -> ToolSpec {
 
 /// First-turn tool instruction appended to the system prompt.
 pub fn title_instruction() -> &'static str {
-    "On this first turn, start by calling set_conversation_title once with a short 3-6 word title for this conversation based on the user's request, then answer the request normally."
+    "Before any other tool call or answer on this first turn, call set_conversation_title exactly once with a short 3-6 word title for this conversation based on the user's request, then answer the request normally."
 }
 
 pub fn parse_title_tool_arguments(arguments: &str) -> Option<String> {

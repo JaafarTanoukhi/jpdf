@@ -350,6 +350,47 @@ fn execute_tool_call(
     Ok(reply)
 }
 
+/// Ask the model for a title when its first turn finished without calling the
+/// hidden title tool. Uses a small separate request so it cannot pollute the
+/// conversation history or show up as another visible turn.
+fn request_fallback_title(
+    backend: &AgentBackend,
+    session_id: &str,
+    user_request: &str,
+    cancel: &CancelToken,
+) -> Option<String> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let config = resolve_request(backend, session_id).ok()?;
+    let instructions = "Create a short 3-6 word title for a conversation that starts with the user's request below. Call set_conversation_title once with the title and nothing else. Do not answer the request.";
+    let input = vec![serde_json::json!({
+        "role": "user",
+        "content": format!("User request: {user_request}")
+    })];
+    let tools = [tools::title_tool_spec()];
+    let body = responses::build_request_body(
+        backend.provider,
+        &backend.model,
+        instructions,
+        input,
+        &tools,
+        None,
+    );
+    let response =
+        responses::stream_response(backend.provider, &config, &body, cancel, &mut |_| {}).ok()?;
+    let mut output_items = responses::response_output_items(&response);
+    let mut calls = responses::response_tool_calls(&response);
+    calls.extend(responses::extract_dsml_output_tool_calls(&mut output_items));
+    if let Some(call) = calls
+        .iter()
+        .find(|call| call.name == tools::TITLE_TOOL_NAME)
+    {
+        return tools::parse_title_tool_arguments(&call.arguments);
+    }
+    tools::sanitize_generated_title(&responses::response_text(&response))
+}
+
 /// Run one user turn to completion on a background thread.
 pub fn run(job: AgentJob) {
     let AgentJob {
@@ -373,6 +414,19 @@ pub fn run(job: AgentJob) {
         wake: &wake,
     };
 
+    let title_context = user_input.as_ref().map(|input| {
+        let mut parts = Vec::new();
+        if !input.text.trim().is_empty() {
+            parts.push(input.text.trim().to_string());
+        }
+        for file in &input.files {
+            parts.push(format!("Attached file: {}", file.name));
+        }
+        if parts.is_empty() && !input.images.is_empty() {
+            parts.push("Attached image in a PDF reader.".to_string());
+        }
+        parts.join("\n")
+    });
     if let Some(input) = user_input {
         history.push(responses::user_input_item(
             &input.text,
@@ -390,6 +444,7 @@ pub fn run(job: AgentJob) {
     }
     let available: HashSet<&'static str> = tool_specs.iter().map(|tool| tool.name).collect();
     let mut tool_rounds = 0usize;
+    let mut title_emitted = false;
 
     loop {
         if cancel.is_cancelled() {
@@ -507,6 +562,20 @@ pub fn run(job: AgentJob) {
             return;
         }
         if tool_calls.is_empty() {
+            if suggest_title && !title_emitted && !cancel.is_cancelled() {
+                let context = title_context
+                    .as_deref()
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or("New conversation");
+                if let Some(title) = request_fallback_title(&backend, &session_id, context, &cancel)
+                {
+                    let _ = sink.send(AgentEvent::TitleSuggested {
+                        conversation_id: conversation_id.clone(),
+                        turn_id,
+                        title,
+                    });
+                }
+            }
             sink.completed();
             return;
         }
@@ -543,11 +612,13 @@ pub fn run(job: AgentJob) {
             } else if suggest_title && call.name == tools::TITLE_TOOL_NAME {
                 match tools::parse_title_tool_arguments(&call.arguments) {
                     Some(title) => {
-                        sink.send(AgentEvent::TitleSuggested {
+                        if sink.send(AgentEvent::TitleSuggested {
                             conversation_id: conversation_id.clone(),
                             turn_id,
                             title,
-                        });
+                        }) {
+                            title_emitted = true;
+                        }
                         ToolReply::text("Conversation title recorded.")
                     }
                     None => ToolReply::error(
@@ -919,6 +990,100 @@ mod tests {
                 .iter()
                 .any(|item| item["output"] == "Conversation title recorded.")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn first_turn_without_title_call_uses_title_followup() {
+        let first = sse_completed(serde_json::json!({
+            "id": "resp_1",
+            "status": "completed",
+            "output": [
+                {"type": "message", "id": "msg_1", "role": "assistant", "content": [{"type": "output_text", "text": "You're on page 32."}]}
+            ]
+        }));
+        let second = sse_completed(serde_json::json!({
+            "id": "resp_2",
+            "status": "completed",
+            "output": [
+                {"type": "function_call", "id": "fc_t", "call_id": "call_title", "name": tools::TITLE_TOOL_NAME, "arguments": "{\"title\":\"Current page lookup\"}"}
+            ]
+        }));
+        let server = MockServer::start(vec![first, second]);
+        let (store, dir) = temp_store("title_followup");
+        let (tx, rx) = mpsc::channel();
+        let cancel = CancelToken::new();
+        let job = AgentJob {
+            turn_id: 1,
+            conversation_id: "conv_title_followup".to_string(),
+            backend: AgentBackend {
+                provider: ProviderId::OpenCodeGo,
+                model: "test-model".to_string(),
+                reasoning_effort: String::new(),
+                store,
+                chatgpt_endpoints: None,
+                go_url_override: Some(server.url.clone()),
+            },
+            session_id: "ses_test".to_string(),
+            instructions: format!("Be helpful.\n\n{}", tools::title_instruction()),
+            supports_images: false,
+            suggest_title: true,
+            history: Vec::new(),
+            user_input: Some(UserInput {
+                text: "what page am i on right now".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+            }),
+            cancel,
+            events: tx,
+            wake: Arc::new(|| {}),
+        };
+        let worker = std::thread::spawn(move || run(job));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut title = None;
+        let mut completed = false;
+        let mut title_before_completed = false;
+        let mut last_history: Vec<Value> = Vec::new();
+        while Instant::now() < deadline && !completed {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(AgentEvent::TitleSuggested { title: value, .. }) => title = Some(value),
+                Ok(AgentEvent::HistoryUpdated { history, .. }) => last_history = history,
+                Ok(AgentEvent::Completed { .. }) => {
+                    title_before_completed = title.is_some();
+                    completed = true;
+                }
+                Ok(AgentEvent::Failed { message, .. }) => panic!("agent failed: {message}"),
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        worker.join().unwrap();
+        assert!(completed);
+        assert!(title_before_completed);
+        assert_eq!(title.as_deref(), Some("Current page lookup"));
+        assert!(
+            !last_history.iter().any(|item| {
+                item.get("name").and_then(Value::as_str) == Some(tools::TITLE_TOOL_NAME)
+            }),
+            "history: {last_history:?}"
+        );
+        let bodies = server.finish();
+        assert_eq!(bodies.len(), 2);
+        let first_body: Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert!(
+            first_body["tools"]
+                .to_string()
+                .contains(tools::TITLE_TOOL_NAME)
+        );
+        let followup: Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert!(
+            followup["tools"]
+                .to_string()
+                .contains(tools::TITLE_TOOL_NAME)
+        );
+        let followup_input = followup["input"].to_string();
+        assert!(followup_input.contains("what page am i on right now"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

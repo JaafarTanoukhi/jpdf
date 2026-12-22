@@ -468,7 +468,10 @@ skipped, live `ToolStarted`/`ToolArgsDelta` suppressed) while the agent answers
 `Conversation title recorded.` internally and emits `AgentEvent::TitleSuggested`.
 The app normalizes the title (`sanitize_generated_title`: one line, ≤ 60 chars)
 and updates every tab showing that conversation (no title derived from the
-user's prompt; manual rename still wins). On `AgentEvent::Completed` for a
+user's prompt; manual rename still wins). If a draft's first turn finishes
+without a title tool call, the agent makes one short hidden title-only follow-up
+request before emitting `Completed` (never added to the visible history), so
+drafts still get an AI title. On `AgentEvent::Completed` for a
 draft, `ai_ensure_conversation_saved` inserts the SQLite record using the AI
 title, book/tab provider+model+session+created_at, marks all matching tabs
 saved and persists history/overlays; cancelled or failed drafts stay unsaved and

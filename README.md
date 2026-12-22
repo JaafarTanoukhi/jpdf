@@ -259,7 +259,8 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   tab-strip `+` starts a fresh unsaved draft conversation in a new AI chat tab in
   the same pane. A new chat is
   only a draft until its first reply arrives: the AI names the conversation
-  itself with a short title on that first reply, then the conversation is saved
+  itself with a short title on that first reply (with a hidden title-only
+  follow-up request if it skipped the title tool), then the conversation is saved
   to history with that title (empty or failed drafts never clutter history).
   Every model call
   is streamed and can be stopped mid-answer. The compact composer footer holds
