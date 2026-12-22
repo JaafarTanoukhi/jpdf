@@ -159,7 +159,11 @@ checkbox); moving rewrites stored book/layout/conversation paths and rekeys
 open documents so progress, marks and views follow the books. The chosen path
 is written to `%APPDATA%\jpdf\library-path.txt` for the uninstaller. External
 Explorer changes are picked up automatically (~800 ms while the Library page is
-visible) and via Refresh.
+visible) and via Refresh. Manual Refresh (Library and tab-picker) and automatic
+external-change refreshes hide the grid items (header stays) for a 100 ms
+old-Windows-style flash while preserving the grid scroll height, then show the
+refreshed items; other mutations (import, delete, rename, navigation) refresh
+without flashing.
 Minimal header: title row with clickable `Library`
 title (returns to the root), then a 102 px header canvas row aligned to the grid's
 visual bounds: breadcrumbs start at the first card column, the quiet count sits
@@ -379,19 +383,22 @@ crown): rail Chat button and `A` open a fresh AI chat tab for the book (new
 draft conversation id, session id and empty history — never another
 conversation's context), selection bar "Ask AI" (and the Ask tool `R` region
 drag) open it and send a crop/prompt to the composer. Existing conversations are
-reopened explicitly from the Clock Conversations popover; only the tab-strip `+`
-(or a restored duplicate) shares a conversation id.
+reopened explicitly from the Clock Conversations popover; its bottom "New chat"
+row starts a fresh draft in the same tab like switching history rows (closes the
+popover, focuses the composer, keeps the tab/pane/split, clears the active
+overlays and refuses with a toast while a response is running). The tab-strip
+`+` on an AI-active pane opens a fresh unsaved draft conversation in a new AI
+tab right after the source tab in the same pane (new conversation/session id,
+default model/effort, empty history/composer; tooltip "Start a new chat"), not
+a duplicate. Only restored duplicate saved tabs share a conversation id.
 Opening via those AI tools puts the AI tab in its own side-by-side pane on the
 right rather than as a new tab inside the PDF's pane: reuse an existing pane that
 holds only AI tabs, otherwise split the active pane to the right 50/50; an
 existing AI tab still sharing a pane with PDF tabs moves into its own right-hand
-pane. The pane tab-strip `+` on an AI-active pane creates another AI tab on the
-same conversation, inserted right after the source tab in the same pane (same
-conversation id/history/title, independent composer/scroll/zoom; tooltip "Open
-this conversation in another tab"); PDF-active panes keep the Open PDF in new
-tab picker, and pop-out AI strips hide `+`. There is no new-chat `+` near the
-model or in the composer. AI pop-out windows have only the 32 px tab strip, chat
-and composer.
+pane. PDF-active panes keep the Open PDF in new tab picker, and pop-out AI strips
+hide `+`. There is no new-chat `+` near the model or in the composer; New chat
+lives at the bottom of the conversations popover and the tab-strip `+` on an AI
+pane. AI pop-out windows have only the 32 px tab strip, chat and composer.
 
 When the active pane's active tab is an AI tab, the main window shows AI chrome
 at the same plane sizes: 48 px top bar with wordmark, conversation title,
@@ -493,6 +500,12 @@ moves a keyboard highlight (starts on the current conversation, else first
 result; mouse hover updates it; arrows are consumed before the single-line field
 so the caret doesn't jump), Enter opens the highlighted result, Esc closes;
 empty states read "No conversations yet." / "No matching conversations.".
+Below the results (and the empty state) sits a `New chat` row with the `Plus`
+icon after a hairline divider; clicking it closes the popover and starts a
+fresh draft conversation in the same tab like selecting a history row (new id,
+session id, default model/effort, empty composer and history; keeps the tab,
+pane and split; refuses with the running-turn toast while a response is in
+flight).
 Streaming Markdown with inline/display LaTeX math, reasoning and collapsible
 tool calls with stop/cancel. Each assistant turn is one outer collapsible work
 section: while running it reads `Working for Ns` with a live ticking timer
@@ -659,7 +672,7 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/theme.rs` | `Palette` tokens, `metrics::*`, `fonts::*` (bundled Source Sans 3 + Consolas hints/code), `install_fonts`, egui `Visuals` + style, WCAG helpers and design-system tests. |
 | `src/widgets.rs` | Standard components: `button`, `icon_button`, `rail_button`, `toolbar_button`, `segmented`, `scroll_layout_switch` (split Scroll button + direction dropdown), `switch`, `swatch_dot`, `menu_item`, `check_item`, `popover_frame`, `paint_truncated`, `paint_clamped`, width helpers. |
 | `src/icons.rs` | 24-unit vector icons painted with egui shapes (includes `Crown` for main tabs). Add new icons here (update `Icon::COUNT`). |
-| `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates, AI, and the AI providers subpage); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing; `+` duplicates the conversation into another AI tab on AI panes or opens the PDF picker on PDF tabs), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon for PDF panes; conversation-title top bar with AI transcript zoom and a quiet AI status bar on AI panes), AI chat UI/compact composer, click-to-view image lightbox modal, searchable conversations popover, deferred draft conversations + AI title tool, duplicate-tab sync, multi-kind attachment pipeline and chips, conversation lifecycle, agent-event and PDF-tool dispatch, modals; open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
+| `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates, AI, and the AI providers subpage); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing; `+` starts a fresh unsaved AI chat tab on AI panes or opens the PDF picker on PDF tabs), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon for PDF panes; conversation-title top bar with AI transcript zoom and a quiet AI status bar on AI panes), AI chat UI/compact composer, click-to-view image lightbox modal, searchable conversations popover, deferred draft conversations + AI title tool, duplicate-tab sync, multi-kind attachment pipeline and chips, conversation lifecycle, agent-event and PDF-tool dispatch, modals; open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
 | `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction, attached-file block headers + persistence markers), `agent.rs` (background turn loop + tool round-trips, hidden first-turn title tool/event), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/render/highlight worker + attachment text extraction), `tools.rs` (PDF tool schemas/prompt, title tool + sanitizer), `overlay.rs` (temporary overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
 | `src/ai_ui.rs` | AI transcript parser (`parse_history`, splitting attached-file blocks into chips), hand-rolled Markdown + LaTeX math renderer, background PNG decode + bounded LRU thumbnail texture cache with clickable thumbnails, model picker row, tool-name formatting. |
 | `src/history.rs` | Unified app undo/redo timeline: `HistoryEntry` (shared mark edits, scoped `ViewChange`s with `ViewSnapshot`s, `SelectionSnapshot` for active pane/tab/pop-out + `zoom_focus`), lazy coalescing (`close_pending`), `UndoCategories` ("Undo/Redo applies on") and pruning. |
@@ -738,9 +751,10 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   (`TAB_CLOSE_SIZE`; painted on the active tab and hover/focus, tooltip "Close
   tab") and a trailing 26 px `+` icon button that opens the
   Library tab popup (not the native file dialog) on a PDF-active pane; on an
-  AI-active pane it duplicates the current conversation into another AI tab in
-  the same pane (`strip_plus_action`: `DuplicateAiTab`; tooltip "Open this
-  conversation in another tab") instead of starting a new chat. Active
+  AI-active pane it starts a fresh unsaved draft conversation in a new AI tab
+  right after the source tab in the same pane (`strip_plus_action`: `NewAiChat`;
+  new id/session, default model/effort, empty history/composer; tooltip "Start
+  a new chat") instead of duplicating the current chat. Active
   pane's active tab = `accent_soft` fill, `accent_soft_border`
   hairline, `accent_text` `ui_medium` 12.5 title and a 2 px accent bottom bar;
   an inactive pane's selected tab = `surface_alt` + `hairline_soft` + `ink` (so
@@ -849,11 +863,13 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   combined button. Then Rotate right icon button; reading ribbon fills the middle;
   status text right. `PageUp`/`PageDown` step along the reading axis in Scroll and
   flip pages in Pages.
-- **Tool rail:** 36 px `rail_button`s (Select V, Note N, Marker P), `Scan`
-  "Ask AI about a region (R)" and `Chat` "AI chat (A)", hairline,
+- **Tool rail:** 36 px `rail_button`s (Select V, Note N, Marker P), hairline,
   Bookmark button (click toggles current page, drag onto a page bookmarks it),
-  hairline, then 26 px `swatch_dot`s for the active annotation tool only (4 note,
-  4 marker).
+  hairline, then — only when at least one AI provider is connected (ChatGPT
+  connected/sharing or OpenCode Go key set) — `Chat` "AI chat (A)" followed by
+  `Scan` "Ask AI about a region (R)", then hairline; without a connected
+  provider both AI buttons and their trailing hairline are omitted. Then 26 px
+  `swatch_dot`s for the active annotation tool only (4 note, 4 marker).
 - **Marks drawer:** header "Marks" + close only; By mark / By page segmented
   toggle bound to `Settings.group_marks_by` (default By mark). By mark groups:
   Bookmarks, Notes, Highlights, Drawings (sorted by page within a group); By page

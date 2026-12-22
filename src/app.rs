@@ -170,6 +170,9 @@ struct LibraryBrowserState {
     selection_anchor: Option<PathBuf>,
     /// Windows-style selection rectangle drag on empty grid space.
     marquee: Option<LibraryMarquee>,
+    /// Hide the grid briefly after a manual or external-change refresh so the
+    /// refreshed items reappear with an old-school flash.
+    refresh_flash_until: Option<Instant>,
 }
 
 /// Active background selection rectangle.
@@ -421,6 +424,12 @@ impl AiUiState {
 
     fn chatgpt_ready(&self) -> bool {
         self.active_summary().is_some_and(|profile| profile.sharing)
+    }
+
+    fn any_provider_connected(&self) -> bool {
+        self.active_summary()
+            .is_some_and(|profile| profile.status == ProfileStatus::Connected || profile.sharing)
+            || self.go_key_set
     }
 }
 
@@ -1173,6 +1182,9 @@ const STARTUP_NOTES_DELAY: Duration = Duration::from_millis(300);
 const UPDATE_RETRY_DELAY: Duration = Duration::from_secs(1);
 /// Coalesce bursts of workspace changes before writing workspace.json/book layouts.
 const WORKSPACE_SAVE_DELAY: Duration = Duration::from_millis(350);
+/// How long a manual or external-change Library refresh hides the items before
+/// showing the refreshed grid again.
+const LIBRARY_REFRESH_FLASH: Duration = Duration::from_millis(100);
 
 pub struct JpdfApp {
     storage: Storage,
@@ -1611,6 +1623,11 @@ impl JpdfApp {
     fn manual_refresh_library(&mut self) {
         self.invalidate_library_previews();
         self.refresh_all_library_browsers();
+        let until = Instant::now() + LIBRARY_REFRESH_FLASH;
+        self.library.refresh_flash_until = Some(until);
+        if let Some(picker) = self.tab_picker.as_mut() {
+            picker.browser.refresh_flash_until = Some(until);
+        }
     }
 
     fn reset_book_progress(&mut self, key: &str) {
@@ -2238,11 +2255,15 @@ impl JpdfApp {
     /// picker popup is visible. Returns true if entries changed.
     fn poll_library_external(&mut self) -> bool {
         let mut changed = false;
+        let flash_until = Instant::now() + LIBRARY_REFRESH_FLASH;
         if self.show_library && self.home_page == HomePage::Library && self.library_dialog.is_none()
         {
             let before = self.library.entries.clone();
             refresh_library_browser(&mut self.library, self.settings.recents_enabled);
             changed = before != self.library.entries;
+            if changed {
+                self.library.refresh_flash_until = Some(flash_until);
+            }
         }
         if self.tab_picker.is_some() && self.library_dialog.is_none() {
             let recents_enabled = self.settings.recents_enabled;
@@ -2250,9 +2271,12 @@ impl JpdfApp {
                 let before = picker.browser.entries.clone();
                 let before_all = picker.browser.all_books.len();
                 refresh_library_browser(&mut picker.browser, recents_enabled);
-                changed = changed
-                    || before != picker.browser.entries
+                let picker_changed = before != picker.browser.entries
                     || before_all != picker.browser.all_books.len();
+                if picker_changed {
+                    picker.browser.refresh_flash_until = Some(flash_until);
+                }
+                changed = changed || picker_changed;
             }
         }
         changed
@@ -4855,6 +4879,7 @@ impl JpdfApp {
         viewer: &mut Viewer,
         multiple: bool,
         bookmark_drag: &mut bool,
+        ai_available: bool,
     ) -> RailResult {
         let mut result = RailResult::default();
         let rail = ui.max_rect();
@@ -4963,51 +4988,53 @@ impl JpdfApp {
             );
         }
         y += 13.0;
-        // Ask AI region tool and AI chat entry.
-        {
-            let rect = Rect::from_min_size(pos2(cx - 18.0, y), Vec2::splat(36.0));
-            if rail_button(
-                ui,
-                pal,
-                rect,
-                base.with(("tool", Tool::Ask.label())),
-                Tool::Ask.icon(),
-                Tool::Ask.tooltip(),
-                viewer.tool == Tool::Ask,
-            )
-            .clicked()
+        if ai_available {
+            // AI chat entry, then Ask AI region tool.
             {
-                result.action = Some(ViewerAction::Tool(Tool::Ask));
+                let rect = Rect::from_min_size(pos2(cx - 18.0, y), Vec2::splat(36.0));
+                if rail_button(
+                    ui,
+                    pal,
+                    rect,
+                    base.with("ai-chat"),
+                    Icon::Chat,
+                    "AI chat (A)",
+                    false,
+                )
+                .clicked()
+                {
+                    result.open_ai = true;
+                }
+                y += 40.0;
             }
-            y += 40.0;
-        }
-        {
-            let rect = Rect::from_min_size(pos2(cx - 18.0, y), Vec2::splat(36.0));
-            if rail_button(
-                ui,
-                pal,
-                rect,
-                base.with("ai-chat"),
-                Icon::Chat,
-                "AI chat (A)",
-                false,
-            )
-            .clicked()
             {
-                result.open_ai = true;
+                let rect = Rect::from_min_size(pos2(cx - 18.0, y), Vec2::splat(36.0));
+                if rail_button(
+                    ui,
+                    pal,
+                    rect,
+                    base.with(("tool", Tool::Ask.label())),
+                    Tool::Ask.icon(),
+                    Tool::Ask.tooltip(),
+                    viewer.tool == Tool::Ask,
+                )
+                .clicked()
+                {
+                    result.action = Some(ViewerAction::Tool(Tool::Ask));
+                }
+                y += 40.0;
             }
-            y += 40.0;
+            y += 2.0;
+            {
+                let painter = ui.painter().with_clip_rect(ui.clip_rect());
+                painter.hline(
+                    (cx - 12.0)..=(cx + 12.0),
+                    y.round() + 0.5,
+                    Stroke::new(1.0, pal.hairline_soft),
+                );
+            }
+            y += 13.0;
         }
-        y += 2.0;
-        {
-            let painter = ui.painter().with_clip_rect(ui.clip_rect());
-            painter.hline(
-                (cx - 12.0)..=(cx + 12.0),
-                y.round() + 0.5,
-                Stroke::new(1.0, pal.hairline_soft),
-            );
-        }
-        y += 13.0;
         // Colour dots for the active annotation tool only.
         let palette: Option<(&'static [MarkColor], MarkColor, &'static str)> = match viewer.tool {
             Tool::Note => Some((MarkColor::note_palette(), viewer.note_color, "note")),
@@ -5843,6 +5870,7 @@ impl JpdfApp {
         }
         if actions.refresh {
             picker.browser.folder_previews.clear();
+            picker.browser.refresh_flash_until = Some(Instant::now() + LIBRARY_REFRESH_FLASH);
             nav_changed = true;
         }
         if nav_changed {
@@ -7169,6 +7197,7 @@ impl JpdfApp {
         let ctx = ui.ctx().clone();
         let mut open_ai_book: Option<(String, String)> = None;
         let mut focus_ai_tab: Option<TabId> = None;
+        let ai_available = self.ai_state.any_provider_connected();
         {
             let JpdfApp {
                 tabs,
@@ -7204,6 +7233,7 @@ impl JpdfApp {
                     &mut tab.viewer,
                     settings.multiple_bookmarks,
                     bookmark_drag,
+                    ai_available,
                 )
             };
             if result.unfocus {
@@ -7612,9 +7642,9 @@ impl JpdfApp {
                     .and_then(|pane| pane.active)
                     .filter(|id| self.ai_tabs.contains_key(id));
                 match strip_plus_action(active_ai.is_some()) {
-                    StripPlusAction::DuplicateAiTab => {
+                    StripPlusAction::NewAiChat => {
                         if let Some(tab_id) = active_ai {
-                            self.ai_duplicate_tab_in_pane(tab_id);
+                            self.ai_new_chat_tab_in_pane(tab_id);
                         }
                     }
                     StripPlusAction::OpenPdfPicker => cmd = Some(AppCmd::OpenTabPicker),
@@ -7942,6 +7972,7 @@ impl JpdfApp {
         self.close_pending_history(&ctx);
         let screen_rect = ui.max_rect();
         let overlays_by_book = self.ai_current_overlays_by_book();
+        let ai_available = self.ai_state.any_provider_connected();
         let JpdfApp {
             tabs,
             ai_tabs,
@@ -8333,6 +8364,7 @@ impl JpdfApp {
                         &mut tab.viewer,
                         multiple_bookmarks,
                         &mut pui.bookmark_drag,
+                        ai_available,
                     ));
                 }
             });
@@ -9387,10 +9419,42 @@ impl JpdfApp {
         }
     }
 
-    /// Tab-strip `+` on an AI tab: another AI tab on the same conversation,
-    /// placed right after the source tab in its pane.
-    fn ai_duplicate_tab_in_pane(&mut self, source_id: TabId) -> Option<TabId> {
-        let tab = self.ai_tabs.get(&source_id)?.duplicate();
+    /// Start a fresh draft conversation in an existing AI tab, like switching
+    /// conversations from the Clock popover. Keeps the tab, pane and split.
+    fn ai_new_chat_in_tab(&mut self, ctx: &egui::Context, tab_id: TabId) {
+        self.ai_ensure_loaded(ctx);
+        let Some(existing) = self.ai_tabs.get(&tab_id) else {
+            return;
+        };
+        if existing.running() {
+            self.set_toast("Finish or stop the current response first.".to_string());
+            return;
+        }
+        let book_path = existing.book_path.clone();
+        let book_title = existing.book_title.clone();
+        let Some(mut tab) = self.ai_create_draft_tab(&book_path, &book_title) else {
+            return;
+        };
+        tab.focus_composer_frames = 2;
+        tab.scroll_to_bottom = true;
+        let conversation_id = tab.conversation_id.clone();
+        self.ai_tabs.insert(tab_id, tab);
+        self.ai_active_conversation
+            .insert(book_path, conversation_id);
+        self.zoom_focus = Some(tab_id);
+        self.workspace_dirty = true;
+    }
+
+    /// Tab-strip `+` on an AI tab: open a fresh draft conversation in a new AI
+    /// tab right after the source tab in the same pane.
+    fn ai_new_chat_tab_in_pane(&mut self, source_id: TabId) -> Option<TabId> {
+        let (book_path, book_title) = {
+            let source = self.ai_tabs.get(&source_id)?;
+            (source.book_path.clone(), source.book_title.clone())
+        };
+        let mut tab = self.ai_create_draft_tab(&book_path, &book_title)?;
+        tab.focus_composer_frames = 2;
+        tab.scroll_to_bottom = true;
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         self.ai_tabs.insert(id, tab);
@@ -11071,6 +11135,7 @@ impl JpdfApp {
 
         enum Action {
             SelectConversation(String),
+            NewChat,
             RenameConversation(String, String),
             DeleteConversation(String),
             SetModel(ModelSelection),
@@ -11519,6 +11584,10 @@ impl JpdfApp {
                             match popover_action {
                                 ConversationPopoverAction::Open(id) => {
                                     actions.push(Action::SelectConversation(id));
+                                    close_popover = true;
+                                }
+                                ConversationPopoverAction::NewChat => {
+                                    actions.push(Action::NewChat);
                                     close_popover = true;
                                 }
                                 ConversationPopoverAction::Rename(id, title) => {
@@ -12010,6 +12079,7 @@ impl JpdfApp {
                 Action::SelectConversation(id) => {
                     self.ai_open_conversation_in_tab(&ctx, Some(tab_id), &id)
                 }
+                Action::NewChat => self.ai_new_chat_in_tab(&ctx, tab_id),
                 Action::RenameConversation(id, title) => {
                     self.ai_rename_dialog = Some((id, title));
                 }
@@ -15495,6 +15565,19 @@ fn library_browser_ui(
 ) -> LibraryUiActions {
     let mut actions = LibraryUiActions::default();
     let ctx = ui.ctx().clone();
+    let refresh_flashing = match browser.refresh_flash_until {
+        Some(until) => {
+            let now = Instant::now();
+            if now < until {
+                ctx.request_repaint_after(until - now);
+                true
+            } else {
+                browser.refresh_flash_until = None;
+                false
+            }
+        }
+        None => false,
+    };
     let browser_area = ui.max_rect();
     let base_layer = ui.layer_id();
     let bg_response = ui.interact(
@@ -15737,7 +15820,33 @@ fn library_browser_ui(
                 body_rect = Some(body);
             }
 
-            if view == LibraryView::Folders {
+            if refresh_flashing {
+                let grid_h = if count_items == 0 {
+                    320.0 + 24.0
+                } else if view == LibraryView::AllBooks {
+                    let (cols, _, visual_w) = library_grid_metrics(content_w, all_books.len());
+                    let cell_h = (visual_w * 4.0 / 3.0).round() + 82.0;
+                    let rows = all_books.len().div_ceil(cols);
+                    rows as f32 * cell_h + rows.saturating_sub(1) as f32 * 28.0 + 36.0 + 32.0
+                } else {
+                    let (cols, _, visual_w) = library_grid_metrics(content_w, entries.len());
+                    let folder_h = (visual_w * 0.82).round();
+                    let file_h = (visual_w * 4.0 / 3.0).round();
+                    let rows = entries.len().div_ceil(cols);
+                    let mut total = 0.0_f32;
+                    for row in 0..rows {
+                        let start = row * cols;
+                        let end = ((row + 1) * cols).min(entries.len());
+                        let visual_h = entries[start..end]
+                            .iter()
+                            .map(|entry| if entry.is_dir { folder_h } else { file_h })
+                            .fold(0.0_f32, f32::max);
+                        total += visual_h + 82.0;
+                    }
+                    total + rows.saturating_sub(1) as f32 * 28.0 + 36.0 + 32.0
+                };
+                let _ = ui.allocate_exact_size(vec2(avail_w, grid_h), Sense::hover());
+            } else if view == LibraryView::Folders {
                 if entries.is_empty() {
                     let (rect, _) = ui.allocate_exact_size(vec2(avail_w, 320.0), Sense::hover());
                     let cx = rect.center().x;
@@ -17146,15 +17255,15 @@ fn tab_entries_for(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StripPlusAction {
-    /// Active tab is an AI conversation: another AI tab on that conversation.
-    DuplicateAiTab,
+    /// Active tab is an AI conversation: start a fresh draft chat in a new AI tab.
+    NewAiChat,
     /// Active tab is a PDF (or none): open the Library PDF picker.
     OpenPdfPicker,
 }
 
 fn strip_plus_action(active_is_ai: bool) -> StripPlusAction {
     if active_is_ai {
-        StripPlusAction::DuplicateAiTab
+        StripPlusAction::NewAiChat
     } else {
         StripPlusAction::OpenPdfPicker
     }
@@ -17418,7 +17527,7 @@ fn tabstrip_paint(
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         let plus_tooltip = if plus_is_ai {
-            "Open this conversation in another tab"
+            "Start a new chat"
         } else {
             "Open a PDF in a new tab"
         };
@@ -18478,6 +18587,7 @@ fn attachment_chip_ui(
 #[derive(Debug)]
 enum ConversationPopoverAction {
     Open(String),
+    NewChat,
     Rename(String, String),
     Delete(String),
     Close,
@@ -18681,46 +18791,52 @@ fn conversations_popover_ui(
                 .color(pal.muted),
         );
         ui.add_space(4.0);
-        return actions;
+    } else {
+        let highlighted = state.highlighted.clone();
+        let pointer_moved = ui.input(|input| input.pointer.delta() != Vec2::ZERO);
+        let mut hovered_id: Option<String> = None;
+        ScrollArea::vertical()
+            .id_salt("jpdf-conversations-results")
+            .max_height(360.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for result in results.iter() {
+                    let id = &result.record.id;
+                    let current = id == current_id;
+                    let is_highlighted = highlighted.as_deref() == Some(id.as_str());
+                    let outcome = ui
+                        .push_id(("jpdf-conversation-row", id.as_str()), |ui| {
+                            conversation_row_ui(ui, pal, result, current, is_highlighted)
+                        })
+                        .inner;
+                    if outcome.hovered {
+                        hovered_id = Some(id.clone());
+                    }
+                    if outcome.delete {
+                        actions.push(ConversationPopoverAction::Delete(id.clone()));
+                    } else if outcome.rename {
+                        actions.push(ConversationPopoverAction::Rename(
+                            id.clone(),
+                            result.record.title.clone(),
+                        ));
+                    } else if outcome.open {
+                        state.highlighted = Some(id.clone());
+                        actions.push(ConversationPopoverAction::Open(id.clone()));
+                    }
+                }
+            });
+        if pointer_moved && let Some(id) = hovered_id {
+            state.highlighted = Some(id);
+        }
     }
 
-    let highlighted = state.highlighted.clone();
-    let pointer_moved = ui.input(|input| input.pointer.delta() != Vec2::ZERO);
-    let mut hovered_id: Option<String> = None;
-    ScrollArea::vertical()
-        .id_salt("jpdf-conversations-results")
-        .max_height(360.0)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 2.0;
-            for result in results.iter() {
-                let id = &result.record.id;
-                let current = id == current_id;
-                let is_highlighted = highlighted.as_deref() == Some(id.as_str());
-                let outcome = ui
-                    .push_id(("jpdf-conversation-row", id.as_str()), |ui| {
-                        conversation_row_ui(ui, pal, result, current, is_highlighted)
-                    })
-                    .inner;
-                if outcome.hovered {
-                    hovered_id = Some(id.clone());
-                }
-                if outcome.delete {
-                    actions.push(ConversationPopoverAction::Delete(id.clone()));
-                } else if outcome.rename {
-                    actions.push(ConversationPopoverAction::Rename(
-                        id.clone(),
-                        result.record.title.clone(),
-                    ));
-                } else if outcome.open {
-                    state.highlighted = Some(id.clone());
-                    actions.push(ConversationPopoverAction::Open(id.clone()));
-                }
-            }
-        });
-    if pointer_moved && let Some(id) = hovered_id {
-        state.highlighted = Some(id);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    ui.add_space(2.0);
+    menu_divider(ui, pal);
+    if menu_item(ui, pal, Some(Icon::Plus), "New chat", None, None).clicked() {
+        actions.push(ConversationPopoverAction::NewChat);
     }
     actions
 }
@@ -20324,9 +20440,11 @@ mod tests {
     fn ai_providers_summary_reflects_connected_providers() {
         let mut state = AiUiState::default();
         assert!(!state.providers_open);
+        assert!(!state.any_provider_connected());
         assert_eq!(ai_providers_summary(&state), "No providers connected.");
 
         state.go_key_set = true;
+        assert!(state.any_provider_connected());
         assert_eq!(ai_providers_summary(&state), "OpenCode Go connected.");
 
         state.active_profile = Some("p1".to_string());
@@ -20337,34 +20455,40 @@ mod tests {
         );
 
         state.go_key_set = false;
+        assert!(state.any_provider_connected());
         assert_eq!(ai_providers_summary(&state), "ChatGPT plan connected.");
 
         state.profiles[0].sharing = true;
+        assert!(state.any_provider_connected());
         assert_eq!(ai_providers_summary(&state), "ChatGPT plan connected.");
 
         state.profiles[0].status = ProfileStatus::ReauthRequired;
         state.profiles[0].sharing = false;
+        assert!(!state.any_provider_connected());
         assert_eq!(ai_providers_summary(&state), "ChatGPT plan needs sign-in.");
 
         state.go_key_set = true;
+        assert!(state.any_provider_connected());
         assert_eq!(
             ai_providers_summary(&state),
             "OpenCode Go connected; ChatGPT plan needs sign-in."
         );
 
         state.profiles[0].status = ProfileStatus::Disconnected;
+        assert!(state.any_provider_connected());
         assert_eq!(ai_providers_summary(&state), "OpenCode Go connected.");
 
         // Inactive or leftover disconnected registrations don't count.
         state.go_key_set = false;
         state.active_profile = None;
         state.profiles = vec![ai_profile_summary("p1", ProfileStatus::Connected, true)];
+        assert!(!state.any_provider_connected());
         assert_eq!(ai_providers_summary(&state), "No providers connected.");
     }
 
     #[test]
     fn tab_strip_plus_follows_the_active_tab_kind() {
-        assert_eq!(strip_plus_action(true), StripPlusAction::DuplicateAiTab);
+        assert_eq!(strip_plus_action(true), StripPlusAction::NewAiChat);
         assert_eq!(strip_plus_action(false), StripPlusAction::OpenPdfPicker);
     }
 
@@ -20511,6 +20635,28 @@ mod tests {
         // conversation (conv_a is second in updated_at order).
         assert!(run(vec![], &mut state).is_empty());
         assert_eq!(state.highlighted.as_deref(), Some("conv_a"));
+
+        // The bottom New chat row emits NewChat (below the two result rows).
+        let new_chat_pos = pos2(80.0, 141.0);
+        let click = |pressed| egui::Event::PointerButton {
+            pos: new_chat_pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut clicked = Vec::new();
+        clicked.extend(run(
+            vec![egui::Event::PointerMoved(new_chat_pos)],
+            &mut state,
+        ));
+        clicked.extend(run(vec![click(true)], &mut state));
+        clicked.extend(run(vec![click(false)], &mut state));
+        assert!(
+            matches!(clicked.as_slice(), [ConversationPopoverAction::NewChat]),
+            "{clicked:?}"
+        );
+        state.focus_search = true;
+        assert!(run(vec![], &mut state).is_empty());
 
         // Up moves to conv_b (clamped at the top) and Enter opens it.
         let actions = run(vec![key(Key::ArrowUp), key(Key::Enter)], &mut state);

@@ -39,8 +39,10 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   around the visual, title and meta line (including the progress bar). Right-click
   empty space for Refresh, New folder (directly under
   Refresh, with an inline Windows-style naming field: type, Enter or click
-  outside to confirm, Esc cancels — no modal), Import file and Import folder
+  outside to confirm, Esc cancels - no modal), Import file and Import folder
   (inside Recents only Refresh); in All books it offers Switch to folder view.
+  Manual or automatic refresh briefly hides the cards and shows them again
+  refreshed, like an old-school Windows Explorer refresh.
   Folder cards are open-folder illustrations that keep their landscape size,
   stay hollow when empty and show up to three real book covers peeking out when
   non-empty; PDF paper covers are 3:4 at that same visual width, and every
@@ -138,8 +140,8 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   toggle, multi-select marquee, right-click menus and dialogs, compact Quick
   open / Cancel footer). Double-click a book to add it to the active pane as a
   new tab (single click selects; double-click a folder to enter it). When the
-  pane's active tab is an AI chat, `+` opens another AI chat tab on that same
-  conversation in the same pane instead of the PDF picker. It starts in the last
+  pane's active tab is an AI chat, `+` starts a fresh unsaved draft conversation
+  in a new AI chat tab in the same pane instead of the PDF picker. It starts in the last
   folder used by the picker this session, or the active book's Library folder.
 - **Remember tabs and splits for each book** (default on) remembers each PDF's
   tabs, splits, pop-outs and per-tab pages; opening that book from the Library
@@ -251,8 +253,11 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   model (Auto omits it).
 - **Per-book conversations** stored in jpdf's SQLite database: opening AI chat
   for a book starts a fresh conversation (new id, session and history); switch,
-  reopen, rename and delete saved conversations from the Clock popover; each keeps its own model (with image/text
-  capability labels), stable session id and temporary overlays. A new chat is
+  reopen, rename and delete saved conversations from the Clock popover, or use
+  its bottom **New chat** row to start a fresh draft in the same tab; each keeps its own model (with image/text
+  capability labels), stable session id and temporary overlays. The pane
+  tab-strip `+` starts a fresh unsaved draft conversation in a new AI chat tab in
+  the same pane. A new chat is
   only a draft until its first reply arrives: the AI names the conversation
   itself with a short title on that first reply, then the conversation is saved
   to history with that title (empty or failed drafts never clutter history).
@@ -268,8 +273,9 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   title matches ranked first and muted content snippets; rows have aligned
   Rename/Delete columns, a check on the current conversation, hover/keyboard
   highlight (Up/Down to move, Enter to open, Esc to close; typing searches
-  without arrow-key caret jumps). The pane tab-strip `+` opens another AI tab
-  on the same conversation; there is no `+` next to the model.
+  without arrow-key caret jumps), and a bottom **New chat** row starts a fresh
+  draft in the same tab; there is no `+` next to the model. The PDF rail's Chat
+  and Ask-region buttons are shown only while a provider is connected.
 - **PDF tools:** the model can list open books, read document info and the outline,
   search the book, extract page text, read your current text selection and saved
   marks, render pages or zoomed regions (vision models only), navigate the viewer

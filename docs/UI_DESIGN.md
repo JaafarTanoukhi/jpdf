@@ -328,8 +328,11 @@ all-caps); concrete numerals for page counts.
   accent-soft tile + 2 px accent bar on the rail's left edge + accent icon), a
   hairline, the Bookmark button (36 px, active when the current page is
   bookmarked; click toggles it, dragging it onto a page bookmarks that page), a
-  hairline, and the 26 px palette dots of the active colour tool only (4 note, 4
-  marker). Keyboard: V, N, P.
+  hairline, then — only when at least one AI provider is connected — the 36 px
+  `Chat` "AI chat (A)" button followed by the 36 px `Scan` "Ask AI about a
+  region (R)" button and another hairline (both icons and that hairline are
+  omitted with no provider connected), then the 26 px palette dots of the active
+  colour tool only (4 note, 4 marker). Keyboard: V, N, P.
 - **Status bar** (32 px): Rotate left 30 px icon button, layout switch
   (`[Scroll|↕][Pages]` track): a compact **Scroll** button that reads as one
   button (no divider line; "Scroll" label and the 14 px ↕/↔ arrow icon separated
@@ -442,10 +445,10 @@ all-caps); concrete numerals for page counts.
   target every frame (painted on the active tab and hover/focus; tooltip "Close
   tab"). A trailing 26 px `+` icon button opens the **Open PDF in new tab**
   popup, which embeds the full Library browser (see Library); when the pane's
-  active tab is an AI chat, the same `+` instead opens another AI tab on that
-  same conversation right beside it in the pane (same history/title, independent
-  composer/scroll/zoom; tooltip "Open this conversation in another tab") and
-  never opens the PDF picker.
+  active tab is an AI chat, the same `+` instead opens a fresh unsaved draft
+  conversation in a new AI tab right beside it in the pane (new conversation and
+  session ids, default model/effort, empty history and composer; tooltip "Start
+  a new chat") and never opens the PDF picker.
   - Focused tab (the clicked tab): `accent_soft` fill, 1 px
     `accent_soft_border`, `accent_text` `ui_medium` 12.5 title, 2 px `accent`
     bottom bar.
@@ -553,7 +556,10 @@ all-caps); concrete numerals for page counts.
   `.lnk` shortcuts (created/read through Shell Link COM, no extra crates);
   unsupported files are ignored. Manual Explorer edits appear automatically (rescanned
   about every 800 ms while the Library is visible) and via Refresh in the
-  right-click menu.
+  right-click menu. Manual Refresh (Library and tab picker) and automatic
+  external-change refreshes flash the grid: items disappear for 100 ms (header
+  and scroll height stay put) and reappear refreshed; other mutations refresh
+  without the flash.
 - **Minimal header:** constant 102 px height across Folders / All books (no grid
   jump when toggling): a 24 px `Library` title row (clickable to return to the
   root when inside a folder or in All books; hover `accent_text`), then a canvas
@@ -615,6 +621,8 @@ all-caps); concrete numerals for page counts.
   `menu_item`s with icons, plain labels without trailing ellipses): empty space
   in folder view → Refresh (Refresh), New folder (FolderPlus), divider, Import
   file (BookOpen), Import folder (FolderOpen); inside Recents only Refresh.
+  Refresh and automatic external-change refreshes hide the grid items for
+  100 ms and repaint the refreshed grid; the header and scroll height stay put.
   Empty space in All books → Switch to folder view (Folder). Single folder or
   book cards → Open first (FolderOpen / BookOpen; hidden for missing items), then
   Show in File Explorer (FolderOpen), Rename folder (PenLine) for folders or
@@ -816,11 +824,11 @@ all-caps); concrete numerals for page counts.
   pane: an existing pane holding only AI tabs is reused, otherwise the active
   PDF pane splits 50/50 to the right (an existing AI tab still sharing a PDF pane
   is moved into its own right-hand pane). The pane tab-strip `+` on an AI-active
-  pane duplicates the conversation into another AI tab right after the source
-  tab in the same pane (same history/title; independent composer, scroll and
-  zoom; tooltip "Open this conversation in another tab"); PDF-active panes keep
-  the Open PDF in new tab picker and pop-out AI strips hide `+`. There is no
-  new-chat `+` near the model or composer. AI pop-out windows use only the 32 px
+  pane starts a fresh unsaved draft conversation in a new AI tab right after the
+  source tab in the same pane (new conversation/session ids, default
+  model/effort, empty history/composer; tooltip "Start a new chat"); PDF-active
+  panes keep the Open PDF in new tab picker and pop-out AI strips hide `+`. There
+  is no new-chat `+` near the model or composer. AI pop-out windows use only the 32 px
   tab strip, chat and composer (Ctrl+wheel zooms the transcript).
   When the active pane's active tab is an AI tab, the main window shows AI chrome
   at the same plane sizes: 48 px top bar with wordmark, conversation title,
@@ -906,7 +914,12 @@ all-caps); concrete numerals for page counts.
     with `accent_text` `ui_medium` title. Keyboard starts on the current
     conversation (or first result), Up/Down moves it clamped (consumed before the
     search field so the caret never jumps), Enter opens the highlighted result,
-    Esc closes; the popover resets search/highlight state when closed. Empty
+    Esc closes; the popover resets search/highlight state when closed. Below the
+    results (or empty state) sits a hairline divider and a 28 px full-width
+    `New chat` menu row with a left `Plus` icon; clicking it closes the popover
+    and starts a fresh draft conversation in the same tab (new id, session id,
+    default model/effort, empty history/composer; keeps the tab, pane and split;
+    refuses with the running-turn toast while a response is in flight). Empty
     states: "No conversations yet." / "No matching conversations.".
   The composer is a `surface` bottom panel with a 1 px top hairline and up to
   780 px content width. Its `input_bg` container (1 px `hairline_soft`, `accent`
@@ -939,7 +952,8 @@ all-caps); concrete numerals for page counts.
   (tooltip "Conversations"; opens the conversations popover above; no title
   text or chevron). Footer right: 28×28 Primary Send (signal accent,
   tooltip "Send", disabled accent_soft/faint) or Secondary Stop (tooltip "Stop")
-  while a turn runs. There is no new-chat `+` in the composer. Widths adapt and
+  while a turn runs. There is no new-chat `+` in the composer; New chat lives at
+  the bottom of the conversations popover. Widths adapt and
   labels truncate so narrow 840×560 windows and split panes never clip. Below
   the footer, only danger "This model doesn't accept images." appears when an
   image is attached to a text-only model (which still accepts text/PDF files).
@@ -966,8 +980,9 @@ all-caps); concrete numerals for page counts.
   (`ui_medium` 11.5, `accent_soft_border`), highlights use 20% accent fills,
   notes use `surface` cards with `ui` 12 px `ink` and an `accent` hairline.
   They live only in the conversation's stage view and never enter the PDF or
-  saved marks. The rail adds a 36 px `Scan` button "Ask AI about a region (R)"
-  after Bookmark and a 36 px `Chat` button "AI chat (A)"; the selection bar
+  saved marks. The rail adds a 36 px `Chat` button "AI chat (A)" followed by a
+  36 px `Scan` button "Ask AI about a region (R)" after Bookmark, both hidden
+  (with their trailing hairline) when no provider is connected; the selection bar
   adds a Ghost "Ask AI" button with `Chat`; dragging with the Ask tool paints a
   1.5 px `accent` marquee with 10% fill, and the finished crop is rendered at
   up to 1400 px and attached to the composer with a page/region prompt.
