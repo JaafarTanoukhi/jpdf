@@ -10,9 +10,9 @@ pub mod text;
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
-use hayro::{render, PixmapSettings, RenderCache, RenderSettings};
+use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -56,13 +56,22 @@ impl DocumentInfo {
 
 /// Validate PDF bytes and read the dimensions of every page.
 pub fn probe(bytes: &Arc<Vec<u8>>) -> Result<DocumentInfo, String> {
-    let pdf = Pdf::new(bytes.clone()).map_err(|err| format!("This PDF couldn't be opened ({err})."))?;
+    let pdf =
+        Pdf::new(bytes.clone()).map_err(|err| format!("This PDF couldn't be opened ({err})."))?;
     let mut pages = Vec::new();
     for page in pdf.pages().iter() {
         let (width, height) = page.render_dimensions();
         pages.push(PageInfo {
-            width: if width.is_finite() { width.max(1.0) } else { 612.0 },
-            height: if height.is_finite() { height.max(1.0) } else { 792.0 },
+            width: if width.is_finite() {
+                width.max(1.0)
+            } else {
+                612.0
+            },
+            height: if height.is_finite() {
+                height.max(1.0)
+            } else {
+                792.0
+            },
         });
     }
     if pages.is_empty() {
@@ -241,7 +250,11 @@ impl QueueInner {
         }
         let (generation, _, _) = best?;
         let entry = self.heaps.get_mut(&generation)?.pop()?;
-        if self.heaps.get(&generation).map_or(false, |heap| heap.is_empty()) {
+        if self
+            .heaps
+            .get(&generation)
+            .is_some_and(|heap| heap.is_empty())
+        {
             self.heaps.remove(&generation);
         }
         Some(entry.job)
@@ -325,9 +338,8 @@ impl JobQueue {
         let idle_warm = inner.warm_waiting.values().any(|&count| count > 0);
         let warm_active = inner.warm_active.get(&generation).copied().unwrap_or(0);
         let wake_warm = idle_warm;
-        let wake_cold = !wake_warm
-            && inner.cold_waiting > 0
-            && (warm_active == 0 || heap_len > warm_active);
+        let wake_cold =
+            !wake_warm && inner.cold_waiting > 0 && (warm_active == 0 || heap_len > warm_active);
         drop(inner);
         if wake_warm {
             self.warm_ready.notify_all();
@@ -388,15 +400,12 @@ impl JobQueue {
             if !inner.active.contains(&generation) {
                 return None;
             }
-            let popped = inner
-                .heaps
-                .get_mut(&generation)
-                .and_then(|heap| heap.pop());
+            let popped = inner.heaps.get_mut(&generation).and_then(|heap| heap.pop());
             if let Some(entry) = popped {
                 if inner
                     .heaps
                     .get(&generation)
-                    .map_or(false, |heap| heap.is_empty())
+                    .is_some_and(|heap| heap.is_empty())
                 {
                     inner.heaps.remove(&generation);
                 }
@@ -625,6 +634,9 @@ pub struct RenderManager {
     documents: HashMap<u64, Arc<Vec<u8>>>,
     pending_pages: HashSet<(u64, RenderKey)>,
     pending_text: HashSet<(u64, usize)>,
+    /// Results received from workers but not yet handed to the UI (per-frame
+    /// upload cap); their pending entries stay set so they are not re-queued.
+    ready: VecDeque<RenderResult>,
 }
 
 impl RenderManager {
@@ -634,7 +646,9 @@ impl RenderManager {
         let queue = Arc::new(JobQueue::new());
         let (tx, results) = mpsc::channel();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
-        let parallelism = thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let parallelism = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
         // Leave one core for the UI thread; cap at 8 to bound peak memory use.
         let worker_count = parallelism.saturating_sub(1).clamp(1, 8);
         let mut workers = Vec::with_capacity(worker_count);
@@ -656,6 +670,7 @@ impl RenderManager {
             documents: HashMap::new(),
             pending_pages: HashSet::new(),
             pending_text: HashSet::new(),
+            ready: VecDeque::new(),
         }
     }
 
@@ -682,6 +697,11 @@ impl RenderManager {
         self.queue.close_generation(generation);
         self.pending_pages.retain(|(g, _)| *g != generation);
         self.pending_text.retain(|(g, _)| *g != generation);
+        self.ready.retain(|result| match result {
+            RenderResult::Page { generation: g, .. } | RenderResult::Text { generation: g, .. } => {
+                *g != generation
+            }
+        });
     }
 
     pub fn is_generation_open(&self, generation: u64) -> bool {
@@ -766,21 +786,46 @@ impl RenderManager {
     }
 
     pub fn has_pending(&self) -> bool {
-        !self.pending_pages.is_empty() || !self.pending_text.is_empty()
+        !self.pending_pages.is_empty() || !self.pending_text.is_empty() || !self.ready.is_empty()
+    }
+
+    /// True when finished results are buffered for the next UI frames.
+    pub fn has_ready_results(&self) -> bool {
+        !self.ready.is_empty()
     }
 
     /// Collect all finished results for currently open documents.
     pub fn drain(&mut self) -> Vec<RenderResult> {
-        let mut out = Vec::new();
+        self.drain_limited(usize::MAX)
+    }
+
+    /// Collect finished results, returning at most `max_pages` page bitmaps so
+    /// the UI can cap GPU uploads per frame. Extra page results stay buffered
+    /// (and stay marked pending, so views don't re-queue them).
+    pub fn drain_limited(&mut self, max_pages: usize) -> Vec<RenderResult> {
         while let Ok(result) = self.results.try_recv() {
+            self.ready.push_back(result);
+        }
+        let mut out = Vec::new();
+        let mut pages = 0usize;
+        while let Some(result) = self.ready.pop_front() {
             match &result {
-                RenderResult::Page { generation, key, .. } => {
+                RenderResult::Page {
+                    generation, key, ..
+                } => {
                     if !self.documents.contains_key(generation) {
                         continue;
                     }
+                    if pages >= max_pages {
+                        self.ready.push_front(result);
+                        break;
+                    }
                     self.pending_pages.remove(&(*generation, *key));
+                    pages += 1;
                 }
-                RenderResult::Text { generation, page, .. } => {
+                RenderResult::Text {
+                    generation, page, ..
+                } => {
                     if !self.documents.contains_key(generation) {
                         continue;
                     }

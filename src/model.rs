@@ -133,7 +133,7 @@ impl Rotation {
     }
 
     pub fn swapped(self) -> bool {
-        self.0 % 180 != 0
+        !self.0.is_multiple_of(180)
     }
 
     pub fn rotated(self, delta: i32) -> Rotation {
@@ -211,20 +211,15 @@ impl ScrollDirection {
 }
 
 /// How the scale of pages is chosen.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub enum ZoomMode {
     /// Fit the widest page to the stage width.
+    #[default]
     Width,
     /// Fit the tallest page to the stage height.
     Height,
     /// Manual scale factor (1.0 = 100%).
     Custom(f32),
-}
-
-impl Default for ZoomMode {
-    fn default() -> Self {
-        ZoomMode::Width
-    }
 }
 
 pub const MIN_SCALE: f32 = 0.1;
@@ -311,7 +306,10 @@ pub fn rotate_point(point: NormPoint, rotation: Rotation) -> NormPoint {
     let (x, y) = (point.x, point.y);
     match rotation.degrees() {
         90 => NormPoint { x: 1.0 - y, y: x },
-        180 => NormPoint { x: 1.0 - x, y: 1.0 - y },
+        180 => NormPoint {
+            x: 1.0 - x,
+            y: 1.0 - y,
+        },
         270 => NormPoint { x: y, y: 1.0 - x },
         _ => point,
     }
@@ -322,7 +320,10 @@ pub fn unrotate_point(point: NormPoint, rotation: Rotation) -> NormPoint {
     let (x, y) = (point.x, point.y);
     match rotation.degrees() {
         90 => NormPoint { x: y, y: 1.0 - x },
-        180 => NormPoint { x: 1.0 - x, y: 1.0 - y },
+        180 => NormPoint {
+            x: 1.0 - x,
+            y: 1.0 - y,
+        },
         270 => NormPoint { x: 1.0 - y, y: x },
         _ => point,
     }
@@ -424,14 +425,14 @@ impl Annotation {
     /// Bounding box in natural page space, if the mark has one (notes and bookmarks do not).
     pub fn bounds(&self) -> Option<NormRect> {
         match &self.kind {
-            AnnotationKind::Highlight { rects, .. } => rects
-                .iter()
-                .copied()
-                .reduce(|acc, rect| acc.union(rect)),
+            AnnotationKind::Highlight { rects, .. } => {
+                rects.iter().copied().reduce(|acc, rect| acc.union(rect))
+            }
             AnnotationKind::Ink { points } => {
                 let mut iter = points.iter();
                 let first = *iter.next()?;
-                let (mut min_x, mut min_y, mut max_x, mut max_y) = (first.x, first.y, first.x, first.y);
+                let (mut min_x, mut min_y, mut max_x, mut max_y) =
+                    (first.x, first.y, first.x, first.y);
                 for p in iter {
                     min_x = min_x.min(p.x);
                     min_y = min_y.min(p.y);
@@ -480,7 +481,10 @@ mod tests {
             let rot = Rotation::from_degrees(deg);
             let p = rotate_point(point, rot);
             let back = unrotate_point(p, rot);
-            assert!(approx(back.x, point.x) && approx(back.y, point.y), "point {deg}");
+            assert!(
+                approx(back.x, point.x) && approx(back.y, point.y),
+                "point {deg}"
+            );
 
             let r = rotate_rect(rect, rot);
             let back = unrotate_rect(r, rot);
@@ -497,7 +501,9 @@ mod tests {
             let p = rotate_point(point, rot);
             assert!((0.0..=1.0).contains(&p.x) && (0.0..=1.0).contains(&p.y));
             let r = rotate_rect(rect, rot);
-            assert!(r.x >= 0.0 && r.y >= 0.0 && r.right() <= 1.0 + 1e-5 && r.bottom() <= 1.0 + 1e-5);
+            assert!(
+                r.x >= 0.0 && r.y >= 0.0 && r.right() <= 1.0 + 1e-5 && r.bottom() <= 1.0 + 1e-5
+            );
         }
     }
 

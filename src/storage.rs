@@ -80,6 +80,12 @@ pub struct Settings {
     /// Keep the Recents folder (shortcuts to quick-opened PDFs). When off the
     /// folder stays on disk but is hidden and nothing new is added to it.
     pub recents_enabled: bool,
+    /// Allow deleting/moving/renaming/importing files inside folder shortcut
+    /// target views. Off by default; deleting the shortcut card itself is
+    /// always allowed and only removes the shortcut.
+    pub allow_shortcut_folder_changes: bool,
+    /// Custom Library folder path; empty uses Documents\jpdf\Library.
+    pub library_folder: String,
     pub default_zoom: DefaultZoom,
     pub default_layout: LayoutMode,
     /// Reading direction for continuous Scroll layout in new books.
@@ -112,6 +118,8 @@ impl Default for Settings {
             reopen_last_session: false,
             import_preference: ImportPreference::Ask,
             recents_enabled: true,
+            allow_shortcut_folder_changes: false,
+            library_folder: String::new(),
             default_zoom: DefaultZoom::FitWidth,
             default_layout: LayoutMode::Scroll,
             default_scroll_direction: ScrollDirection::Vertical,
@@ -209,22 +217,8 @@ pub fn data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("JPDF_DATA_DIR") {
         return PathBuf::from(dir);
     }
-    #[cfg(target_os = "windows")]
     if let Some(appdata) = std::env::var_os("APPDATA") {
         return PathBuf::from(appdata).join("jpdf");
-    }
-    #[cfg(target_os = "macos")]
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home)
-            .join("Library")
-            .join("Application Support")
-            .join("jpdf");
-    }
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-        return PathBuf::from(xdg).join("jpdf");
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".local").join("share").join("jpdf");
     }
     PathBuf::from(".jpdf")
 }
@@ -335,7 +329,9 @@ impl Storage {
     pub fn settings(&self) -> Settings {
         let raw: Option<String> = self
             .conn
-            .query_row("SELECT value FROM settings WHERE key = 'app'", [], |row| row.get(0))
+            .query_row("SELECT value FROM settings WHERE key = 'app'", [], |row| {
+                row.get(0)
+            })
             .optional()
             .unwrap_or(None);
         raw.and_then(|json| serde_json::from_str::<Settings>(&json).ok())
@@ -357,10 +353,7 @@ impl Storage {
 
     /// All remembered book layouts as `(normalized path, serialized JSON)`.
     pub fn book_layouts(&self) -> Vec<(String, String)> {
-        let Ok(mut stmt) = self
-            .conn
-            .prepare("SELECT path, layout FROM book_layouts")
-        else {
+        let Ok(mut stmt) = self.conn.prepare("SELECT path, layout FROM book_layouts") else {
             return Vec::new();
         };
         stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -462,7 +455,12 @@ impl Storage {
         Ok(())
     }
 
-    pub fn rename_ai_conversation(&self, id: &str, title: &str, updated_at: i64) -> rusqlite::Result<()> {
+    pub fn rename_ai_conversation(
+        &self,
+        id: &str,
+        title: &str,
+        updated_at: i64,
+    ) -> rusqlite::Result<()> {
         self.conn.execute(
             "UPDATE ai_conversations SET title = ?2, updated_at = ?3 WHERE id = ?1",
             params![id, title, updated_at],
@@ -506,8 +504,10 @@ impl Storage {
     }
 
     pub fn delete_ai_conversation(&self, id: &str) -> rusqlite::Result<()> {
-        self.conn
-            .execute("DELETE FROM ai_conversation_state WHERE conversation_id = ?1", params![id])?;
+        self.conn.execute(
+            "DELETE FROM ai_conversation_state WHERE conversation_id = ?1",
+            params![id],
+        )?;
         self.conn
             .execute("DELETE FROM ai_conversations WHERE id = ?1", params![id])?;
         Ok(())
@@ -624,7 +624,10 @@ impl Storage {
             .collect()
     }
 
-    pub fn load_ai_conversation_state(&self, id: &str) -> (Vec<serde_json::Value>, Vec<crate::ai::overlay::OverlayMark>) {
+    pub fn load_ai_conversation_state(
+        &self,
+        id: &str,
+    ) -> (Vec<serde_json::Value>, Vec<crate::ai::overlay::OverlayMark>) {
         let row: Option<(String, String)> = self
             .conn
             .query_row(
@@ -639,7 +642,8 @@ impl Storage {
             return (Vec::new(), Vec::new());
         };
         let history = serde_json::from_str::<Vec<serde_json::Value>>(&history).unwrap_or_default();
-        let overlays = serde_json::from_str::<Vec<crate::ai::overlay::OverlayMark>>(&overlays).unwrap_or_default();
+        let overlays = serde_json::from_str::<Vec<crate::ai::overlay::OverlayMark>>(&overlays)
+            .unwrap_or_default();
         (history, overlays)
     }
 
@@ -743,7 +747,12 @@ impl Storage {
 
     /// Insert a book or refresh its metadata; returns the stored record.
     /// Existing reading progress and view preferences are preserved.
-    pub fn touch_book(&self, path: &str, title: &str, page_count: usize) -> rusqlite::Result<BookRecord> {
+    pub fn touch_book(
+        &self,
+        path: &str,
+        title: &str,
+        page_count: usize,
+    ) -> rusqlite::Result<BookRecord> {
         let now = now_unix();
         let page_count = page_count.max(1);
         self.conn.execute(
@@ -766,8 +775,122 @@ impl Storage {
             .ok_or(rusqlite::Error::QueryReturnedNoRows)
     }
 
+    /// Move a book record (progress, view, annotations and per-book layout)
+    /// from `old_path` to `new_path` without losing its history. If a record
+    /// already exists at `new_path`, that record is returned unchanged.
+    pub fn rekey_book(
+        &self,
+        old_path: &str,
+        new_path: &str,
+        title: &str,
+        page_count: usize,
+    ) -> rusqlite::Result<BookRecord> {
+        let tx = self.conn.unchecked_transaction()?;
+        let old_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM books WHERE path = ?1",
+                params![old_path],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let new_exists: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM books WHERE path = ?1",
+                params![new_path],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = old_id
+            && new_exists.is_none()
+        {
+            tx.execute(
+                "UPDATE books SET path = ?2, title = ?3, page_count = ?4,
+                    last_page = MIN(last_page, ?4)
+                 WHERE id = ?1",
+                params![id, new_path, title, page_count.max(1) as i64],
+            )?;
+            tx.execute(
+                "UPDATE book_layouts SET path = ?2 WHERE path = ?1",
+                params![old_path, new_path],
+            )?;
+            tx.execute(
+                "UPDATE ai_conversations SET book_path = ?2 WHERE book_path = ?1",
+                params![old_path, new_path],
+            )?;
+        }
+        tx.commit()?;
+        self.book_by_path(new_path)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)
+    }
+
     pub fn remove_book(&self, id: i64) -> rusqlite::Result<()> {
-        self.conn.execute("DELETE FROM books WHERE id = ?1", params![id])?;
+        self.conn
+            .execute("DELETE FROM books WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Rewrite stored book/layout/conversation paths after the Library folder
+    /// was moved from `old_root` to `new_root`.
+    pub fn move_library_paths(&self, old_root: &Path, new_root: &Path) -> rusqlite::Result<()> {
+        fn replace_prefix(path: &str, old: &str, new: &str) -> Option<String> {
+            if path.len() < old.len()
+                || !path.is_char_boundary(old.len())
+                || !path[..old.len()].eq_ignore_ascii_case(old)
+            {
+                return None;
+            }
+            let rest = &path[old.len()..];
+            if rest.is_empty() {
+                return Some(new.to_string());
+            }
+            if rest.starts_with('\\') || rest.starts_with('/') {
+                return Some(format!("{new}{rest}"));
+            }
+            None
+        }
+        let old_prefix = normalize_path(old_root);
+        let new_prefix = normalize_path(new_root);
+        let tx = self.conn.unchecked_transaction()?;
+        let book_rows: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare("SELECT id, path FROM books")?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.filter_map(|row| row.ok()).collect()
+        };
+        for (id, path) in book_rows {
+            if let Some(updated) = replace_prefix(&path, &old_prefix, &new_prefix) {
+                tx.execute(
+                    "UPDATE books SET path = ?2 WHERE id = ?1",
+                    params![id, updated],
+                )?;
+            }
+        }
+        let layout_rows: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT path FROM book_layouts")?;
+            let rows = stmt.query_map([], |row| row.get(0))?;
+            rows.filter_map(|row| row.ok()).collect()
+        };
+        for path in layout_rows {
+            if let Some(updated) = replace_prefix(&path, &old_prefix, &new_prefix) {
+                tx.execute(
+                    "UPDATE book_layouts SET path = ?2 WHERE path = ?1",
+                    params![path, updated],
+                )?;
+            }
+        }
+        let conversation_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT id, book_path FROM ai_conversations")?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.filter_map(|row| row.ok()).collect()
+        };
+        for (id, path) in conversation_rows {
+            if let Some(updated) = replace_prefix(&path, &old_prefix, &new_prefix) {
+                tx.execute(
+                    "UPDATE ai_conversations SET book_path = ?2 WHERE id = ?1",
+                    params![id, updated],
+                )?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -896,7 +1019,6 @@ impl Storage {
         }
         tx.commit()
     }
-
 }
 
 struct RankedConversation {
@@ -946,8 +1068,7 @@ pub fn search_text_from_history(history: &[serde_json::Value]) -> String {
                 for part in content_parts {
                     match part.get("type").and_then(serde_json::Value::as_str) {
                         Some("input_text") | Some("output_text") | Some("text") => {
-                            if let Some(text) =
-                                part.get("text").and_then(serde_json::Value::as_str)
+                            if let Some(text) = part.get("text").and_then(serde_json::Value::as_str)
                             {
                                 push_search_part(&mut parts, &mut total, text);
                             }
@@ -1117,10 +1238,10 @@ pub fn normalize_path(path: &Path) -> String {
     let text = absolute.to_string_lossy().into_owned();
     // Strip the Windows verbatim prefix (`\\?\C:\...`) so paths look normal and
     // match what file dialogs / drag-and-drop give us.
-    if let Some(stripped) = text.strip_prefix(r"\\?\") {
-        if stripped.as_bytes().get(1) == Some(&b':') {
-            return stripped.to_string();
-        }
+    if let Some(stripped) = text.strip_prefix(r"\\?\")
+        && stripped.as_bytes().get(1) == Some(&b':')
+    {
+        return stripped.to_string();
     }
     text
 }
@@ -1221,24 +1342,29 @@ mod tests {
         assert!(s.settings().recents_enabled);
         assert_eq!(s.settings().import_preference, ImportPreference::Ask);
         assert_eq!(s.settings().undo_categories, UndoCategories::default());
-        assert_eq!(s.settings().default_scroll_direction, ScrollDirection::Vertical);
-        let mut custom = Settings::default();
-        custom.resume_last_position = false;
-        custom.default_zoom = DefaultZoom::Actual;
-        custom.default_scroll_direction = ScrollDirection::Horizontal;
-        custom.theme = ThemePref::Dark;
-        custom.cache_budget_mb = 9999;
-        custom.multiple_bookmarks = true;
-        custom.group_marks_by = MarkGrouping::ByPage;
-        custom.remember_tabs = false;
-        custom.reopen_last_session = true;
-        custom.recents_enabled = false;
-        custom.import_preference = ImportPreference::Copy;
-        custom.ai_default_provider = "opencode-go".to_string();
-        custom.ai_default_model = "gpt-6.2-sol".to_string();
-        custom.ai_default_effort = "high".to_string();
-        custom.ai_chatgpt_disabled_models = vec!["gpt-6.2-sol".to_string()];
-        custom.ai_opencode_go_disabled_models = vec!["glm-5".to_string(), "kimi-k2".to_string()];
+        assert_eq!(
+            s.settings().default_scroll_direction,
+            ScrollDirection::Vertical
+        );
+        let mut custom = Settings {
+            resume_last_position: false,
+            default_zoom: DefaultZoom::Actual,
+            default_scroll_direction: ScrollDirection::Horizontal,
+            theme: ThemePref::Dark,
+            cache_budget_mb: 9999,
+            multiple_bookmarks: true,
+            group_marks_by: MarkGrouping::ByPage,
+            remember_tabs: false,
+            reopen_last_session: true,
+            recents_enabled: false,
+            import_preference: ImportPreference::Copy,
+            ai_default_provider: "opencode-go".to_string(),
+            ai_default_model: "gpt-6.2-sol".to_string(),
+            ai_default_effort: "high".to_string(),
+            ai_chatgpt_disabled_models: vec!["gpt-6.2-sol".to_string()],
+            ai_opencode_go_disabled_models: vec!["glm-5".to_string(), "kimi-k2".to_string()],
+            ..Default::default()
+        };
         custom.undo_categories.zoom = false;
         custom.undo_categories.navigation = false;
         s.save_settings(&custom).unwrap();
@@ -1402,7 +1528,11 @@ mod tests {
         s.save_ai_conversation_state(
             "many",
             &history(vec![
-                ("First derivative question", "A derivative shows a slope. Derivative again.", vec![]),
+                (
+                    "First derivative question",
+                    "A derivative shows a slope. Derivative again.",
+                    vec![],
+                ),
                 ("More derivative talk", "Yes, derivative.", vec![]),
             ]),
             &[],
@@ -1416,8 +1546,13 @@ mod tests {
             41,
         )
         .unwrap();
-        s.save_ai_conversation_state("image", &history(vec![("Pictures", "Attached.", vec![image])]), &[], 51)
-            .unwrap();
+        s.save_ai_conversation_state(
+            "image",
+            &history(vec![("Pictures", "Attached.", vec![image])]),
+            &[],
+            51,
+        )
+        .unwrap();
         // Rename/delete/model updates keep working alongside the index.
         s.rename_ai_conversation("image", "Pictures", 52).unwrap();
         s.set_ai_conversation_model("image", "opencode-go", "glm-5", 53)
@@ -1433,7 +1568,10 @@ mod tests {
         assert!(results[1].title_match);
         assert!(!results[2].title_match);
         let snippet = results[2].snippet.as_deref().unwrap();
-        assert!(snippet.contains("derivative") || snippet.contains("Derivative"), "{snippet}");
+        assert!(
+            snippet.contains("derivative") || snippet.contains("Derivative"),
+            "{snippet}"
+        );
         assert!(results[2].snippet.is_some());
         assert_eq!(results[2].match_count, 5);
         assert_eq!(results[3].match_count, 1);
@@ -1469,7 +1607,11 @@ mod tests {
         // Saving a new state replaces the indexed content.
         s.save_ai_conversation_state(
             "many",
-            &history(vec![("Completely different topic", "No old word here.", vec![])]),
+            &history(vec![(
+                "Completely different topic",
+                "No old word here.",
+                vec![],
+            )]),
             &[],
             70,
         )
@@ -1477,7 +1619,10 @@ mod tests {
         let old = s.ai_search_conversations(r"C:\Books\Math.pdf", "derivative");
         assert!(old.iter().all(|r| r.record.id != "many"), "{old:?}");
         let new = s.ai_search_conversations(r"C:\Books\Math.pdf", "different topic");
-        assert!(new.iter().any(|r| r.record.id == "many" && r.snippet.is_some()));
+        assert!(
+            new.iter()
+                .any(|r| r.record.id == "many" && r.snippet.is_some())
+        );
 
         // Deleting removes indexed rows with the conversation.
         s.delete_ai_conversation("exact").unwrap();
@@ -1489,9 +1634,12 @@ mod tests {
     fn per_book_layouts_round_trip() {
         let s = Storage::open_in_memory().unwrap();
         assert!(s.book_layouts().is_empty());
-        s.save_book_layout(r"C:\Books\Math.pdf", r#"{"v":1}"#).unwrap();
-        s.save_book_layout(r"C:\Books\Math.pdf", r#"{"v":2}"#).unwrap();
-        s.save_book_layout(r"C:\Books\Bio.pdf", r#"{"v":3}"#).unwrap();
+        s.save_book_layout(r"C:\Books\Math.pdf", r#"{"v":1}"#)
+            .unwrap();
+        s.save_book_layout(r"C:\Books\Math.pdf", r#"{"v":2}"#)
+            .unwrap();
+        s.save_book_layout(r"C:\Books\Bio.pdf", r#"{"v":3}"#)
+            .unwrap();
         let mut layouts = s.book_layouts();
         layouts.sort();
         assert_eq!(
@@ -1554,6 +1702,98 @@ mod tests {
         assert_eq!(reset.zoom, ZoomMode::Custom(1.5));
         s.remove_book(b.id).unwrap();
         assert!(s.books().is_empty());
+    }
+
+    #[test]
+    fn rekey_book_moves_progress_layouts_and_conversations() {
+        let s = Storage::open_in_memory().unwrap();
+        let old = r"C:\Outside\Book.pdf";
+        let new = r"C:\Library\Book.pdf";
+        let b = s.touch_book(old, "Book", 10).unwrap();
+        s.save_progress(b.id, 7).unwrap();
+        s.save_book_layout(old, r#"{"v":3}"#).unwrap();
+        let conversation = AiConversationRecord {
+            id: "conv_rekey".to_string(),
+            book_path: old.to_string(),
+            book_title: "Book".to_string(),
+            title: "Chat".to_string(),
+            provider: "chatgpt".to_string(),
+            model: "gpt".to_string(),
+            effort: String::new(),
+            session_id: "ses_1".to_string(),
+            created_at: 1,
+            updated_at: 2,
+        };
+        s.insert_ai_conversation(&conversation).unwrap();
+
+        let moved = s.rekey_book(old, new, "Book copy", 5).unwrap();
+        assert_eq!(moved.id, b.id);
+        assert_eq!(moved.path, new);
+        assert_eq!(moved.title, "Book copy");
+        assert_eq!(moved.page_count, 5);
+        assert_eq!(
+            moved.last_page, 5,
+            "progress is clamped to the new page count"
+        );
+        assert!(s.book_by_path(old).is_none());
+        assert_eq!(s.book_by_path(new).unwrap().id, b.id);
+        assert_eq!(
+            s.book_layouts(),
+            vec![(new.to_string(), r#"{"v":3}"#.to_string())]
+        );
+        assert_eq!(s.ai_conversation("conv_rekey").unwrap().book_path, new);
+
+        // An existing destination record is never overwritten by a rekey.
+        let other = s.touch_book(r"C:\Other\Old.pdf", "Old", 3).unwrap();
+        let existing = s.touch_book(r"C:\Other\New.pdf", "New", 4).unwrap();
+        let result = s
+            .rekey_book(r"C:\Other\Old.pdf", r"C:\Other\New.pdf", "Old", 3)
+            .unwrap();
+        assert_eq!(result.id, existing.id);
+        assert_eq!(s.book_by_path(r"C:\Other\New.pdf").unwrap().id, existing.id);
+        assert_eq!(s.book_by_id(other.id).unwrap().path, r"C:\Other\Old.pdf");
+    }
+
+    #[test]
+    fn move_library_paths_rewrites_stored_prefixes_only() {
+        let s = Storage::open_in_memory().unwrap();
+        let old = r"C:\OldLibrary";
+        let new = r"C:\NewLibrary";
+        let moved = s.touch_book(r"C:\OldLibrary\Sub\A.pdf", "A", 2).unwrap();
+        let sibling = s.touch_book(r"C:\OldLibrary2\B.pdf", "B", 2).unwrap();
+        s.save_book_layout(r"C:\OldLibrary\Sub\A.pdf", "{}")
+            .unwrap();
+        s.insert_ai_conversation(&AiConversationRecord {
+            id: "conv_move".to_string(),
+            book_path: r"C:\OldLibrary\Sub\A.pdf".to_string(),
+            book_title: "A".to_string(),
+            title: "Chat".to_string(),
+            provider: "chatgpt".to_string(),
+            model: "gpt".to_string(),
+            effort: String::new(),
+            session_id: "ses".to_string(),
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+        s.move_library_paths(Path::new(old), Path::new(new))
+            .unwrap();
+        assert_eq!(
+            s.book_by_id(moved.id).unwrap().path,
+            r"C:\NewLibrary\Sub\A.pdf"
+        );
+        assert_eq!(
+            s.book_layouts(),
+            vec![(r"C:\NewLibrary\Sub\A.pdf".to_string(), "{}".to_string())]
+        );
+        assert_eq!(
+            s.ai_conversation("conv_move").unwrap().book_path,
+            r"C:\NewLibrary\Sub\A.pdf"
+        );
+        assert_eq!(
+            s.book_by_id(sibling.id).unwrap().path,
+            r"C:\OldLibrary2\B.pdf"
+        );
     }
 
     #[test]

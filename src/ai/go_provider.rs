@@ -105,7 +105,9 @@ pub fn parse_models(body: &[u8]) -> Result<Vec<ModelInfo>, String> {
         if kind != "chat" {
             continue;
         }
-        let Some(id) = entry.get("id").and_then(Value::as_str).map(str::trim) else { continue };
+        let Some(id) = entry.get("id").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
         if id.is_empty() {
             continue;
         }
@@ -130,9 +132,9 @@ pub fn parse_models(body: &[u8]) -> Result<Vec<ModelInfo>, String> {
             .and_then(Value::as_array)
             .is_some_and(|inputs| {
                 inputs.iter().any(|input| {
-                    input.as_str().is_some_and(|value| {
-                        value == "image" || value.starts_with("image/")
-                    })
+                    input
+                        .as_str()
+                        .is_some_and(|value| value == "image" || value.starts_with("image/"))
                 })
             });
         let effort_values = |values: Option<&Value>| -> Vec<String> {
@@ -150,7 +152,9 @@ pub fn parse_models(body: &[u8]) -> Result<Vec<ModelInfo>, String> {
                 .unwrap_or_default()
         };
         let mut reasoning_efforts = {
-            let reasoning = entry.get("capabilities").and_then(|caps| caps.get("reasoning"));
+            let reasoning = entry
+                .get("capabilities")
+                .and_then(|caps| caps.get("reasoning"));
             let supported = reasoning
                 .and_then(|reasoning| reasoning.get("supported"))
                 .and_then(Value::as_bool)
@@ -244,7 +248,11 @@ fn error_message(status: u32, body: &[u8]) -> String {
                     .and_then(Value::as_str)
                     .map(str::to_string)
             })
-            .or_else(|| json.get("detail").and_then(Value::as_str).map(str::to_string))
+            .or_else(|| {
+                json.get("detail")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
     });
     match (status, detail) {
         (401, _) => "OpenCode Go rejected the API key. Create a personal API key in the OpenCode Console and try again.".to_string(),
@@ -293,7 +301,10 @@ mod tests {
         assert_eq!(models[0].reasoning_efforts, vec!["low", "high", "max"]);
         assert_eq!(models[1].name, "qwen3.8-omni");
         assert!(models[1].supports_images);
-        assert_eq!(models[1].reasoning_efforts, vec!["minimal", "medium", "high"]);
+        assert_eq!(
+            models[1].reasoning_efforts,
+            vec!["minimal", "medium", "high"]
+        );
         assert!(!models[2].supports_tools);
         assert!(models[2].reasoning_efforts.is_empty());
     }

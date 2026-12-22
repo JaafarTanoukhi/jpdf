@@ -185,13 +185,7 @@ pub fn build_query(params: &[(&str, &str)]) -> String {
 pub fn form_body(params: &[(&str, &str)]) -> String {
     params
         .iter()
-        .map(|(key, value)| {
-            format!(
-                "{}={}",
-                form_encode_value(key),
-                form_encode_value(value)
-            )
-        })
+        .map(|(key, value)| format!("{}={}", form_encode_value(key), form_encode_value(value)))
         .collect::<Vec<_>>()
         .join("&")
 }
@@ -297,7 +291,10 @@ mod tests {
             "redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&scope=openid%20profile%20email"
         );
         assert_eq!(
-            form_body(&[("grant_type", "authorization_code"), ("code_verifier", "a b~c")]),
+            form_body(&[
+                ("grant_type", "authorization_code"),
+                ("code_verifier", "a b~c")
+            ]),
             "grant_type=authorization_code&code_verifier=a+b~c"
         );
         assert_eq!(url_encode("a+b"), "a%2Bb");
@@ -311,7 +308,10 @@ mod tests {
         let uuid = random_uuid_v4().unwrap();
         let parts: Vec<&str> = uuid.split('-').collect();
         assert_eq!(parts.len(), 5);
-        assert_eq!(parts.iter().map(|p| p.len()).collect::<Vec<_>>(), vec![8, 4, 4, 4, 12]);
+        assert_eq!(
+            parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            vec![8, 4, 4, 4, 12]
+        );
         assert!(uuid.starts_with(|c: char| c.is_ascii_hexdigit()));
         assert_eq!(&uuid[14..15], "4");
         assert!(matches!(&uuid[19..20], "8" | "9" | "a" | "b"));

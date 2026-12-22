@@ -5,7 +5,9 @@
 ;   shortcuts  Start Menu (plus optional Desktop task, unchecked by default)
 ;   registry   HKCU only (no admin prompt / UAC)
 ;   uninstall  Settings > Apps > Installed apps (or the Start Menu's right-click
-;              Uninstall), with a prompt to optionally remove reading data.
+;              Uninstall); a dialog offers unchecked-by-default checkboxes to
+;              also remove app data and the Library folder (silent uninstalls
+;              delete neither).
 ;
 ; Build with installer\build.ps1 (passes AppVersion / AppVersion4 from Cargo.toml).
 ; Windows does not allow installers to set the default PDF handler silently, so
@@ -105,23 +107,152 @@ Filename: "{app}\{#AppExe}"; Parameters: "--default-apps"; Description: "Set jpd
 Filename: "{app}\{#AppExe}"; Description: "Launch jpdf"; Flags: postinstall nowait skipifsilent unchecked
 
 [Code]
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  DataDir: String;
+  RemoveAppData: Boolean;
+  RemoveLibraryFolder: Boolean;
+  LibraryFolderToDelete: String;
+
+function ReadLibraryFolder(const MarkerPath, DefaultPath: String): String;
+var
+  Lines: TArrayOfString;
+  Value: String;
 begin
-  // Ask before removing the app data (settings, reading positions, highlights,
-  // notes, AI credentials); keep it by default. The Documents\jpdf\Library
-  // folder is never deleted by the uninstaller.
-  // Silent uninstalls (`/VERYSILENT`) never prompt and always keep the data.
-  if (CurUninstallStep = usUninstall) and (not UninstallSilent) then
+  Result := DefaultPath;
+  if LoadStringsFromFile(MarkerPath, Lines) and (GetArrayLength(Lines) > 0) then
   begin
-    DataDir := ExpandConstant('{userappdata}\jpdf');
-    if DirExists(DataDir) then
+    Value := Trim(Lines[0]);
+    if Length(Value) >= 2 then
+      if (Copy(Value, 1, 1) = '"') and (Copy(Value, Length(Value), 1) = '"') then
+        Value := Copy(Value, 2, Length(Value) - 2);
+    if Length(Value) > 3 then
+      Result := Value;
+  end;
+end;
+
+function InitializeUninstall(): Boolean;
+var
+  DataDir, MarkerPath: String;
+  Form: TSetupForm;
+  HeadingLabel, DataPathLabel, LibraryPathLabel, NoteLabel: TNewStaticText;
+  DataCheck, LibraryCheck: TNewCheckBox;
+  UninstallButton, CancelButton: TNewButton;
+  W: Integer;
+begin
+  RemoveAppData := False;
+  RemoveLibraryFolder := False;
+  LibraryFolderToDelete := '';
+  Result := True;
+  // Silent uninstalls never prompt and always keep app data and the Library.
+  if UninstallSilent then
+    exit;
+
+  DataDir := ExpandConstant('{userappdata}\jpdf');
+  MarkerPath := AddBackslash(DataDir) + 'library-path.txt';
+  LibraryFolderToDelete := ReadLibraryFolder(
+    MarkerPath, ExpandConstant('{userdocs}\jpdf\Library'));
+
+  #if VER >= EncodeVer(6, 6, 0)
+    Form := CreateCustomForm(500, 232, False, False);
+  #else
+    Form := CreateCustomForm;
+    Form.ClientWidth := ScaleX(500);
+    Form.ClientHeight := ScaleY(232);
+    Form.KeepSizeX := True;
+    Form.KeepSizeY := True;
+  #endif
+  try
+    Form.Caption := 'Uninstall jpdf';
+
+    HeadingLabel := TNewStaticText.Create(Form);
+    HeadingLabel.Parent := Form;
+    HeadingLabel.Left := ScaleX(16);
+    HeadingLabel.Top := ScaleY(16);
+    HeadingLabel.Width := ScaleX(460);
+    HeadingLabel.Caption := 'Choose what to remove along with jpdf.';
+
+    DataCheck := TNewCheckBox.Create(Form);
+    DataCheck.Parent := Form;
+    DataCheck.Left := ScaleX(16);
+    DataCheck.Top := ScaleY(50);
+    DataCheck.Width := ScaleX(460);
+    DataCheck.Height := ScaleY(20);
+    DataCheck.Caption :=
+      'Delete app data (settings, reading positions, highlights, notes and AI credentials)';
+    DataCheck.Checked := False;
+
+    DataPathLabel := TNewStaticText.Create(Form);
+    DataPathLabel.Parent := Form;
+    DataPathLabel.Left := ScaleX(34);
+    DataPathLabel.Top := ScaleY(72);
+    DataPathLabel.Width := ScaleX(440);
+    DataPathLabel.Caption := DataDir;
+
+    LibraryCheck := TNewCheckBox.Create(Form);
+    LibraryCheck.Parent := Form;
+    LibraryCheck.Left := ScaleX(16);
+    LibraryCheck.Top := ScaleY(104);
+    LibraryCheck.Width := ScaleX(460);
+    LibraryCheck.Height := ScaleY(20);
+    LibraryCheck.Caption := 'Delete Library folder';
+    LibraryCheck.Checked := False;
+
+    LibraryPathLabel := TNewStaticText.Create(Form);
+    LibraryPathLabel.Parent := Form;
+    LibraryPathLabel.Left := ScaleX(34);
+    LibraryPathLabel.Top := ScaleY(126);
+    LibraryPathLabel.Width := ScaleX(440);
+    LibraryPathLabel.Caption := LibraryFolderToDelete;
+
+    NoteLabel := TNewStaticText.Create(Form);
+    NoteLabel.Parent := Form;
+    NoteLabel.Left := ScaleX(16);
+    NoteLabel.Top := ScaleY(156);
+    NoteLabel.Width := ScaleX(460);
+    NoteLabel.Caption := 'PDF files outside these folders are not touched.';
+
+    UninstallButton := TNewButton.Create(Form);
+    UninstallButton.Parent := Form;
+    UninstallButton.Caption := 'Uninstall';
+    UninstallButton.Top := Form.ClientHeight - ScaleY(23 + 12);
+    UninstallButton.Height := ScaleY(23);
+    UninstallButton.ModalResult := mrOk;
+    UninstallButton.Default := True;
+
+    CancelButton := TNewButton.Create(Form);
+    CancelButton.Parent := Form;
+    CancelButton.Caption := 'Cancel';
+    CancelButton.Top := UninstallButton.Top;
+    CancelButton.Height := ScaleY(23);
+    CancelButton.ModalResult := mrCancel;
+    CancelButton.Cancel := True;
+
+    W := Form.CalculateButtonWidth([UninstallButton.Caption, CancelButton.Caption]);
+    UninstallButton.Width := W;
+    UninstallButton.Left := Form.ClientWidth - W * 2 - ScaleX(16) - ScaleX(8);
+    CancelButton.Width := W;
+    CancelButton.Left := Form.ClientWidth - W - ScaleX(16);
+
+    if Form.ShowModal() = mrOk then
     begin
-      if MsgBox('Also delete your jpdf app data (settings, reading positions, highlights, notes and AI credentials)?' + #13#10 +
-                'Choose No to keep it for a later install. Your Documents\jpdf\Library folder is not removed.' + #13#10#13#10 + DataDir,
-                mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
-        DelTree(DataDir, True, True, True);
-    end;
+      RemoveAppData := DataCheck.Checked;
+      RemoveLibraryFolder := LibraryCheck.Checked;
+    end
+    else
+      Result := False;
+  finally
+    Form.Free();
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  // Silent uninstalls skip InitializeUninstall's dialog, leaving both flags
+  // false, so they never delete app data or the Library folder.
+  if CurUninstallStep = usUninstall then
+  begin
+    if RemoveAppData then
+      DelTree(ExpandConstant('{userappdata}\jpdf'), True, True, True);
+    if RemoveLibraryFolder and (Length(LibraryFolderToDelete) > 3) then
+      DelTree(LibraryFolderToDelete, True, True, True);
   end;
 end;

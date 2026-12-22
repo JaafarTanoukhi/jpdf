@@ -22,8 +22,8 @@ use crate::theme::{Palette, fonts, popover_shadow, with_alpha};
 use crate::widgets::{ButtonKind, button, icon_button, popover_frame, swatch_dot};
 use eframe::egui::text::LayoutJob;
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Galley, Id, Key, Layout, Margin, Order,
-    Pos2, Rect, Sense, Shape, Stroke, StrokeKind, TextureHandle, Ui, Vec2, pos2, vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Galley, Id, Key, Layout, Margin,
+    Order, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, TextureHandle, Ui, Vec2, pos2, vec2,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -101,8 +101,15 @@ impl Tool {
 
 /// Work the viewer wants the engine to do (drained by the app after painting).
 pub enum EngineRequest {
-    Render { key: RenderKey, scale: f32, priority: i64 },
-    Text { page: usize, priority: i64 },
+    Render {
+        key: RenderKey,
+        scale: f32,
+        priority: i64,
+    },
+    Text {
+        page: usize,
+        priority: i64,
+    },
 }
 
 /// Per-view parameters when opening a new tab over an existing document.
@@ -117,8 +124,16 @@ pub struct ViewerConfig {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Anchor {
-    Proportional { rx: f32, ry: f32 },
-    Page { page: usize, nx: f32, ny: f32, local: Vec2 },
+    Proportional {
+        rx: f32,
+        ry: f32,
+    },
+    Page {
+        page: usize,
+        nx: f32,
+        ny: f32,
+        local: Vec2,
+    },
 }
 
 /// Complete per-view state captured before/after an undoable view action.
@@ -156,16 +171,30 @@ struct PageLayout {
     content_size: Vec2,
 }
 
+/// Inputs that determine a page layout; identical inputs reuse last frame's
+/// layout (idle frames, hover/typing repaints) instead of rebuilding it.
+#[derive(Clone, Copy, PartialEq)]
+struct LayoutCacheKey {
+    stage: Rect,
+    zoom: ZoomMode,
+    layout: LayoutMode,
+    rotation: Rotation,
+    scroll_direction: ScrollDirection,
+    page: usize,
+    scroll: Vec2,
+}
+
 impl PageLayout {
     fn geom(&self, page: usize) -> Option<&PageGeom> {
         self.pages.iter().find(|g| g.page == page)
     }
 
-    fn visible<'a>(&'a self, stage: Rect, overscan: f32) -> impl Iterator<Item = &'a PageGeom> + 'a {
-        let bounds = stage.expand2(vec2(
-            stage.width() * overscan,
-            stage.height() * overscan,
-        ));
+    fn visible<'a>(
+        &'a self,
+        stage: Rect,
+        overscan: f32,
+    ) -> impl Iterator<Item = &'a PageGeom> + 'a {
+        let bounds = stage.expand2(vec2(stage.width() * overscan, stage.height() * overscan));
         self.pages.iter().filter(move |g| g.rect.intersects(bounds))
     }
 }
@@ -258,6 +287,11 @@ pub struct Viewer {
     // View state (restored / persisted per tab).
     /// Current page, 1-based.
     pub page: usize,
+    /// Last page reached by user navigation/scroll; written to workspace.json
+    /// while transient AI navigation only changes `page`.
+    pub workspace_page: usize,
+    /// True after an AI transient jump until the user navigates or scrolls.
+    transient_navigation: bool,
     pub layout: LayoutMode,
     pub zoom: ZoomMode,
     pub rotation: Rotation,
@@ -271,6 +305,7 @@ pub struct Viewer {
     zoom_settling_until: Option<Instant>,
     last_stage: Rect,
     last_layout: Option<PageLayout>,
+    layout_cache_key: Option<LayoutCacheKey>,
     pub last_scale: f32,
 
     // Marks and tools.
@@ -338,18 +373,25 @@ impl Viewer {
             info,
             page_count,
             page,
+            workspace_page: page,
+            transient_navigation: false,
             layout,
             zoom,
             rotation,
             scroll_direction,
             scroll: Vec2::ZERO,
             pending_anchor: None,
-            pending_jump: if scroll_layout && page > 1 { Some(page) } else { None },
+            pending_jump: if scroll_layout && page > 1 {
+                Some(page)
+            } else {
+                None
+            },
             pending_reveal: None,
             page_wheel_accum: 0.0,
             zoom_settling_until: None,
             last_stage: Rect::NOTHING,
             last_layout: None,
+            layout_cache_key: None,
             last_scale,
             tool: Tool::Select,
             note_color: MarkColor::Yellow,
@@ -396,7 +438,11 @@ impl Viewer {
             || self.note_pinned.is_some()
             || self.note_hover_suppressed.is_some()
             || self.note_drag.is_some()
-            || self.note_draft.as_ref().and_then(|d| d.id.as_deref()).is_some()
+            || self
+                .note_draft
+                .as_ref()
+                .and_then(|d| d.id.as_deref())
+                .is_some()
             || self.focus.is_some()
             || !self.note_scroll.is_empty();
         if !has_refs {
@@ -419,7 +465,11 @@ impl Viewer {
         {
             self.note_hover_suppressed = None;
         }
-        if self.note_drag.as_ref().is_some_and(|drag| !exists(&drag.id)) {
+        if self
+            .note_drag
+            .as_ref()
+            .is_some_and(|drag| !exists(&drag.id))
+        {
             self.note_drag = None;
         }
         if self
@@ -456,6 +506,7 @@ impl Viewer {
     /// Scroll the document along its reading axis by `amount` screen pixels
     /// (wheel-like), clamped to the current layout. Used by PageUp / PageDown.
     pub fn scroll_by(&mut self, amount: f32) {
+        self.transient_navigation = false;
         if let Some(layout) = &self.last_layout {
             if self.is_horizontal_scroll() {
                 self.scroll.x = (self.scroll.x + amount).clamp(0.0, layout.max_scroll.x);
@@ -573,6 +624,8 @@ impl Viewer {
 
     pub fn restore_view_snapshot(&mut self, snapshot: &ViewSnapshot) {
         self.page = snapshot.page.clamp(1, self.page_count.max(1));
+        self.workspace_page = self.page;
+        self.transient_navigation = false;
         self.layout = snapshot.layout;
         self.zoom = snapshot.zoom;
         self.rotation = snapshot.rotation;
@@ -687,10 +740,9 @@ impl Viewer {
                     .first()
                     .map(|r| (r.x + r.w * 0.5, r.y + r.h * 0.5))
                     .unwrap_or((0.5, 0.0)),
-                AnnotationKind::Ink { points } => points
-                    .first()
-                    .map(|p| (p.x, p.y))
-                    .unwrap_or((0.0, 0.0)),
+                AnnotationKind::Ink { points } => {
+                    points.first().map(|p| (p.x, p.y)).unwrap_or((0.0, 0.0))
+                }
                 AnnotationKind::Bookmark {} => (0.5, 0.0),
             };
             Some((
@@ -721,6 +773,8 @@ impl Viewer {
     pub fn go_to_page(&mut self, page: usize) {
         let target = page.clamp(1, self.page_count.max(1));
         self.page = target;
+        self.workspace_page = target;
+        self.transient_navigation = false;
         if self.layout == LayoutMode::Paged {
             self.scroll = Vec2::ZERO;
         } else {
@@ -734,6 +788,7 @@ impl Viewer {
     pub fn go_to_page_transient(&mut self, page: usize) {
         let target = page.clamp(1, self.page_count.max(1));
         self.page = target;
+        self.transient_navigation = true;
         if self.layout == LayoutMode::Paged {
             self.scroll = Vec2::ZERO;
         } else {
@@ -812,10 +867,12 @@ impl Viewer {
             return None;
         }
         let probe = self.last_stage.min + vec2(2.0, 2.0);
-        Some(match anchor_from(Some(probe), self.last_stage, self.scroll, layout) {
-            page @ Anchor::Page { .. } => page,
-            Anchor::Proportional { .. } => self.proportional_anchor(),
-        })
+        Some(
+            match anchor_from(Some(probe), self.last_stage, self.scroll, layout) {
+                page @ Anchor::Page { .. } => page,
+                Anchor::Proportional { .. } => self.proportional_anchor(),
+            },
+        )
     }
 
     pub fn set_zoom_mode(&mut self, mode: ZoomMode) {
@@ -1047,10 +1104,8 @@ impl Viewer {
             } else {
                 -scroll.y
             };
-            let rect = Rect::from_min_size(
-                stage.min + vec2(ox + PAGE_PAD, oy + PAGE_PAD),
-                vec2(pw, ph),
-            );
+            let rect =
+                Rect::from_min_size(stage.min + vec2(ox + PAGE_PAD, oy + PAGE_PAD), vec2(pw, ph));
             pages.push(PageGeom {
                 page: idx,
                 rect,
@@ -1171,7 +1226,12 @@ impl Viewer {
             Anchor::Proportional { rx, ry } => {
                 vec2(rx * layout.max_scroll.x, ry * layout.max_scroll.y)
             }
-            Anchor::Page { page, nx, ny, local } => {
+            Anchor::Page {
+                page,
+                nx,
+                ny,
+                local,
+            } => {
                 if let Some(geom) = layout.geom(page) {
                     // The layout was computed with the old scroll; shift the scroll
                     // so the anchored point of the page (normalized `nx, ny`) lands
@@ -1278,15 +1338,15 @@ impl Viewer {
             );
             let exp_galley = painter.layout_job(exp_job);
             let full_text_h = exp_galley.size().y;
-            let view_h = full_text_h.min(NOTE_MAX_TEXT_H).max(1.0);
+            let view_h = full_text_h.clamp(1.0, NOTE_MAX_TEXT_H);
             let exp_h = NOTE_PAD + NOTE_HEADER_H + 4.0 + view_h + NOTE_PAD;
             let exp_origin = note_card_origin(geom, *x, *y, exp_w, exp_h);
             let exp_rect = Rect::from_min_size(exp_origin, vec2(exp_w, exp_h));
 
             let hovered = pointer.is_some_and(|p| col_rect.contains(p) || exp_rect.contains(p));
             let suppressed = self.note_hover_suppressed.as_deref() == Some(ann.id.as_str());
-            let expanded = self.note_pinned.as_deref() == Some(ann.id.as_str())
-                || (!suppressed && hovered);
+            let expanded =
+                self.note_pinned.as_deref() == Some(ann.id.as_str()) || (!suppressed && hovered);
 
             let (rect, galley, body_h, max_scroll) = if expanded {
                 (
@@ -1391,7 +1451,8 @@ impl Viewer {
             ctx.request_repaint();
         }
 
-        let (response, raw_painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+        let (response, raw_painter) =
+            ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let stage = response.rect;
 
         // When the stage changes size (window resize, sidebar toggle), keep the
@@ -1400,26 +1461,24 @@ impl Viewer {
             && self.pending_jump.is_none()
             && self.last_stage.width() > 1.0
             && (stage.size() - self.last_stage.size()).length_sq() > 0.25
+            && let Some(old) = &self.last_layout
+            && let Some(geom) = old.geom(self.page.saturating_sub(1))
         {
-            if let Some(old) = &self.last_layout {
-                if let Some(geom) = old.geom(self.page.saturating_sub(1)) {
-                    // Only anchor when the old stage's top-left actually sat on
-                    // this page. If it was in the desk padding (e.g. paged mode
-                    // at rest), clamping to the page corner would scroll the
-                    // padding away on every window or drawer resize.
-                    if geom.rect.contains(self.last_stage.min) {
-                        let nx = ((self.last_stage.min.x - geom.rect.min.x) / geom.rect.width().max(1.0))
-                            .clamp(0.0, 1.0);
-                        let ny = ((self.last_stage.min.y - geom.rect.min.y) / geom.rect.height().max(1.0))
-                            .clamp(0.0, 1.0);
-                        self.pending_anchor = Some(Anchor::Page {
-                            page: geom.page,
-                            nx,
-                            ny,
-                            local: Vec2::ZERO,
-                        });
-                    }
-                }
+            // Only anchor when the old stage's top-left actually sat on
+            // this page. If it was in the desk padding (e.g. paged mode
+            // at rest), clamping to the page corner would scroll the
+            // padding away on every window or drawer resize.
+            if geom.rect.contains(self.last_stage.min) {
+                let nx = ((self.last_stage.min.x - geom.rect.min.x) / geom.rect.width().max(1.0))
+                    .clamp(0.0, 1.0);
+                let ny = ((self.last_stage.min.y - geom.rect.min.y) / geom.rect.height().max(1.0))
+                    .clamp(0.0, 1.0);
+                self.pending_anchor = Some(Anchor::Page {
+                    page: geom.page,
+                    nx,
+                    ny,
+                    local: Vec2::ZERO,
+                });
             }
         }
 
@@ -1434,7 +1493,26 @@ impl Viewer {
         let ppp = ctx.pixels_per_point();
 
         // ---- Lay out pages and resolve pending scroll/zoom anchors ----
-        let mut layout = self.compute_layout(stage, self.scroll);
+        let cached_layout_key = LayoutCacheKey {
+            stage,
+            zoom: self.zoom,
+            layout: self.layout,
+            rotation: self.rotation,
+            scroll_direction: self.scroll_direction,
+            page: if self.layout == LayoutMode::Paged {
+                self.page
+            } else {
+                0
+            },
+            scroll: self.scroll,
+        };
+        let mut layout = if self.layout_cache_key.take() == Some(cached_layout_key) {
+            self.last_layout
+                .take()
+                .unwrap_or_else(|| self.compute_layout(stage, self.scroll))
+        } else {
+            self.compute_layout(stage, self.scroll)
+        };
         let clamped = vec2(
             self.scroll.x.clamp(0.0, layout.max_scroll.x),
             self.scroll.y.clamp(0.0, layout.max_scroll.y),
@@ -1447,67 +1525,65 @@ impl Viewer {
             layout = self.resolve_anchor(anchor, stage);
         }
         let horizontal_scroll = self.is_horizontal_scroll();
-        if let Some(target_page) = self.pending_jump.take() {
-            if self.layout == LayoutMode::Scroll {
-                if let Some(geom) = layout.pages.get(target_page.saturating_sub(1)) {
-                    if horizontal_scroll {
-                        let ns_x = (geom.rect.min.x - stage.min.x + self.scroll.x)
-                            .clamp(0.0, layout.max_scroll.x);
-                        if (ns_x - self.scroll.x).abs() > 0.01 {
-                            self.scroll.x = ns_x;
-                            layout = self.compute_layout(stage, self.scroll);
-                        }
-                    } else {
-                        let ns_y = (geom.rect.min.y - stage.min.y + self.scroll.y)
-                            .clamp(0.0, layout.max_scroll.y);
-                        if (ns_y - self.scroll.y).abs() > 0.01 {
-                            self.scroll.y = ns_y;
-                            layout = self.compute_layout(stage, self.scroll);
-                        }
-                    }
+        if let Some(target_page) = self.pending_jump.take()
+            && self.layout == LayoutMode::Scroll
+            && let Some(geom) = layout.pages.get(target_page.saturating_sub(1))
+        {
+            if horizontal_scroll {
+                let ns_x =
+                    (geom.rect.min.x - stage.min.x + self.scroll.x).clamp(0.0, layout.max_scroll.x);
+                if (ns_x - self.scroll.x).abs() > 0.01 {
+                    self.scroll.x = ns_x;
+                    layout = self.compute_layout(stage, self.scroll);
+                }
+            } else {
+                let ns_y =
+                    (geom.rect.min.y - stage.min.y + self.scroll.y).clamp(0.0, layout.max_scroll.y);
+                if (ns_y - self.scroll.y).abs() > 0.01 {
+                    self.scroll.y = ns_y;
+                    layout = self.compute_layout(stage, self.scroll);
                 }
             }
         }
-        if let Some((page, natural_x, natural_y)) = self.pending_reveal.take() {
-            if page == self.page {
-                if let Some(geom) = layout.geom(page.saturating_sub(1)).cloned() {
-                    // Map the natural position to the displayed (rotated) page.
-                    let shown = rotate_point(
-                        NormPoint {
-                            x: natural_x,
-                            y: natural_y,
-                        },
-                        geom.rot,
-                    );
-                    if horizontal_scroll {
-                        let content_x = geom.rect.min.x - stage.min.x + self.scroll.x;
-                        let ns_x = (content_x - stage.width() * 0.3
-                            + shown.x.clamp(0.0, 1.0) * geom.rect.width())
-                        .clamp(0.0, layout.max_scroll.x);
-                        if (ns_x - self.scroll.x).abs() > 0.01 {
-                            self.scroll.x = ns_x;
-                            layout = self.compute_layout(stage, self.scroll);
-                        }
-                        if layout.max_scroll.y > 0.5 {
-                            let content_y = geom.rect.min.y - stage.min.y + self.scroll.y;
-                            let ns_y = (content_y - stage.height() * 0.3
-                                + shown.y.clamp(0.0, 1.0) * geom.rect.height())
-                            .clamp(0.0, layout.max_scroll.y);
-                            if (ns_y - self.scroll.y).abs() > 0.01 {
-                                self.scroll.y = ns_y;
-                                layout = self.compute_layout(stage, self.scroll);
-                            }
-                        }
-                    } else {
-                        let content_y = geom.rect.min.y - stage.min.y + self.scroll.y;
-                        let ns_y = (content_y - stage.height() * 0.3
-                            + shown.y.clamp(0.0, 1.0) * geom.rect.height())
-                        .clamp(0.0, layout.max_scroll.y);
-                        if (ns_y - self.scroll.y).abs() > 0.01 {
-                            self.scroll.y = ns_y;
-                            layout = self.compute_layout(stage, self.scroll);
-                        }
+        if let Some((page, natural_x, natural_y)) = self.pending_reveal.take()
+            && page == self.page
+            && let Some(geom) = layout.geom(page.saturating_sub(1)).cloned()
+        {
+            // Map the natural position to the displayed (rotated) page.
+            let shown = rotate_point(
+                NormPoint {
+                    x: natural_x,
+                    y: natural_y,
+                },
+                geom.rot,
+            );
+            if horizontal_scroll {
+                let content_x = geom.rect.min.x - stage.min.x + self.scroll.x;
+                let ns_x = (content_x - stage.width() * 0.3
+                    + shown.x.clamp(0.0, 1.0) * geom.rect.width())
+                .clamp(0.0, layout.max_scroll.x);
+                if (ns_x - self.scroll.x).abs() > 0.01 {
+                    self.scroll.x = ns_x;
+                    layout = self.compute_layout(stage, self.scroll);
+                }
+                if layout.max_scroll.y > 0.5 {
+                    let content_y = geom.rect.min.y - stage.min.y + self.scroll.y;
+                    let ns_y = (content_y - stage.height() * 0.3
+                        + shown.y.clamp(0.0, 1.0) * geom.rect.height())
+                    .clamp(0.0, layout.max_scroll.y);
+                    if (ns_y - self.scroll.y).abs() > 0.01 {
+                        self.scroll.y = ns_y;
+                        layout = self.compute_layout(stage, self.scroll);
                     }
+                }
+            } else {
+                let content_y = geom.rect.min.y - stage.min.y + self.scroll.y;
+                let ns_y = (content_y - stage.height() * 0.3
+                    + shown.y.clamp(0.0, 1.0) * geom.rect.height())
+                .clamp(0.0, layout.max_scroll.y);
+                if (ns_y - self.scroll.y).abs() > 0.01 {
+                    self.scroll.y = ns_y;
+                    layout = self.compute_layout(stage, self.scroll);
                 }
             }
         }
@@ -1530,17 +1606,14 @@ impl Viewer {
         // Scrollbar zones (reserved strip on the right / bottom).
         let has_v_scroll = layout.max_scroll.y > 0.5;
         let has_h_scroll = layout.max_scroll.x > 0.5;
-        let v_zone = Rect::from_min_max(
-            pos2(stage.max.x - SCROLLBAR_GUTTER, stage.min.y),
-            stage.max,
-        );
-        let h_zone = Rect::from_min_max(
-            pos2(stage.min.x, stage.max.y - SCROLLBAR_GUTTER),
-            stage.max,
-        );
+        let v_zone =
+            Rect::from_min_max(pos2(stage.max.x - SCROLLBAR_GUTTER, stage.min.y), stage.max);
+        let h_zone =
+            Rect::from_min_max(pos2(stage.min.x, stage.max.y - SCROLLBAR_GUTTER), stage.max);
         let in_scroll_zone =
             |p: Pos2| (has_v_scroll && v_zone.contains(p)) || (has_h_scroll && h_zone.contains(p));
-        let interactive_pointer = pointer_in_stage.filter(|p| !in_scroll_zone(*p) && !popover_block);
+        let interactive_pointer =
+            pointer_in_stage.filter(|p| !in_scroll_zone(*p) && !popover_block);
 
         // Sticky note cards for this frame (hover, inner scroll, and hit tests).
         let cards = self.layout_note_cards(&painter, &layout, stage, pal, pointer_in_stage);
@@ -1562,18 +1635,17 @@ impl Viewer {
         let zoom_delta = ui.input(|i| i.zoom_delta());
         let middle_drag = ui.input(|i| i.pointer.middle_down());
         let mut note_scroll_used = false;
-        if scroll_delta.y != 0.0 && !popover_block {
-            if let Some(pos) = pointer_in_stage.filter(|p| !in_scroll_zone(*p)) {
-                if let Some(card) = cards
-                    .iter()
-                    .rev()
-                    .find(|c| c.expanded && c.max_scroll > 0.0 && c.rect.contains(pos))
-                {
-                    let offset = self.note_scroll.entry(card.id.clone()).or_insert(0.0);
-                    *offset = (*offset - scroll_delta.y).clamp(0.0, card.max_scroll);
-                    note_scroll_used = true;
-                }
-            }
+        if scroll_delta.y != 0.0
+            && !popover_block
+            && let Some(pos) = pointer_in_stage.filter(|p| !in_scroll_zone(*p))
+            && let Some(card) = cards
+                .iter()
+                .rev()
+                .find(|c| c.expanded && c.max_scroll > 0.0 && c.rect.contains(pos))
+        {
+            let offset = self.note_scroll.entry(card.id.clone()).or_insert(0.0);
+            *offset = (*offset - scroll_delta.y).clamp(0.0, card.max_scroll);
+            note_scroll_used = true;
         }
         let primary_down_now = ui.input(|i| i.pointer.primary_down());
         let mut layout_dirty = false;
@@ -1582,16 +1654,15 @@ impl Viewer {
         // selection, note/mark dragging and other tools claim the press first.
         if let Some(pan) = self.pan_drag {
             if primary_down_now {
-                if let Some(pos) = pointer {
-                    if let Some(next_scroll) =
+                if let Some(pos) = pointer
+                    && let Some(next_scroll) =
                         pan_scroll(pan.start_scroll, pan.press, pos, pan.moved)
-                    {
-                        if let Some(active) = self.pan_drag.as_mut() {
-                            active.moved = true;
-                        }
-                        self.scroll = next_scroll;
-                        layout_dirty = true;
+                {
+                    if let Some(active) = self.pan_drag.as_mut() {
+                        active.moved = true;
                     }
+                    self.scroll = next_scroll;
+                    layout_dirty = true;
                 }
             } else {
                 self.pan_drag = None;
@@ -1684,7 +1755,8 @@ impl Viewer {
             let allow = !pointer_in_ink
                 && !popover_block
                 && (pointer_in_stage.is_some()
-                    || (!ctx.egui_wants_keyboard_input() && pointer.is_none_or(|p| !in_scroll_zone(p))));
+                    || (!ctx.egui_wants_keyboard_input()
+                        && pointer.is_none_or(|p| !in_scroll_zone(p))));
             if allow {
                 zoom_handled = true;
                 let anchor_pos = pointer_in_stage.unwrap_or_else(|| stage.center());
@@ -1736,7 +1808,8 @@ impl Viewer {
                         geom.rect.max.y < stage.min.y || geom.rect.min.y > stage.max.y
                     };
                     let priority = ((center - focus_point).length()
-                        + if offscreen { 2500.0 } else { 0.0 }) as i64;
+                        + if offscreen { 2500.0 } else { 0.0 })
+                        as i64;
                     requested_pages.push((key, eff_scale, priority));
                 }
                 let page = geom.page;
@@ -1755,7 +1828,11 @@ impl Viewer {
             }
         }
         for (key, scale, priority) in requested_pages {
-            self.requests.push(EngineRequest::Render { key, scale, priority });
+            self.requests.push(EngineRequest::Render {
+                key,
+                scale,
+                priority,
+            });
         }
         if !text_requests.is_empty() {
             let mut doc = doc_rc.borrow_mut();
@@ -1766,7 +1843,8 @@ impl Viewer {
         }
         {
             let mut doc = doc_rc.borrow_mut();
-            doc.desired_render.extend(self.desired_pages.iter().copied());
+            doc.desired_render
+                .extend(self.desired_pages.iter().copied());
             doc.desired_text_pages
                 .extend(self.desired_text_pages.iter().copied());
         }
@@ -1834,157 +1912,157 @@ impl Viewer {
                 && !blocked.iter().any(|r| r.contains(p))
         });
         let erase_active = secondary_down && press_on_page;
-        let annotations = doc_rc.borrow().annotations.clone();
+        // Only pressing/erasing needs a snapshot; hover and paint borrow the
+        // shared annotation list directly instead of cloning it every frame.
+        let annotations = if primary_pressed || erase_active {
+            doc_rc.borrow().annotations.clone()
+        } else {
+            Vec::new()
+        };
 
         // Primary press.
-        if primary_pressed {
-            if let Some(pos) = interactive_pointer {
-                let mut claimed = false;
-                let geom_here = layout
-                    .pages
+        if primary_pressed && let Some(pos) = interactive_pointer {
+            let mut claimed = false;
+            let geom_here = layout
+                .pages
+                .iter()
+                .find(|g| g.rect.expand(2.0).contains(pos))
+                .cloned();
+            let card_hit = cards.iter().rev().find(|c| c.rect.contains(pos)).map(|c| {
+                let action = c
+                    .buttons
                     .iter()
-                    .find(|g| g.rect.expand(2.0).contains(pos))
-                    .cloned();
-                let card_hit = cards
-                    .iter()
-                    .rev()
-                    .find(|c| c.rect.contains(pos))
-                    .map(|c| {
-                        let action = c
-                            .buttons
-                            .iter()
-                            .flatten()
-                            .find(|(_, rect)| rect.contains(pos))
-                            .map(|(action, _)| *action);
-                        (c.id.clone(), c.rect.min, action)
-                    });
-                let page_mark_hit = geom_here
-                    .as_ref()
-                    .and_then(|geom| hit_page_mark(&annotations, geom, pos));
+                    .flatten()
+                    .find(|(_, rect)| rect.contains(pos))
+                    .map(|(action, _)| *action);
+                (c.id.clone(), c.rect.min, action)
+            });
+            let page_mark_hit = geom_here
+                .as_ref()
+                .and_then(|geom| hit_page_mark(&annotations, geom, pos));
 
-                if let Some((id, origin, action)) = card_hit {
-                    claimed = true;
-                    self.selected_mark = None;
-                    self.mark_edit_mode = false;
-                    self.mark_bar_rect = None;
-                    self.selection = None;
-                    match action {
-                        Some(NoteAction::Minimize) => {
-                            if self.note_pinned.as_deref() == Some(id.as_str()) {
-                                self.note_pinned = None;
-                            }
-                            self.note_hover_suppressed = Some(id);
-                            self.note_drag = None;
+            if let Some((id, origin, action)) = card_hit {
+                claimed = true;
+                self.selected_mark = None;
+                self.mark_edit_mode = false;
+                self.mark_bar_rect = None;
+                self.selection = None;
+                match action {
+                    Some(NoteAction::Minimize) => {
+                        if self.note_pinned.as_deref() == Some(id.as_str()) {
+                            self.note_pinned = None;
                         }
-                        Some(NoteAction::Edit) => {
-                            if let Some(ann) = annotations.iter().find(|a| a.id == id).cloned() {
-                                self.open_note(&ann);
-                            }
-                            self.note_drag = None;
+                        self.note_hover_suppressed = Some(id);
+                        self.note_drag = None;
+                    }
+                    Some(NoteAction::Edit) => {
+                        if let Some(ann) = annotations.iter().find(|a| a.id == id).cloned() {
+                            self.open_note(&ann);
                         }
-                        Some(NoteAction::Delete) => {
-                            self.remove_annotation(&id);
-                            self.note_drag = None;
+                        self.note_drag = None;
+                    }
+                    Some(NoteAction::Delete) => {
+                        self.remove_annotation(&id);
+                        self.note_drag = None;
+                    }
+                    None => {
+                        self.note_drag = Some(NoteDrag {
+                            id,
+                            press: pos,
+                            grab: pos - origin,
+                            moved: false,
+                            history_recorded: false,
+                        });
+                    }
+                }
+            } else if let Some(id) = page_mark_hit {
+                claimed = true;
+                self.selected_mark = Some(id);
+                self.mark_edit_mode = false;
+                self.selection = None;
+            } else {
+                self.selected_mark = None;
+                self.mark_edit_mode = false;
+                match self.tool {
+                    Tool::Note => {
+                        if let Some(geom) = &geom_here {
+                            claimed = true;
+                            let pt = clamp_point(screen_to_natural_norm(geom, pos));
+                            self.note_draft = Some(NoteDraft {
+                                id: None,
+                                page: geom.page + 1,
+                                x: pt.x,
+                                y: pt.y,
+                                color: self.note_color,
+                                text: String::new(),
+                                focus_frames: 3,
+                            });
+                            self.tool = Tool::Select;
                         }
-                        None => {
-                            self.note_drag = Some(NoteDrag {
-                                id,
-                                press: pos,
-                                grab: pos - origin,
-                                moved: false,
-                                history_recorded: false,
+                    }
+                    Tool::Ask => {
+                        if let Some(geom) = &geom_here {
+                            claimed = true;
+                            let pt = clamp_point(screen_to_natural_norm(geom, pos));
+                            self.selection = None;
+                            self.region_draft = Some(RegionDraft {
+                                page: geom.page,
+                                anchor: pt,
+                                current: pt,
                             });
                         }
                     }
-                } else if let Some(id) = page_mark_hit {
-                    claimed = true;
-                    self.selected_mark = Some(id);
-                    self.mark_edit_mode = false;
-                    self.selection = None;
-                } else {
-                    self.selected_mark = None;
-                    self.mark_edit_mode = false;
-                    match self.tool {
-                        Tool::Note => {
-                            if let Some(geom) = &geom_here {
-                                claimed = true;
-                                let pt = clamp_point(screen_to_natural_norm(geom, pos));
-                                self.note_draft = Some(NoteDraft {
-                                    id: None,
-                                    page: geom.page + 1,
-                                    x: pt.x,
-                                    y: pt.y,
-                                    color: self.note_color,
-                                    text: String::new(),
-                                    focus_frames: 3,
-                                });
-                                self.tool = Tool::Select;
-                            }
+                    Tool::Marker => {
+                        if let Some(geom) = &geom_here {
+                            claimed = true;
+                            let pt = clamp_point(screen_to_natural_norm(geom, pos));
+                            self.ink = Some(InkDraft {
+                                page: geom.page + 1,
+                                points: vec![pt],
+                            });
                         }
-                        Tool::Ask => {
-                            if let Some(geom) = &geom_here {
-                                claimed = true;
-                                let pt = clamp_point(screen_to_natural_norm(geom, pos));
-                                self.selection = None;
-                                self.region_draft = Some(RegionDraft {
-                                    page: geom.page,
-                                    anchor: pt,
-                                    current: pt,
-                                });
-                            }
-                        }
-                        Tool::Marker => {
-                            if let Some(geom) = &geom_here {
-                                claimed = true;
-                                let pt = clamp_point(screen_to_natural_norm(geom, pos));
-                                self.ink = Some(InkDraft {
-                                    page: geom.page + 1,
-                                    points: vec![pt],
-                                });
-                            }
-                        }
-                        Tool::Select => {
-                            if let Some(geom) = &geom_here {
-                                let text_page = doc_rc.borrow().text_page(geom.page).cloned();
-                                let started = if let Some(text_page) = text_page {
-                                    let natural = screen_to_natural_pt(geom, pos);
-                                    if let Some(idx) = text_page.nearest_glyph(
-                                        natural.x,
-                                        natural.y,
-                                        TEXT_HIT_RADIUS_PT,
-                                    ) {
-                                        self.selection = Some(SelectionState {
-                                            page: geom.page,
-                                            anchor: idx,
-                                            focus: idx,
-                                            dragging: true,
-                                            selection: text_page.selection(idx, idx),
-                                        });
-                                        true
-                                    } else {
-                                        false
-                                    }
+                    }
+                    Tool::Select => {
+                        if let Some(geom) = &geom_here {
+                            let text_page = doc_rc.borrow().text_page(geom.page).cloned();
+                            let started = if let Some(text_page) = text_page {
+                                let natural = screen_to_natural_pt(geom, pos);
+                                if let Some(idx) = text_page.nearest_glyph(
+                                    natural.x,
+                                    natural.y,
+                                    TEXT_HIT_RADIUS_PT,
+                                ) {
+                                    self.selection = Some(SelectionState {
+                                        page: geom.page,
+                                        anchor: idx,
+                                        focus: idx,
+                                        dragging: true,
+                                        selection: text_page.selection(idx, idx),
+                                    });
+                                    true
                                 } else {
                                     false
-                                };
-                                if !started {
-                                    self.selection = None;
-                                } else {
-                                    claimed = true;
                                 }
                             } else {
+                                false
+                            };
+                            if !started {
                                 self.selection = None;
+                            } else {
+                                claimed = true;
                             }
+                        } else {
+                            self.selection = None;
                         }
                     }
                 }
-                if !claimed && self.tool == Tool::Select {
-                    self.pan_drag = Some(PanDrag {
-                        press: pos,
-                        start_scroll: self.scroll,
-                        moved: false,
-                    });
-                }
+            }
+            if !claimed && self.tool == Tool::Select {
+                self.pan_drag = Some(PanDrag {
+                    press: pos,
+                    start_scroll: self.scroll,
+                    moved: false,
+                });
             }
         }
 
@@ -1997,41 +2075,39 @@ impl Viewer {
                 let grab = drag.grab;
                 let moved = drag.moved;
                 let recorded = drag.history_recorded;
-                if let Some(pos) = pointer_raw {
-                    if moved || (pos - press).length() > 3.0 {
-                        if let Some((old_page, new_page, nx, ny)) =
-                            self.note_drag_target(&id, &layout, pos, grab)
-                        {
-                            let mut doc = doc_rc.borrow_mut();
-                            if !recorded {
-                                doc.record_history();
-                                self.note_hover_suppressed = None;
-                            }
-                            if let Some(ann) = doc.annotations.iter_mut().find(|a| a.id == id) {
-                                ann.page = new_page;
-                                if let AnnotationKind::Note { x, y, .. } = &mut ann.kind {
-                                    *x = nx;
-                                    *y = ny;
-                                }
-                            }
-                            if old_page != new_page {
-                                doc.mark_page_dirty(old_page);
-                            }
-                            doc.mark_page_dirty(new_page);
-                            drop(doc);
-                            if let Some(drag) = self.note_drag.as_mut() {
-                                drag.moved = true;
-                                drag.history_recorded = true;
-                            }
+                if let Some(pos) = pointer_raw
+                    && (moved || (pos - press).length() > 3.0)
+                    && let Some((old_page, new_page, nx, ny)) =
+                        self.note_drag_target(&id, &layout, pos, grab)
+                {
+                    let mut doc = doc_rc.borrow_mut();
+                    if !recorded {
+                        doc.record_history();
+                        self.note_hover_suppressed = None;
+                    }
+                    if let Some(ann) = doc.annotations.iter_mut().find(|a| a.id == id) {
+                        ann.page = new_page;
+                        if let AnnotationKind::Note { x, y, .. } = &mut ann.kind {
+                            *x = nx;
+                            *y = ny;
                         }
+                    }
+                    if old_page != new_page {
+                        doc.mark_page_dirty(old_page);
+                    }
+                    doc.mark_page_dirty(new_page);
+                    drop(doc);
+                    if let Some(drag) = self.note_drag.as_mut() {
+                        drag.moved = true;
+                        drag.history_recorded = true;
                     }
                 }
             }
-        } else if let Some(drag) = self.note_drag.take() {
-            if !drag.moved {
-                self.note_pinned = Some(drag.id);
-                self.note_hover_suppressed = None;
-            }
+        } else if let Some(drag) = self.note_drag.take()
+            && !drag.moved
+        {
+            self.note_pinned = Some(drag.id);
+            self.note_hover_suppressed = None;
         }
 
         // Right-click hold acts as an eraser; the whole gesture is one undo step.
@@ -2044,23 +2120,23 @@ impl Viewer {
             self.note_drag = None;
             self.pan_drag = None;
         }
-        if erase_active {
-            if let Some(pos) = pointer_in_stage.filter(|p| !in_scroll_zone(*p) && !popover_block) {
-                let target = cards
-                    .iter()
-                    .rev()
-                    .find(|c| c.rect.contains(pos))
-                    .map(|c| c.id.clone())
-                    .or_else(|| {
-                        layout
-                            .pages
-                            .iter()
-                            .find(|g| g.rect.contains(pos))
-                            .and_then(|geom| hit_page_mark(&annotations, geom, pos))
-                    });
-                if let Some(id) = target {
-                    self.erase_annotation(&id);
-                }
+        if erase_active
+            && let Some(pos) = pointer_in_stage.filter(|p| !in_scroll_zone(*p) && !popover_block)
+        {
+            let target = cards
+                .iter()
+                .rev()
+                .find(|c| c.rect.contains(pos))
+                .map(|c| c.id.clone())
+                .or_else(|| {
+                    layout
+                        .pages
+                        .iter()
+                        .find(|g| g.rect.contains(pos))
+                        .and_then(|geom| hit_page_mark(&annotations, geom, pos))
+                });
+            if let Some(id) = target {
+                self.erase_annotation(&id);
             }
         }
         if !secondary_down {
@@ -2096,28 +2172,26 @@ impl Viewer {
         }
 
         // Text selection drag / release.
-        if let Some(sel) = &mut self.selection {
-            if sel.dragging {
-                if primary_down {
-                    let text_page = doc_rc.borrow().text_page(sel.page).cloned();
-                    if let (Some(pos), Some(geom), Some(text_page)) = (
-                        pointer_raw,
-                        layout.geom(sel.page),
-                        text_page,
-                    ) {
-                        let natural = screen_to_natural_pt(geom, pos);
-                        if let Some(idx) = text_page.nearest_glyph(natural.x, natural.y, 1.0e6) {
-                            if idx != sel.focus {
-                                sel.focus = idx;
-                                sel.selection = text_page.selection(sel.anchor, idx);
-                            }
-                        }
+        if let Some(sel) = &mut self.selection
+            && sel.dragging
+        {
+            if primary_down {
+                let text_page = doc_rc.borrow().text_page(sel.page).cloned();
+                if let (Some(pos), Some(geom), Some(text_page)) =
+                    (pointer_raw, layout.geom(sel.page), text_page)
+                {
+                    let natural = screen_to_natural_pt(geom, pos);
+                    if let Some(idx) = text_page.nearest_glyph(natural.x, natural.y, 1.0e6)
+                        && idx != sel.focus
+                    {
+                        sel.focus = idx;
+                        sel.selection = text_page.selection(sel.anchor, idx);
                     }
-                } else {
-                    sel.dragging = false;
-                    if sel.anchor == sel.focus {
-                        self.selection = None;
-                    }
+                }
+            } else {
+                sel.dragging = false;
+                if sel.anchor == sel.focus {
+                    self.selection = None;
                 }
             }
         }
@@ -2125,7 +2199,8 @@ impl Viewer {
         // Ink drag / release.
         if let Some(ink) = &mut self.ink {
             if primary_down {
-                if let (Some(pos), Some(geom)) = (pointer_raw, layout.geom(ink.page.saturating_sub(1)))
+                if let (Some(pos), Some(geom)) =
+                    (pointer_raw, layout.geom(ink.page.saturating_sub(1)))
                 {
                     let clamped_pos = pos2(
                         pos.x.clamp(geom.rect.min.x, geom.rect.max.x),
@@ -2141,150 +2216,158 @@ impl Viewer {
                 }
             } else {
                 let draft = self.ink.take();
-                if let Some(draft) = draft {
-                    if draft.points.len() >= 2 {
-                        self.add_annotation(Annotation {
-                            id: new_mark_id(),
-                            page: draft.page,
-                            color: self.pen_color,
-                            kind: AnnotationKind::Ink {
-                                points: draft.points,
-                            },
-                        });
-                    }
+                if let Some(draft) = draft
+                    && draft.points.len() >= 2
+                {
+                    self.add_annotation(Annotation {
+                        id: new_mark_id(),
+                        page: draft.page,
+                        color: self.pen_color,
+                        kind: AnnotationKind::Ink {
+                            points: draft.points,
+                        },
+                    });
                 }
             }
         }
 
         // ---- Marks, selection and live strokes ----
         let cards = self.layout_note_cards(&painter, &layout, stage, pal, pointer_in_stage);
-        let annotations = doc_rc.borrow().annotations.clone();
         let stage_pointer = pointer_in_stage.filter(|p| !in_scroll_zone(*p) && !popover_block);
-        let mark_under = |pos: Pos2| -> Option<String> {
-            cards
-                .iter()
-                .rev()
-                .find(|c| c.rect.contains(pos))
-                .map(|c| c.id.clone())
-                .or_else(|| {
-                    layout
-                        .pages
-                        .iter()
-                        .find(|g| g.rect.contains(pos))
-                        .and_then(|geom| hit_page_mark(&annotations, geom, pos))
-                })
-        };
-        let hover_target: Option<String> = stage_pointer.and_then(&mark_under);
-        let erase_target: Option<String> = if erase_active {
-            stage_pointer.and_then(&mark_under)
-        } else {
-            None
-        };
-        let pulse = self.focus.as_ref().map(|f| {
-            let t = f.started.elapsed().as_secs_f32();
-            let wave = 0.5 - 0.5 * (t * std::f32::consts::TAU / 0.9).cos();
-            let alpha = if t > 1.8 {
-                ((FOCUS_DURATION - t) / (FOCUS_DURATION - 1.8)).clamp(0.0, 1.0)
-            } else {
-                wave
+        let hover_target = {
+            let doc_ref = doc_rc.borrow();
+            let annotations = &doc_ref.annotations;
+            let mark_under = |pos: Pos2| -> Option<String> {
+                cards
+                    .iter()
+                    .rev()
+                    .find(|c| c.rect.contains(pos))
+                    .map(|c| c.id.clone())
+                    .or_else(|| {
+                        layout
+                            .pages
+                            .iter()
+                            .find(|g| g.rect.contains(pos))
+                            .and_then(|geom| hit_page_mark(annotations, geom, pos))
+                    })
             };
-            (f.id.as_str(), alpha)
-        });
+            let hover_target: Option<String> = stage_pointer.and_then(&mark_under);
+            let erase_target: Option<String> = if erase_active {
+                stage_pointer.and_then(&mark_under)
+            } else {
+                None
+            };
+            let pulse = self.focus.as_ref().map(|f| {
+                let t = f.started.elapsed().as_secs_f32();
+                let wave = 0.5 - 0.5 * (t * std::f32::consts::TAU / 0.9).cos();
+                let alpha = if t > 1.8 {
+                    ((FOCUS_DURATION - t) / (FOCUS_DURATION - 1.8)).clamp(0.0, 1.0)
+                } else {
+                    wave
+                };
+                (f.id.as_str(), alpha)
+            });
+            for geom in &visible {
+                let page = geom.page + 1;
+                let marks: Vec<&Annotation> =
+                    annotations.iter().filter(|a| a.page == page).collect();
 
-        for geom in &visible {
-            let page = geom.page + 1;
-            let marks: Vec<&Annotation> = annotations.iter().filter(|a| a.page == page).collect();
+                // Highlights.
+                for ann in &marks {
+                    if let AnnotationKind::Highlight { rects, .. } = &ann.kind {
+                        let focused = pulse.and_then(|(id, a)| (id == ann.id).then_some(a));
+                        let erase_hover = erase_target.as_deref() == Some(ann.id.as_str());
+                        let hovered =
+                            hover_target.as_deref() == Some(ann.id.as_str()) && !erase_hover;
+                        let [r, g, b] = ann.color.rgb();
+                        let fill = Color32::from_rgba_unmultiplied(
+                            r,
+                            g,
+                            b,
+                            if hovered { 126 } else { 97 },
+                        );
+                        for rect in rects {
+                            let screen = norm_rect_to_screen(geom, *rect);
+                            if !screen.intersects(stage) {
+                                continue;
+                            }
+                            painter.rect_filled(screen, CornerRadius::same(2), fill);
+                            if let Some(a) = focused {
+                                painter.rect_stroke(
+                                    screen.expand(1.0),
+                                    CornerRadius::same(3),
+                                    Stroke::new(6.0, with_alpha(pal.amber, 0.18 + 0.25 * a)),
+                                    StrokeKind::Middle,
+                                );
+                                painter.rect_stroke(
+                                    screen.expand(1.0),
+                                    CornerRadius::same(3),
+                                    Stroke::new(2.0, with_alpha(pal.amber, 0.55 + 0.45 * a)),
+                                    StrokeKind::Middle,
+                                );
+                            }
+                            if erase_hover {
+                                painter.rect_stroke(
+                                    screen.expand(2.0),
+                                    CornerRadius::same(4),
+                                    Stroke::new(5.0, with_alpha(pal.danger_page, 0.24)),
+                                    StrokeKind::Middle,
+                                );
+                                painter.rect_stroke(
+                                    screen.expand(1.0),
+                                    CornerRadius::same(3),
+                                    Stroke::new(2.0, pal.danger_page),
+                                    StrokeKind::Middle,
+                                );
+                            }
+                        }
+                    }
+                }
 
-            // Highlights.
-            for ann in &marks {
-                if let AnnotationKind::Highlight { rects, .. } = &ann.kind {
-                    let focused = pulse.and_then(|(id, a)| (id == ann.id).then_some(a));
-                    let erase_hover = erase_target.as_deref() == Some(ann.id.as_str());
-                    let hovered = hover_target.as_deref() == Some(ann.id.as_str()) && !erase_hover;
-                    let [r, g, b] = ann.color.rgb();
-                    let fill = Color32::from_rgba_unmultiplied(r, g, b, if hovered { 126 } else { 97 });
-                    for rect in rects {
-                        let screen = norm_rect_to_screen(geom, *rect);
-                        if !screen.intersects(stage) {
+                // Ink strokes.
+                for ann in &marks {
+                    if let AnnotationKind::Ink { points } = &ann.kind {
+                        let pts: Vec<Pos2> =
+                            points.iter().map(|p| natural_to_screen(geom, *p)).collect();
+                        if pts.is_empty() {
                             continue;
                         }
-                        painter.rect_filled(screen, CornerRadius::same(2), fill);
+                        let [r, g, b] = ann.color.rgb();
+                        let base = Color32::from_rgb(r, g, b);
+                        let focused = pulse.and_then(|(id, a)| (id == ann.id).then_some(a));
+                        let erase_hover = erase_target.as_deref() == Some(ann.id.as_str());
+                        let hovered =
+                            hover_target.as_deref() == Some(ann.id.as_str()) && !erase_hover;
+                        let color = if hovered { brighten(base, 0.18) } else { base };
+                        let width = if hovered { 3.2 } else { 2.4 };
                         if let Some(a) = focused {
-                            painter.rect_stroke(
-                                screen.expand(1.0),
-                                CornerRadius::same(3),
-                                Stroke::new(6.0, with_alpha(pal.amber, 0.18 + 0.25 * a)),
-                                StrokeKind::Middle,
-                            );
-                            painter.rect_stroke(
-                                screen.expand(1.0),
-                                CornerRadius::same(3),
-                                Stroke::new(2.0, with_alpha(pal.amber, 0.55 + 0.45 * a)),
-                                StrokeKind::Middle,
-                            );
+                            painter.add(Shape::line(
+                                pts.clone(),
+                                Stroke::new(10.0, with_alpha(pal.amber, 0.16 + 0.22 * a)),
+                            ));
                         }
                         if erase_hover {
-                            painter.rect_stroke(
-                                screen.expand(2.0),
-                                CornerRadius::same(4),
-                                Stroke::new(5.0, with_alpha(pal.danger_page, 0.24)),
-                                StrokeKind::Middle,
-                            );
-                            painter.rect_stroke(
-                                screen.expand(1.0),
-                                CornerRadius::same(3),
-                                Stroke::new(2.0, pal.danger_page),
-                                StrokeKind::Middle,
-                            );
+                            painter.add(Shape::line(
+                                pts.clone(),
+                                Stroke::new(11.0, with_alpha(pal.danger_page, 0.30)),
+                            ));
+                        }
+                        painter.add(Shape::line(pts.clone(), Stroke::new(width, color)));
+                        // Round caps.
+                        for end in [pts.first(), pts.last()].into_iter().flatten() {
+                            painter.circle_filled(*end, width * 0.5, color);
                         }
                     }
                 }
             }
 
-            // Ink strokes.
-            for ann in &marks {
-                if let AnnotationKind::Ink { points } = &ann.kind {
-                    let pts: Vec<Pos2> = points
-                        .iter()
-                        .map(|p| natural_to_screen(geom, *p))
-                        .collect();
-                    if pts.is_empty() {
-                        continue;
-                    }
-                    let [r, g, b] = ann.color.rgb();
-                    let base = Color32::from_rgb(r, g, b);
-                    let focused = pulse.and_then(|(id, a)| (id == ann.id).then_some(a));
-                    let erase_hover = erase_target.as_deref() == Some(ann.id.as_str());
-                    let hovered = hover_target.as_deref() == Some(ann.id.as_str()) && !erase_hover;
-                    let color = if hovered { brighten(base, 0.18) } else { base };
-                    let width = if hovered { 3.2 } else { 2.4 };
-                    if let Some(a) = focused {
-                        painter.add(Shape::line(
-                            pts.clone(),
-                            Stroke::new(10.0, with_alpha(pal.amber, 0.16 + 0.22 * a)),
-                        ));
-                    }
-                    if erase_hover {
-                        painter.add(Shape::line(
-                            pts.clone(),
-                            Stroke::new(11.0, with_alpha(pal.danger_page, 0.30)),
-                        ));
-                    }
-                    painter.add(Shape::line(pts.clone(), Stroke::new(width, color)));
-                    // Round caps.
-                    for end in [pts.first(), pts.last()].into_iter().flatten() {
-                        painter.circle_filled(*end, width * 0.5, color);
-                    }
-                }
-            }
-        }
+            // Temporary AI overlays (conversation-scoped; never stored as marks).
+            paint_ai_overlays(&painter, pal, &layout, stage, overlays);
 
-        // Temporary AI overlays (conversation-scoped; never stored as marks).
-        paint_ai_overlays(&painter, pal, &layout, stage, overlays);
-
-        // In-progress Ask AI region rectangle.
-        if let Some(draft) = self.region_draft {
-            if let Some(geom) = layout.geom(draft.page) {
+            // In-progress Ask AI region rectangle.
+            if let Some(draft) = self.region_draft
+                && let Some(geom) = layout.geom(draft.page)
+            {
                 let a = natural_to_screen(geom, draft.anchor);
                 let b = natural_to_screen(geom, draft.current);
                 let rect = Rect::from_two_pos(a, b);
@@ -2296,21 +2379,21 @@ impl Viewer {
                     StrokeKind::Inside,
                 );
             }
-        }
 
-        // Text selection overlay.
-        if let Some(sel) = &self.selection {
-            if let (Some(selection), Some(geom)) = (&sel.selection, layout.geom(sel.page)) {
+            // Text selection overlay.
+            if let Some(sel) = &self.selection
+                && let (Some(selection), Some(geom)) = (&sel.selection, layout.geom(sel.page))
+            {
                 for rect in &selection.rects {
                     let screen = natural_rect_to_screen(geom, *rect, &self.info.pages[sel.page]);
                     painter.rect_filled(screen, CornerRadius::same(1), pal.selection);
                 }
             }
-        }
 
-        // Live ink stroke.
-        if let Some(ink) = &self.ink {
-            if let Some(geom) = layout.geom(ink.page.saturating_sub(1)) {
+            // Live ink stroke.
+            if let Some(ink) = &self.ink
+                && let Some(geom) = layout.geom(ink.page.saturating_sub(1))
+            {
                 if ink.points.len() >= 2 {
                     let pts: Vec<Pos2> = ink
                         .points
@@ -2332,26 +2415,35 @@ impl Viewer {
                     );
                 }
             }
-        }
 
-        // Sticky note cards.
-        for card in &cards {
-            let Some(ann) = annotations.iter().find(|a| a.id == card.id) else {
-                continue;
-            };
-            let focused = pulse.and_then(|(id, a)| (id == card.id.as_str()).then_some(a));
-            let erase_hover = erase_target.as_deref() == Some(card.id.as_str());
-            let hovered = hover_target.as_deref() == Some(card.id.as_str()) && !erase_hover;
-            let scroll = self
-                .note_scroll
-                .get(&card.id)
-                .copied()
-                .unwrap_or(0.0)
-                .clamp(0.0, card.max_scroll);
-            paint_note_card(
-                &painter, ui, pal, ann, card, scroll, hovered, focused, erase_hover,
-            );
-        }
+            // Sticky note cards.
+            for card in &cards {
+                let Some(ann) = annotations.iter().find(|a| a.id == card.id) else {
+                    continue;
+                };
+                let focused = pulse.and_then(|(id, a)| (id == card.id.as_str()).then_some(a));
+                let erase_hover = erase_target.as_deref() == Some(card.id.as_str());
+                let hovered = hover_target.as_deref() == Some(card.id.as_str()) && !erase_hover;
+                let scroll = self
+                    .note_scroll
+                    .get(&card.id)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .clamp(0.0, card.max_scroll);
+                paint_note_card(
+                    &painter,
+                    ui,
+                    pal,
+                    ann,
+                    card,
+                    scroll,
+                    hovered,
+                    focused,
+                    erase_hover,
+                );
+            }
+            hover_target
+        };
 
         // ---- Note popover, mark actions & selection bar ----
         self.note_popover(&ctx, pal, &layout);
@@ -2359,11 +2451,28 @@ impl Viewer {
         self.selection_bar(&ctx, pal, &layout);
 
         // ---- Slim overlay scrollbars ----
-        self.paint_scrollbars(ui, pal, stage, &layout, &painter);
+        let layout_cache_key = LayoutCacheKey {
+            stage,
+            zoom: self.zoom,
+            layout: self.layout,
+            rotation: self.rotation,
+            scroll_direction: self.scroll_direction,
+            page: if self.layout == LayoutMode::Paged {
+                self.page
+            } else {
+                0
+            },
+            scroll: self.scroll,
+        };
+        let scrollbar_dragged = self.paint_scrollbars(ui, pal, stage, &layout, &painter);
+        let user_scrolled = layout_dirty || scrollbar_dragged;
 
         // ---- Current page tracking while scrolling ----
         // The page nearest the viewport's middle is "the page you are reading".
-        if self.layout == LayoutMode::Scroll && self.ink.is_none() && self.selection.as_ref().is_none_or(|s| !s.dragging) {
+        if self.layout == LayoutMode::Scroll
+            && self.ink.is_none()
+            && self.selection.as_ref().is_none_or(|s| !s.dragging)
+        {
             let probe = stage.center();
             let horizontal = self.scroll_direction == ScrollDirection::Horizontal;
             if let Some(geom) = layout.pages.iter().min_by(|a, b| {
@@ -2382,7 +2491,11 @@ impl Viewer {
                 let current = geom.page + 1;
                 if current != self.page {
                     self.page = current;
-                    self.progress_dirty = true;
+                    if !self.transient_navigation || user_scrolled {
+                        self.workspace_page = current;
+                        self.progress_dirty = true;
+                        self.transient_navigation = false;
+                    }
                 }
             }
         }
@@ -2421,6 +2534,7 @@ impl Viewer {
         // ---- Remember layout for toolbar actions next frame ----
         self.last_scale = layout.scale;
         self.last_layout = Some(layout);
+        self.layout_cache_key = Some(layout_cache_key);
         zoom_handled
     }
 
@@ -2431,7 +2545,7 @@ impl Viewer {
         stage: Rect,
         layout: &PageLayout,
         painter: &egui::Painter,
-    ) {
+    ) -> bool {
         let mut dragging_now = false;
 
         if layout.max_scroll.y > 0.5 {
@@ -2511,6 +2625,7 @@ impl Viewer {
         }
 
         self.scrollbar_drag = dragging_now;
+        dragging_now
     }
 
     // ---------------------------------------------------------------------
@@ -2522,9 +2637,15 @@ impl Viewer {
             self.popover_rect = None;
             return;
         };
-        let pin = layout
-            .geom(draft.page.saturating_sub(1))
-            .map(|geom| natural_to_screen(geom, NormPoint { x: draft.x, y: draft.y }));
+        let pin = layout.geom(draft.page.saturating_sub(1)).map(|geom| {
+            natural_to_screen(
+                geom,
+                NormPoint {
+                    x: draft.x,
+                    y: draft.y,
+                },
+            )
+        });
         let Some(pin) = pin else {
             // The page is no longer laid out (e.g. switched page in paged mode):
             // keep the draft until the page is visible again.
@@ -2539,12 +2660,18 @@ impl Viewer {
         if x + est_w > screen.max.x - 8.0 {
             x = pin.x - 14.0 - est_w;
         }
-        x = x.clamp(screen.min.x + 8.0, (screen.max.x - est_w - 8.0).max(screen.min.x + 8.0));
+        x = x.clamp(
+            screen.min.x + 8.0,
+            (screen.max.x - est_w - 8.0).max(screen.min.x + 8.0),
+        );
         let mut y = pin.y + 12.0;
         if y + est_h > screen.max.y - 8.0 {
             y = pin.y - 12.0 - est_h;
         }
-        y = y.clamp(screen.min.y + 8.0, (screen.max.y - est_h - 8.0).max(screen.min.y + 8.0));
+        y = y.clamp(
+            screen.min.y + 8.0,
+            (screen.max.y - est_h - 8.0).max(screen.min.y + 8.0),
+        );
 
         #[derive(Clone, Copy, PartialEq)]
         enum DraftAction {
@@ -2572,12 +2699,18 @@ impl Viewer {
                         // Header.
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new(if draft.id.is_some() { "Edit note" } else { "New note" })
-                                    .font(fonts::ui_medium(13.0))
-                                    .color(pal.ink),
+                                egui::RichText::new(if draft.id.is_some() {
+                                    "Edit note"
+                                } else {
+                                    "New note"
+                                })
+                                .font(fonts::ui_medium(13.0))
+                                .color(pal.ink),
                             );
                             ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                                if icon_button(ui, pal, Icon::X, "Close note", false, true).clicked() {
+                                if icon_button(ui, pal, Icon::X, "Close note", false, true)
+                                    .clicked()
+                                {
                                     action = Some(DraftAction::Close);
                                 }
                             });
@@ -2588,7 +2721,9 @@ impl Viewer {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             for color in MarkColor::note_palette() {
                                 let tip = format!("{} note", color.capitalize());
-                                if swatch_dot(ui, pal, *color, draft.color == *color, &tip).clicked() {
+                                if swatch_dot(ui, pal, *color, draft.color == *color, &tip)
+                                    .clicked()
+                                {
                                     draft.color = *color;
                                 }
                             }
@@ -2601,7 +2736,9 @@ impl Viewer {
                         let hint = egui::RichText::new("Write a note…").color(pal.faint);
                         let text_id = Id::unique("jpdf-note-textarea");
                         let pointer_busy = ui.input(|i| {
-                            i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released()
+                            i.pointer.any_down()
+                                || i.pointer.any_pressed()
+                                || i.pointer.any_released()
                         });
                         let wants_focus = draft.focus_frames > 0;
                         if wants_focus {
@@ -2755,7 +2892,14 @@ impl Viewer {
             self.mark_bar_rect = None;
             return;
         };
-        let Some(ann) = self.doc.borrow().annotations.iter().find(|a| a.id == id).cloned() else {
+        let Some(ann) = self
+            .doc
+            .borrow()
+            .annotations
+            .iter()
+            .find(|a| a.id == id)
+            .cloned()
+        else {
             self.selected_mark = None;
             self.mark_bar_rect = None;
             return;
@@ -2880,7 +3024,10 @@ impl Viewer {
             self.remove_annotation(&id);
         } else if let Some(color) = picked {
             let mut doc = self.doc.borrow_mut();
-            let changed = doc.annotations.iter().any(|a| a.id == id && a.color != color);
+            let changed = doc
+                .annotations
+                .iter()
+                .any(|a| a.id == id && a.color != color);
             if changed {
                 doc.record_history();
                 if let Some(ann) = doc.annotations.iter_mut().find(|a| a.id == id) {
@@ -2958,13 +3105,29 @@ impl Viewer {
                         let (divider, _) = ui.allocate_exact_size(vec2(1.0, 18.0), Sense::hover());
                         ui.painter().rect_filled(divider, 0.0, pal.hairline);
                         ui.add_space(2.0);
-                        if button(ui, pal, "Copy", Some(Icon::Copy), ButtonKind::Ghost, true, 0.0)
-                            .clicked()
+                        if button(
+                            ui,
+                            pal,
+                            "Copy",
+                            Some(Icon::Copy),
+                            ButtonKind::Ghost,
+                            true,
+                            0.0,
+                        )
+                        .clicked()
                         {
                             copy = true;
                         }
-                        if button(ui, pal, "Ask AI", Some(Icon::Chat), ButtonKind::Ghost, true, 0.0)
-                            .clicked()
+                        if button(
+                            ui,
+                            pal,
+                            "Ask AI",
+                            Some(Icon::Chat),
+                            ButtonKind::Ghost,
+                            true,
+                            0.0,
+                        )
+                        .clicked()
                         {
                             ask_ai = true;
                         }
@@ -2989,18 +3152,17 @@ impl Viewer {
             }
             self.popover_rect = None;
         } else if ask_ai {
-            if let Some(sel) = self.selection.as_ref() {
-                if let Some(text) = sel
+            if let Some(sel) = self.selection.as_ref()
+                && let Some(text) = sel
                     .selection
                     .as_ref()
                     .map(|s| s.text.clone())
                     .filter(|text| !text.trim().is_empty())
-                {
-                    self.ai_action = Some(ViewerAiAction::AskSelection {
-                        page: sel.page + 1,
-                        text,
-                    });
-                }
+            {
+                self.ai_action = Some(ViewerAiAction::AskSelection {
+                    page: sel.page + 1,
+                    text,
+                });
             }
             self.selection = None;
             self.popover_rect = None;
@@ -3144,11 +3306,7 @@ fn accumulate_page_wheel(accum: &mut f32, amount: f32) -> i32 {
 /// Convert one raw wheel event into signed page-turn notches for Pages layout:
 /// positive = next page, negative = previous page. Lines/pages count as whole
 /// notches; smooth trackpad points accumulate to one notch.
-fn wheel_page_notches(
-    unit: egui::MouseWheelUnit,
-    delta: Vec2,
-    modifiers: egui::Modifiers,
-) -> f32 {
+fn wheel_page_notches(unit: egui::MouseWheelUnit, delta: Vec2, modifiers: egui::Modifiers) -> f32 {
     if modifiers.command || modifiers.ctrl {
         return 0.0;
     }
@@ -3220,17 +3378,17 @@ fn screen_to_natural_pt(geom: &PageGeom, pos: Pos2) -> NormPoint {
 }
 
 fn anchor_from(pos: Option<Pos2>, stage: Rect, scroll: Vec2, layout: &PageLayout) -> Anchor {
-    if let Some(pos) = pos.filter(|p| stage.contains(*p)) {
-        if let Some(geom) = layout.pages.iter().find(|g| g.rect.contains(pos)) {
-            let nx = ((pos.x - geom.rect.min.x) / geom.rect.width().max(1.0)).clamp(0.0, 1.0);
-            let ny = ((pos.y - geom.rect.min.y) / geom.rect.height().max(1.0)).clamp(0.0, 1.0);
-            return Anchor::Page {
-                page: geom.page,
-                nx,
-                ny,
-                local: pos - stage.min,
-            };
-        }
+    if let Some(pos) = pos.filter(|p| stage.contains(*p))
+        && let Some(geom) = layout.pages.iter().find(|g| g.rect.contains(pos))
+    {
+        let nx = ((pos.x - geom.rect.min.x) / geom.rect.width().max(1.0)).clamp(0.0, 1.0);
+        let ny = ((pos.y - geom.rect.min.y) / geom.rect.height().max(1.0)).clamp(0.0, 1.0);
+        return Anchor::Page {
+            page: geom.page,
+            nx,
+            ny,
+            local: pos - stage.min,
+        };
     }
     Anchor::Proportional {
         rx: if layout.max_scroll.x > 0.0 {
@@ -3289,10 +3447,7 @@ fn paint_page_bookmark_badge(painter: &egui::Painter, pal: &Palette, geom: &Page
     let size = 24.0;
     let margin = 10.0;
     let rect = Rect::from_min_size(
-        pos2(
-            geom.rect.max.x - margin - size,
-            geom.rect.min.y + margin,
-        ),
+        pos2(geom.rect.max.x - margin - size, geom.rect.min.y + margin),
         Vec2::splat(size),
     );
     painter.rect_filled(rect, CornerRadius::same(4), pal.accent);
@@ -3306,7 +3461,12 @@ fn paint_page_bookmark_badge(painter: &egui::Painter, pal: &Palette, geom: &Page
 }
 
 /// Draw a page texture, rotating the UV mapping for 90/180/270 degree views.
-fn draw_page_texture(painter: &egui::Painter, rect: Rect, texture: &TextureHandle, rotation: Rotation) {
+fn draw_page_texture(
+    painter: &egui::Painter,
+    rect: Rect,
+    texture: &TextureHandle,
+    rotation: Rotation,
+) {
     let mut mesh = egui::Mesh::with_texture(texture.id());
     let corners = [(0.0_f32, 0.0_f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
     let positions = [
@@ -3361,6 +3521,7 @@ fn brighten(color: Color32, amount: f32) -> Color32 {
     mix_color(color, Color32::WHITE, amount)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_note_card(
     painter: &egui::Painter,
     ui: &mut Ui,
@@ -3424,7 +3585,10 @@ fn paint_note_card(
 
     // Header: colour swatch + minimize / edit / delete buttons (expanded only).
     if card.expanded {
-        let dot = pos2(card.rect.min.x + NOTE_PAD + 4.0, card.rect.min.y + NOTE_PAD + NOTE_HEADER_H * 0.5);
+        let dot = pos2(
+            card.rect.min.x + NOTE_PAD + 4.0,
+            card.rect.min.y + NOTE_PAD + NOTE_HEADER_H * 0.5,
+        );
         painter.circle_filled(dot, 4.0, note);
         painter.circle_stroke(dot, 4.0, Stroke::new(1.0, with_alpha(pal.pin_ink, 0.30)));
         for (action, rect) in card.buttons.iter().flatten() {
@@ -3505,13 +3669,12 @@ fn hit_page_mark(annotations: &[Annotation], geom: &PageGeom, pos: Pos2) -> Opti
     }
     // 2. Highlight rectangles.
     for ann in on_page() {
-        if let AnnotationKind::Highlight { rects, .. } = &ann.kind {
-            if rects
+        if let AnnotationKind::Highlight { rects, .. } = &ann.kind
+            && rects
                 .iter()
                 .any(|rect| norm_rect_to_screen(geom, *rect).expand(1.0).contains(pos))
-            {
-                return Some(ann.id.clone());
-            }
+        {
+            return Some(ann.id.clone());
         }
     }
     None
@@ -3570,7 +3733,10 @@ mod tests {
                 y: natural.y / g.natural.height,
             };
             let back = natural_to_screen(&g, normalized);
-            assert!((back.x - pos.x).abs() < 0.01 && (back.y - pos.y).abs() < 0.01, "deg {deg}: {back:?} vs {pos:?}");
+            assert!(
+                (back.x - pos.x).abs() < 0.01 && (back.y - pos.y).abs() < 0.01,
+                "deg {deg}: {back:?} vs {pos:?}"
+            );
         }
     }
 
@@ -3765,20 +3931,34 @@ mod tests {
                 text: "Shared mark".into(),
             },
         }));
-        assert!(b
-            .doc
-            .borrow()
-            .annotations
-            .iter()
-            .any(|ann| ann.id == "shared"));
+        assert!(
+            b.doc
+                .borrow()
+                .annotations
+                .iter()
+                .any(|ann| ann.id == "shared")
+        );
         // Undo from the other tab removes the mark in both views and can be
         // redone from the first.
         undo_marks(&history);
-        assert!(!a.doc.borrow().annotations.iter().any(|ann| ann.id == "shared"));
+        assert!(
+            !a.doc
+                .borrow()
+                .annotations
+                .iter()
+                .any(|ann| ann.id == "shared")
+        );
         redo_marks(&history);
-        assert!(b.doc.borrow().annotations.iter().any(|ann| ann.id == "shared"));
+        assert!(
+            b.doc
+                .borrow()
+                .annotations
+                .iter()
+                .any(|ann| ann.id == "shared")
+        );
         // Text layers are cached once in the document and visible to both.
-        doc.borrow_mut().on_text_extracted(0, Ok(TextPage::default()));
+        doc.borrow_mut()
+            .on_text_extracted(0, Ok(TextPage::default()));
         assert!(a.doc.borrow().text_page(0).is_some());
         assert!(b.doc.borrow().text_page(0).is_some());
     }
@@ -3830,7 +4010,13 @@ mod tests {
         let layout = viewer.compute_layout(stage, Vec2::ZERO);
         let geom = layout.geom(0).expect("page 1");
         let origin = note_card_origin(geom, 0.1, 0.1, NOTE_COLLAPSED_W, 60.0);
-        let cards = viewer.layout_note_cards(&painter, &layout, stage, &pal, Some(origin + vec2(20.0, 20.0)));
+        let cards = viewer.layout_note_cards(
+            &painter,
+            &layout,
+            stage,
+            &pal,
+            Some(origin + vec2(20.0, 20.0)),
+        );
         assert_eq!(cards.len(), 1);
         assert!(cards[0].expanded, "hover should expand the note");
         assert!((cards[0].rect.width() - NOTE_EXPANDED_W).abs() < 0.1);
@@ -3853,9 +4039,12 @@ mod tests {
         let stage = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 760.0));
         let layout = viewer.compute_layout(stage, Vec2::ZERO);
         assert_eq!(layout.pages.len(), 5);
-        assert!(layout.pages.windows(2).all(|pair| {
-            (pair[1].rect.min.x - pair[0].rect.max.x - PAGE_GAP).abs() < 0.01
-        }));
+        assert!(
+            layout
+                .pages
+                .windows(2)
+                .all(|pair| { (pair[1].rect.min.x - pair[0].rect.max.x - PAGE_GAP).abs() < 0.01 })
+        );
         assert!(
             layout
                 .pages
@@ -3879,6 +4068,23 @@ mod tests {
             .collect();
         assert!(visible_end.contains(&4));
         assert!(!visible_end.contains(&0));
+    }
+
+    #[test]
+    fn transient_navigation_leaves_workspace_page_and_progress_untouched() {
+        let mut viewer = test_viewer(5);
+        assert_eq!(viewer.workspace_page, 1);
+        viewer.go_to_page(4);
+        assert_eq!(viewer.page, 4);
+        assert_eq!(viewer.workspace_page, 4);
+        assert!(viewer.take_progress_dirty());
+        viewer.go_to_page_transient(2);
+        assert_eq!(viewer.page, 2);
+        assert_eq!(viewer.workspace_page, 4);
+        assert!(!viewer.take_progress_dirty());
+        viewer.go_to_page(3);
+        assert_eq!(viewer.workspace_page, 3);
+        assert!(viewer.take_progress_dirty());
     }
 
     #[test]
@@ -3989,10 +4195,12 @@ mod tests {
         let layout = viewer.compute_layout(stage, Vec2::ZERO);
         assert_eq!(layout.pages.len(), PAGES);
         // Pages are stacked in reading order without overlaps.
-        assert!(layout
-            .pages
-            .windows(2)
-            .all(|pair| pair[1].rect.min.y > pair[0].rect.max.y - 0.01));
+        assert!(
+            layout
+                .pages
+                .windows(2)
+                .all(|pair| pair[1].rect.min.y > pair[0].rect.max.y - 0.01)
+        );
         // Fit width scales the widest page to the stage width (minus gutter & padding).
         let expected_scale = (1200.0 - SCROLLBAR_GUTTER - 2.0 * PAGE_PAD) / 612.0;
         assert!(
@@ -4054,8 +4262,14 @@ mod tests {
             px_w: 1024,
             px_h: 1024,
         };
-        assert!(doc.has_texture(&newest), "newest page must survive eviction");
-        assert!(!doc.has_texture(&evicted), "oldest page should have been evicted");
+        assert!(
+            doc.has_texture(&newest),
+            "newest page must survive eviction"
+        );
+        assert!(
+            !doc.has_texture(&evicted),
+            "oldest page should have been evicted"
+        );
 
         // Failed pages are remembered separately and never consume cache budget.
         let failed = RenderKey {

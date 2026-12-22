@@ -1,9 +1,11 @@
 //! Background PDF worker for AI tools. It parses/renders on its own thread so
 //! AI exploration never touches the viewer's GPU texture cache or blocks the UI.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
+use std::time::SystemTime;
 
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
@@ -83,17 +85,19 @@ pub enum PdfJob {
         path: String,
         reply: Sender<Result<PdfAttachmentText, PdfAttachmentError>>,
     },
+    /// Drop the cached parsed PDF at the end of an AI turn.
+    ClearCache,
 }
 
 impl PdfJob {
-    fn run(self) {
+    fn run(self, cache: &mut WorkerCache) {
         match self {
             PdfJob::Outline { path, reply } => {
-                let result = job_outline(&path);
+                let result = job_outline(cache, &path);
                 let _ = reply.send(result);
             }
             PdfJob::PageText { path, page, reply } => {
-                let result = job_page_text(&path, page);
+                let result = job_page_text(cache, &path, page);
                 let _ = reply.send(result);
             }
             PdfJob::RenderPage {
@@ -102,7 +106,7 @@ impl PdfJob {
                 max_width,
                 reply,
             } => {
-                let result = job_render_page(&path, page, max_width);
+                let result = job_render_page(cache, &path, page, max_width);
                 let _ = reply.send(result);
             }
             PdfJob::RenderRegion {
@@ -112,7 +116,7 @@ impl PdfJob {
                 max_width,
                 reply,
             } => {
-                let result = job_render_region(&path, page, rect, max_width);
+                let result = job_render_region(cache, &path, page, rect, max_width);
                 let _ = reply.send(result);
             }
             PdfJob::Search {
@@ -121,7 +125,7 @@ impl PdfJob {
                 max_results,
                 reply,
             } => {
-                let result = job_search(&path, &query, max_results);
+                let result = job_search(cache, &path, &query, max_results);
                 let _ = reply.send(result);
             }
             PdfJob::HighlightText {
@@ -130,13 +134,14 @@ impl PdfJob {
                 text,
                 reply,
             } => {
-                let result = job_highlight_text(&path, page, &text);
+                let result = job_highlight_text(cache, &path, page, &text);
                 let _ = reply.send(result);
             }
             PdfJob::ExtractAttachment { path, reply } => {
                 let result = job_extract_attachment(&path);
                 let _ = reply.send(result);
             }
+            PdfJob::ClearCache => cache.clear(),
         }
     }
 }
@@ -153,8 +158,9 @@ impl PdfWorker {
         let worker = thread::Builder::new()
             .name("jpdf-ai-pdf".to_string())
             .spawn(move || {
+                let mut cache = WorkerCache::new();
                 while let Ok(job) = jobs_rx.recv() {
-                    job.run();
+                    job.run(&mut cache);
                     wake();
                 }
             })
@@ -170,16 +176,101 @@ impl PdfWorker {
     }
 }
 
-fn open_pdf(path: &str) -> Result<Pdf, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|_| "Couldn't read the PDF file for this conversation.".to_string())?;
-    Pdf::new(bytes).map_err(|_| "This PDF couldn't be opened.".to_string())
+const AI_TEXT_CACHE_PAGES: usize = 8;
+
+#[derive(Default)]
+struct TextPageCache {
+    pages: HashMap<usize, Arc<TextPage>>,
+    order: VecDeque<usize>,
+}
+
+impl TextPageCache {
+    fn clear(&mut self) {
+        self.pages.clear();
+        self.order.clear();
+    }
+
+    fn get(&mut self, pdf: &Pdf, index: usize) -> Option<Arc<TextPage>> {
+        if let Some(page) = self.pages.get(&index) {
+            let page = Arc::clone(page);
+            if let Some(position) = self.order.iter().position(|entry| *entry == index) {
+                self.order.remove(position);
+            }
+            self.order.push_back(index);
+            return Some(page);
+        }
+        let page = Arc::new(extract_text(pdf, index)?);
+        while self.pages.len() >= AI_TEXT_CACHE_PAGES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.pages.remove(&oldest);
+        }
+        self.order.push_back(index);
+        self.pages.insert(index, Arc::clone(&page));
+        Some(page)
+    }
+}
+
+/// Parsed PDF and extracted text pages kept by the worker for the current
+/// turn/path so consecutive tools (get_page_text, search, render, highlight,
+/// outline) don't re-read and re-parse the file for every call. Cleared at the
+/// end of the turn.
+struct WorkerCache {
+    path: String,
+    len: u64,
+    modified: Option<SystemTime>,
+    pdf: Option<Pdf>,
+    text: TextPageCache,
+}
+
+impl WorkerCache {
+    fn new() -> Self {
+        WorkerCache {
+            path: String::new(),
+            len: 0,
+            modified: None,
+            pdf: None,
+            text: TextPageCache::default(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.pdf = None;
+        self.path.clear();
+        self.len = 0;
+        self.modified = None;
+        self.text.clear();
+    }
+
+    fn ensure_pdf(&mut self, path: &str) -> Result<(), String> {
+        let meta = std::fs::metadata(path)
+            .map_err(|_| "Couldn't read the PDF file for this conversation.".to_string())?;
+        let modified = meta.modified().ok();
+        let stale = self.pdf.is_none()
+            || self.path != path
+            || self.len != meta.len()
+            || self.modified != modified;
+        if stale {
+            self.clear();
+            let bytes = std::fs::read(path)
+                .map_err(|_| "Couldn't read the PDF file for this conversation.".to_string())?;
+            let pdf = Pdf::new(bytes).map_err(|_| "This PDF couldn't be opened.".to_string())?;
+            self.path = path.to_string();
+            self.len = meta.len();
+            self.modified = modified;
+            self.pdf = Some(pdf);
+        }
+        Ok(())
+    }
 }
 
 fn page_index(pdf: &Pdf, page: usize) -> Result<usize, String> {
     let count = pdf.pages().len();
     if page == 0 || page > count {
-        return Err(format!("Page {page} is out of range (the document has {count} pages)."));
+        return Err(format!(
+            "Page {page} is out of range (the document has {count} pages)."
+        ));
     }
     Ok(page - 1)
 }
@@ -193,16 +284,17 @@ fn plain_text(page: &TextPage) -> String {
         .unwrap_or_default()
 }
 
-fn job_page_text(path: &str, page: usize) -> ToolReply {
-    let pdf = match open_pdf(path) {
-        Ok(pdf) => pdf,
-        Err(message) => return ToolReply::error(message),
-    };
-    let index = match page_index(&pdf, page) {
+fn job_page_text(cache: &mut WorkerCache, path: &str, page: usize) -> ToolReply {
+    if let Err(message) = cache.ensure_pdf(path) {
+        return ToolReply::error(message);
+    }
+    let WorkerCache { pdf, text, .. } = cache;
+    let pdf = pdf.as_ref().expect("cached PDF");
+    let index = match page_index(pdf, page) {
         Ok(index) => index,
         Err(message) => return ToolReply::error(message),
     };
-    let Some(text_page) = extract_text(&pdf, index) else {
+    let Some(text_page) = text.get(pdf, index) else {
         return ToolReply::error(format!("Page {page} couldn't be read."));
     };
     let mut text = plain_text(&text_page);
@@ -297,8 +389,15 @@ fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn render_page_rgba(pdf: &Pdf, index: usize, target_scale: f32) -> Result<(u32, u32, Vec<u8>), String> {
-    let page = pdf.pages().get(index).ok_or_else(|| "Page is out of range.".to_string())?;
+fn render_page_rgba(
+    pdf: &Pdf,
+    index: usize,
+    target_scale: f32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let page = pdf
+        .pages()
+        .get(index)
+        .ok_or_else(|| "Page is out of range.".to_string())?;
     let (width_pt, height_pt) = page.render_dimensions();
     if !(width_pt.is_finite() && height_pt.is_finite() && width_pt > 1.0 && height_pt > 1.0) {
         return Err("This page has invalid dimensions.".to_string());
@@ -327,12 +426,17 @@ fn render_page_rgba(pdf: &Pdf, index: usize, target_scale: f32) -> Result<(u32, 
     ))
 }
 
-fn job_render_page(path: &str, page: usize, max_width: Option<u32>) -> ToolReply {
-    let pdf = match open_pdf(path) {
-        Ok(pdf) => pdf,
-        Err(message) => return ToolReply::error(message),
-    };
-    let index = match page_index(&pdf, page) {
+fn job_render_page(
+    cache: &mut WorkerCache,
+    path: &str,
+    page: usize,
+    max_width: Option<u32>,
+) -> ToolReply {
+    if let Err(message) = cache.ensure_pdf(path) {
+        return ToolReply::error(message);
+    }
+    let pdf = cache.pdf.as_ref().expect("cached PDF");
+    let index = match page_index(pdf, page) {
         Ok(index) => index,
         Err(message) => return ToolReply::error(message),
     };
@@ -344,7 +448,7 @@ fn job_render_page(path: &str, page: usize, max_width: Option<u32>) -> ToolReply
         return ToolReply::error("This page has invalid dimensions.".to_string());
     }
     let target_width = max_width.unwrap_or(1200).clamp(600, 2048) as f32;
-    match render_page_rgba(&pdf, index, target_width / width_pt) {
+    match render_page_rgba(pdf, index, target_width / width_pt) {
         Ok((width, height, rgba)) => match encode_png(width, height, &rgba) {
             Ok(png) => {
                 let image = ImageAttachment::from_png_bytes(format!("page-{page}.png"), &png);
@@ -363,12 +467,18 @@ fn job_render_page(path: &str, page: usize, max_width: Option<u32>) -> ToolReply
     }
 }
 
-fn job_render_region(path: &str, page: usize, rect: NormRect, max_width: Option<u32>) -> ToolReply {
-    let pdf = match open_pdf(path) {
-        Ok(pdf) => pdf,
-        Err(message) => return ToolReply::error(message),
-    };
-    let index = match page_index(&pdf, page) {
+fn job_render_region(
+    cache: &mut WorkerCache,
+    path: &str,
+    page: usize,
+    rect: NormRect,
+    max_width: Option<u32>,
+) -> ToolReply {
+    if let Err(message) = cache.ensure_pdf(path) {
+        return ToolReply::error(message);
+    }
+    let pdf = cache.pdf.as_ref().expect("cached PDF");
+    let index = match page_index(pdf, page) {
         Ok(index) => index,
         Err(message) => return ToolReply::error(message),
     };
@@ -387,7 +497,7 @@ fn job_render_region(path: &str, page: usize, rect: NormRect, max_width: Option<
     }
     let target_crop_width = max_width.unwrap_or(1200).clamp(600, 2048) as f32;
     let desired_page_width = (target_crop_width / rect.w).min(MAX_RENDER_DIM as f32);
-    match render_page_rgba(&pdf, index, desired_page_width / width_pt) {
+    match render_page_rgba(pdf, index, desired_page_width / width_pt) {
         Ok((width, height, rgba)) => {
             let x0 = ((rect.x * width as f32).floor() as u32).min(width.saturating_sub(1));
             let y0 = ((rect.y * height as f32).floor() as u32).min(height.saturating_sub(1));
@@ -453,16 +563,17 @@ fn normalize_search_text(text: &str) -> (Vec<char>, Vec<usize>) {
     (chars, map)
 }
 
-fn job_search(path: &str, query: &str, max_results: usize) -> ToolReply {
+fn job_search(cache: &mut WorkerCache, path: &str, query: &str, max_results: usize) -> ToolReply {
     let query = query.trim();
     if query.is_empty() {
         return ToolReply::error("Search query is empty.");
     }
     let max_results = max_results.clamp(1, MAX_SEARCH_RESULTS);
-    let pdf = match open_pdf(path) {
-        Ok(pdf) => pdf,
-        Err(message) => return ToolReply::error(message),
-    };
+    if let Err(message) = cache.ensure_pdf(path) {
+        return ToolReply::error(message);
+    }
+    let WorkerCache { pdf, text, .. } = cache;
+    let pdf = pdf.as_ref().expect("cached PDF");
     let (needle, _) = normalize_search_text(query);
     if needle.is_empty() {
         return ToolReply::error("Search query is empty.");
@@ -473,7 +584,9 @@ fn job_search(path: &str, query: &str, max_results: usize) -> ToolReply {
         if hits.len() >= max_results {
             break;
         }
-        let Some(text_page) = extract_text(&pdf, page_index) else { continue };
+        let Some(text_page) = text.get(pdf, page_index) else {
+            continue;
+        };
         let plain = plain_text(&text_page);
         if plain.is_empty() {
             continue;
@@ -498,7 +611,10 @@ fn job_search(path: &str, query: &str, max_results: usize) -> ToolReply {
             snippet = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
             let prefix = if from > 0 { "…" } else { "" };
             let suffix = if to < original_chars.len() { "…" } else { "" };
-            hits.push(format!("Page {}: {prefix}{snippet}{suffix}", page_index + 1));
+            hits.push(format!(
+                "Page {}: {prefix}{snippet}{suffix}",
+                page_index + 1
+            ));
             if hits.len() >= max_results {
                 break;
             }
@@ -517,20 +633,21 @@ fn job_search(path: &str, query: &str, max_results: usize) -> ToolReply {
     }
 }
 
-fn job_highlight_text(path: &str, page: usize, needle: &str) -> ToolReply {
+fn job_highlight_text(cache: &mut WorkerCache, path: &str, page: usize, needle: &str) -> ToolReply {
     let needle = needle.trim();
     if needle.is_empty() {
         return ToolReply::error("No text was given to highlight.");
     }
-    let pdf = match open_pdf(path) {
-        Ok(pdf) => pdf,
-        Err(message) => return ToolReply::error(message),
-    };
-    let index = match page_index(&pdf, page) {
+    if let Err(message) = cache.ensure_pdf(path) {
+        return ToolReply::error(message);
+    }
+    let WorkerCache { pdf, text, .. } = cache;
+    let pdf = pdf.as_ref().expect("cached PDF");
+    let index = match page_index(pdf, page) {
         Ok(index) => index,
         Err(message) => return ToolReply::error(message),
     };
-    let Some(text_page) = extract_text(&pdf, index) else {
+    let Some(text_page) = text.get(pdf, index) else {
         return ToolReply::error(format!("Page {page} couldn't be read."));
     };
     if text_page.is_empty() {
@@ -596,7 +713,11 @@ fn job_highlight_text(path: &str, page: usize, needle: &str) -> ToolReply {
     if rects.is_empty() {
         return ToolReply::error(format!("Couldn't highlight \"{needle}\" on page {page}."));
     }
-    let matched = selection.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let matched = selection
+        .text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     ToolReply {
         result: ToolResultContent::text(format!("Highlighted \"{matched}\" on page {page}.")),
         overlays: vec![OverlayMark {
@@ -624,13 +745,18 @@ fn decode_pdf_string(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| *byte as char).collect()
 }
 
-fn object_page_index(object: &Object<'_>, page_ids: &HashMap<ObjectIdentifier, usize>) -> Option<usize> {
+fn object_page_index(
+    object: &Object<'_>,
+    page_ids: &HashMap<ObjectIdentifier, usize>,
+) -> Option<usize> {
     match object {
         Object::Array(array) => {
             let first = array.raw_iter().next()?;
             let id = match first {
                 hayro::hayro_syntax::object::MaybeRef::Ref(object_ref) => object_ref.into(),
-                hayro::hayro_syntax::object::MaybeRef::NotRef(Object::Dict(dict)) => dict.obj_id()?,
+                hayro::hayro_syntax::object::MaybeRef::NotRef(Object::Dict(dict)) => {
+                    dict.obj_id()?
+                }
                 _ => return None,
             };
             page_ids.get(&id).copied()
@@ -727,10 +853,10 @@ fn collect_outline(
             break;
         }
         guard += 1;
-        if let Some(id) = entry.obj_id() {
-            if !visited.insert(id) {
-                break;
-            }
+        if let Some(id) = entry.obj_id()
+            && !visited.insert(id)
+        {
+            break;
         }
         let title = entry
             .get::<Object>(b"Title")
@@ -739,9 +865,11 @@ fn collect_outline(
                 _ => None,
             })
             .unwrap_or_else(|| "(untitled)".to_string());
-        let dest = entry
-            .get::<Object>(b"Dest")
-            .or_else(|| entry.get::<Dict>(b"A").and_then(|action| action.get::<Object>(b"D")));
+        let dest = entry.get::<Object>(b"Dest").or_else(|| {
+            entry
+                .get::<Dict>(b"A")
+                .and_then(|action| action.get::<Object>(b"D"))
+        });
         let page = dest.and_then(|dest| resolve_dest_page(pdf, catalog, &dest, page_ids, 0));
         let indent = "  ".repeat(depth.min(8));
         match page {
@@ -755,11 +883,11 @@ fn collect_outline(
     }
 }
 
-fn job_outline(path: &str) -> ToolReply {
-    let pdf = match open_pdf(path) {
-        Ok(pdf) => pdf,
-        Err(message) => return ToolReply::error(message),
-    };
+fn job_outline(cache: &mut WorkerCache, path: &str) -> ToolReply {
+    if let Err(message) = cache.ensure_pdf(path) {
+        return ToolReply::error(message);
+    }
+    let pdf = cache.pdf.as_ref().expect("cached PDF");
     let root_id = pdf.xref().root_id();
     let Some(catalog) = pdf.xref().get::<Dict>(root_id) else {
         return ToolReply::text("This document has no outline.".to_string());
@@ -782,7 +910,7 @@ fn job_outline(path: &str) -> ToolReply {
         visited.insert(id);
     }
     collect_outline(
-        &pdf,
+        pdf,
         &catalog,
         &first,
         0,
@@ -809,7 +937,9 @@ mod tests {
             out.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", index + 1, object).as_bytes());
         }
         let xref_start = out.len();
-        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
         for offset in &offsets {
             out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
         }
@@ -850,12 +980,21 @@ mod tests {
     #[test]
     fn extracts_page_text_and_reports_empty_pages() {
         let path = temp_pdf("text", &sample_pdf());
-        let reply = job_page_text(&path, 1);
+        let mut cache = WorkerCache::new();
+        let reply = job_page_text(&mut cache, &path, 1);
         assert!(!reply.result.is_error, "{}", reply.result.text);
-        assert!(reply.result.text.contains("Hello PDF"), "{}", reply.result.text);
-        let reply = job_page_text(&path, 2);
-        assert!(reply.result.text.contains("Second Page"), "{}", reply.result.text);
-        let reply = job_page_text(&path, 3);
+        assert!(
+            reply.result.text.contains("Hello PDF"),
+            "{}",
+            reply.result.text
+        );
+        let reply = job_page_text(&mut cache, &path, 2);
+        assert!(
+            reply.result.text.contains("Second Page"),
+            "{}",
+            reply.result.text
+        );
+        let reply = job_page_text(&mut cache, &path, 3);
         assert!(reply.result.is_error);
         let _ = std::fs::remove_file(path);
     }
@@ -863,13 +1002,22 @@ mod tests {
     #[test]
     fn searches_and_highlights_text() {
         let path = temp_pdf("search", &sample_pdf());
-        let reply = job_search(&path, "second page", 5);
+        let mut cache = WorkerCache::new();
+        let reply = job_search(&mut cache, &path, "second page", 5);
         assert!(!reply.result.is_error, "{}", reply.result.text);
-        assert!(reply.result.text.contains("Page 2"), "{}", reply.result.text);
-        let reply = job_search(&path, "missing phrase", 5);
-        assert!(reply.result.text.contains("No matches"), "{}", reply.result.text);
+        assert!(
+            reply.result.text.contains("Page 2"),
+            "{}",
+            reply.result.text
+        );
+        let reply = job_search(&mut cache, &path, "missing phrase", 5);
+        assert!(
+            reply.result.text.contains("No matches"),
+            "{}",
+            reply.result.text
+        );
 
-        let reply = job_highlight_text(&path, 1, "Hello PDF");
+        let reply = job_highlight_text(&mut cache, &path, 1, "Hello PDF");
         assert!(!reply.result.is_error, "{}", reply.result.text);
         assert_eq!(reply.overlays.len(), 1);
         assert_eq!(reply.overlays[0].page, 1);
@@ -877,7 +1025,7 @@ mod tests {
             OverlayKind::Highlight { rects } => assert!(!rects.is_empty()),
             other => panic!("unexpected overlay {other:?}"),
         }
-        let reply = job_highlight_text(&path, 1, "not there");
+        let reply = job_highlight_text(&mut cache, &path, 1, "not there");
         assert!(reply.result.is_error);
         let _ = std::fs::remove_file(path);
     }
@@ -885,21 +1033,33 @@ mod tests {
     #[test]
     fn renders_page_and_region_pngs() {
         let path = temp_pdf("render", &sample_pdf());
-        let reply = job_render_page(&path, 1, Some(600));
+        let mut cache = WorkerCache::new();
+        let reply = job_render_page(&mut cache, &path, 1, Some(600));
         assert!(!reply.result.is_error, "{}", reply.result.text);
         assert_eq!(reply.result.images.len(), 1);
         assert_eq!(&reply.result.images[0].media_type, "image/png");
         assert!(reply.result.images[0].approx_bytes() > 100);
         let reply = job_render_region(
+            &mut cache,
             &path,
             1,
             NormRect::new(0.0, 0.0, 0.5, 0.5),
             Some(600),
         );
         assert!(!reply.result.is_error, "{}", reply.result.text);
-        assert!(reply.result.text.contains("Rendered region"), "{}", reply.result.text);
+        assert!(
+            reply.result.text.contains("Rendered region"),
+            "{}",
+            reply.result.text
+        );
         assert_eq!(reply.result.images.len(), 1);
-        let reply = job_render_region(&path, 1, NormRect::new(0.0, 0.0, 0.0, 0.0), None);
+        let reply = job_render_region(
+            &mut cache,
+            &path,
+            1,
+            NormRect::new(0.0, 0.0, 0.0, 0.0),
+            None,
+        );
         assert!(reply.result.is_error);
         let _ = std::fs::remove_file(path);
     }
@@ -907,10 +1067,19 @@ mod tests {
     #[test]
     fn reads_outline_entries_with_pages() {
         let path = temp_pdf("outline", &sample_pdf());
-        let reply = job_outline(&path);
+        let mut cache = WorkerCache::new();
+        let reply = job_outline(&mut cache, &path);
         assert!(!reply.result.is_error, "{}", reply.result.text);
-        assert!(reply.result.text.contains("Chapter 1"), "{}", reply.result.text);
-        assert!(reply.result.text.contains("page 1"), "{}", reply.result.text);
+        assert!(
+            reply.result.text.contains("Chapter 1"),
+            "{}",
+            reply.result.text
+        );
+        assert!(
+            reply.result.text.contains("page 1"),
+            "{}",
+            reply.result.text
+        );
         let _ = std::fs::remove_file(path);
     }
 
@@ -950,7 +1119,10 @@ mod tests {
                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] >>".to_string(),
             ]),
         );
-        assert_eq!(job_extract_attachment(&blank), Err(PdfAttachmentError::NoText));
+        assert_eq!(
+            job_extract_attachment(&blank),
+            Err(PdfAttachmentError::NoText)
+        );
         let _ = std::fs::remove_file(blank);
 
         // Missing or invalid files have distinct errors.

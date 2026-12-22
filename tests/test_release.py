@@ -3,7 +3,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts.prepare_release import next_version, prepare_release, replace_package_version
+from scripts.prepare_release import (
+    friendly_commit_note,
+    friendly_release_notes,
+    next_version,
+    prepare_release,
+    replace_package_version,
+)
 
 CARGO = """[package]
 name = "jpdf"
@@ -45,7 +51,20 @@ class ReleaseTests(unittest.TestCase):
                     "head-sha",
                     "tag-sha",
                     "Previous notes",
-                    "Fix reading ribbon\nchore: release v0.1.9\nAdd update checks",
+                    "\n".join(
+                        [
+                            "chore: release v0.1.9",
+                            "docs: refresh README",
+                            "ci: split jobs",
+                            "test: add coverage",
+                            "refactor: clean viewer",
+                            "fix: correct reading ribbon",
+                            "feat(ui): add update checks",
+                            "perf: render pages faster",
+                            "chore: tidy scripts",
+                            "Unprefixed change",
+                        ]
+                    ),
                 ],
             ):
                 self.assertEqual(prepare_release(root), "0.1.10")
@@ -54,9 +73,42 @@ class ReleaseTests(unittest.TestCase):
             self.assertNotIn('"0.1.9"', cargo)
             notes = (root / "RELEASE_NOTES.md").read_text(encoding="utf-8")
             self.assertTrue(notes.startswith("What's new in jpdf v0.1.10\n"))
-            self.assertIn("- Fix reading ribbon", notes)
+            self.assertIn("- Correct reading ribbon", notes)
             self.assertIn("- Add update checks", notes)
-            self.assertNotIn("chore: release", notes)
+            self.assertIn("- Render pages faster", notes)
+            for skipped in [
+                "chore:",
+                "docs:",
+                "ci:",
+                "test:",
+                "refactor:",
+                "Unprefixed",
+                "feat(",
+                "fix:",
+                "perf:",
+            ]:
+                self.assertNotIn(skipped, notes)
+
+    def test_commit_notes_are_filtered_and_sentence_cased(self):
+        self.assertEqual(friendly_commit_note("fix: lower case start"), "Lower case start")
+        self.assertEqual(friendly_commit_note("feat(ai): Add notes."), "Add notes")
+        self.assertIsNone(friendly_commit_note("docs: explain release flow"))
+        self.assertIsNone(friendly_commit_note("chore: release v0.2.0"))
+        self.assertIsNone(friendly_commit_note("refactor: split module"))
+        self.assertIsNone(friendly_commit_note("Plain subject"))
+        notes = friendly_release_notes(
+            "0.2.0",
+            [
+                "feat: add search",
+                "feat: Add search",
+                "fix: stop flicker",
+                "test: ignored",
+            ],
+        )
+        self.assertEqual(
+            notes,
+            "What's new in jpdf v0.2.0\n\n- Add search\n- Stop flicker\n",
+        )
 
     def test_custom_release_notes_are_preserved_and_heading_updated(self):
         with tempfile.TemporaryDirectory() as folder:

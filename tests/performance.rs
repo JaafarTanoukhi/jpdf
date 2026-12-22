@@ -23,7 +23,7 @@
 use hayro::hayro_interpret::{InterpreterSettings, hayro_syntax::Pdf};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
-use jpdf::engine::{RenderKey, RenderResult, RenderManager, probe, render_target};
+use jpdf::engine::{RenderKey, RenderManager, RenderResult, probe, render_target};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -60,7 +60,9 @@ const POOL_MIN_SPEEDUP: f64 = 1.3;
 static PERF_LOCK: Mutex<()> = Mutex::new(());
 
 fn perf_guard() -> MutexGuard<'static, ()> {
-    PERF_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    PERF_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn median(values: &[f64]) -> f64 {
@@ -134,7 +136,9 @@ fn build_pdf(objects: &[Vec<u8>]) -> Vec<u8> {
         out.extend_from_slice(b"\nendobj\n");
     }
     let xref = out.len();
-    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
     for offset in &offsets {
         out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
     }
@@ -177,11 +181,49 @@ fn image_object() -> Vec<u8> {
 
 fn text_page_content(seed: u64) -> String {
     const WORDS: &[&str] = &[
-        "energy", "system", "particle", "motion", "field", "vector", "matrix", "integral",
-        "function", "limit", "series", "proof", "theorem", "space", "curve", "surface", "graph",
-        "value", "constant", "measure", "average", "velocity", "force", "mass", "point", "radius",
-        "angle", "axis", "cell", "tissue", "organ", "membrane", "protein", "reaction", "solution",
-        "element", "bond", "charge", "current", "potential", "wave", "signal", "model",
+        "energy",
+        "system",
+        "particle",
+        "motion",
+        "field",
+        "vector",
+        "matrix",
+        "integral",
+        "function",
+        "limit",
+        "series",
+        "proof",
+        "theorem",
+        "space",
+        "curve",
+        "surface",
+        "graph",
+        "value",
+        "constant",
+        "measure",
+        "average",
+        "velocity",
+        "force",
+        "mass",
+        "point",
+        "radius",
+        "angle",
+        "axis",
+        "cell",
+        "tissue",
+        "organ",
+        "membrane",
+        "protein",
+        "reaction",
+        "solution",
+        "element",
+        "bond",
+        "charge",
+        "current",
+        "potential",
+        "wave",
+        "signal",
+        "model",
     ];
     let mut rng = Rng::new(seed);
     let mut content = String::with_capacity(16 * 1024);
@@ -220,25 +262,45 @@ fn circle_path(out: &mut String, cx: f32, cy: f32, r: f32) {
     write!(
         out,
         "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c ",
-        cx + r, cy + k, cx + k, cy + r, cx, cy + r
+        cx + r,
+        cy + k,
+        cx + k,
+        cy + r,
+        cx,
+        cy + r
     )
     .unwrap();
     write!(
         out,
         "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c ",
-        cx - k, cy + r, cx - r, cy + k, cx - r, cy
+        cx - k,
+        cy + r,
+        cx - r,
+        cy + k,
+        cx - r,
+        cy
     )
     .unwrap();
     write!(
         out,
         "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c ",
-        cx - r, cy - k, cx - k, cy - r, cx, cy - r
+        cx - r,
+        cy - k,
+        cx - k,
+        cy - r,
+        cx,
+        cy - r
     )
     .unwrap();
     write!(
         out,
         "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c ",
-        cx + k, cy - r, cx + r, cy - k, cx + r, cy
+        cx + k,
+        cy - r,
+        cx + r,
+        cy - k,
+        cx + r,
+        cy
     )
     .unwrap();
 }
@@ -253,20 +315,36 @@ fn vector_page_content(seed: u64) -> String {
     // Faint graph-paper grid.
     for i in 0..=26 {
         let x = 34.0 + i as f32 * 21.0;
-        writeln!(content, "0.86 0.88 0.92 RG 0.4 w {x:.1} 40 m {x:.1} 752 l S").unwrap();
+        writeln!(
+            content,
+            "0.86 0.88 0.92 RG 0.4 w {x:.1} 40 m {x:.1} 752 l S"
+        )
+        .unwrap();
     }
     for i in 0..=32 {
         let y = 40.0 + i as f32 * 22.0;
-        writeln!(content, "0.86 0.88 0.92 RG 0.4 w 34 {y:.1} m 580 {y:.1} l S").unwrap();
+        writeln!(
+            content,
+            "0.86 0.88 0.92 RG 0.4 w 34 {y:.1} m 580 {y:.1} l S"
+        )
+        .unwrap();
     }
 
     // Stroked multi-segment curves.
     for _ in 0..420 {
-        let (r, g, b) = (rng.range(0.05, 0.75), rng.range(0.05, 0.75), rng.range(0.05, 0.75));
+        let (r, g, b) = (
+            rng.range(0.05, 0.75),
+            rng.range(0.05, 0.75),
+            rng.range(0.05, 0.75),
+        );
         let width = rng.range(0.5, 1.8);
         let mut x = rng.range(40.0, 520.0);
         let mut y = rng.range(60.0, 720.0);
-        write!(content, "q {r:.3} {g:.3} {b:.3} RG {width:.2} w {x:.1} {y:.1} m ").unwrap();
+        write!(
+            content,
+            "q {r:.3} {g:.3} {b:.3} RG {width:.2} w {x:.1} {y:.1} m "
+        )
+        .unwrap();
         for _ in 0..3 {
             let x1 = (x + rng.range(-20.0, 45.0)).clamp(36.0, 576.0);
             let y1 = (y + rng.range(-45.0, 45.0)).clamp(44.0, 748.0);
@@ -281,7 +359,11 @@ fn vector_page_content(seed: u64) -> String {
 
     // Filled glyph-like blobs.
     for _ in 0..380 {
-        let (r, g, b) = (rng.range(0.05, 0.9), rng.range(0.05, 0.9), rng.range(0.05, 0.9));
+        let (r, g, b) = (
+            rng.range(0.05, 0.9),
+            rng.range(0.05, 0.9),
+            rng.range(0.05, 0.9),
+        );
         let x = rng.range(44.0, 560.0);
         let y = rng.range(60.0, 730.0);
         write!(content, "q {r:.3} {g:.3} {b:.3} rg {x:.1} {y:.1} m ").unwrap();
@@ -292,7 +374,11 @@ fn vector_page_content(seed: u64) -> String {
             let y2 = y + rng.range(-18.0, 18.0);
             let x3 = x + rng.range(-22.0, 22.0);
             let y3 = y + rng.range(-22.0, 22.0);
-            write!(content, "{x1:.1} {y1:.1} {x2:.1} {y2:.1} {x3:.1} {y3:.1} c ").unwrap();
+            write!(
+                content,
+                "{x1:.1} {y1:.1} {x2:.1} {y2:.1} {x3:.1} {y3:.1} c "
+            )
+            .unwrap();
         }
         content.push_str("h f Q\n");
     }
@@ -302,7 +388,11 @@ fn vector_page_content(seed: u64) -> String {
         let cx = rng.range(70.0, 540.0);
         let cy = rng.range(90.0, 700.0);
         let radius = rng.range(5.0, 30.0);
-        let (r, g, b) = (rng.range(0.1, 0.95), rng.range(0.1, 0.95), rng.range(0.1, 0.95));
+        let (r, g, b) = (
+            rng.range(0.1, 0.95),
+            rng.range(0.1, 0.95),
+            rng.range(0.1, 0.95),
+        );
         if index % 2 == 0 {
             write!(content, "q /GS1 gs {r:.3} {g:.3} {b:.3} rg ").unwrap();
         } else {
@@ -324,8 +414,16 @@ fn vector_page_content(seed: u64) -> String {
             let y1 = rng.range(y, y + h);
             let x2 = rng.range(x, x + w);
             let y2 = rng.range(y, y + h);
-            let (r, g, b) = (rng.range(0.1, 0.85), rng.range(0.1, 0.85), rng.range(0.1, 0.85));
-            write!(content, "{r:.3} {g:.3} {b:.3} RG 1 w {x1:.1} {y1:.1} m {x2:.1} {y2:.1} l S ").unwrap();
+            let (r, g, b) = (
+                rng.range(0.1, 0.85),
+                rng.range(0.1, 0.85),
+                rng.range(0.1, 0.85),
+            );
+            write!(
+                content,
+                "{r:.3} {g:.3} {b:.3} RG 1 w {x1:.1} {y1:.1} m {x2:.1} {y2:.1} l S "
+            )
+            .unwrap();
         }
         content.push_str("Q\n");
     }
@@ -334,7 +432,11 @@ fn vector_page_content(seed: u64) -> String {
     for index in 0..24 {
         let x = 46.0 + (index % 6) as f32 * 88.0;
         let y = 66.0 + (index / 6) as f32 * 226.0;
-        writeln!(content, "1 0 0 1 {x:.1} {y:.1} Tm BT /F1 7 Tf (x{index} = 12.5) Tj ET").unwrap();
+        writeln!(
+            content,
+            "1 0 0 1 {x:.1} {y:.1} Tm BT /F1 7 Tf (x{index} = 12.5) Tj ET"
+        )
+        .unwrap();
     }
     content
 }
@@ -349,21 +451,43 @@ fn figure_page_content(seed: u64) -> String {
     content.push_str("q /GS1 gs 0.8 0.25 -0.25 0.8 96 70 cm 380 0 0 270 0 0 cm /Im1 Do Q\n");
     for i in 0..=24 {
         let x = 46.0 + i as f32 * 21.66;
-        writeln!(content, "0.76 0.79 0.84 RG 0.5 w {x:.1} 330 m {x:.1} 720 l S").unwrap();
+        writeln!(
+            content,
+            "0.76 0.79 0.84 RG 0.5 w {x:.1} 330 m {x:.1} 720 l S"
+        )
+        .unwrap();
     }
     for i in 0..=17 {
         let y = 330.0 + i as f32 * 22.94;
-        writeln!(content, "0.76 0.79 0.84 RG 0.5 w 46 {y:.1} m 566 {y:.1} l S").unwrap();
+        writeln!(
+            content,
+            "0.76 0.79 0.84 RG 0.5 w 46 {y:.1} m 566 {y:.1} l S"
+        )
+        .unwrap();
     }
     for i in 0..12 {
         let x = 46.0 + i as f32 * 47.0;
-        writeln!(content, "BT /F1 8 Tf 1 0 0 1 {x:.1} 314 Tm ({}) Tj ET", i * 5).unwrap();
+        writeln!(
+            content,
+            "BT /F1 8 Tf 1 0 0 1 {x:.1} 314 Tm ({}) Tj ET",
+            i * 5
+        )
+        .unwrap();
     }
     for _ in 0..26 {
-        let (r, g, b) = (rng.range(0.1, 0.8), rng.range(0.1, 0.8), rng.range(0.1, 0.8));
+        let (r, g, b) = (
+            rng.range(0.1, 0.8),
+            rng.range(0.1, 0.8),
+            rng.range(0.1, 0.8),
+        );
         let mut x = rng.range(60.0, 520.0);
         let mut y = rng.range(345.0, 700.0);
-        write!(content, "q {r:.3} {g:.3} {b:.3} RG {:.2} w {x:.1} {y:.1} m ", rng.range(1.0, 2.4)).unwrap();
+        write!(
+            content,
+            "q {r:.3} {g:.3} {b:.3} RG {:.2} w {x:.1} {y:.1} m ",
+            rng.range(1.0, 2.4)
+        )
+        .unwrap();
         for _ in 0..5 {
             x = (x + rng.range(6.0, 30.0)).clamp(50.0, 560.0);
             y = (y + rng.range(-40.0, 40.0)).clamp(335.0, 715.0);
@@ -377,14 +501,15 @@ fn figure_page_content(seed: u64) -> String {
 /// Build a PDF with one page per entry of `pages` (shared fonts, image and
 /// graphics state; each page gets its own content stream varied by page index).
 fn build_document(pages: &[Kind]) -> Vec<u8> {
-    let mut objects: Vec<Vec<u8>> = Vec::new();
-    objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()); // 1
-    objects.push(Vec::new()); // 2 (Pages, filled in below)
-    objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec()); // 3 F1
-    objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>".to_vec()); // 4 F2
-    objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>".to_vec()); // 5 F3
-    objects.push(image_object()); // 6 Im1
-    objects.push(b"<< /Type /ExtGState /ca 0.55 /CA 0.55 /BM /Multiply >>".to_vec()); // 7 GS1
+    let mut objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(), // 1
+        Vec::new(),                                    // 2 (Pages, filled in below)
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(), // 3 F1
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>".to_vec(), // 4 F2
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>".to_vec(), // 5 F3
+        image_object(),                                // 6 Im1
+        b"<< /Type /ExtGState /ca 0.55 /CA 0.55 /BM /Multiply >>".to_vec(), // 7 GS1
+    ];
 
     let mut kids = Vec::with_capacity(pages.len());
     for (index, kind) in pages.iter().enumerate() {
@@ -438,10 +563,13 @@ fn measure_page(kind: Kind, width_px: f32, samples: usize) -> RenderMeasurement 
     let cache = RenderCache::new();
     let interpreter = InterpreterSettings::default();
     let render_settings = RenderSettings::default();
-    let page = pdf.pages().get(0).expect("page 0");
+    let page = pdf.pages().first().expect("page 0");
     let page_info = info.pages[0];
     let (scale, want_w, want_h) = render_target(&page_info, width_px / page_info.width);
-    assert!((880..=900).contains(&want_w), "unexpected render width {want_w}");
+    assert!(
+        (880..=900).contains(&want_w),
+        "unexpected render width {want_w}"
+    );
 
     // Cold render: the first page of a document, with empty caches.
     let started = Instant::now();
@@ -458,7 +586,11 @@ fn measure_page(kind: Kind, width_px: f32, samples: usize) -> RenderMeasurement 
     );
     let cold_ms = started.elapsed().as_secs_f64() * 1000.0;
     let (w, h) = (pixmap.width() as u32, pixmap.height() as u32);
-    assert_eq!((w, h), (want_w, want_h), "rendered size differs from requested");
+    assert_eq!(
+        (w, h),
+        (want_w, want_h),
+        "rendered size differs from requested"
+    );
     let pixels = pixmap.data_as_u8_slice();
     let non_white = pixels
         .chunks_exact(4)
@@ -483,7 +615,11 @@ fn measure_page(kind: Kind, width_px: f32, samples: usize) -> RenderMeasurement 
             },
         );
         times.push(started.elapsed().as_secs_f64() * 1000.0);
-        checksum ^= pixmap.data_as_u8_slice().iter().map(|&b| b as usize).sum::<usize>();
+        checksum ^= pixmap
+            .data_as_u8_slice()
+            .iter()
+            .map(|&b| b as usize)
+            .sum::<usize>();
     }
     std::hint::black_box(checksum);
 
@@ -582,7 +718,11 @@ fn figure_page_render_within_budget() {
 // Worker pool: throughput, dedupe and priority ordering
 // ---------------------------------------------------------------------------
 
-fn wait_for_pages(engine: &mut RenderManager, expected: usize, timeout: Duration) -> Vec<(RenderKey, Result<jpdf::engine::RenderedPage, String>)> {
+fn wait_for_pages(
+    engine: &mut RenderManager,
+    expected: usize,
+    timeout: Duration,
+) -> Vec<(RenderKey, Result<jpdf::engine::RenderedPage, String>)> {
     let deadline = Instant::now() + timeout;
     let mut results = Vec::with_capacity(expected);
     while results.len() < expected && Instant::now() < deadline {
@@ -668,10 +808,17 @@ fn worker_pool_renders_mixed_pages_faster_than_sequentially() {
     for (key, result) in results {
         let page = result.unwrap_or_else(|error| panic!("page {} failed: {error}", key.page));
         assert_eq!((page.width, page.height), (key.px_w, key.px_h));
-        assert!(page.rgba.chunks_exact(4).any(|px| px[0] < 240), "page {} is blank", key.page);
+        assert!(
+            page.rgba.chunks_exact(4).any(|px| px[0] < 240),
+            "page {} is blank",
+            key.page
+        );
         seen[key.page] = true;
     }
-    assert!(seen.iter().all(|&ok| ok), "not every page was rendered: {seen:?}");
+    assert!(
+        seen.iter().all(|&ok| ok),
+        "not every page was rendered: {seen:?}"
+    );
 
     let workers = engine.worker_count();
     let speedup = sequential_ms / parallel_wall.max(0.001);
@@ -707,7 +854,14 @@ fn worker_pool_prioritises_the_page_the_reader_is_looking_at() {
     for index in 0..14 {
         let page_info = info.pages[index];
         let (scale, px_w, px_h) = render_target(&page_info, 900.0 / page_info.width);
-        keys.push((RenderKey { page: index, px_w, px_h }, scale));
+        keys.push((
+            RenderKey {
+                page: index,
+                px_w,
+                px_h,
+            },
+            scale,
+        ));
     }
     for (index, (key, scale)) in keys.iter().enumerate().skip(1) {
         assert!(engine.request_render_for(generation, *key, *scale, 100 + index as i64));
@@ -729,7 +883,7 @@ fn worker_pool_prioritises_the_page_the_reader_is_looking_at() {
         elapsed
     );
     assert!(
-        position + 1 <= workers + 1,
+        position < workers + 1,
         "best-priority page arrived at position {} but should arrive within the first {} results — priority queue broken?",
         position + 1,
         workers + 1
@@ -755,11 +909,22 @@ fn dense_text_page_extraction_within_budget() {
         times.push(started.elapsed().as_secs_f64() * 1000.0);
         glyph_count = page.len();
         layer_bytes = page.memory_bytes();
-        let first = page.glyphs.iter().position(|g| g.rect().is_some()).expect("visible glyphs");
-        let last = page.glyphs.iter().rposition(|g| g.rect().is_some()).expect("visible glyphs");
+        let first = page
+            .glyphs
+            .iter()
+            .position(|g| g.rect().is_some())
+            .expect("visible glyphs");
+        let last = page
+            .glyphs
+            .iter()
+            .rposition(|g| g.rect().is_some())
+            .expect("visible glyphs");
         let selection = page.selection(first, last).expect("selection");
         line_rects = selection.rects.len();
-        assert!(selection.text.len() > 2000, "selection text unexpectedly short");
+        assert!(
+            selection.text.len() > 2000,
+            "selection text unexpectedly short"
+        );
     }
     let med = median(&times);
     println!(
@@ -778,7 +943,10 @@ fn dense_text_page_extraction_within_budget() {
         glyph_count >= 4500,
         "text fixture unexpectedly small ({glyph_count} glyphs) — extraction may be skipping glyphs"
     );
-    assert!(line_rects >= 80, "expected line rects for the two-column page, got {line_rects}");
+    assert!(
+        line_rects >= 80,
+        "expected line rects for the two-column page, got {line_rects}"
+    );
     assert!(
         med <= TEXT_EXTRACT_MEDIAN_MS,
         "text extraction took {med:.1} ms for {glyph_count} glyphs (budget {TEXT_EXTRACT_MEDIAN_MS} ms)"

@@ -1,12 +1,11 @@
 //! Tiny HTTPS client for update checks and downloads.
 //!
-//! On Windows this calls the system WinHTTP stack (via FFI) so HTTPS, system
-//! proxies, certificate validation and redirects work without linking any HTTP
-//! or TLS crates. Other platforms return a clear error: jpdf releases and the
-//! updater are Windows-only.
+//! Calls the system WinHTTP stack (via FFI) so HTTPS, system proxies,
+//! certificate validation and redirects work without linking any HTTP or TLS
+//! crates. jpdf releases and the updater are Windows-only.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// A buffered HTTP response.
@@ -82,19 +81,11 @@ pub fn download(
     on_status: &mut dyn FnMut(u32) -> Result<(), String>,
     sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<(u32, u64), String> {
-    perform(
-        "GET",
-        url,
-        headers,
-        None,
-        timeout,
-        None,
-        on_status,
-        sink,
-    )
+    perform("GET", url, headers, None, timeout, None, on_status, sink)
 }
 
 /// Streaming request with an optional body and cancellation token.
+#[allow(clippy::too_many_arguments)]
 pub fn stream_request(
     method: &str,
     url: &str,
@@ -108,7 +99,6 @@ pub fn stream_request(
     perform(method, url, headers, body, timeout, cancel, on_status, sink)
 }
 
-#[cfg(target_os = "windows")]
 #[derive(Debug, PartialEq, Eq)]
 struct ParsedUrl {
     secure: bool,
@@ -118,7 +108,6 @@ struct ParsedUrl {
     path: String,
 }
 
-#[cfg(target_os = "windows")]
 impl ParsedUrl {
     fn parse(url: &str) -> Result<Self, String> {
         let Some((scheme, rest)) = url.split_once("://") else {
@@ -173,21 +162,6 @@ impl ParsedUrl {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-fn perform(
-    _method: &str,
-    _url: &str,
-    _headers: &[(&str, &str)],
-    _body: Option<&[u8]>,
-    _timeout: Duration,
-    _cancel: Option<&CancelToken>,
-    _on_status: &mut dyn FnMut(u32) -> Result<(), String>,
-    _sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
-) -> Result<(u32, u64), String> {
-    Err("Updates are only supported on Windows.".to_string())
-}
-
-#[cfg(target_os = "windows")]
 mod windows {
     use super::ParsedUrl;
     use std::ffi::c_void;
@@ -308,6 +282,7 @@ mod windows {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn perform(
         method: &str,
         url: &str,
@@ -354,16 +329,19 @@ mod windows {
 
         let host_w = wide(&parsed.host);
         // SAFETY: host_w is NUL-terminated UTF-16; session is valid.
-        let connect = HandleGuard(unsafe {
-            WinHttpConnect(session.0, host_w.as_ptr(), parsed.port, 0)
-        });
+        let connect =
+            HandleGuard(unsafe { WinHttpConnect(session.0, host_w.as_ptr(), parsed.port, 0) });
         if connect.0.is_null() {
             return Err(win_error("Couldn't prepare the connection"));
         }
 
         let verb_w = wide(method);
         let path_w = wide(&parsed.path);
-        let flags = if parsed.secure { WINHTTP_FLAG_SECURE } else { 0 };
+        let flags = if parsed.secure {
+            WINHTTP_FLAG_SECURE
+        } else {
+            0
+        };
         // SAFETY: all string pointers are NUL-terminated UTF-16; connect is valid.
         let request = HandleGuard(unsafe {
             WinHttpOpenRequest(
@@ -506,10 +484,9 @@ mod windows {
     }
 }
 
-#[cfg(target_os = "windows")]
 use windows::perform;
 
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{ErrorKind, Read, Write};
@@ -531,7 +508,9 @@ mod tests {
         {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
             let addr = listener.local_addr().expect("test server addr");
-            listener.set_nonblocking(true).expect("nonblocking listener");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking listener");
             let requests = Arc::new(Mutex::new(Vec::new()));
             let recorded = Arc::clone(&requests);
             let handle = thread::spawn(move || {
@@ -550,7 +529,9 @@ mod tests {
                                     Ok(n) => buf.extend_from_slice(&chunk[..n]),
                                 }
                             }
-                            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4) {
+                            if let Some(end) =
+                                buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+                            {
                                 let head = String::from_utf8_lossy(&buf[..end]).to_string();
                                 let content_length = head
                                     .lines()
@@ -598,8 +579,8 @@ mod tests {
             if let Some(handle) = self.handle.take() {
                 let _ = handle.join();
             }
-            let requests = self.requests.lock().unwrap().clone();
-            requests
+
+            self.requests.lock().unwrap().clone()
         }
     }
 
@@ -649,7 +630,12 @@ mod tests {
                 path: "/".to_string(),
             }
         );
-        for bad in ["ftp://example.com/x", "example.com/x", "http:///x", "http://example.com:notaport/x"] {
+        for bad in [
+            "ftp://example.com/x",
+            "example.com/x",
+            "http:///x",
+            "http://example.com:notaport/x",
+        ] {
             assert!(ParsedUrl::parse(bad).is_err(), "{bad} should be rejected");
         }
     }
@@ -658,7 +644,11 @@ mod tests {
     fn get_follows_redirect_and_sends_headers() {
         let server = Server::start(2, |path, _| match path {
             "/start" => response("302 Found", &[("Location", "/final")], b""),
-            "/final" => response("200 OK", &[("Content-Type", "application/json")], br#"{"ok":true}"#),
+            "/final" => response(
+                "200 OK",
+                &[("Content-Type", "application/json")],
+                br#"{"ok":true}"#,
+            ),
             _ => response("404 Not Found", &[], b"missing"),
         });
         let url = format!("{}/start", server.base);
@@ -678,13 +668,18 @@ mod tests {
         let first = requests[0].to_ascii_lowercase();
         assert!(first.starts_with("get /start "), "{first}");
         assert!(first.contains("user-agent: jpdf/0.1.0"), "{first}");
-        assert!(first.contains("accept: application/vnd.github+json"), "{first}");
+        assert!(
+            first.contains("accept: application/vnd.github+json"),
+            "{first}"
+        );
         assert!(requests[1].starts_with("GET /final "), "{}", requests[1]);
     }
 
     #[test]
     fn get_returns_http_errors_as_statuses() {
-        let server = Server::start(1, |_, _| response("404 Not Found", &[], br#"{"message":"Not Found"}"#));
+        let server = Server::start(1, |_, _| {
+            response("404 Not Found", &[], br#"{"message":"Not Found"}"#)
+        });
         let response = get(
             &format!("{}/releases/latest", server.base),
             &[("User-Agent", "jpdf/0.1.0")],
@@ -771,15 +766,17 @@ mod tests {
         assert_eq!(requests.len(), 1);
         let request = &requests[0];
         assert!(request.starts_with("POST /v1/responses "), "{request}");
-        assert!(request.to_ascii_lowercase().contains("authorization: bearer token"));
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer token")
+        );
         assert!(request.contains(r#"{"model":"test"}"#), "{request}");
     }
 
     #[test]
     fn cancelled_stream_stops() {
-        let server = Server::start(1, |_, _| {
-            response("404 Not Found", &[], b"missing")
-        });
+        let server = Server::start(1, |_, _| response("404 Not Found", &[], b"missing"));
         let cancel = CancelToken::new();
         cancel.cancel();
         let error = stream_request(

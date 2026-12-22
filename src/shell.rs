@@ -6,7 +6,6 @@
 //! and as an "Open with" candidate (see `installer/jpdf.iss`); this module opens
 //! the OS Default apps page for jpdf so the user only has to confirm.
 
-#[cfg(target_os = "windows")]
 use crate::icon;
 
 /// Name registered under `HKCU\Software\RegisteredApplications` by the
@@ -20,7 +19,6 @@ pub const REGISTERED_APP_NAME: &str = "jpdf";
 /// which on Windows sets `ICON_SMALL` (title bar) but leaves `ICON_BIG` (the
 /// taskbar button / Alt+Tab) on the executable resource. Sending `WM_SETICON`
 /// for both icon slots makes the taskbar icon follow theme changes live.
-#[cfg(target_os = "windows")]
 pub fn sync_window_icon(dark: bool) {
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -117,57 +115,46 @@ pub fn sync_window_icon(dark: bool) {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-pub fn sync_window_icon(_dark: bool) {}
-
 /// Reveal `path` (a file or folder inside the Library) in Windows File Explorer.
 pub fn show_in_explorer(path: &std::path::Path) {
-    #[cfg(target_os = "windows")]
-    {
-        use std::ffi::OsStr;
-        use std::os::windows::ffi::OsStrExt;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
 
-        #[link(name = "shell32")]
-        unsafe extern "system" {
-            fn ShellExecuteW(
-                hwnd: *mut core::ffi::c_void,
-                operation: *const u16,
-                file: *const u16,
-                parameters: *const u16,
-                directory: *const u16,
-                show_cmd: i32,
-            ) -> *mut core::ffi::c_void;
-        }
-        fn wide(text: &str) -> Vec<u16> {
-            OsStr::new(text)
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect()
-        }
-        let operation = wide("open");
-        let file = wide("explorer.exe");
-        let parameters = wide(&format!("/select,\"{}\"", path.display()));
-        // SAFETY: all four UTF-16 buffers are NUL-terminated and outlive the call.
-        unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                operation.as_ptr(),
-                file.as_ptr(),
-                parameters.as_ptr(),
-                std::ptr::null(),
-                1,
-            );
-        }
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut core::ffi::c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> *mut core::ffi::c_void;
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = path;
+    fn wide(text: &str) -> Vec<u16> {
+        OsStr::new(text)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+    let operation = wide("open");
+    let file = wide("explorer.exe");
+    let parameters = wide(&format!("/select,\"{}\"", path.display()));
+    // SAFETY: all four UTF-16 buffers are NUL-terminated and outlive the call.
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            file.as_ptr(),
+            parameters.as_ptr(),
+            std::ptr::null(),
+            1,
+        );
     }
 }
 
 /// Open Windows Settings → Default apps for jpdf.
 pub fn open_default_apps() {
-    #[cfg(target_os = "windows")]
     open_uri(&format!(
         "ms-settings:defaultapps?registeredAppUser={REGISTERED_APP_NAME}"
     ));
@@ -179,14 +166,11 @@ pub fn open_url(url: &str) {
     if !url.starts_with("https://") {
         return;
     }
-    #[cfg(target_os = "windows")]
     open_uri(url);
-    #[cfg(not(target_os = "windows"))]
-    let _ = url;
 }
 
-/// Hand an `ms-settings:` URI to the shell (no console window, returns at once).
-#[cfg(target_os = "windows")]
+/// Hand an `ms-settings:` or HTTPS URI to the shell (no console window,
+/// returns at once).
 pub fn open_uri(uri: &str) {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;

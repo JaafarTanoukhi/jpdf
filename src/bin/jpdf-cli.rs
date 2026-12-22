@@ -17,7 +17,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 fn usage() -> ! {
-    eprintln!("usage:\n  jpdf-cli info <pdf>\n  jpdf-cli text <pdf> <page> [chars]\n  jpdf-cli render <pdf> <page> <width_px> <out.png>\n  jpdf-cli bench <pdf> [pages] [width_px]");
+    eprintln!(
+        "usage:\n  jpdf-cli info <pdf>\n  jpdf-cli text <pdf> <page> [chars]\n  jpdf-cli render <pdf> <page> <width_px> <out.png>\n  jpdf-cli bench <pdf> [pages] [width_px]"
+    );
     std::process::exit(2);
 }
 
@@ -59,7 +61,12 @@ fn main() {
             let (_, info) = open(path);
             for (index, page) in info.pages.iter().enumerate() {
                 if index < 12 || index + 1 == info.pages.len() {
-                    println!("  page {}: {:.1} x {:.1} pt", index + 1, page.width, page.height);
+                    println!(
+                        "  page {}: {:.1} x {:.1} pt",
+                        index + 1,
+                        page.width,
+                        page.height
+                    );
                 } else if index == 12 {
                     println!("  …");
                 }
@@ -74,7 +81,8 @@ fn main() {
             let (bytes, info) = open(path);
             let pdf = Pdf::new(bytes).expect("open pdf");
             let started = Instant::now();
-            let Some(text) = jpdf::engine::text::extract_text(&pdf, page_index.saturating_sub(1)) else {
+            let Some(text) = jpdf::engine::text::extract_text(&pdf, page_index.saturating_sub(1))
+            else {
                 eprintln!("page has no text layer (1..={})", info.page_count());
                 std::process::exit(1);
             };
@@ -87,11 +95,15 @@ fn main() {
             );
             let first_visible = text.glyphs.iter().position(|g| g.rect().is_some());
             let last_visible = text.glyphs.iter().rposition(|g| g.rect().is_some());
-            if let (Some(first), Some(last)) = (first_visible, last_visible) {
-                if let Some(selection) = text.selection(first, last) {
-                    let snippet: String = selection.text.chars().take(max_chars).collect();
-                    println!("  {} line rects; selected text:\n{}", selection.rects.len(), snippet);
-                }
+            if let (Some(first), Some(last)) = (first_visible, last_visible)
+                && let Some(selection) = text.selection(first, last)
+            {
+                let snippet: String = selection.text.chars().take(max_chars).collect();
+                println!(
+                    "  {} line rects; selected text:\n{}",
+                    selection.rects.len(),
+                    snippet
+                );
             }
         }
         "render" => {
@@ -136,7 +148,12 @@ fn main() {
             if let Some(text) = &text {
                 println!("  text layer: {} glyphs", text.glyphs.len());
             }
-            if let Err(error) = write_png(out, pixmap.width() as u32, pixmap.height() as u32, pixmap.data_as_u8_slice()) {
+            if let Err(error) = write_png(
+                out,
+                pixmap.width() as u32,
+                pixmap.height() as u32,
+                pixmap.data_as_u8_slice(),
+            ) {
                 eprintln!("{error}");
                 std::process::exit(1);
             }

@@ -59,6 +59,37 @@ def replace_package_version(cargo: str, version: str) -> str:
     return cargo[: package.start("body")] + body + cargo[package.end("body") :]
 
 
+def friendly_commit_note(subject: str) -> str | None:
+    """Turn a feat/fix/perf commit subject into a user-facing bullet.
+
+    Other commit types (docs, ci, chore, test, refactor, release commits and
+    unprefixed subjects) are skipped. The type prefix and optional scope are
+    stripped, and the remaining text is sentence-cased.
+    """
+    match = re.fullmatch(
+        r"(feat|fix|perf)(?:\([^)]*\))?!?:\s*(.+)", subject.strip(), re.IGNORECASE
+    )
+    if not match:
+        return None
+    text = " ".join(match.group(2).split()).rstrip(".")
+    if not text:
+        return None
+    return text[0].upper() + text[1:]
+
+
+def friendly_release_notes(version: str, subjects: list[str]) -> str:
+    notes: list[str] = []
+    seen: set[str] = set()
+    for subject in subjects:
+        note = friendly_commit_note(subject)
+        if note is not None and note.casefold() not in seen:
+            seen.add(note.casefold())
+            notes.append(note)
+    lines = [f"What's new in jpdf v{version}", ""]
+    lines.extend(f"- {note}" for note in notes)
+    return "\n".join(lines) + "\n"
+
+
 def ensure_notes_heading(notes: str, version: str) -> str:
     lines = notes.splitlines()
     if not lines or not re.fullmatch(r"What's new in jpdf v\d+\.\d+\.\d+", lines[0]):
@@ -88,10 +119,9 @@ def prepare_release(root: Path) -> str:
     notes = notes_path.read_text(encoding="utf-8")
     if previous_tag and notes.strip() == git("show", f"{previous_tag}:RELEASE_NOTES.md"):
         subjects = git("log", f"{previous_tag}..HEAD", "--format=%s", "--no-merges").splitlines()
-        subjects = [subject for subject in subjects if not subject.startswith("chore: release v")]
-        lines = [f"What's new in jpdf v{version}", ""]
-        lines.extend(f"- {subject}" for subject in subjects)
-        notes_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        notes_path.write_text(
+            friendly_release_notes(version, subjects), encoding="utf-8"
+        )
     else:
         notes_path.write_text(ensure_notes_heading(notes, version), encoding="utf-8")
 

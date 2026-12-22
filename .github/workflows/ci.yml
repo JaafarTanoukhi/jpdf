@@ -22,6 +22,8 @@ jobs:
         with:
           python-version: '3.14'
       - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          components: rustfmt, clippy
       - uses: actions/cache@v4
         with:
           path: |
@@ -31,6 +33,16 @@ jobs:
           key: ${{ runner.os }}-cargo-ci-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-ci-
+      - name: Check formatting
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Lint
+        shell: pwsh
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Check app
         shell: pwsh
         run: |
@@ -39,7 +51,7 @@ jobs:
       - name: Test app and release versioning
         shell: pwsh
         run: |
-          cargo test
+          cargo test -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s tests -p "test_*.py" -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

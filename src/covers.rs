@@ -57,7 +57,7 @@ impl CoverLoader {
                     let Ok(pdf) = Pdf::new(bytes) else {
                         continue;
                     };
-                    let Some(page) = pdf.pages().get(0) else {
+                    let Some(page) = pdf.pages().first() else {
                         continue;
                     };
                     let (width, height) = page.render_dimensions();

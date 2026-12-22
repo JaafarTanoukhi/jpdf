@@ -11,15 +11,14 @@ use serde_json::Value;
 
 use super::crypto;
 use super::models::{ModelInfo, ProviderId};
-use crate::http::{self, CancelToken};
-use super::store::{
-    AiSecrets, ChatGptProfile, CredentialStore, PendingRefresh, ProfileStatus,
-};
+use super::store::{AiSecrets, ChatGptProfile, CredentialStore, PendingRefresh, ProfileStatus};
 use super::util;
+use crate::http::{self, CancelToken};
 
 pub const ISSUER: &str = "https://auth.openai.com";
 pub const RESOURCE: &str = "https://api.openai.com/v1";
-pub const SCOPES: &str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
+pub const SCOPES: &str =
+    "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 pub const SHARING_SCOPE: &str = "chatgpt.tokens.use.direct";
 pub const APP_NAME: &str = "jpdf";
 pub const USAGE_URL: &str = "https://chatgpt.com/settings/usage";
@@ -44,12 +43,18 @@ impl ChatGptEndpoints {
     pub fn production() -> Result<Self, String> {
         static CACHE: OnceLock<Mutex<Option<ChatGptEndpoints>>> = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(None));
-        let mut guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(endpoints) = guard.clone() {
             return Ok(endpoints);
         }
         let url = format!("{ISSUER}/.well-known/openid-configuration");
-        let response = http::get(&url, &[("Accept", "application/json"), ("User-Agent", USER_AGENT)], API_TIMEOUT)?;
+        let response = http::get(
+            &url,
+            &[("Accept", "application/json"), ("User-Agent", USER_AGENT)],
+            API_TIMEOUT,
+        )?;
         if response.status != 200 {
             return Err(format!(
                 "ChatGPT sign-in configuration couldn't be loaded (HTTP {}).",
@@ -58,13 +63,21 @@ impl ChatGptEndpoints {
         }
         let data: Value = serde_json::from_slice(&response.body)
             .map_err(|_| "ChatGPT sign-in configuration is invalid.".to_string())?;
-        let endpoints = parse_discovery(&data, "https://api.openai.com/v1/models", "https://api.openai.com/v1/responses")?;
+        let endpoints = parse_discovery(
+            &data,
+            "https://api.openai.com/v1/models",
+            "https://api.openai.com/v1/responses",
+        )?;
         *guard = Some(endpoints.clone());
         Ok(endpoints)
     }
 }
 
-fn parse_discovery(data: &Value, models: &str, responses: &str) -> Result<ChatGptEndpoints, String> {
+fn parse_discovery(
+    data: &Value,
+    models: &str,
+    responses: &str,
+) -> Result<ChatGptEndpoints, String> {
     let issuer = data.get("issuer").and_then(Value::as_str).unwrap_or("");
     if issuer != ISSUER {
         return Err("ChatGPT sign-in configuration couldn't be verified.".to_string());
@@ -82,7 +95,9 @@ fn parse_discovery(data: &Value, models: &str, responses: &str) -> Result<ChatGp
             .and_then(Value::as_str)
             .ok_or_else(|| "ChatGPT sign-in configuration is incomplete.".to_string())?;
         if !same_origin(value) {
-            return Err("ChatGPT sign-in configuration points to an unexpected server.".to_string());
+            return Err(
+                "ChatGPT sign-in configuration points to an unexpected server.".to_string(),
+            );
         }
         Ok(value.to_string())
     };
@@ -111,7 +126,7 @@ fn parse_discovery(data: &Value, models: &str, responses: &str) -> Result<ChatGp
     })
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SignInOptions {
     /// Reauthorize or reconnect this saved profile (defaults to the active one).
     pub profile_id: Option<String>,
@@ -121,16 +136,6 @@ pub struct SignInOptions {
     pub reconsent: bool,
 }
 
-impl Default for SignInOptions {
-    fn default() -> Self {
-        Self {
-            profile_id: None,
-            new_profile: false,
-            reconsent: false,
-        }
-    }
-}
-
 /// Interactive sign-in driven from the UI thread's background worker.
 pub fn sign_in(
     store: &CredentialStore,
@@ -138,16 +143,10 @@ pub fn sign_in(
     cancel: &CancelToken,
 ) -> Result<ChatGptProfile, String> {
     let endpoints = ChatGptEndpoints::production()?;
-    sign_in_with(
-        store,
-        &endpoints,
-        options,
-        cancel,
-        &|url| {
-            crate::shell::open_url(url);
-            Ok(())
-        },
-    )
+    sign_in_with(store, &endpoints, options, cancel, &|url| {
+        crate::shell::open_url(url);
+        Ok(())
+    })
 }
 
 pub fn sign_in_with(
@@ -161,7 +160,11 @@ pub fn sign_in_with(
     let initial = store.load()?;
     let profile_id = if options.new_profile {
         util::random_uuid_v4()?
-    } else if let Some(id) = options.profile_id.clone().or_else(|| initial.active_profile.clone()) {
+    } else if let Some(id) = options
+        .profile_id
+        .clone()
+        .or_else(|| initial.active_profile.clone())
+    {
         id
     } else {
         util::random_uuid_v4()?
@@ -247,17 +250,24 @@ pub fn sign_in_with(
             }
             (Some(returned), None) => {
                 if !is_valid_client_id(returned) {
-                    return Err("ChatGPT did not complete app registration. Try signing in again.".to_string());
+                    return Err(
+                        "ChatGPT did not complete app registration. Try signing in again."
+                            .to_string(),
+                    );
                 }
                 returned.clone()
             }
             (None, Some(profile)) => profile.client_id.clone(),
             (None, None) => {
-                return Err("ChatGPT did not complete app registration. Try signing in again.".to_string());
+                return Err(
+                    "ChatGPT did not complete app registration. Try signing in again.".to_string(),
+                );
             }
         };
         if !is_valid_client_id(&issued_client_id) {
-            return Err("ChatGPT did not complete app registration. Try signing in again.".to_string());
+            return Err(
+                "ChatGPT did not complete app registration. Try signing in again.".to_string(),
+            );
         }
 
         // Keep the issued client ID even if the one-time code exchange fails or
@@ -266,7 +276,9 @@ pub fn sign_in_with(
             let label = secrets.unique_label(None);
             store.update(|secrets| {
                 if secrets.profile(&profile_id).is_none() {
-                    secrets.active_profile.get_or_insert_with(|| profile_id.clone());
+                    secrets
+                        .active_profile
+                        .get_or_insert_with(|| profile_id.clone());
                     secrets.profiles.push(ChatGptProfile {
                         id: profile_id.clone(),
                         label,
@@ -310,27 +322,24 @@ pub fn sign_in_with(
         };
         let id_token = match data.get("id_token").and_then(Value::as_str) {
             Some(token) if !token.is_empty() => token.to_string(),
-            _ => return Err("ChatGPT did not return a verifiable identity. Try signing in again.".to_string()),
-        };
-        let tokens = match parse_token_response(&data, true) {
-            Ok(tokens) => tokens,
-            Err(error) => return Err(error),
-        };
-        let identity = match verify_id_token(
-            endpoints,
-            &id_token,
-            &issued_client_id,
-            Some(&nonce),
-            None,
-        ) {
-            Ok(identity) => identity,
-            Err(IdentityError::Unavailable(message)) => {
-                return Err(format!(
-                    "{message} Your app registration was kept; try signing in again shortly."
-                ));
+            _ => {
+                return Err(
+                    "ChatGPT did not return a verifiable identity. Try signing in again."
+                        .to_string(),
+                );
             }
-            Err(IdentityError::Invalid(message)) => return Err(message),
         };
+        let tokens = parse_token_response(&data, true)?;
+        let identity =
+            match verify_id_token(endpoints, &id_token, &issued_client_id, Some(&nonce), None) {
+                Ok(identity) => identity,
+                Err(IdentityError::Unavailable(message)) => {
+                    return Err(format!(
+                        "{message} Your app registration was kept; try signing in again shortly."
+                    ));
+                }
+                Err(IdentityError::Invalid(message)) => return Err(message),
+            };
         let expected_subject = existing
             .as_ref()
             .or(initial_existing.as_ref())
@@ -365,14 +374,17 @@ pub fn sign_in_with(
                 saved_at: util::now_unix_secs(),
                 pending_refresh: None,
             };
-            secrets.profiles.retain(|existing| existing.id != profile_id);
+            secrets
+                .profiles
+                .retain(|existing| existing.id != profile_id);
             secrets.profiles.push(profile.clone());
             secrets.active_profile = Some(profile_id.clone());
             Ok(profile)
         })?;
         return Ok(saved);
     }
-    Err(last_error.unwrap_or_else(|| "ChatGPT sign-in could not be completed. Try again.".to_string()))
+    Err(last_error
+        .unwrap_or_else(|| "ChatGPT sign-in could not be completed. Try again.".to_string()))
 }
 
 fn is_valid_client_id(value: &str) -> bool {
@@ -396,15 +408,18 @@ struct CallbackListener {
 
 impl CallbackListener {
     fn bind() -> Result<Self, String> {
-        let listener = TcpListener::bind(("127.0.0.1", 0))
-            .map_err(|error| format!("Couldn't start the local ChatGPT sign-in listener ({error})."))?;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|error| {
+            format!("Couldn't start the local ChatGPT sign-in listener ({error}).")
+        })?;
         let port = listener
             .local_addr()
-            .map_err(|error| format!("Couldn't start the local ChatGPT sign-in listener ({error})."))?
+            .map_err(|error| {
+                format!("Couldn't start the local ChatGPT sign-in listener ({error}).")
+            })?
             .port();
-        listener
-            .set_nonblocking(true)
-            .map_err(|error| format!("Couldn't start the local ChatGPT sign-in listener ({error})."))?;
+        listener.set_nonblocking(true).map_err(|error| {
+            format!("Couldn't start the local ChatGPT sign-in listener ({error}).")
+        })?;
         Ok(Self { listener, port })
     }
 
@@ -423,7 +438,9 @@ impl CallbackListener {
             }
             match self.listener.accept() {
                 Ok((stream, _)) => {
-                    if let Some(result) = handle_callback_connection(stream, self.port, expected_state)? {
+                    if let Some(result) =
+                        handle_callback_connection(stream, self.port, expected_state)?
+                    {
                         return Ok(result);
                     }
                 }
@@ -431,7 +448,9 @@ impl CallbackListener {
                     std::thread::sleep(Duration::from_millis(25));
                 }
                 Err(error) => {
-                    return Err(format!("The local ChatGPT sign-in listener stopped ({error})."));
+                    return Err(format!(
+                        "The local ChatGPT sign-in listener stopped ({error})."
+                    ));
                 }
             }
         }
@@ -531,7 +550,9 @@ fn handle_callback_connection(
         0 => None,
         1 => Some(client_ids[0].to_string()),
         _ => {
-            return Err("ChatGPT did not complete app registration. Try signing in again.".to_string());
+            return Err(
+                "ChatGPT did not complete app registration. Try signing in again.".to_string(),
+            );
         }
     };
     Ok(Some(OAuthCallback {
@@ -643,7 +664,12 @@ impl OAuthError {
     }
 }
 
-fn parse_oauth_error(status: u16, body: &[u8], network: bool, transport: Option<String>) -> OAuthError {
+fn parse_oauth_error(
+    status: u16,
+    body: &[u8],
+    network: bool,
+    transport: Option<String>,
+) -> OAuthError {
     if network {
         return OAuthError {
             message: String::new(),
@@ -682,10 +708,7 @@ fn parse_oauth_error(status: u16, body: &[u8], network: bool, transport: Option<
         }
     }
     if code.is_none() {
-        code = json
-            .get("code")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        code = json.get("code").and_then(Value::as_str).map(str::to_string);
     }
     if message.is_none() {
         message = json
@@ -703,7 +726,10 @@ fn parse_oauth_error(status: u16, body: &[u8], network: bool, transport: Option<
     }
     let message = match (message, code.as_deref()) {
         (Some(message), _) if !message.is_empty() => message,
-        (_, Some("invalid_grant")) => "The ChatGPT sign-in code expired or was already used. Try signing in again.".to_string(),
+        (_, Some("invalid_grant")) => {
+            "The ChatGPT sign-in code expired or was already used. Try signing in again."
+                .to_string()
+        }
         (_, Some("access_denied")) => "ChatGPT sign-in was cancelled or denied.".to_string(),
         _ => String::new(),
     };
@@ -715,7 +741,10 @@ fn parse_oauth_error(status: u16, body: &[u8], network: bool, transport: Option<
     }
 }
 
-fn token_request(endpoints: &ChatGptEndpoints, params: &[(&str, &str)]) -> Result<Value, OAuthError> {
+fn token_request(
+    endpoints: &ChatGptEndpoints,
+    params: &[(&str, &str)],
+) -> Result<Value, OAuthError> {
     let body_text = util::form_body(params);
     let response = http::request(
         "POST",
@@ -735,7 +764,12 @@ fn token_request(endpoints: &ChatGptEndpoints, params: &[(&str, &str)]) -> Resul
         }
     };
     if response.status != 200 {
-        return Err(parse_oauth_error(response.status as u16, &response.body, false, None));
+        return Err(parse_oauth_error(
+            response.status as u16,
+            &response.body,
+            false,
+            None,
+        ));
     }
     serde_json::from_slice(&response.body).map_err(|_| {
         parse_oauth_error(
@@ -757,14 +791,10 @@ struct TokenResponse {
 }
 
 fn parse_token_response(data: &Value, require_refresh: bool) -> Result<TokenResponse, String> {
-    let scope_text = data
-        .get("scope")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "ChatGPT did not confirm the granted permissions. Please sign in again.".to_string())?;
-    let scopes: Vec<String> = scope_text
-        .split_whitespace()
-        .map(str::to_string)
-        .collect();
+    let scope_text = data.get("scope").and_then(Value::as_str).ok_or_else(|| {
+        "ChatGPT did not confirm the granted permissions. Please sign in again.".to_string()
+    })?;
+    let scopes: Vec<String> = scope_text.split_whitespace().map(str::to_string).collect();
     let mut access_token = None;
     let mut refresh_token = None;
     let mut expires_at = None;
@@ -782,7 +812,9 @@ fn parse_token_response(data: &Value, require_refresh: bool) -> Result<TokenResp
                 .is_none_or(str::is_empty)
                 && needs_refresh
         {
-            return Err("ChatGPT returned incomplete credentials. Please sign in again.".to_string());
+            return Err(
+                "ChatGPT returned incomplete credentials. Please sign in again.".to_string(),
+            );
         }
         let expires_in = expires_in.unwrap_or(3600.0) as i64;
         access_token = Some(access.to_string());
@@ -797,7 +829,9 @@ fn parse_token_response(data: &Value, require_refresh: bool) -> Result<TokenResp
         || scopes.iter().any(|scope| scope == "offline_access")
         || scopes.iter().any(|scope| scope == SHARING_SCOPE)
     {
-        return Err("ChatGPT did not return the requested credentials. Please sign in again.".to_string());
+        return Err(
+            "ChatGPT did not return the requested credentials. Please sign in again.".to_string(),
+        );
     }
     Ok(TokenResponse {
         access_token,
@@ -836,7 +870,12 @@ fn parse_rfc3339_secs(text: &str) -> Option<i64> {
     let hour = digits(11..13)?;
     let minute = digits(14..16)?;
     let second = digits(17..19)?;
-    if bytes[4] != b'-' || bytes[7] != b'-' || (bytes[10] != b'T' && bytes[10] != b't') || bytes[13] != b':' || bytes[16] != b':' {
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
         return None;
     }
     // Days since Unix epoch (civil date algorithm by Howard Hinnant).
@@ -897,7 +936,11 @@ fn verify_id_token(
     let keys = fetch_jwks(endpoints)?;
     let candidates: Vec<&JwkKey> = keys
         .iter()
-        .filter(|key| key.kty == "RSA" && key.alg.as_deref().is_none_or(|alg| alg == "RS256") && key.use_.as_deref().is_none_or(|value| value == "sig"))
+        .filter(|key| {
+            key.kty == "RSA"
+                && key.alg.as_deref().is_none_or(|alg| alg == "RS256")
+                && key.use_.as_deref().is_none_or(|value| value == "sig")
+        })
         .filter(|key| match kid {
             Some(kid) => key.kid.as_deref() == Some(kid),
             None => true,
@@ -911,15 +954,26 @@ fn verify_id_token(
     let key = candidates[0];
     let signing_input = format!("{}.{}", parts[0], parts[1]);
     let valid = crypto::verify_rs256(&key.n, &key.e, signing_input.as_bytes(), &signature)
-        .map_err(|_| IdentityError::Unavailable("ChatGPT identity verification is temporarily unavailable.".to_string()))?;
+        .map_err(|_| {
+            IdentityError::Unavailable(
+                "ChatGPT identity verification is temporarily unavailable.".to_string(),
+            )
+        })?;
     if !valid {
         return Err(IdentityError::Invalid(
             "The ChatGPT identity could not be verified. Please sign in again.".to_string(),
         ));
     }
 
-    let invalid = || IdentityError::Invalid("The ChatGPT identity could not be verified. Please sign in again.".to_string());
-    let issuer = payload.get("iss").and_then(Value::as_str).ok_or_else(invalid)?;
+    let invalid = || {
+        IdentityError::Invalid(
+            "The ChatGPT identity could not be verified. Please sign in again.".to_string(),
+        )
+    };
+    let issuer = payload
+        .get("iss")
+        .and_then(Value::as_str)
+        .ok_or_else(invalid)?;
     if issuer != endpoints.issuer {
         return Err(invalid());
     }
@@ -940,8 +994,13 @@ fn verify_id_token(
     {
         return Err(invalid());
     }
-    let now = received_at_ms.map(|ms| ms / 1000).unwrap_or_else(util::now_unix_secs);
-    let exp = payload.get("exp").and_then(Value::as_i64).ok_or_else(invalid)?;
+    let now = received_at_ms
+        .map(|ms| ms / 1000)
+        .unwrap_or_else(util::now_unix_secs);
+    let exp = payload
+        .get("exp")
+        .and_then(Value::as_i64)
+        .ok_or_else(invalid)?;
     if exp <= now - 5 {
         return Err(invalid());
     }
@@ -961,8 +1020,14 @@ fn verify_id_token(
     }
     Ok(VerifiedIdentity {
         subject,
-        name: payload.get("name").and_then(Value::as_str).map(str::to_string),
-        email: payload.get("email").and_then(Value::as_str).map(str::to_string),
+        name: payload
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        email: payload
+            .get("email")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     })
 }
 
@@ -981,23 +1046,37 @@ fn fetch_jwks(endpoints: &ChatGptEndpoints) -> Result<Vec<JwkKey>, IdentityError
         &[("Accept", "application/json"), ("User-Agent", USER_AGENT)],
         Duration::from_secs(15),
     )
-    .map_err(|_| IdentityError::Unavailable("ChatGPT identity verification is temporarily unavailable.".to_string()))?;
+    .map_err(|_| {
+        IdentityError::Unavailable(
+            "ChatGPT identity verification is temporarily unavailable.".to_string(),
+        )
+    })?;
     if response.status != 200 {
         return Err(IdentityError::Unavailable(
             "ChatGPT identity verification is temporarily unavailable.".to_string(),
         ));
     }
-    let data: Value = serde_json::from_slice(&response.body)
-        .map_err(|_| IdentityError::Unavailable("ChatGPT identity verification is temporarily unavailable.".to_string()))?;
-    let keys = data
-        .get("keys")
-        .and_then(Value::as_array)
-        .ok_or_else(|| IdentityError::Unavailable("ChatGPT identity verification is temporarily unavailable.".to_string()))?;
+    let data: Value = serde_json::from_slice(&response.body).map_err(|_| {
+        IdentityError::Unavailable(
+            "ChatGPT identity verification is temporarily unavailable.".to_string(),
+        )
+    })?;
+    let keys = data.get("keys").and_then(Value::as_array).ok_or_else(|| {
+        IdentityError::Unavailable(
+            "ChatGPT identity verification is temporarily unavailable.".to_string(),
+        )
+    })?;
     let mut parsed = Vec::new();
     for key in keys {
-        let Some(kty) = key.get("kty").and_then(Value::as_str) else { continue };
-        let Some(n) = key.get("n").and_then(Value::as_str) else { continue };
-        let Some(e) = key.get("e").and_then(Value::as_str) else { continue };
+        let Some(kty) = key.get("kty").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(n) = key.get("n").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(e) = key.get("e").and_then(Value::as_str) else {
+            continue;
+        };
         parsed.push(JwkKey {
             kty: kty.to_string(),
             kid: key.get("kid").and_then(Value::as_str).map(str::to_string),
@@ -1214,7 +1293,10 @@ pub fn access_token_with(
 
 /// Disconnect the active (or given) profile: revoke the renewable session when
 /// possible, then clear local credentials while keeping the registration.
-pub fn disconnect(store: &CredentialStore, profile_id: Option<&str>) -> Result<Option<String>, String> {
+pub fn disconnect(
+    store: &CredentialStore,
+    profile_id: Option<&str>,
+) -> Result<Option<String>, String> {
     let endpoints = ChatGptEndpoints::production();
     disconnect_with(store, profile_id, endpoints.as_ref().ok())
 }
@@ -1239,7 +1321,9 @@ fn disconnect_with(
             .map(|pending| pending.refresh_token.clone())
             .or_else(|| profile.refresh_token.clone());
         if let Some(token) = token {
-            match endpoints.and_then(|endpoints| endpoints.revoke.as_ref().map(|revoke| (revoke, endpoints))) {
+            match endpoints
+                .and_then(|endpoints| endpoints.revoke.as_ref().map(|revoke| (revoke, endpoints)))
+            {
                 Some((revoke, endpoints)) => {
                     if !revoke_token(revoke, &profile.client_id, &token) {
                         revocation_failed = true;
@@ -1296,7 +1380,10 @@ fn revoke_token(revoke_url: &str, client_id: &str, refresh_token: &str) -> bool 
 }
 
 /// Model picker entries for the signed-in ChatGPT account.
-pub fn list_models(endpoints: &ChatGptEndpoints, access_token: &str) -> Result<Vec<ModelInfo>, String> {
+pub fn list_models(
+    endpoints: &ChatGptEndpoints,
+    access_token: &str,
+) -> Result<Vec<ModelInfo>, String> {
     let auth = format!("Bearer {access_token}");
     let response = http::get(
         &endpoints.models,
@@ -1322,8 +1409,16 @@ fn parse_models(body: &[u8]) -> Result<Vec<ModelInfo>, String> {
             if entry.get("visibility").and_then(Value::as_str) != Some("list") {
                 continue;
             }
-            let Some(slug) = entry.get("slug").and_then(Value::as_str).map(str::trim) else { continue };
-            let Some(name) = entry.get("display_name").and_then(Value::as_str).map(str::trim) else { continue };
+            let Some(slug) = entry.get("slug").and_then(Value::as_str).map(str::trim) else {
+                continue;
+            };
+            let Some(name) = entry
+                .get("display_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+            else {
+                continue;
+            };
             if slug.is_empty() || name.is_empty() || slug.len() > 200 || name.len() > 200 {
                 continue;
             }
@@ -1362,7 +1457,11 @@ fn model_error(status: u32, body: &[u8]) -> String {
             .and_then(|error| error.get("message").or(Some(error)))
             .and_then(Value::as_str)
             .map(str::to_string)
-            .or_else(|| json.get("detail").and_then(Value::as_str).map(str::to_string))
+            .or_else(|| {
+                json.get("detail")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
     });
     match detail {
         Some(detail) if !detail.is_empty() => format!("ChatGPT returned HTTP {status}: {detail}"),
@@ -1375,7 +1474,7 @@ pub fn profile_needs_sign_in(profile: &ChatGptProfile) -> bool {
     profile.status != ProfileStatus::Connected || !profile.sharing_enabled()
 }
 
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ai::crypto::test_support::SigningKey;
@@ -1505,7 +1604,10 @@ mod tests {
                 assert!(body.contains("code=one_time_code"), "{body}");
                 assert!(body.contains("client_id=oaiapp_test123"), "{body}");
                 assert!(body.contains("code_verifier="), "{body}");
-                assert!(body.contains("resource=https%3A%2F%2Fapi.openai.com%2Fv1"), "{body}");
+                assert!(
+                    body.contains("resource=https%3A%2F%2Fapi.openai.com%2Fv1"),
+                    "{body}"
+                );
                 let id_token = slot.lock().unwrap().clone().expect("id token");
                 (
                     200,
@@ -1602,9 +1704,8 @@ mod tests {
                     let path = target
                         .strip_prefix(&format!("http://{addr}"))
                         .unwrap_or("/auth/callback");
-                    let request = format!(
-                        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
-                    );
+                    let request =
+                        format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
                     let _ = stream.write_all(request.as_bytes());
                     let _ = stream.flush();
                     let mut buffer = [0u8; 256];
@@ -1839,23 +1940,52 @@ mod tests {
                 "nonce": nonce
             })
         };
-        let valid = signed_jwt(&key, header.clone(), payload("nonce_1", "oaiapp_client", now + 3600, "user_1"));
-        let identity = verify_id_token(&endpoints, &valid, "oaiapp_client", Some("nonce_1"), None).unwrap();
+        let valid = signed_jwt(
+            &key,
+            header.clone(),
+            payload("nonce_1", "oaiapp_client", now + 3600, "user_1"),
+        );
+        let identity =
+            verify_id_token(&endpoints, &valid, "oaiapp_client", Some("nonce_1"), None).unwrap();
         assert_eq!(identity.subject, "user_1");
         assert_eq!(identity.email.as_deref(), Some("reader@example.com"));
         assert_eq!(identity.name.as_deref(), Some("Reader"));
 
-        let wrong_nonce = signed_jwt(&key, header.clone(), payload("other", "oaiapp_client", now + 3600, "user_1"));
+        let wrong_nonce = signed_jwt(
+            &key,
+            header.clone(),
+            payload("other", "oaiapp_client", now + 3600, "user_1"),
+        );
         assert!(matches!(
-            verify_id_token(&endpoints, &wrong_nonce, "oaiapp_client", Some("nonce_1"), None),
+            verify_id_token(
+                &endpoints,
+                &wrong_nonce,
+                "oaiapp_client",
+                Some("nonce_1"),
+                None
+            ),
             Err(IdentityError::Invalid(_))
         ));
-        let wrong_aud = signed_jwt(&key, header.clone(), payload("nonce_1", "someone_else", now + 3600, "user_1"));
+        let wrong_aud = signed_jwt(
+            &key,
+            header.clone(),
+            payload("nonce_1", "someone_else", now + 3600, "user_1"),
+        );
         assert!(matches!(
-            verify_id_token(&endpoints, &wrong_aud, "oaiapp_client", Some("nonce_1"), None),
+            verify_id_token(
+                &endpoints,
+                &wrong_aud,
+                "oaiapp_client",
+                Some("nonce_1"),
+                None
+            ),
             Err(IdentityError::Invalid(_))
         ));
-        let expired = signed_jwt(&key, header.clone(), payload("nonce_1", "oaiapp_client", now - 60, "user_1"));
+        let expired = signed_jwt(
+            &key,
+            header.clone(),
+            payload("nonce_1", "oaiapp_client", now - 60, "user_1"),
+        );
         assert!(matches!(
             verify_id_token(&endpoints, &expired, "oaiapp_client", Some("nonce_1"), None),
             Err(IdentityError::Invalid(_))
@@ -1866,16 +1996,32 @@ mod tests {
             payload("nonce_1", "oaiapp_client", now + 3600, "user_1"),
         );
         assert!(matches!(
-            verify_id_token(&endpoints, &unknown_kid, "oaiapp_client", Some("nonce_1"), None),
+            verify_id_token(
+                &endpoints,
+                &unknown_kid,
+                "oaiapp_client",
+                Some("nonce_1"),
+                None
+            ),
             Err(IdentityError::Invalid(_))
         ));
         let mut tampered = valid.clone();
         let signature_start = tampered.rfind('.').unwrap() + 1;
         let middle = signature_start + (tampered.len() - signature_start) / 2;
-        let replacement = if tampered.as_bytes()[middle] == b'A' { "B" } else { "A" };
+        let replacement = if tampered.as_bytes()[middle] == b'A' {
+            "B"
+        } else {
+            "A"
+        };
         tampered.replace_range(middle..middle + 1, replacement);
         assert!(matches!(
-            verify_id_token(&endpoints, &tampered, "oaiapp_client", Some("nonce_1"), None),
+            verify_id_token(
+                &endpoints,
+                &tampered,
+                "oaiapp_client",
+                Some("nonce_1"),
+                None
+            ),
             Err(IdentityError::Invalid(_))
         ));
         assert_eq!(server.finish().len(), 6);
@@ -1890,9 +2036,17 @@ mod tests {
             "revocation_endpoint": format!("{ISSUER}/api/accounts/oauth/revoke"),
             "jwks_uri": format!("{ISSUER}/.well-known/jwks.json"),
         });
-        let endpoints = parse_discovery(&data, "https://api.openai.com/v1/models", "https://api.openai.com/v1/responses").unwrap();
+        let endpoints = parse_discovery(
+            &data,
+            "https://api.openai.com/v1/models",
+            "https://api.openai.com/v1/responses",
+        )
+        .unwrap();
         assert_eq!(endpoints.issuer, ISSUER);
-        assert_eq!(endpoints.revoke.as_deref(), Some("https://auth.openai.com/api/accounts/oauth/revoke"));
+        assert_eq!(
+            endpoints.revoke.as_deref(),
+            Some("https://auth.openai.com/api/accounts/oauth/revoke")
+        );
         let mut bad = data.clone();
         bad["jwks_uri"] = Value::String("https://evil.example/jwks.json".to_string());
         assert!(parse_discovery(&bad, "m", "r").is_err());
@@ -1936,7 +2090,10 @@ mod tests {
     fn timestamp_and_rfc3339_parsing() {
         assert_eq!(parse_rfc3339_secs("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_rfc3339_secs("2026-01-01T00:00:00Z"), Some(1767225600));
-        assert_eq!(parse_timestamp_ms(&serde_json::json!(1234.5)), Some(1_234_500));
+        assert_eq!(
+            parse_timestamp_ms(&serde_json::json!(1234.5)),
+            Some(1_234_500)
+        );
         assert!(parse_rfc3339_secs("not a date").is_none());
     }
 
@@ -1955,17 +2112,30 @@ mod tests {
         assert_eq!(models[0].id, "gpt-6.2-sol");
         assert_eq!(models[0].provider, ProviderId::ChatGpt);
         assert!(models[0].supports_tools && models[0].supports_images);
-        assert_eq!(models[0].reasoning_efforts, vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(
+            models[0].reasoning_efforts,
+            vec!["low", "medium", "high", "xhigh"]
+        );
         assert!(models[1].reasoning_efforts.is_empty());
         assert_eq!(models[1].name, "GPT-6.1 Sol");
     }
 
     #[test]
     fn parses_oauth_errors() {
-        let error = parse_oauth_error(400, br#"{"error":"invalid_grant","error_description":"expired"}"#, false, None);
+        let error = parse_oauth_error(
+            400,
+            br#"{"error":"invalid_grant","error_description":"expired"}"#,
+            false,
+            None,
+        );
         assert!(error.is_invalid_grant());
         assert!(error.is_unusable_refresh_token());
-        let error = parse_oauth_error(429, br#"{"error":{"code":"rate_limit","message":"Slow down"}}"#, false, None);
+        let error = parse_oauth_error(
+            429,
+            br#"{"error":{"code":"rate_limit","message":"Slow down"}}"#,
+            false,
+            None,
+        );
         assert_eq!(error.code.as_deref(), Some("rate_limit"));
         assert_eq!(error.user_message(), "Slow down");
         let error = parse_oauth_error(503, b"<html>down</html>", false, None);
@@ -1976,7 +2146,9 @@ mod tests {
 
     #[test]
     fn callback_query_parsing_handles_encoding() {
-        let pairs = parse_query_pairs("code=abc%2B123&state=s&client_id=oaiapp_x&scope=chatgpt.tokens.use.direct+email");
+        let pairs = parse_query_pairs(
+            "code=abc%2B123&state=s&client_id=oaiapp_x&scope=chatgpt.tokens.use.direct+email",
+        );
         assert_eq!(pairs[0], ("code".to_string(), "abc+123".to_string()));
         assert_eq!(pairs[3].1, "chatgpt.tokens.use.direct email");
     }

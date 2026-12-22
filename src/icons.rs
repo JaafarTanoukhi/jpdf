@@ -90,13 +90,7 @@ pub fn paint_bookmark_count(
         ],
         Stroke::new(1.6, color),
     ));
-    painter.text(
-        p(12.0, 9.6),
-        Align2::CENTER_CENTER,
-        text,
-        font,
-        color,
-    );
+    painter.text(p(12.0, 9.6), Align2::CENTER_CENTER, text, font, color);
 }
 
 /// Paint `icon` centered inside `rect`.
@@ -218,7 +212,11 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
             line(vec![p(15.0, 8.2), p(18.8, 12.0), p(15.0, 15.8)]);
         }
         Icon::RotateCw | Icon::RotateCcw => {
-            let sweep = if icon == Icon::RotateCw { 300.0 } else { -300.0 };
+            let sweep = if icon == Icon::RotateCw {
+                300.0
+            } else {
+                -300.0
+            };
             let start = if icon == Icon::RotateCw { -50.0 } else { 230.0 };
             let pts = arc(12.0, 12.3, 7.4, start, sweep);
             if let Some(&tip) = pts.last() {
@@ -371,7 +369,10 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
                 let angle = (index as f32 * 45.0).to_radians();
                 let (sin, cos) = angle.sin_cos();
                 painter.line_segment(
-                    [p(12.0 + 6.6 * cos, 12.0 + 6.6 * sin), p(12.0 + 9.4 * cos, 12.0 + 9.4 * sin)],
+                    [
+                        p(12.0 + 6.6 * cos, 12.0 + 6.6 * sin),
+                        p(12.0 + 9.4 * cos, 12.0 + 9.4 * sin),
+                    ],
                     stroke,
                 );
             }

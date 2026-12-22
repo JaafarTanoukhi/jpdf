@@ -112,7 +112,10 @@ impl UndoCategories {
     }
 
     pub fn enabled_count(&self) -> usize {
-        UndoCategory::ALL.iter().filter(|c| self.enabled(**c)).count()
+        UndoCategory::ALL
+            .iter()
+            .filter(|c| self.enabled(**c))
+            .count()
     }
 }
 
@@ -201,10 +204,7 @@ impl SelectionSnapshot {
             }
         }
         if let Some(popout) = current_popout.as_deref_mut()
-            && let Some(&(_, active)) = self
-                .popout_active
-                .iter()
-                .find(|(id, _)| *id == popout.id)
+            && let Some(&(_, active)) = self.popout_active.iter().find(|(id, _)| *id == popout.id)
             && (active.is_none() || active.is_some_and(|tab| popout.tabs.contains(&tab)))
         {
             popout.active = active;
@@ -314,8 +314,10 @@ impl History {
     pub fn set_categories(&mut self, categories: UndoCategories) {
         self.close_pending();
         self.categories = categories;
-        self.undo.retain(|entry| entry.category_enabled(&categories));
-        self.redo.retain(|entry| entry.category_enabled(&categories));
+        self.undo
+            .retain(|entry| entry.category_enabled(&categories));
+        self.redo
+            .retain(|entry| entry.category_enabled(&categories));
     }
 
     fn push_new(&mut self, entry: HistoryEntry) {

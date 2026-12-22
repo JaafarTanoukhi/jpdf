@@ -13,8 +13,8 @@ use hayro::hayro_interpret::font::{Glyph, GlyphRun};
 use hayro::hayro_interpret::hayro_cmap::BfString;
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::{
-    interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image,
-    ImageDrawProps, InterpreterCache, InterpreterSettings, SoftMask,
+    BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
+    InterpreterCache, InterpreterSettings, SoftMask, interpret_page,
 };
 use hayro::hayro_syntax::Pdf;
 use hayro::kurbo::{Affine, BezPath, Point, Shape};
@@ -317,8 +317,11 @@ impl Collector {
         if self.recent.len() >= 48 {
             self.recent.remove(0);
         }
-        self.recent
-            .push((text.to_string(), (x * 2.0).round() as i32, (y * 2.0).round() as i32));
+        self.recent.push((
+            text.to_string(),
+            (x * 2.0).round() as i32,
+            (y * 2.0).round() as i32,
+        ));
     }
 }
 
@@ -337,12 +340,7 @@ impl<'a> Device<'a> for Collector {
     ) {
     }
 
-    fn draw_glyph_run(
-        &mut self,
-        glyph_run: &GlyphRun<'_, 'a>,
-        props: DrawProps<'a>,
-        _: &DrawMode,
-    ) {
+    fn draw_glyph_run(&mut self, glyph_run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _: &DrawMode) {
         for glyph in glyph_run.glyphs() {
             let text = match glyph.as_unicode() {
                 Some(BfString::Char(c)) => c.to_string(),
@@ -381,14 +379,9 @@ impl<'a> Device<'a> for Collector {
                         logical_box(tf, advance)
                     }
                 };
-                PageRect::new(
-                    raw.x0 as f32,
-                    raw.y0 as f32,
-                    raw.x1 as f32,
-                    raw.y1 as f32,
-                )
-                .clamped(self.width, self.height)
-                .unwrap_or(PageRect::new(0.0, 0.0, 0.0, 0.0))
+                PageRect::new(raw.x0 as f32, raw.y0 as f32, raw.x1 as f32, raw.y1 as f32)
+                    .clamped(self.width, self.height)
+                    .unwrap_or(PageRect::new(0.0, 0.0, 0.0, 0.0))
             };
 
             if !blank && !self.glyph_visible(&text, ox, oy) {
@@ -429,7 +422,15 @@ mod tests {
 
     type GlyphSpec<'a> = (&'a str, Option<PageRect>, f32, f32);
 
-    fn glyph(text: &str, x0: f32, y0: f32, x1: f32, y1: f32, baseline: f32, em: f32) -> GlyphSpec<'_> {
+    fn glyph(
+        text: &str,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        baseline: f32,
+        em: f32,
+    ) -> GlyphSpec<'_> {
         (text, Some(PageRect::new(x0, y0, x1, y1)), baseline, em)
     }
 

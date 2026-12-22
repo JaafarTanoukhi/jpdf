@@ -157,11 +157,7 @@ impl ToolResultContent {
     }
 }
 
-pub fn user_input_item(
-    text: &str,
-    images: &[ImageAttachment],
-    files: &[FileAttachment],
-) -> Value {
+pub fn user_input_item(text: &str, images: &[ImageAttachment], files: &[FileAttachment]) -> Value {
     if images.is_empty() && files.is_empty() {
         json!({ "role": "user", "content": text })
     } else {
@@ -253,13 +249,9 @@ fn parse_dsml_tag(text: &str, start: usize) -> Option<(usize, bool, String)> {
         Some(rest) => (true, rest),
         None => (false, after_lt),
     };
-    let marker = [
-        "\u{ff5c}\u{ff5c}DSML\u{ff5c}\u{ff5c}",
-        "||DSML||",
-        "|DSML|",
-    ]
-    .iter()
-    .find(|marker| after_slash.starts_with(**marker))?;
+    let marker = ["\u{ff5c}\u{ff5c}DSML\u{ff5c}\u{ff5c}", "||DSML||", "|DSML|"]
+        .iter()
+        .find(|marker| after_slash.starts_with(**marker))?;
     let body_start = start + 1 + if closing { 1 } else { 0 } + marker.len();
     let rel_end = text.get(body_start..)?.find('>')?;
     let body = text[body_start..body_start + rel_end].trim().to_string();
@@ -280,8 +272,7 @@ fn parse_dsml_invokes(block: &str, next_id: &mut usize) -> Vec<ToolCallRequest> 
             cursor = tag_end;
             continue;
         }
-        let Some(name) = dsml_tag_attr(&body, "name").filter(|name| !name.trim().is_empty())
-        else {
+        let Some(name) = dsml_tag_attr(&body, "name").filter(|name| !name.trim().is_empty()) else {
             cursor = tag_end;
             continue;
         };
@@ -354,30 +345,32 @@ pub fn extract_dsml_tool_calls(text: &str) -> (String, Vec<ToolCallRequest>) {
     let mut cursor = 0usize;
     while let Some(rel) = text[cursor..].find('<') {
         let start = cursor + rel;
-        if let Some((tag_end, closing, body)) = parse_dsml_tag(text, start) {
-            if !closing && dsml_is_calls_tag(&dsml_tag_name(&body)) {
-                let mut scan = tag_end;
-                let mut close = None;
-                while let Some(rel2) = text[scan..].find('<') {
-                    let pos = scan + rel2;
-                    if let Some((end2, closing2, body2)) = parse_dsml_tag(text, pos) {
-                        if closing2 && dsml_is_calls_tag(&dsml_tag_name(&body2)) {
-                            close = Some((pos, end2));
-                            break;
-                        }
-                    }
-                    scan = pos + 1;
+        if let Some((tag_end, closing, body)) = parse_dsml_tag(text, start)
+            && !closing
+            && dsml_is_calls_tag(&dsml_tag_name(&body))
+        {
+            let mut scan = tag_end;
+            let mut close = None;
+            while let Some(rel2) = text[scan..].find('<') {
+                let pos = scan + rel2;
+                if let Some((end2, closing2, body2)) = parse_dsml_tag(text, pos)
+                    && closing2
+                    && dsml_is_calls_tag(&dsml_tag_name(&body2))
+                {
+                    close = Some((pos, end2));
+                    break;
                 }
-                cleaned.push_str(&text[cursor..start]);
-                if let Some((block_end, after_close)) = close {
-                    calls.extend(parse_dsml_invokes(&text[tag_end..block_end], &mut next_id));
-                    cursor = after_close;
-                } else {
-                    calls.extend(parse_dsml_invokes(&text[tag_end..], &mut next_id));
-                    cursor = text.len();
-                }
-                continue;
+                scan = pos + 1;
             }
+            cleaned.push_str(&text[cursor..start]);
+            if let Some((block_end, after_close)) = close {
+                calls.extend(parse_dsml_invokes(&text[tag_end..block_end], &mut next_id));
+                cursor = after_close;
+            } else {
+                calls.extend(parse_dsml_invokes(&text[tag_end..], &mut next_id));
+                cursor = text.len();
+            }
+            continue;
         }
         let ch = text[start..].chars().next().unwrap_or('<');
         cleaned.push_str(&text[cursor..start]);
@@ -400,16 +393,14 @@ fn clean_dsml_from_message_item(item: &mut Value) -> (Vec<ToolCallRequest>, bool
         return (calls, remove);
     };
     match content {
-        Value::String(text) => {
-            if text.contains("DSML") {
-                let (clean, extracted) = extract_dsml_tool_calls(text);
-                if !extracted.is_empty() {
-                    calls.extend(extracted);
-                    if clean.trim().is_empty() {
-                        remove = true;
-                    } else {
-                        *text = clean;
-                    }
+        Value::String(text) if text.contains("DSML") => {
+            let (clean, extracted) = extract_dsml_tool_calls(text);
+            if !extracted.is_empty() {
+                calls.extend(extracted);
+                if clean.trim().is_empty() {
+                    remove = true;
+                } else {
+                    *text = clean;
                 }
             }
         }
@@ -424,13 +415,16 @@ fn clean_dsml_from_message_item(item: &mut Value) -> (Vec<ToolCallRequest>, bool
                 let mut kept = Vec::with_capacity(old.len());
                 for mut part in old {
                     let part_type = part.get("type").and_then(Value::as_str).unwrap_or("");
-                    let key = if part_type == "refusal" { "refusal" } else { "text" };
-                    let is_text = matches!(
-                        part_type,
-                        "output_text" | "text" | "input_text" | "refusal"
-                    );
+                    let key = if part_type == "refusal" {
+                        "refusal"
+                    } else {
+                        "text"
+                    };
+                    let is_text =
+                        matches!(part_type, "output_text" | "text" | "input_text" | "refusal");
                     if is_text
-                        && let Some(text) = part.get(key).and_then(Value::as_str).map(str::to_string)
+                        && let Some(text) =
+                            part.get(key).and_then(Value::as_str).map(str::to_string)
                     {
                         let (clean, extracted) = extract_dsml_tool_calls(&text);
                         if !extracted.is_empty() {
@@ -465,8 +459,7 @@ pub fn extract_dsml_output_tool_calls(output_items: &mut Vec<Value>) -> Vec<Tool
             index += 1;
             continue;
         }
-        let (item_calls, remove_item) =
-            clean_dsml_from_message_item(&mut output_items[index]);
+        let (item_calls, remove_item) = clean_dsml_from_message_item(&mut output_items[index]);
         if item_calls.is_empty() && !remove_item {
             index += 1;
             continue;
@@ -617,9 +610,8 @@ fn prepare_input_with_budget(
     if starts[0] != 0 {
         starts.insert(0, 0);
     }
-    let turn_size = |start: usize, end: usize| -> usize {
-        items[start..end].iter().map(json_size).sum()
-    };
+    let turn_size =
+        |start: usize, end: usize| -> usize { items[start..end].iter().map(json_size).sum() };
     let mut kept_from = starts.len() - 1;
     let mut used = turn_size(starts[kept_from], items.len());
     while kept_from > 0 {
@@ -645,7 +637,10 @@ fn prepare_input_with_budget(
 }
 
 pub fn generate_session_id() -> Result<String, String> {
-    Ok(format!("ses_{}", util::hex_encode(&util::random_bytes(16)?)))
+    Ok(format!(
+        "ses_{}",
+        util::hex_encode(&util::random_bytes(16)?)
+    ))
 }
 
 /// Build the provider-specific Responses request body. ChatGPT plan usage uses
@@ -660,7 +655,9 @@ pub fn build_request_body(
     reasoning_effort: Option<&str>,
 ) -> Value {
     let functions: Vec<Value> = tools.iter().map(ToolSpec::function_json).collect();
-    let reasoning_effort = reasoning_effort.map(str::trim).filter(|effort| !effort.is_empty());
+    let reasoning_effort = reasoning_effort
+        .map(str::trim)
+        .filter(|effort| !effort.is_empty());
     let mut body = match provider {
         ProviderId::ChatGpt => {
             let mut full_input = Vec::with_capacity(input.len() + 1);
@@ -717,7 +714,10 @@ pub fn request_config(
     session_id: &str,
 ) -> RequestConfig {
     let mut headers = vec![
-        ("Authorization".to_string(), format!("Bearer {access_token}")),
+        (
+            "Authorization".to_string(),
+            format!("Bearer {access_token}"),
+        ),
         ("Content-Type".to_string(), "application/json".to_string()),
         ("Accept".to_string(), "text/event-stream".to_string()),
         ("User-Agent".to_string(), USER_AGENT.to_string()),
@@ -869,12 +869,16 @@ pub fn parse_provider_error(
             Some("subscription_sharing_usage_unavailable") => {
                 error.kind = ProviderErrorKind::Server;
                 error.retryable = true;
-                error.message = "ChatGPT plan usage couldn't be checked right now. Try again shortly.".to_string();
+                error.message =
+                    "ChatGPT plan usage couldn't be checked right now. Try again shortly."
+                        .to_string();
                 return error;
             }
             Some("subscription_sharing_user_not_eligible") => {
                 error.kind = ProviderErrorKind::Ineligible;
-                error.message = "ChatGPT plan usage isn't available for this ChatGPT account or workspace.".to_string();
+                error.message =
+                    "ChatGPT plan usage isn't available for this ChatGPT account or workspace."
+                        .to_string();
                 return error;
             }
             Some("subscription_sharing_unsupported_capability") => {
@@ -888,20 +892,26 @@ pub fn parse_provider_error(
                 );
                 return error;
             }
-            Some("subscription_sharing_route_not_supported") | Some("chatpass_v2_scope_not_authorized") | Some("chatpass_v2_invalid_authorization_context") => {
+            Some("subscription_sharing_route_not_supported")
+            | Some("chatpass_v2_scope_not_authorized")
+            | Some("chatpass_v2_invalid_authorization_context") => {
                 error.kind = ProviderErrorKind::Auth;
                 error.message = "ChatGPT rejected this request for the current connection. Try signing in again in Settings → AI.".to_string();
                 return error;
             }
             Some("subscription_sharing_invalid_user") => {
                 error.kind = ProviderErrorKind::Auth;
-                error.message = "Your ChatGPT sign-in could not be used. Sign in again in Settings → AI.".to_string();
+                error.message =
+                    "Your ChatGPT sign-in could not be used. Sign in again in Settings → AI."
+                        .to_string();
                 return error;
             }
             Some("subscription_sharing_user_unavailable") => {
                 error.kind = ProviderErrorKind::Server;
                 error.retryable = true;
-                error.message = "ChatGPT account information is temporarily unavailable. Try again shortly.".to_string();
+                error.message =
+                    "ChatGPT account information is temporarily unavailable. Try again shortly."
+                        .to_string();
                 return error;
             }
             _ => {}
@@ -912,8 +922,12 @@ pub fn parse_provider_error(
         401 => {
             error.kind = ProviderErrorKind::Auth;
             error.message = match provider {
-                ProviderId::ChatGpt => "Your ChatGPT sign-in was rejected. Sign in again in Settings → AI.".to_string(),
-                ProviderId::OpenCodeGo => "OpenCode Go rejected the API key. Update it in Settings → AI.".to_string(),
+                ProviderId::ChatGpt => {
+                    "Your ChatGPT sign-in was rejected. Sign in again in Settings → AI.".to_string()
+                }
+                ProviderId::OpenCodeGo => {
+                    "OpenCode Go rejected the API key. Update it in Settings → AI.".to_string()
+                }
             };
         }
         403 => {
@@ -922,7 +936,10 @@ pub fn parse_provider_error(
             } else {
                 ProviderErrorKind::Auth
             };
-            if error.message.starts_with("ChatGPT returned HTTP") || error.message.starts_with("OpenCode Go returned HTTP") || error.message.starts_with("Couldn't reach") {
+            if error.message.starts_with("ChatGPT returned HTTP")
+                || error.message.starts_with("OpenCode Go returned HTTP")
+                || error.message.starts_with("Couldn't reach")
+            {
                 error.message = match provider {
                     ProviderId::ChatGpt => "ChatGPT refused this request. Check your account, region or plan permissions in Settings → AI.".to_string(),
                     ProviderId::OpenCodeGo => "OpenCode Go refused this request. Check that the workspace has an active Go subscription.".to_string(),
@@ -936,21 +953,19 @@ pub fn parse_provider_error(
             } else {
                 error.kind = ProviderErrorKind::RateLimit;
                 error.retryable = true;
-                if error.message.starts_with("ChatGPT returned HTTP") || error.message.starts_with("OpenCode Go returned HTTP") {
+                if error.message.starts_with("ChatGPT returned HTTP")
+                    || error.message.starts_with("OpenCode Go returned HTTP")
+                {
                     error.message = format!("{label} rate limit reached. Try again shortly.");
                 }
             }
         }
-        503 | 502 | 504 => {
-            if error.kind == ProviderErrorKind::Generic {
-                error.kind = ProviderErrorKind::Server;
-                error.retryable = true;
-            }
+        502..=504 if error.kind == ProviderErrorKind::Generic => {
+            error.kind = ProviderErrorKind::Server;
+            error.retryable = true;
         }
-        400 | 404 | 422 => {
-            if error.kind == ProviderErrorKind::Generic {
-                error.kind = ProviderErrorKind::Unsupported;
-            }
+        400 | 404 | 422 if error.kind == ProviderErrorKind::Generic => {
+            error.kind = ProviderErrorKind::Unsupported;
         }
         _ => {}
     }
@@ -975,7 +990,12 @@ impl SseDecoder {
         }
     }
 
-    fn feed(&mut self, chunk: &[u8], provider: ProviderId, emit: &mut dyn FnMut(StreamEvent)) -> Result<(), ProviderError> {
+    fn feed(
+        &mut self,
+        chunk: &[u8],
+        provider: ProviderId,
+        emit: &mut dyn FnMut(StreamEvent),
+    ) -> Result<(), ProviderError> {
         self.bytes.extend_from_slice(chunk);
         let mut cursor = 0usize;
         while let Some(rel) = self.bytes[cursor..].iter().position(|byte| *byte == b'\n') {
@@ -993,7 +1013,11 @@ impl SseDecoder {
         Ok(())
     }
 
-    fn finish(&mut self, provider: ProviderId, emit: &mut dyn FnMut(StreamEvent)) -> Result<(), ProviderError> {
+    fn finish(
+        &mut self,
+        provider: ProviderId,
+        emit: &mut dyn FnMut(StreamEvent),
+    ) -> Result<(), ProviderError> {
         if !self.bytes.is_empty() {
             let mut line = std::mem::take(&mut self.bytes);
             if line.last() == Some(&b'\r') {
@@ -1007,7 +1031,12 @@ impl SseDecoder {
         Ok(())
     }
 
-    fn process_line(&mut self, line: &[u8], provider: ProviderId, emit: &mut dyn FnMut(StreamEvent)) -> Result<(), ProviderError> {
+    fn process_line(
+        &mut self,
+        line: &[u8],
+        provider: ProviderId,
+        emit: &mut dyn FnMut(StreamEvent),
+    ) -> Result<(), ProviderError> {
         if line.is_empty() {
             return self.dispatch(provider, emit);
         }
@@ -1031,7 +1060,11 @@ impl SseDecoder {
         Ok(())
     }
 
-    fn dispatch(&mut self, provider: ProviderId, emit: &mut dyn FnMut(StreamEvent)) -> Result<(), ProviderError> {
+    fn dispatch(
+        &mut self,
+        provider: ProviderId,
+        emit: &mut dyn FnMut(StreamEvent),
+    ) -> Result<(), ProviderError> {
         let event_name = self.event_name.take();
         if self.data_lines.is_empty() {
             return Ok(());
@@ -1090,7 +1123,9 @@ impl SseDecoder {
                     emit(StreamEvent::TextDelta(delta.to_string()));
                 }
             }
-            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" | "response.reasoning.delta" => {
+            "response.reasoning_summary_text.delta"
+            | "response.reasoning_text.delta"
+            | "response.reasoning.delta" => {
                 if let Some(delta) = json.get("delta").and_then(Value::as_str) {
                     emit(StreamEvent::ReasoningDelta(delta.to_string()));
                 }
@@ -1099,14 +1134,22 @@ impl SseDecoder {
                 if let Some(item) = json.get("item")
                     && item.get("type").and_then(Value::as_str) == Some("function_call")
                 {
-                    let item_id = item.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                    let item_id = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
                     let call_id = item
                         .get("call_id")
                         .and_then(Value::as_str)
                         .or_else(|| item.get("id").and_then(Value::as_str))
                         .unwrap_or("")
                         .to_string();
-                    let name = item.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                    let name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
                     if !call_id.is_empty() {
                         if !item_id.is_empty() {
                             self.calls.insert(item_id.clone(), call_id.clone());
@@ -1235,7 +1278,12 @@ pub fn stream_response(
 
     let status = status_cell.get();
     if status != 0 && !(200..300).contains(&status) {
-        return Err(parse_provider_error(provider, status as u16, &error_body, None));
+        return Err(parse_provider_error(
+            provider,
+            status as u16,
+            &error_body,
+            None,
+        ));
     }
     if let Some(error) = stream_error {
         return Err(error);
@@ -1343,8 +1391,12 @@ pub fn response_tool_calls(response: &Value) -> Vec<ToolCallRequest> {
         if item.get("type").and_then(Value::as_str) != Some("function_call") {
             continue;
         }
-        let Some(call_id) = item.get("call_id").and_then(Value::as_str) else { continue };
-        let Some(name) = item.get("name").and_then(Value::as_str) else { continue };
+        let Some(call_id) = item.get("call_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(name) = item.get("name").and_then(Value::as_str) else {
+            continue;
+        };
         let arguments = match item.get("arguments") {
             Some(Value::String(text)) => text.clone(),
             Some(other) => other.to_string(),
@@ -1378,7 +1430,13 @@ mod tests {
         ];
         events
             .iter()
-            .map(|event| format!("event: {}\ndata: {}\n\n", event["type"].as_str().unwrap(), event))
+            .map(|event| {
+                format!(
+                    "event: {}\ndata: {}\n\n",
+                    event["type"].as_str().unwrap(),
+                    event
+                )
+            })
             .collect()
     }
 
@@ -1389,15 +1447,21 @@ mod tests {
         let mut events = Vec::new();
         // Feed in awkward byte chunks to exercise partial lines.
         for chunk in text.as_bytes().chunks(7) {
-            decoder.feed(chunk, ProviderId::ChatGpt, &mut |event| events.push(event)).unwrap();
+            decoder
+                .feed(chunk, ProviderId::ChatGpt, &mut |event| events.push(event))
+                .unwrap();
         }
-        decoder.finish(ProviderId::ChatGpt, &mut |event| events.push(event)).unwrap();
+        decoder
+            .finish(ProviderId::ChatGpt, &mut |event| events.push(event))
+            .unwrap();
         assert!(events.iter().any(|event| matches!(event, StreamEvent::ReasoningDelta(delta) if delta == "Let me check page 4.")));
         assert!(events.iter().any(|event| matches!(event, StreamEvent::ToolCallStarted { call_id, name } if call_id == "call_1" && name == "get_page_text")));
         let args: String = events
             .iter()
             .filter_map(|event| match event {
-                StreamEvent::ToolCallArgsDelta { call_id, delta } if call_id == "call_1" => Some(delta.as_str()),
+                StreamEvent::ToolCallArgsDelta { call_id, delta } if call_id == "call_1" => {
+                    Some(delta.as_str())
+                }
                 _ => None,
             })
             .collect();
@@ -1435,7 +1499,11 @@ mod tests {
         let mut out = Vec::new();
         for event in &events {
             decoder
-                .feed(format!("data: {event}\n\n").as_bytes(), ProviderId::OpenCodeGo, &mut |event| out.push(event))
+                .feed(
+                    format!("data: {event}\n\n").as_bytes(),
+                    ProviderId::OpenCodeGo,
+                    &mut |event| out.push(event),
+                )
                 .unwrap();
         }
         let text: String = out
@@ -1460,8 +1528,14 @@ mod tests {
     fn request_bodies_differ_only_in_tool_placement() {
         let tools = tool_specs(true);
         let input = vec![user_input_item("Explain this", &[], &[])];
-        let chatgpt =
-            build_request_body(ProviderId::ChatGpt, "gpt-6.2-sol", "sys", input.clone(), &tools, None);
+        let chatgpt = build_request_body(
+            ProviderId::ChatGpt,
+            "gpt-6.2-sol",
+            "sys",
+            input.clone(),
+            &tools,
+            None,
+        );
         assert!(chatgpt.get("tools").is_none());
         assert!(chatgpt.get("reasoning").is_none());
         assert_eq!(chatgpt["store"], false);
@@ -1471,7 +1545,14 @@ mod tests {
         assert_eq!(first["role"], "developer");
         assert_eq!(first["tools"].as_array().unwrap().len(), tools.len());
         assert_eq!(chatgpt["input"][1]["role"], "user");
-        let go = build_request_body(ProviderId::OpenCodeGo, "gpt-6.2-sol", "sys", input.clone(), &tools, None);
+        let go = build_request_body(
+            ProviderId::OpenCodeGo,
+            "gpt-6.2-sol",
+            "sys",
+            input.clone(),
+            &tools,
+            None,
+        );
         assert_eq!(go["tools"].as_array().unwrap().len(), tools.len());
         assert_eq!(go["input"].as_array().unwrap().len(), 1);
         assert_eq!(go["store"], false);
@@ -1507,7 +1588,11 @@ mod tests {
         assert!(blank.get("reasoning").is_none());
 
         let text_only = tool_specs(false);
-        assert!(text_only.iter().all(|tool| tool.name != "render_page" && tool.name != "render_region"));
+        assert!(
+            text_only
+                .iter()
+                .all(|tool| tool.name != "render_page" && tool.name != "render_region")
+        );
         assert!(tools.iter().any(|tool| tool.name == "render_page"));
         assert!(tools.iter().any(|tool| tool.name == "render_region"));
     }
@@ -1518,8 +1603,15 @@ mod tests {
         let item = user_input_item("What is this?", std::slice::from_ref(&image), &[]);
         assert_eq!(item["content"][0]["type"], "input_text");
         assert_eq!(item["content"][1]["type"], "input_image");
-        assert_eq!(item["content"][1]["image_url"], "data:image/png;base64,iVBORw0KGgo=");
-        let parsed = ImageAttachment::from_data_url("again.png", item["content"][1]["image_url"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            item["content"][1]["image_url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+        let parsed = ImageAttachment::from_data_url(
+            "again.png",
+            item["content"][1]["image_url"].as_str().unwrap(),
+        )
+        .unwrap();
         assert_eq!(parsed.media_type, "image/png");
         assert_eq!(parsed.base64, "iVBORw0KGgo=");
         let result = ToolResultContent {
@@ -1534,9 +1626,22 @@ mod tests {
         let plain = function_call_output_item("call_2", &ToolResultContent::text("ok"));
         assert_eq!(plain["output"], "ok");
         let headers = request_config(ProviderId::OpenCodeGo, "oc_sk_x", None, "ses_123");
-        assert_eq!(headers.url, format!("{}/openai/v1/responses", crate::ai::go_provider::base_url()));
-        assert!(headers.headers.iter().any(|(name, value)| name == "x-opencode-session" && value == "ses_123"));
-        assert!(headers.headers.iter().any(|(name, value)| name == "Authorization" && value == "Bearer oc_sk_x"));
+        assert_eq!(
+            headers.url,
+            format!("{}/openai/v1/responses", crate::ai::go_provider::base_url())
+        );
+        assert!(
+            headers
+                .headers
+                .iter()
+                .any(|(name, value)| name == "x-opencode-session" && value == "ses_123")
+        );
+        assert!(
+            headers
+                .headers
+                .iter()
+                .any(|(name, value)| name == "Authorization" && value == "Bearer oc_sk_x")
+        );
     }
 
     #[test]
@@ -1548,20 +1653,32 @@ mod tests {
             detail: "4 KB".to_string(),
             text: "# Notes\nLine two".to_string(),
         };
-        let item = user_input_item("Summarize this", std::slice::from_ref(&image), std::slice::from_ref(&file));
+        let item = user_input_item(
+            "Summarize this",
+            std::slice::from_ref(&image),
+            std::slice::from_ref(&file),
+        );
         let content = item["content"].as_array().unwrap();
         assert_eq!(content.len(), 3);
         assert_eq!(content[0]["type"], "input_text");
         assert_eq!(content[0]["text"], "Summarize this");
         assert_eq!(content[1]["type"], "input_text");
-        assert_eq!(content[1]["text"], "Attached file \"notes.md\" (Text · 4 KB):\n# Notes\nLine two");
+        assert_eq!(
+            content[1]["text"],
+            "Attached file \"notes.md\" (Text · 4 KB):\n# Notes\nLine two"
+        );
         assert_eq!(content[2]["type"], "input_image");
         let header = parse_file_attachment_header(content[1]["text"].as_str().unwrap()).unwrap();
         assert_eq!(header.name, "notes.md");
         assert_eq!(header.kind, "Text");
         assert_eq!(header.detail, "4 KB");
-        assert!(parse_file_attachment_header("Attached file \"notes.md\" (Text · 4 KB):").is_none());
-        assert!(parse_file_attachment_header("Attached file \"notes.md\" (Text · 4 KB):\nbody").is_some());
+        assert!(
+            parse_file_attachment_header("Attached file \"notes.md\" (Text · 4 KB):").is_none()
+        );
+        assert!(
+            parse_file_attachment_header("Attached file \"notes.md\" (Text · 4 KB):\nbody")
+                .is_some()
+        );
         assert!(parse_file_attachment_header("Attached image").is_none());
 
         // Attachments alone are still a valid user turn.
@@ -1571,7 +1688,11 @@ mod tests {
         assert_eq!(content[0]["type"], "input_text");
 
         // Text-only models keep file blocks and replace images with text.
-        let turn = user_input_item("q", std::slice::from_ref(&image), std::slice::from_ref(&file));
+        let turn = user_input_item(
+            "q",
+            std::slice::from_ref(&image),
+            std::slice::from_ref(&file),
+        );
         let prepared = prepare_input(std::slice::from_ref(&turn), false);
         let parts = prepared[0]["content"].as_array().unwrap();
         assert!(parts.iter().all(|part| part["type"] != "input_image"));
@@ -1664,9 +1785,9 @@ mod tests {
                 .or_else(|| item.get("output"))
                 .and_then(Value::as_array)
                 .is_some_and(|parts| {
-                    parts.iter().any(|part| {
-                        part.get("type").and_then(Value::as_str) == Some("input_image")
-                    })
+                    parts
+                        .iter()
+                        .any(|part| part.get("type").and_then(Value::as_str) == Some("input_image"))
                 })
         };
         assert!(has_image(&prepared[2]));
@@ -1735,7 +1856,12 @@ mod tests {
         );
         assert_eq!(unsupported.kind, ProviderErrorKind::Unsupported);
         assert!(unsupported.message.contains("tools"));
-        let detail = parse_provider_error(ProviderId::ChatGpt, 503, br#"{"detail":"routing disabled"}"#, None);
+        let detail = parse_provider_error(
+            ProviderId::ChatGpt,
+            503,
+            br#"{"detail":"routing disabled"}"#,
+            None,
+        );
         assert_eq!(detail.kind, ProviderErrorKind::Server);
         assert!(detail.retryable);
         assert!(detail.message.contains("routing disabled"));
@@ -1797,9 +1923,11 @@ mod tests {
         let text_only = prepare_input(&history, false);
         assert!(text_only.iter().all(|item| !has_image(item)));
         let output = &text_only[1]["output"];
-        assert!(output.as_array().is_some_and(|parts| parts.iter().all(|part| {
-            part.get("type").and_then(Value::as_str) == Some("input_text")
-        })));
+        assert!(output.as_array().is_some_and(|parts| {
+            parts
+                .iter()
+                .all(|part| part.get("type").and_then(Value::as_str) == Some("input_text"))
+        }));
     }
 
     #[test]

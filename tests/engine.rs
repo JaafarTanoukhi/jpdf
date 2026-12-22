@@ -1,7 +1,7 @@
 //! End-to-end checks of the engine: probe, background render manager and text
 //! extraction, using a small handcrafted PDF (no external fixtures needed).
 
-use jpdf::engine::{RenderKey, RenderResult, RenderManager, probe, render_target};
+use jpdf::engine::{RenderKey, RenderManager, RenderResult, probe, render_target};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -72,13 +72,26 @@ fn text_layer_extracts_selectable_text() {
     // Every visible glyph sits inside the page.
     for g in &visible {
         let rect = g.rect().unwrap();
-        assert!(rect.x0 >= -0.01 && rect.y0 >= -0.01 && rect.x1 <= 300.01 && rect.y1 <= 400.01, "{rect:?}");
+        assert!(
+            rect.x0 >= -0.01 && rect.y0 >= -0.01 && rect.x1 <= 300.01 && rect.y1 <= 400.01,
+            "{rect:?}"
+        );
     }
-    let first = (0..text.len()).find(|&index| text.glyph_text(index) == "H").expect("H glyph");
+    let first = (0..text.len())
+        .find(|&index| text.glyph_text(index) == "H")
+        .expect("H glyph");
     let last = text.glyphs.len() - 1;
     let selection = text.selection(first, last).expect("selection");
-    assert!(selection.text.contains("Hello PDF"), "text: {:?}", selection.text);
-    assert!(selection.rects.len() >= 2, "two text lines expected, got {:?}", selection.rects);
+    assert!(
+        selection.text.contains("Hello PDF"),
+        "text: {:?}",
+        selection.text
+    );
+    assert!(
+        selection.rects.len() >= 2,
+        "two text lines expected, got {:?}",
+        selection.rects
+    );
     // Top line ("Hello PDF") should be above the second line.
     assert!(selection.rects[0].y0 < selection.rects.last().unwrap().y0);
 }
@@ -110,12 +123,20 @@ fn worker_pool_renders_pages_and_text() {
     while (page.is_none() || text.is_none()) && Instant::now() < deadline {
         for result in engine.drain() {
             match result {
-                RenderResult::Page { generation: g, key: k, result } => {
+                RenderResult::Page {
+                    generation: g,
+                    key: k,
+                    result,
+                } => {
                     assert_eq!(g, generation);
                     assert_eq!(k, key);
                     page = Some(result);
                 }
-                RenderResult::Text { generation: g, page: p, result } => {
+                RenderResult::Text {
+                    generation: g,
+                    page: p,
+                    result,
+                } => {
                     assert_eq!(g, generation);
                     assert_eq!(p, 0);
                     text = Some(result);
@@ -132,9 +153,16 @@ fn worker_pool_renders_pages_and_text() {
     assert_eq!(page.width, 300 * 2 - if scale < 2.0 { 1 } else { 0 });
     assert_eq!((page.width, page.height), (px_w, px_h));
     assert_eq!(page.rgba.len(), (page.width * page.height * 4) as usize);
-    assert!(page.rgba.chunks_exact(4).all(|px| px[3] == 255), "opaque white background");
+    assert!(
+        page.rgba.chunks_exact(4).all(|px| px[3] == 255),
+        "opaque white background"
+    );
     // Plenty of non-white pixels (text + blue rectangle).
-    let non_white = page.rgba.chunks_exact(4).filter(|px| px[0] < 240 || px[1] < 240 || px[2] < 240).count();
+    let non_white = page
+        .rgba
+        .chunks_exact(4)
+        .filter(|px| px[0] < 240 || px[1] < 240 || px[2] < 240)
+        .count();
     assert!(non_white > 500, "non-white pixels: {non_white}");
     // A pixel inside the blue rectangle stroke (page y-up 200 -> y-down 200, x 40) should be blue-ish.
     let px_at = |x: u32, y: u32| -> &[u8] {
@@ -151,7 +179,10 @@ fn worker_pool_renders_pages_and_text() {
     let _ = top_edge;
     // Edge at page y-up 200 → y-down 200 → px row 400.
     let edge = px_at(300, 401);
-    assert!(edge[2] > 150 && edge[0] < 120, "expected blue stroke pixel, got {edge:?}");
+    assert!(
+        edge[2] > 150 && edge[0] < 120,
+        "expected blue stroke pixel, got {edge:?}"
+    );
 
     let text_page = text.expect("text result").expect("text ok");
     let joined = text_page.all_text();
@@ -170,7 +201,11 @@ fn render_completion_wakes_the_ui_thread() {
     });
     let generation = engine.open_document(bytes);
     let (scale, px_w, px_h) = render_target(&info.pages[0], 1.0);
-    let key = RenderKey { page: 0, px_w, px_h };
+    let key = RenderKey {
+        page: 0,
+        px_w,
+        px_h,
+    };
     assert!(engine.request_render_for(generation, key, scale, 0));
     let deadline = Instant::now() + Duration::from_secs(20);
     while woke.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
@@ -195,7 +230,11 @@ fn closing_a_document_drops_old_results() {
     let generation = engine.open_document(bytes.clone());
     assert_eq!(generation, 1);
     let (scale, px_w, px_h) = render_target(&info.pages[0], 1.0);
-    let key = RenderKey { page: 0, px_w, px_h };
+    let key = RenderKey {
+        page: 0,
+        px_w,
+        px_h,
+    };
     assert!(engine.request_render_for(generation, key, scale, 0));
     assert!(engine.request_text_for(generation, 0, 0));
     engine.close_generation(generation);
@@ -223,7 +262,11 @@ fn multiple_documents_render_independently() {
     assert!(engine.is_generation_open(second));
 
     let (scale, px_w, px_h) = render_target(&info.pages[0], 2.0);
-    let key = RenderKey { page: 0, px_w, px_h };
+    let key = RenderKey {
+        page: 0,
+        px_w,
+        px_h,
+    };
     // Pending dedupe is per document.
     assert!(engine.request_render_for(first, key, scale, 0));
     assert!(!engine.request_render_for(first, key, scale, 0));
@@ -246,7 +289,11 @@ fn multiple_documents_render_independently() {
     {
         for result in engine.drain() {
             match result {
-                RenderResult::Page { generation, key: k, result } => {
+                RenderResult::Page {
+                    generation,
+                    key: k,
+                    result,
+                } => {
                     assert_eq!(k, key);
                     let page = result.expect("render ok");
                     assert_eq!((page.width, page.height), (px_w, px_h));
@@ -264,7 +311,11 @@ fn multiple_documents_render_independently() {
                     }
                     pages += 1;
                 }
-                RenderResult::Text { generation, page, result } => {
+                RenderResult::Text {
+                    generation,
+                    page,
+                    result,
+                } => {
                     assert_eq!(page, 0);
                     let text_page = result.expect("text ok");
                     assert!(text_page.all_text().contains("Hello PDF"));
@@ -300,7 +351,11 @@ fn multiple_documents_render_independently() {
 
     // Closing one document leaves the other open and working.
     let (scale, px_w, px_h) = render_target(&info.pages[0], 1.0);
-    let key = RenderKey { page: 0, px_w, px_h };
+    let key = RenderKey {
+        page: 0,
+        px_w,
+        px_h,
+    };
     assert!(engine.request_render_for(first, key, scale, -100));
     assert!(engine.request_text_for(first, 0, -100));
     assert!(engine.request_render_for(second, key, scale, 0));
@@ -318,16 +373,29 @@ fn multiple_documents_render_independently() {
     while (!got_page || !got_text) && Instant::now() < deadline {
         for result in engine.drain() {
             match result {
-                RenderResult::Page { generation, key: k, result } => {
+                RenderResult::Page {
+                    generation,
+                    key: k,
+                    result,
+                } => {
                     assert_eq!(generation, second, "results from closed generation leaked");
                     assert_eq!(k, key);
                     result.expect("second render ok");
                     got_page = true;
                 }
-                RenderResult::Text { generation, page, result } => {
+                RenderResult::Text {
+                    generation,
+                    page,
+                    result,
+                } => {
                     assert_eq!(generation, second, "results from closed generation leaked");
                     assert_eq!(page, 0);
-                    assert!(result.expect("second text ok").all_text().contains("Hello PDF"));
+                    assert!(
+                        result
+                            .expect("second text ok")
+                            .all_text()
+                            .contains("Hello PDF")
+                    );
                     got_text = true;
                 }
             }
@@ -340,9 +408,15 @@ fn multiple_documents_render_independently() {
         got_page && got_text,
         "second document should still render after closing the first"
     );
-    assert!(!engine.has_pending(), "closed generation's pending work should be cleared");
+    assert!(
+        !engine.has_pending(),
+        "closed generation's pending work should be cleared"
+    );
     std::thread::sleep(Duration::from_millis(250));
-    assert!(engine.drain().is_empty(), "no late results from the closed generation");
+    assert!(
+        engine.drain().is_empty(),
+        "no late results from the closed generation"
+    );
 
     engine.close_generation(second);
     assert!(!engine.is_generation_open(second));

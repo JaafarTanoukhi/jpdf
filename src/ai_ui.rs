@@ -1,8 +1,9 @@
 //! Chat/UI helpers for the AI tab: history parsing into renderable entries,
 //! lightweight Markdown rendering and PNG thumbnail caching.
 
-use std::collections::{HashMap, VecDeque};
-use std::time::Instant;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, FontId, RichText, Sense, TextFormat, TextureHandle,
@@ -191,8 +192,9 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
             if let (Some(duration_ms), Some(index)) = (
                 item.get("duration_ms").and_then(Value::as_u64),
                 last_assistant_index,
-            ) && let Some(ChatEntry::Assistant { duration_ms: slot, .. }) =
-                entries.get_mut(index)
+            ) && let Some(ChatEntry::Assistant {
+                duration_ms: slot, ..
+            }) = entries.get_mut(index)
             {
                 *slot = Some(duration_ms);
             }
@@ -225,7 +227,9 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
             }
             continue;
         }
-        if item_type == Some("message") || item.get("role").and_then(Value::as_str) == Some("assistant") {
+        if item_type == Some("message")
+            || item.get("role").and_then(Value::as_str) == Some("assistant")
+        {
             if item.get("role").and_then(Value::as_str) != Some("assistant") {
                 continue;
             }
@@ -336,14 +340,26 @@ pub fn image_hash(image: &ImageAttachment) -> u64 {
 }
 
 /// Bounded LRU cache of decoded AI image textures so long conversations do
-/// not keep every attachment in GPU memory for the app's lifetime.
+/// not keep every attachment in GPU memory for the app's lifetime. PNG
+/// decoding runs on short-lived background threads (up to two at a time) and
+/// the finished image is uploaded on a later UI frame.
+/// One finished background image decode.
+type ImageDecodeMessage = (u64, Option<egui::ColorImage>);
+/// A decode worker's channel tagged with the image hash it is decoding.
+type ImageDecodeReceiver = (u64, Receiver<ImageDecodeMessage>);
+
 #[derive(Default)]
 pub struct ImageTextureCache {
     entries: HashMap<u64, Option<TextureHandle>>,
     order: VecDeque<u64>,
+    pending: HashSet<u64>,
+    queue: VecDeque<(u64, ImageAttachment)>,
+    receivers: Vec<ImageDecodeReceiver>,
+    active: usize,
 }
 
 const MAX_CACHED_AI_IMAGES: usize = 24;
+const MAX_AI_IMAGE_DECODERS: usize = 2;
 
 impl ImageTextureCache {
     fn touch(&mut self, key: u64) {
@@ -366,12 +382,69 @@ impl ImageTextureCache {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            self.entries.remove(&oldest);
+            if self.entries.remove(&oldest).is_some() {}
+        }
+    }
+
+    fn start_queued(&mut self, ctx: &egui::Context) {
+        while self.active < MAX_AI_IMAGE_DECODERS {
+            let Some((key, image)) = self.queue.pop_front() else {
+                break;
+            };
+            let (tx, rx) = mpsc::channel();
+            let wake = ctx.clone();
+            match std::thread::Builder::new()
+                .name("jpdf-ai-image".to_string())
+                .spawn(move || {
+                    let decoded = decode_png_image(&image);
+                    let _ = tx.send((key, decoded));
+                    wake.request_repaint();
+                }) {
+                Ok(_) => {
+                    self.active += 1;
+                    self.receivers.push((key, rx));
+                }
+                Err(_) => {
+                    self.pending.remove(&key);
+                    self.insert(key, None);
+                }
+            }
+        }
+    }
+
+    /// Upload finished background decodes (called once per UI frame; safe to
+    /// call again from `image_texture`).
+    pub fn poll(&mut self, ctx: &egui::Context) {
+        let mut index = 0;
+        while index < self.receivers.len() {
+            let state = match self.receivers[index].1.try_recv() {
+                Ok(value) => Some(value),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some((self.receivers[index].0, None)),
+            };
+            let Some((key, decoded)) = state else {
+                index += 1;
+                continue;
+            };
+            self.receivers.remove(index);
+            self.active = self.active.saturating_sub(1);
+            self.pending.remove(&key);
+            let handle = decoded
+                .map(|image| ctx.load_texture(texture_name(key), image, TextureOptions::LINEAR));
+            self.insert(key, handle);
+            self.start_queued(ctx);
         }
     }
 }
 
-fn decode_png_to_texture(ctx: &egui::Context, image: &ImageAttachment) -> Option<TextureHandle> {
+fn texture_name(hash: u64) -> String {
+    format!(
+        "jpdf-ai-image-{}",
+        crate::ai::util::hex_encode(&hash.to_le_bytes())
+    )
+}
+
+fn decode_png_image(image: &ImageAttachment) -> Option<egui::ColorImage> {
     if image.media_type != "image/png" {
         return None;
     }
@@ -413,11 +486,11 @@ fn decode_png_to_texture(ctx: &egui::Context, image: &ImageAttachment) -> Option
         }
         png::ColorType::Indexed => return None,
     };
-    Some(ctx.load_texture(
-        format!("jpdf-ai-image-{}", crate::ai::util::hex_encode(&image_hash(image).to_le_bytes())),
-        color,
-        TextureOptions::LINEAR,
-    ))
+    Some(color)
+}
+
+pub fn image_pending(cache: &ImageTextureCache, image: &ImageAttachment) -> bool {
+    cache.pending.contains(&image.hash)
 }
 
 pub fn image_texture(
@@ -425,13 +498,17 @@ pub fn image_texture(
     cache: &mut ImageTextureCache,
     image: &ImageAttachment,
 ) -> Option<TextureHandle> {
+    cache.poll(ctx);
     let key = image.hash;
     if let Some(entry) = cache.get(key) {
         return entry;
     }
-    let handle = decode_png_to_texture(ctx, image);
-    cache.insert(key, handle.clone());
-    handle
+    if cache.pending.insert(key) {
+        cache.queue.push_back((key, image.clone()));
+        cache.start_queued(ctx);
+    }
+    ctx.request_repaint_after(Duration::from_millis(30));
+    None
 }
 
 pub fn paint_image_thumbnail(
@@ -446,8 +523,7 @@ pub fn paint_image_thumbnail(
         let size = texture.resolution_vec2();
         let scale = (max_width / size.x.max(1.0))
             .min(max_height / size.y.max(1.0))
-            .min(1.0)
-            .max(0.05);
+            .clamp(0.05, 1.0);
         let display = size * scale;
         let response = ui.add(
             egui::Image::new(egui::load::SizedTexture::new(texture.id(), display))
@@ -465,7 +541,11 @@ pub fn paint_image_thumbnail(
             .corner_radius(2.0)
             .inner_margin(egui::Margin::symmetric(8, 4))
             .show(ui, |ui| {
-                ui.label(RichText::new(label).font(theme::fonts::ui(11.5)).color(theme::active_palette(ctx).muted));
+                ui.label(
+                    RichText::new(label)
+                        .font(theme::fonts::ui(11.5))
+                        .color(theme::active_palette(ctx).muted),
+                );
             });
         false
     }
@@ -1108,7 +1188,13 @@ fn apply_script_style(runs: Vec<MathRun>, sup: bool) -> Vec<MathRun> {
     let mapped: Option<String> = joined
         .chars()
         .filter(|ch| !ch.is_whitespace())
-        .map(|ch| if sup { superscript_char(ch) } else { subscript_char(ch) })
+        .map(|ch| {
+            if sup {
+                superscript_char(ch)
+            } else {
+                subscript_char(ch)
+            }
+        })
         .collect();
     if let Some(mapped) = mapped
         && !mapped.is_empty()
@@ -1436,7 +1522,9 @@ impl MathBuilder {
     fn push_def(&mut self, def: SymbolDef) {
         let kind = match def.kind {
             SymKind::Sign => match self.last {
-                Some(AtomKind::Operand | AtomKind::Close | AtomKind::Function) => AtomKind::Operator,
+                Some(AtomKind::Operand | AtomKind::Close | AtomKind::Function) => {
+                    AtomKind::Operator
+                }
                 _ => AtomKind::Operand,
             },
             SymKind::Operand => AtomKind::Operand,
@@ -1781,8 +1869,8 @@ impl MathParser {
             "big" | "Big" | "bigg" | "Bigg" | "bigl" | "bigr" | "bigm" | "Bigl" | "Bigr"
             | "Bigm" | "biggl" | "biggr" | "biggm" | "Biggl" | "Biggr" | "Biggm" => {}
             "limits" | "nolimits" | "displaystyle" | "textstyle" | "scriptstyle"
-            | "scriptscriptstyle" | "nonumber" | "notag" | "hline" | "allowbreak"
-            | "mathstrut" | "strut" => {}
+            | "scriptscriptstyle" | "nonumber" | "notag" | "hline" | "allowbreak" | "mathstrut"
+            | "strut" => {}
             "quad" => b.push_space(2),
             "qquad" => b.push_space(4),
             "frac" | "dfrac" | "tfrac" | "cfrac" => {
@@ -1911,13 +1999,21 @@ impl MathParser {
             "end" => {
                 if let Some(env) = self.parse_raw_group() {
                     match env.trim() {
-                        "pmatrix" => b.push_symbol(AtomKind::Close, ")", false, false, false, false),
-                        "bmatrix" => b.push_symbol(AtomKind::Close, "]", false, false, false, false),
+                        "pmatrix" => {
+                            b.push_symbol(AtomKind::Close, ")", false, false, false, false)
+                        }
+                        "bmatrix" => {
+                            b.push_symbol(AtomKind::Close, "]", false, false, false, false)
+                        }
                         "Bmatrix" | "cases" => {
                             b.push_symbol(AtomKind::Close, "}", false, false, false, false)
                         }
-                        "vmatrix" => b.push_symbol(AtomKind::Close, "|", false, false, false, false),
-                        "Vmatrix" => b.push_symbol(AtomKind::Close, "‖", false, false, false, false),
+                        "vmatrix" => {
+                            b.push_symbol(AtomKind::Close, "|", false, false, false, false)
+                        }
+                        "Vmatrix" => {
+                            b.push_symbol(AtomKind::Close, "‖", false, false, false, false)
+                        }
                         _ => {}
                     }
                 }
@@ -2253,7 +2349,7 @@ fn collect_display_math<'a, I: Iterator<Item = &'a str>>(
         return (content, trailing);
     }
     let mut content = after_open.to_string();
-    while let Some(next_line) = lines.next() {
+    for next_line in lines.by_ref() {
         content.push('\n');
         if let Some(close_index) = find_display_close(next_line, delim) {
             content.push_str(&next_line[..close_index]);
@@ -2295,6 +2391,7 @@ fn append_text_with_math(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inline_layout_job(
     text: &str,
     base_font: FontId,
@@ -2382,13 +2479,7 @@ fn inline_layout_job(
         } else if kind == "*" {
             let after = &rest[index + 1..];
             if let Some(end) = find_single_star(after) {
-                append_text_with_math(
-                    &mut job,
-                    &after[..end],
-                    &base_format(),
-                    base_size,
-                    color,
-                );
+                append_text_with_math(&mut job, &after[..end], &base_format(), base_size, color);
                 rest = &after[end + 1..];
             } else {
                 job.append("*", 0.0, base_format());
@@ -2465,7 +2556,10 @@ fn is_horizontal_rule(line: &str) -> bool {
 }
 
 fn ordered_list_item(line: &str) -> Option<(&str, &str)> {
-    let digits = line.bytes().take_while(|byte| byte.is_ascii_digit()).count();
+    let digits = line
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
     if digits == 0 || digits > 3 {
         return None;
     }
@@ -2482,7 +2576,9 @@ fn table_cells(line: &str) -> Vec<String> {
     if let Some(rest) = text.strip_suffix('|') {
         text = rest;
     }
-    text.split('|').map(|cell| cell.trim().to_string()).collect()
+    text.split('|')
+        .map(|cell| cell.trim().to_string())
+        .collect()
 }
 
 fn is_table_separator(line: &str) -> bool {
@@ -2510,17 +2606,14 @@ fn is_block_start(line: &str) -> bool {
 
 fn hairline_ui(ui: &mut Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter()
-        .hline(rect.x_range(), rect.center().y, egui::Stroke::new(1.0, color));
+    ui.painter().hline(
+        rect.x_range(),
+        rect.center().y,
+        egui::Stroke::new(1.0, color),
+    );
 }
 
-fn table_ui(
-    ui: &mut Ui,
-    pal: &Palette,
-    header: &[String],
-    rows: &[Vec<String>],
-    scale: f32,
-) {
+fn table_ui(ui: &mut Ui, pal: &Palette, header: &[String], rows: &[Vec<String>], scale: f32) {
     let cols = header
         .len()
         .max(rows.iter().map(Vec::len).max().unwrap_or(0));
@@ -2897,10 +2990,7 @@ mod tests {
         }
     }
 
-    fn collect_shape_rects(
-        shape: &egui::epaint::Shape,
-        out: &mut Vec<(Color32, Color32, f32)>,
-    ) {
+    fn collect_shape_rects(shape: &egui::epaint::Shape, out: &mut Vec<(Color32, Color32, f32)>) {
         match shape {
             egui::epaint::Shape::Rect(rect) => {
                 out.push((rect.fill, rect.stroke.color, rect.stroke.width));
@@ -2914,17 +3004,16 @@ mod tests {
         }
     }
 
-    fn render_markdown_full(
-        pal: &Palette,
-        text: &str,
-    ) -> (String, Vec<(Color32, Color32, f32)>) {
+    fn render_markdown_full(pal: &Palette, text: &str) -> (String, Vec<(Color32, Color32, f32)>) {
         let ctx = egui::Context::default();
         theme::install_fonts(&ctx);
-        let mut input = egui::RawInput::default();
-        input.screen_rect = Some(egui::Rect::from_min_size(
-            egui::pos2(0.0, 0.0),
-            egui::vec2(780.0, 2400.0),
-        ));
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(780.0, 2400.0),
+            )),
+            ..Default::default()
+        };
         let mut output = ctx.run_ui(input, |ui| {
             ui.set_width(780.0);
             markdown_ui(ui, pal, text);
@@ -2952,7 +3041,10 @@ mod tests {
         let runs = parse_math(r"A\setminus B=A\cap B^c=\bigsqcup_{j} (A\cap C_j).", true);
         let text = runs_text(&runs);
         assert_eq!(text, "A \\ B = A ∩ Bᶜ = ⊔j (A ∩ Cj).");
-        assert!(runs.iter().any(|run| run.text == "⊔" && run.mono && run.big));
+        assert!(
+            runs.iter()
+                .any(|run| run.text == "⊔" && run.mono && run.big)
+        );
         assert!(
             runs.iter()
                 .any(|run| run.text == "j" && run.script == Some(MathScript::Sub))
@@ -2973,10 +3065,7 @@ mod tests {
             r"x^2 + y^{-1} + A_{n} + C_j + \frac{a+b}{2x} + \sqrt{x^2+1}",
             false,
         );
-        assert_eq!(
-            text,
-            "x² + y⁻¹ + An + Cj + (a + b)/(2x) + √(x² + 1)"
-        );
+        assert_eq!(text, "x² + y⁻¹ + An + Cj + (a + b)/(2x) + √(x² + 1)");
         assert!(!text.contains('^') && !text.contains('_') && !text.contains('{'));
         assert_eq!(math_text(r"\frac{1}{2}", false), "1/2");
         assert_eq!(math_text(r"\sqrt{x}", false), "√x");
@@ -3055,8 +3144,7 @@ mod tests {
     #[test]
     fn display_math_collection_handles_same_line_and_multiline() {
         let mut lines = ["x + y", "\\]", "after"].into_iter();
-        let (content, trailing) =
-            collect_display_math("\\[", 0, DisplayDelim::Bracket, &mut lines);
+        let (content, trailing) = collect_display_math("\\[", 0, DisplayDelim::Bracket, &mut lines);
         assert_eq!(content.trim(), "x + y");
         assert_eq!(trailing, None);
         assert_eq!(lines.next(), Some("after"));
@@ -3092,10 +3180,7 @@ mod tests {
         assert!(!out.contains("\\["));
         assert!(!out.contains("\\bigsqcup"));
 
-        let out = render_markdown(
-            &pal,
-            "Compute:\n$$\nA\\setminus B\n= A\\cap B^c\n$$\nDone.",
-        );
+        let out = render_markdown(&pal, "Compute:\n$$\nA\\setminus B\n= A\\cap B^c\n$$\nDone.");
         assert!(out.contains("Compute:"));
         assert!(out.contains("A \\ B = A ∩ Bᶜ"));
         assert!(out.contains("Done."));
@@ -3111,9 +3196,7 @@ mod tests {
         assert!(out.contains("x² + y² = z²"));
         assert!(
             rects.iter().any(|(fill, stroke, width)| {
-                *fill == pal.input_bg
-                    && *stroke == pal.hairline_soft
-                    && (*width - 1.0).abs() < 0.01
+                *fill == pal.input_bg && *stroke == pal.hairline_soft && (*width - 1.0).abs() < 0.01
             }),
             "display math should sit in an input_bg well with a hairline_soft border"
         );
@@ -3181,7 +3264,11 @@ mod tests {
         let entries = parse_history(&history);
         assert_eq!(entries.len(), 4);
         match &entries[0] {
-            ChatEntry::User { text, images, files } => {
+            ChatEntry::User {
+                text,
+                images,
+                files,
+            } => {
                 assert_eq!(text, "Compare these.");
                 assert_eq!(images.len(), 1);
                 assert_eq!(files.len(), 2);
@@ -3195,9 +3282,15 @@ mod tests {
             }
             other => panic!("unexpected first entry: {other:?}"),
         }
-        assert!(matches!(&entries[1], ChatEntry::Assistant { text, .. } if text == "First answer."));
+        assert!(
+            matches!(&entries[1], ChatEntry::Assistant { text, .. } if text == "First answer.")
+        );
         match &entries[2] {
-            ChatEntry::User { text, images, files } => {
+            ChatEntry::User {
+                text,
+                images,
+                files,
+            } => {
                 assert_eq!(text, "Plain question");
                 assert!(images.is_empty());
                 assert!(files.is_empty());
@@ -3205,7 +3298,11 @@ mod tests {
             other => panic!("unexpected plain entry: {other:?}"),
         }
         match &entries[3] {
-            ChatEntry::User { text, images, files } => {
+            ChatEntry::User {
+                text,
+                images,
+                files,
+            } => {
                 assert_eq!(text, "");
                 assert!(images.is_empty());
                 assert_eq!(files.len(), 1);
@@ -3246,7 +3343,9 @@ mod tests {
         let entries = parse_history(&history);
         assert_eq!(entries.len(), 2);
         assert!(matches!(&entries[0], ChatEntry::User { .. }));
-        assert!(matches!(&entries[1], ChatEntry::Assistant { text, .. } if text == "Here is the proof."));
+        assert!(
+            matches!(&entries[1], ChatEntry::Assistant { text, .. } if text == "Here is the proof.")
+        );
     }
 
     #[test]
@@ -3322,11 +3421,13 @@ mod tests {
         let ctx = egui::Context::default();
         theme::install_fonts(&ctx);
         let pal = theme::palette(false);
-        let mut input = egui::RawInput::default();
-        input.screen_rect = Some(egui::Rect::from_min_size(
-            egui::pos2(0.0, 0.0),
-            egui::vec2(780.0, 1200.0),
-        ));
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(780.0, 1200.0),
+            )),
+            ..Default::default()
+        };
         let mut output = ctx.run_ui(input, |ui| {
             ui.set_width(780.0);
             markdown_ui_scaled(

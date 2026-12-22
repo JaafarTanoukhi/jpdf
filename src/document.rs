@@ -25,6 +25,9 @@ pub enum SaveStatus {
     Error(String),
 }
 
+/// Shared mark history binding routed from the document into the app timeline.
+type SharedHistory = Option<(Rc<RefCell<History>>, Weak<RefCell<Document>>)>;
+
 pub struct CachedTexture {
     pub handle: TextureHandle,
     pub bytes: usize,
@@ -50,7 +53,7 @@ pub struct Document {
 
     /// Shared marks and undo/redo through the app's unified history.
     pub annotations: Vec<Annotation>,
-    shared_history: Option<(Rc<RefCell<History>>, Weak<RefCell<Document>>)>,
+    shared_history: SharedHistory,
 
     // Shared render and text caches.
     textures: HashMap<RenderKey, CachedTexture>,
@@ -188,7 +191,8 @@ impl Document {
         pages.extend(other.iter().map(|a| a.page));
         for page in pages {
             let old: Vec<&Annotation> = other.iter().filter(|a| a.page == page).collect();
-            let new: Vec<&Annotation> = self.annotations.iter().filter(|a| a.page == page).collect();
+            let new: Vec<&Annotation> =
+                self.annotations.iter().filter(|a| a.page == page).collect();
             if old != new {
                 self.mark_page_dirty(page);
             }
@@ -456,7 +460,7 @@ impl Document {
 
     pub fn nearest_cached_key(&self, page: usize, target_px: u64) -> Option<RenderKey> {
         let mut best: Option<(u64, u64, RenderKey)> = None;
-        for (key, _) in &self.textures {
+        for key in self.textures.keys() {
             if key.page != page {
                 continue;
             }

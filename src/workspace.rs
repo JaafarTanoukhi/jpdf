@@ -330,7 +330,9 @@ impl WorkspaceLayout {
     }
 
     pub fn divider_at(&self, pos: Pos2) -> Option<&DividerLayout> {
-        self.dividers.iter().find(|divider| divider.rect.contains(pos))
+        self.dividers
+            .iter()
+            .find(|divider| divider.rect.contains(pos))
     }
 }
 
@@ -394,6 +396,18 @@ impl Workspace {
             .into_iter()
             .filter_map(|pane| self.panes.get(&pane))
             .flat_map(|pane| pane.tabs.iter().copied())
+            .collect()
+    }
+
+    /// Active tab of every visible main-workspace pane (layout order). These
+    /// are the only tabs on screen; hidden tabs in the same panes are skipped.
+    pub fn visible_tabs(&self) -> Vec<TabId> {
+        self.root
+            .as_ref()
+            .map(LayoutNode::leaves)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|pane| self.panes.get(&pane).and_then(|pane| pane.active))
             .collect()
     }
 
@@ -485,7 +499,10 @@ impl Workspace {
             popout.normalize();
         }
         if let Some(root) = &self.root {
-            if self.active_pane.is_none_or(|pane| !self.panes.contains_key(&pane)) {
+            if self
+                .active_pane
+                .is_none_or(|pane| !self.panes.contains_key(&pane))
+            {
                 self.active_pane = Some(root.first_leaf());
             }
         } else {
@@ -514,7 +531,12 @@ impl Workspace {
 
     /// Split a pane along an edge drop zone, creating a new empty pane beside
     /// it. Returns the new pane id, or `None` for a centre drop/unknown pane.
-    pub fn split_pane(&mut self, target: PaneId, zone: DropZone, new_pane: PaneId) -> Option<PaneId> {
+    pub fn split_pane(
+        &mut self,
+        target: PaneId,
+        zone: DropZone,
+        new_pane: PaneId,
+    ) -> Option<PaneId> {
         let axis = zone.axis()?;
         if !self.panes.contains_key(&target) || self.panes.contains_key(&new_pane) {
             return None;
@@ -524,13 +546,7 @@ impl Workspace {
             return None;
         }
         let new_first = zone.splits_before();
-        if !root.split_leaf(
-            target,
-            axis,
-            0.5,
-            LayoutNode::Pane(new_pane),
-            new_first,
-        ) {
+        if !root.split_leaf(target, axis, 0.5, LayoutNode::Pane(new_pane), new_first) {
             return None;
         }
         self.panes.insert(new_pane, Pane::new(new_pane));
@@ -547,7 +563,12 @@ impl Workspace {
                 let empty = if let Some(p) = self.panes.get_mut(&pane) {
                     let was_active = p.active == Some(tab);
                     let index = p.tabs.iter().position(|&t| t == tab);
-                    let next = index.and_then(|i| p.tabs.get(i + 1).or_else(|| i.checked_sub(1).and_then(|prev| p.tabs.get(prev))).copied());
+                    let next = index.and_then(|i| {
+                        p.tabs
+                            .get(i + 1)
+                            .or_else(|| i.checked_sub(1).and_then(|prev| p.tabs.get(prev)))
+                            .copied()
+                    });
                     p.tabs.retain(|&t| t != tab);
                     if was_active {
                         p.active = next;
@@ -567,7 +588,12 @@ impl Workspace {
                 let empty = if let Some(p) = self.popout_mut(id) {
                     let was_active = p.active == Some(tab);
                     let index = p.tabs.iter().position(|&t| t == tab);
-                    let next = index.and_then(|i| p.tabs.get(i + 1).or_else(|| i.checked_sub(1).and_then(|prev| p.tabs.get(prev))).copied());
+                    let next = index.and_then(|i| {
+                        p.tabs
+                            .get(i + 1)
+                            .or_else(|| i.checked_sub(1).and_then(|prev| p.tabs.get(prev)))
+                            .copied()
+                    });
                     p.tabs.retain(|&t| t != tab);
                     if was_active {
                         p.active = next;
@@ -620,12 +646,7 @@ impl Workspace {
     }
 
     /// Move a tab into a pop-out window.
-    pub fn move_tab_to_popout(
-        &mut self,
-        tab: TabId,
-        to: PopoutId,
-        index: Option<usize>,
-    ) -> bool {
+    pub fn move_tab_to_popout(&mut self, tab: TabId, to: PopoutId, index: Option<usize>) -> bool {
         if self.popout(to).is_none() {
             return false;
         }
@@ -904,8 +925,7 @@ fn layout_node(
                         pos2(split_x, rect.min.y),
                         pos2(split_x + gap, rect.max.y),
                     );
-                    let second_rect =
-                        Rect::from_min_max(pos2(split_x + gap, rect.min.y), rect.max);
+                    let second_rect = Rect::from_min_max(pos2(split_x + gap, rect.min.y), rect.max);
                     out.dividers.push(DividerLayout {
                         path: path.clone(),
                         rect: divider,
@@ -929,8 +949,7 @@ fn layout_node(
                         pos2(rect.min.x, split_y),
                         pos2(rect.max.x, split_y + gap),
                     );
-                    let second_rect =
-                        Rect::from_min_max(pos2(rect.min.x, split_y + gap), rect.max);
+                    let second_rect = Rect::from_min_max(pos2(rect.min.x, split_y + gap), rect.max);
                     out.dividers.push(DividerLayout {
                         path: path.clone(),
                         rect: divider,
@@ -970,6 +989,18 @@ mod tests {
         assert_eq!(DropZone::Left.axis(), Some(SplitAxis::Horizontal));
         assert_eq!(DropZone::Bottom.axis(), Some(SplitAxis::Vertical));
         assert_eq!(DropZone::Center.axis(), None);
+    }
+
+    #[test]
+    fn visible_tabs_only_include_active_pane_tabs() {
+        let mut ws = Workspace::new();
+        ws.set_root_pane(1, 10);
+        ws.add_tab(1, 11, None);
+        ws.split_pane(1, DropZone::Right, 2).unwrap();
+        ws.add_tab(2, 20, None);
+        ws.add_tab(2, 21, None);
+        assert_eq!(ws.all_tabs().len(), 4);
+        assert_eq!(ws.visible_tabs(), vec![11, 21]);
     }
 
     #[test]

@@ -54,7 +54,8 @@ When the task is done:
    conflicts here, and commit the merge. Resolve by preserving both features'
    intent; if two features conflict semantically, prefer the composition that
    satisfies every rule in this file.
-2. Run `cargo check --all-targets` (0 warnings), `cargo test`,
+2. Run `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`,
+   `cargo check --all-targets` (0 warnings), `cargo test -- --test-threads=1`,
    `python -m unittest discover -s tests -p "test_*.py" -v` and
    `cargo build --release --bin jpdf --bin jpdf-cli`. Only a green branch may
    land; never loosen a budget, delete or skip a test, or bypass the
@@ -98,9 +99,11 @@ checkout.
 ## Commands
 
 ```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
 cargo check --all-targets          # must finish with 0 warnings
-cargo test                         # 198 tests: 182 lib + 7 engine + 6 perf + 3 real books
-python -m unittest discover -s tests -p "test_*.py" -v   # 7 release-script tests
+cargo test -- --test-threads=1     # 205 tests: 189 lib + 7 engine + 6 perf + 3 real books
+python -m unittest discover -s tests -p "test_*.py" -v   # 8 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
 
@@ -139,17 +142,24 @@ highlight bar, marks drawer (By mark default — Bookmarks, Notes, Highlights,
 Drawings — or By page; jump + focus pulse + delete; button hidden until a mark
 exists), settings (resume, remember view, remember tabs and splits per book,
 reopen last session on launch default off, import default Ask/Shortcut/Copy,
-Recents folder, default zoom, default layout,
+Recents folder, Allow changes inside folder shortcuts default off, custom
+Library folder, default zoom, default layout,
 default scroll direction, group marks by, multiple bookmarks, Light/Dark/System,
 page-cache budget), drag &
 drop, keyboard shortcuts, multiple app instances, folder-backed Library with
 shortcuts/copies/recents/import prompt/quick open.
 
 **Library (real folder):** The Library page mirrors the real folder
-`Documents\jpdf\Library` (`$JPDF_DATA_DIR\Library` when that env var is set):
-real subfolders, PDF copies and Windows `.lnk` shortcuts (small shortcut badge;
-unsupported files ignored). External Explorer changes are picked up
-automatically (~800 ms while the Library page is visible) and via Refresh.
+`Documents\jpdf\Library` by default (or the custom folder chosen in
+Settings → Library → `Library folder`; `$JPDF_DATA_DIR\Library` when that env
+var is set): real subfolders, PDF copies and Windows `.lnk` shortcuts (small
+shortcut badge; unsupported files ignored). Changing the Library folder opens a
+confirmation dialog (`No` / `Yes` plus a `Move current content to the new path`
+checkbox); moving rewrites stored book/layout/conversation paths and rekeys
+open documents so progress, marks and views follow the books. The chosen path
+is written to `%APPDATA%\jpdf\library-path.txt` for the uninstaller. External
+Explorer changes are picked up automatically (~800 ms while the Library page is
+visible) and via Refresh.
 Minimal header: title row with clickable `Library`
 title (returns to the root), then a 102 px header canvas row aligned to the grid's
 visual bounds: breadcrumbs start at the first card column, the quiet count sits
@@ -195,7 +205,16 @@ Recents) or Delete (books), plus Show in folder view in All books. A
 multi-selection shows one shared menu with only eligible actions: Reset book
 progress when every item is a book, Delete unless the managed Recents folder is
 selected (no menu opens when nothing is eligible). Del opens the same delete
-confirmation for the selection. New folder and
+confirmation for the selection. Inside a folder-shortcut target view
+(`LibrarySegment.shortcut_root`) all modifying actions — Delete, move,
+rename, New folder, Import file/folder, grouping and reorder — are disabled
+unless Settings → Library → `Allow changes inside folder shortcuts` is on
+(default off): the menu rows are greyed (`faint`) and hovering Delete/disabled
+rows shows the hint `Enable changes inside folder shortcuts in Settings →
+Library.`, and Del shows that hint as a toast. Deleting/renaming the folder
+shortcut card itself is always allowed and only touches the `.lnk` (never its
+target). Drops onto a folder-shortcut card are also gated by that setting
+because they modify the target folder. New folder and
 grouping/rename use an inline Windows-style name field on the folder card (text
 selected on focus; Enter or clicking outside commits, Esc cancels, no rename
 modal) — `LibraryBrowserState.inline_edit`. All deletes and reset progress open
@@ -227,8 +246,13 @@ non-Recents Library shortcut) behaves exactly like double-clicking it in the
 Library. External PDFs replace the workspace with a single crowned tab
 ignoring Remember tabs and splits, add a Recents shortcut, and show an
 **Add to Library** modal (No / Yes); Yes
-opens the Add PDF import popup (or the Settings importing preference) to save it
-into the Library, after which Remember tabs and splits tracks it. Multiple
+opens the imported book exactly like double-clicking its Library card (Copy mode
+rebinds the open external document and DB record/layout/conversations to the
+copied Library path with `Storage::rekey_book`, preserving page, view, marks and
+progress; Shortcut mode tracks the original file as a Library book), and when
+Remember tabs and splits is on it follows that book's remembered tabs/splits.
+When Remember tabs is off the already-open tab is kept so its reading position
+survives. Multiple
 instances are allowed (launch the exe again).
 
 **Workspace:** VS Code-style tabs and recursive splits. The workspace has one
@@ -270,9 +294,12 @@ canvas focuses that pane's active tab; clicking empty tab-strip space focuses
 the active tab in that strip; clicking empty chrome outside the tab strips (top
 bar, tool rail, status bar) clears it while control clicks keep it. With a
 focused tab only it changes; with no focused tab zoom (same relative step/Fit
-mode), layout Scroll/Pages and scroll direction (same mode/direction), rotate
-left/right (same rotation step per tab), and rail tool/colour buttons apply to
-every open tab. Navigation
+mode) applies only to the active tabs of the visible panes in the window the
+command comes from (`Workspace::visible_tabs()`; hidden tabs behind active tabs
+and tabs in other windows stay put; a pop-out's unfocused zoom affects only its
+active tab), layout Scroll/Pages and scroll direction (same
+mode/direction on all), rotate left/right (same rotation step per tab), and rail
+tool/colour buttons apply to every open tab. Navigation
 commands (page prev/next, typed page jumps, Home/End, PageUp/PageDown,
 reading-ribbon slider/ticks and bookmark jumps) when no tab is focused follow
 the document of the displayed main tab: every open tab showing that document
@@ -348,8 +375,12 @@ real providers or the real `%APPDATA%\jpdf`.
 
 AI is a workspace tab kind (`ai_tabs`, same tab strip/splits/pop-outs/workspace
 restore; saved as `ai_tabs` with per-tab `zoom` in `workspace.json`, no main-tab
-crown): rail Chat button and `A` open the book's AI tab, selection bar "Ask AI"
-(and the Ask tool `R` region drag) open it and send a crop/prompt to the composer.
+crown): rail Chat button and `A` open a fresh AI chat tab for the book (new
+draft conversation id, session id and empty history — never another
+conversation's context), selection bar "Ask AI" (and the Ask tool `R` region
+drag) open it and send a crop/prompt to the composer. Existing conversations are
+reopened explicitly from the Clock Conversations popover; only the tab-strip `+`
+(or a restored duplicate) shares a conversation id.
 Opening via those AI tools puts the AI tab in its own side-by-side pane on the
 right rather than as a new tab inside the PDF's pane: reuse an existing pane that
 holds only AI tabs, otherwise split the active pane to the right 50/50; an
@@ -409,7 +440,9 @@ supports it.
 AI image thumbnails (decoded PNGs in transcript user turns or composer chips)
 are clickable: they open a foreground `egui::Modal` over `pal.scrim` showing the
 image fitted to the current window with a 32 px margin (never upscaled, 4 px
-radius + 1 px `hairline`). The modal content wraps the image tightly so clicking
+radius + 1 px `hairline`). PNG decoding runs on background worker threads (max
+2 at a time) and the finished image is uploaded on a later frame; `ImageTextureCache`
+is a bounded LRU (24 textures). The modal content wraps the image tightly so clicking
 the image itself does nothing while clicking outside or pressing Esc closes it;
 it blocks stage input and shortcuts in that window and works in AI pop-outs too.
 Non-PNG/undecodable attachments keep their flat placeholder and are not clickable.
@@ -430,10 +463,13 @@ draft, `ai_ensure_conversation_saved` inserts the SQLite record using the AI
 title, book/tab provider+model+session+created_at, marks all matching tabs
 saved and persists history/overlays; cancelled or failed drafts stay unsaved and
 later saved turns persist normally. Duplicate AI tabs on one conversation stay
-in sync: `HistoryUpdated` updates all matching tabs, title/saved/completion
+in sync and share the parsed `history`/`entries` through `Arc` snapshots
+(`HistoryUpdated` parses once and reuses it across matching tabs): `HistoryUpdated`
+updates all matching tabs, title/saved/completion
 paths loop every matching tab, and a second send in the same conversation is
-blocked with a toast while another tab is running. Multiple conversations per
-book live in SQLite
+blocked with a toast while another tab is running. Different conversations
+never share history or parsed entries; restored duplicates reuse the first
+restored tab's history/entries. Multiple conversations per book live in SQLite
 (`ai_conversations` + `ai_conversation_state(history, overlays)`):
 create, reopen, rename, delete, and search; each stores its own
 provider/model/effort/session id. The Clock/Conversations popover has an
@@ -471,8 +507,9 @@ dependency-free LaTeX → Unicode/rich-text runs (`\(…\)`, `$…$`, `\[…\]`,
 roots, Greek/operators). Tools are PDF-only plus the first-turn-only hidden
 `set_conversation_title` naming tool:
 `list_open_documents`, `get_document_info`, `get_outline`, `search_document`,
-`get_page_text`, `get_selection`, `get_marks`, `navigate_to_page` (transient: never
-writes reading progress), `draw_rectangle`, `highlight_text`, `add_temporary_note`,
+`get_page_text`, `get_selection`, `get_marks`, `navigate_to_page` (transient:
+changes only the live viewer `page`; never updates `workspace_page`,
+`workspace.json`, remembered book layouts or saved reading progress), `draw_rectangle`, `highlight_text`, `add_temporary_note`,
 `clear_overlays`, plus `render_page`/`render_region` only when the selected model
 `supports_images`. No shell, filesystem, web or coding tools. Temporary overlays
 (rectangles/highlights/notes) are conversation-scoped, painted with tokens only and
@@ -621,25 +658,25 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/icons.rs` | 24-unit vector icons painted with egui shapes (includes `Crown` for main tabs). Add new icons here (update `Icon::COUNT`). |
 | `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates, AI, and the AI providers subpage); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing; `+` duplicates the conversation into another AI tab on AI panes or opens the PDF picker on PDF tabs), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon for PDF panes; conversation-title top bar with AI transcript zoom and a quiet AI status bar on AI panes), AI chat UI/compact composer, click-to-view image lightbox modal, searchable conversations popover, deferred draft conversations + AI title tool, duplicate-tab sync, multi-kind attachment pipeline and chips, conversation lifecycle, agent-event and PDF-tool dispatch, modals; open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
 | `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction, attached-file block headers + persistence markers), `agent.rs` (background turn loop + tool round-trips, hidden first-turn title tool/event), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/render/highlight worker + attachment text extraction), `tools.rs` (PDF tool schemas/prompt, title tool + sanitizer), `overlay.rs` (temporary overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
-| `src/ai_ui.rs` | AI transcript parser (`parse_history`, splitting attached-file blocks into chips), hand-rolled Markdown + LaTeX math renderer, PNG thumbnail texture cache with clickable thumbnails, model picker row, tool-name formatting. |
+| `src/ai_ui.rs` | AI transcript parser (`parse_history`, splitting attached-file blocks into chips), hand-rolled Markdown + LaTeX math renderer, background PNG decode + bounded LRU thumbnail texture cache with clickable thumbnails, model picker row, tool-name formatting. |
 | `src/history.rs` | Unified app undo/redo timeline: `HistoryEntry` (shared mark edits, scoped `ViewChange`s with `ViewSnapshot`s, `SelectionSnapshot` for active pane/tab/pop-out + `zoom_focus`), lazy coalescing (`close_pending`), `UndoCategories` ("Undo/Redo applies on") and pruning. |
 | `src/viewer.rs` | One view: stage painting, layout/anchor math, scroll engine, preview lookup, selection, markup tools, note popover, selection bar, scrollbars, per-view requests. |
 | `src/document.rs` | Shared per-PDF `Document` (`Rc<RefCell<Document>>`): book info, normalized marks, shared mark history routed into the app timeline via `attach_history`, shared page texture LRU, text-layer cache, failed-page sets, save state and dirty pages; unions desired render/text sets across views. |
 | `src/workspace.rs` | UI-independent workspace model: recursive split tree (`LayoutNode`), panes/tab strips, active pane/tab, drop-zone hit testing, divider layout and ratio clamping, pop-out descriptors, pane rect layout, serde round-trip and tests. |
-| `src/library.rs` | Folder-backed Library: `Documents\jpdf\Library` root (`JPDF_DATA_DIR\Library` when set), scan folders/PDFs/`.lnk` shortcuts (unsupported ignored; Recents always first; `.jpdf-order` custom folder order), Shell Link COM shortcut create/resolve (no extra crates), copy/group/move/delete helpers, Recents shortcut creation. |
+| `src/library.rs` | Folder-backed Library: default `Documents\jpdf\Library` root or custom setting (`JPDF_DATA_DIR\Library` when set), `library-path.txt` marker for the uninstaller, move-library contents, scan folders/PDFs/`.lnk` shortcuts (unsupported ignored; Recents always first; `.jpdf-order` custom folder order), Shell Link COM shortcut create/resolve (Windows-only, no extra crates), copy/group/move/delete helpers, Recents shortcut creation. |
 | `src/covers.rs` | One background worker that renders first-page cover bitmaps for the library (keyed by normalized PDF path). |
 | `src/icon.rs` | Procedural app icon (rounded tile + red geometric J + baseline) in two colour variants: dark (charcoal tile, white baseline) and light (inverted: white tile, hairline ring, charcoal baseline; same red J). Feeds the theme-matched in-app wordmark textures, the runtime window/taskbar icon (follows the theme), `assets/jpdf.ico` (dark variant), the exe resource and the installer. |
 | `src/shell.rs` | Windows shell hand-off: opens `ms-settings:defaultapps?registeredAppUser=jpdf` via `ShellExecuteW` (no window, no console flash) and HTTPS-only `open_url` for links (ChatGPT usage, sign-in). `REGISTERED_APP_NAME` must match the installer's `RegisteredApplications` value name. |
 | `src/update.rs` | Update rules: GitHub release parsing, strict `vMAJOR.MINOR.PATCH` comparison, bundled release notes, `updates.json` state, verified download + staging, PowerShell updater script + hidden launch. |
-| `src/http.rs` + `src/sha256.rs` | WinHTTP FFI client (TLS, system proxy, redirects, buffered GET/POST, 64 KiB streaming and cancellable SSE streams) and a dependency-free SHA-256 for asset digest checks and OAuth PKCE. Other OSes get a clear error. |
-| `src/engine/` | Worker pool, generation-aware multi-document job queue (`open_document`/`close_generation`/`request_render_for`/`request_text_for`/`retain_desired_multi`), hayro wrapper, compact text layer. |
-| `src/model.rs`, `src/storage.rs` | Marks, rotations, zoom/layout types, SQLite schema/API (books/progress, marks, settings incl. import preference + Recents + AI defaults, per-book layouts `book_layouts`, AI conversations/state `ai_conversations` incl. `effort` + `search_text` index + `ai_conversation_state`, fresh schema creation with no migrations, ranked local conversation search). |
+| `src/http.rs` + `src/sha256.rs` | WinHTTP FFI client (TLS, system proxy, redirects, buffered GET/POST, 64 KiB streaming and cancellable SSE streams) and a dependency-free SHA-256 for asset digest checks and OAuth PKCE. Windows-only (no cfg stubs). |
+| `src/engine/` | Worker pool, generation-aware multi-document job queue (`open_document`/`close_generation`/`request_render_for`/`request_text_for`/`retain_desired_multi`/`drain_limited`), hayro wrapper, compact text layer. |
+| `src/model.rs`, `src/storage.rs` | Marks, rotations, zoom/layout types, SQLite schema/API (books/progress, marks, settings incl. import preference + Recents + shortcut-change safety + custom Library folder + AI defaults, per-book layouts `book_layouts`, AI conversations/state `ai_conversations` incl. `effort` + `search_text` index + `ai_conversation_state`, fresh schema creation with no migrations, ranked local conversation search, `rekey_book` and `move_library_paths`). |
 | `build.rs` + `assets/jpdf.ico` + `examples/gen_icon.rs` | Build-time Windows resources (icon + version info via build-only `winresource`); `cargo run --release --example gen_icon` regenerates the multi-size `.ico` from `src/icon.rs`. |
 | `assets/fonts/` | Bundled Source Sans 3 Regular / SemiBold / Bold (OFL, licence in `OFL.txt`) embedded into `jpdf.exe` by `theme::install_fonts`. |
 | `installer/jpdf.iss` + `installer/build.ps1` | Inno Setup 6.3+ per-user installer (PDF handler registration, uninstaller, default-app prompt) and one-command build to `dist\jpdf.exe` + `dist\jpdf-setup-<version>.exe`. |
 | `RELEASE_NOTES.md` | Notes for the upcoming release; bundled into `jpdf.exe` (offline release notes) and published as the GitHub release body. |
-| `scripts/prepare_release.py` + `tests/test_release.py` | Release prep (patch auto-bump, Cargo.toml version, generated notes if unchanged) and its Python unit tests. |
-| `.github/workflows/release.yml` | Push to `release` (or manual dispatch): tests, prepares version/notes, builds `jpdf.exe` + installer, tags, syncs `master`, publishes GitHub release assets. |
+| `scripts/prepare_release.py` + `tests/test_release.py` | Release prep (patch auto-bump, Cargo.toml version, generated notes from `feat:`/`fix:`/`perf:` commits only if unchanged, sentence-cased/deduplicated) and its Python unit tests. |
+| `.github/workflows/release.yml` | Push to `release` (or manual dispatch): read-only `build` job (fmt/clippy/serial tests, prepares version/notes, builds `jpdf.exe` + installer, uploads artifacts) and write-token `publish` job (tags, syncs `master`, publishes GitHub release assets); read-only build never gets a write token. |
 
 ### Layout metrics (`theme::metrics`)
 
@@ -952,7 +989,15 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   the Library.", Undo/Redo applies on, Default zoom,
   Default layout, Default scroll direction: Vertical / Horizontal), Library
   (When importing: Ask every time default / Shortcut / Copy; Recents folder
-  switch default on), Marks (Group marks by: By mark default / By page;
+  switch default on; `Allow changes inside folder shortcuts` switch default off
+  / "Delete, move, rename or import files inside folder shortcut folders.";
+  `Library folder` row showing the current path with a Secondary "Change"
+  button that opens a folder picker, then a 430 px confirmation modal
+  "Change Library folder?" (`No` / primary `Yes` plus a `Move current content to
+  the new path` checkbox, default on; Yes without moving leaves the old files
+  in place and switches views; moving calls `library::move_library_contents`,
+  rewrites SQLite paths with `Storage::move_library_paths` and rekeys open
+  documents/layouts/AI tabs), Marks (Group marks by: By mark default / By page;
   Multiple bookmarks switch default off), Appearance (Theme), Memory (Page
   cache), Windows (Default PDF app → "Set as default"), and Updates
   ("Check for updates" / "Version X · checks GitHub at launch and from here." /
@@ -1050,13 +1095,22 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   a layered soft shadow (6 steps). Do not reintroduce blur/glow.
 - Textures are requested by exact pixel size and deduplicated; zoom re-renders after
   140 ms. Keep this behaviour.
+- The page layout is cached by `(stage, zoom, layout, rotation, scroll direction,
+  page for Pages, scroll)` and reused on idle/hover frames; annotations are
+  borrowed during painting instead of cloning the full mark list every frame;
+  the layout cost test for 2,000 pages must stay green.
 
 ## Performance & memory invariants
 
 Previous memory work is load-bearing; keep it intact:
 
-- Windows builds wgpu with only `dx12, parking_lot`; eframe's default features stay
-  off; `system_font_fallback: false`. Source Sans 3 (Regular / SemiBold / Bold) is
+- Windows-only build: `Cargo.toml` links `wgpu` directly with only `dx12,
+  parking_lot` (no Unix/macOS target dependency blocks); eframe features are
+  `accesskit`, `clipboard`, `default_fonts`, `links`,
+  `wgpu_no_default_features` (no `wayland`/`x11`); non-Windows cfg stubs in
+  `http.rs`, `shell.rs`, `library.rs`, `update.rs`, `storage.rs`, `ai/crypto.rs`,
+  `ai/clipboard.rs` and `app.rs` are removed. `system_font_fallback: false`.
+  Source Sans 3 (Regular / SemiBold / Bold) is
   bundled via `include_bytes!` from `assets/fonts/`; Consolas for shortcut hints is
   loaded from `%WINDIR%\Fonts` when present. Bundled egui fonts remain the fallback.
   Release profile: LTO, strip, panic=abort.
@@ -1073,7 +1127,9 @@ Previous memory work is load-bearing; keep it intact:
   backlog (cancelled text pages are removed from `text_requested` so they re-request
   when revisited). Results for pages no longer desired by any view of that document
   are dropped before GPU upload; stale results for closed generations are skipped.
-  Text extraction is requested only for on-screen pages while the Select tool is
+  `RenderManager::drain_limited` returns at most 4 page bitmaps per UI frame and
+  keeps the rest buffered (`ready`) while leaving `pending_pages` set so views
+  don't re-queue them; `has_ready_results` triggers the next frame. Text extraction is requested only for on-screen pages while the Select tool is
   active and always queues behind page renders. Idle workers that already parsed the
   document are preferred over cold workers (which would have to re-parse the PDF).
 - `TextPage` stores packed text + fixed 32-byte `TextGlyph`s; `MAX_CACHED_TEXT_PAGES
@@ -1092,11 +1148,22 @@ Previous memory work is load-bearing; keep it intact:
   covers are only queued while no viewer is showing, so background cover reads never
   compete with page rendering; going to the library with tabs still open resumes
   cover rendering because no stage is visible.
+- Workspace/book-layout persistence is debounced: `workspace_dirty` schedules
+  `save_workspace()` after 350 ms (`WORKSPACE_SAVE_DELAY`, coalescing bursts of
+  interactions; `on_exit` always flushes synchronously). Book progress saving
+  (`sync_data`) still writes immediately when a viewer marks a change and saves
+  `workspace_page` (never the transient AI `page`).
+- AI image PNG decoding runs on background threads (max 2 concurrent) and finished
+  textures upload on the next UI frame; `ImageTextureCache` keeps 24 entries.
+  Duplicate AI tabs of the same conversation share `Arc<Vec<Value>>` history and
+  `Arc<Vec<ChatEntry>>` parsed entries (parsed once per history update/restore).
 - **AI harness footprint:** no new runtime crates (WinHTTP streaming, in-tree
   SHA-256, existing `png`/`serde_json`, Windows CNG `bcrypt.dll`, DPAPI `crypt32.dll`,
   `user32.dll` clipboard reads). Agent turns run on a spawned thread; PDF tool work
-  runs on one `PdfWorker` thread (its own short-lived hayro parse per job, no caches
-  retained); sign-in/model/key checks run on background threads. Requests only carry
+  runs on one `PdfWorker` thread which caches the parsed `Pdf` for the current
+  path (reloaded when file metadata changes) plus up to 8 extracted text pages
+  for the duration of a turn, and clears that cache via `PdfJob::ClearCache`
+  once no AI tab is running; sign-in/model/key checks run on background threads. Requests only carry
   the newest two images inline and drop the oldest turns over budget (image parts
   count as a small fixed size, not base64 chars) while SQLite keeps the full
   transcript. Never keep rendered tool images/PDFs alive in extra
@@ -1151,12 +1218,15 @@ The installer is part of the product; keep it in sync with the app.
   Win11 this lands on Apps → Default apps → jpdf with the `.pdf` row (icon included).
   The in-app Settings → Windows → "Set as default" button opens the same page.
 - **Uninstall:** Inno removes files, unins000.*, shortcut, registry keys and the
-  Apps & Features entry (`UninstallDisplayIcon={app}\jpdf.exe`). `[Code]
-  CurUninstallStepChanged` shows a Yes/No prompt (default **No**) offering to also
-  delete `%APPDATA%\jpdf` app data (settings, reading positions, highlights,
-  notes, AI credentials); `Documents\jpdf\Library` is never deleted by the
-  uninstaller. Silent uninstalls (`UninstallSilent`) skip the prompt and always
-  keep app data. Never make data deletion the default.
+  Apps & Features entry (`UninstallDisplayIcon={app}\jpdf.exe`). Non-silent
+  uninstalls show a custom modal form (`CreateCustomForm`) with two
+  unchecked-by-default checkboxes — `Delete app data (...)` for
+  `%APPDATA%\jpdf` and `Delete Library folder` showing the effective Library path
+  read from `%APPDATA%\jpdf\library-path.txt` (falling back to
+  `{userdocs}\jpdf\Library`) — plus Uninstall (default) / Cancel;
+  `CurUninstallStepChanged(usUninstall)` deletes only what was checked. Silent
+  uninstalls (`UninstallSilent`) skip the form and delete neither app data nor
+  the Library folder. Never make data deletion the default.
 - **Icon pipeline:** edit `src/icon.rs`, run `cargo run --release --example gen_icon`
   (writes `assets/jpdf.ico`: DIB entries 16–128 px + PNG 256 px), commit the `.ico`,
   rebuild release (build.rs embeds icon + version fields) and rebuild the installer
@@ -1235,8 +1305,8 @@ Keep the behaviour contract intact:
   (GitHub asset downloads redirect to another host); `User-Agent: jpdf/<ver>`,
   `Accept: application/vnd.github+json` on the API request; 15 s API timeout,
   30 s download timeout. `src/sha256.rs` is a small in-tree SHA-256 (standard
-  test vectors). Do not add reqwest/ureq/rustls/sha2 crates; non-Windows builds
-  return "Updates are only supported on Windows.".
+  test vectors). Do not add reqwest/ureq/rustls/sha2 crates; jpdf is
+  Windows-only and the non-Windows cfg stubs were removed.
 - **Testing hook:** `JPDF_UPDATE_API_URL` overrides only the latest-release API
   URL (used by local mock servers for visual/E2E checks). Never remove the
   default derived from `GITHUB_REPOSITORY`, and never leave a real install/test
@@ -1250,27 +1320,26 @@ Keep the behaviour contract intact:
   dialogs only). The Downloading state is not closable.
 - **Release pipeline:** `.github/workflows/release.yml` triggers on pushes to the
   `release` branch and manual dispatch, and `.github/workflows/ci.yml` runs
-  `cargo check --all-targets`, `cargo test` and the Python release tests on
-  `master` pushes and pull requests. The release workflow checks out the event
-  commit, runs `cargo test` and the Python release tests, runs
-  `scripts/prepare_release.py` (refuses an already-tagged HEAD with no new
-  commits, auto patch bump relative to the newest `vX.Y.Z` tag unless
-  `Cargo.toml` was raised for a minor/major, writes the version into
-  `[package]`, regenerates NOTES from commit titles only when the file is
-  unchanged since the previous tag, otherwise validates/updates the
-  `What's new in jpdf vX.Y.Z` heading), verifies `Cargo.toml` via
-  `cargo metadata`, ensures Inno Setup 6, runs `installer/build.ps1` (which
-  writes `dist\jpdf.exe` and the setup file), verifies `assets/jpdf.ico` is not
-  stale, commits `Cargo.toml`/`Cargo.lock`/`RELEASE_NOTES.md` as
-  `chore: release vX` when needed, tags `vX`, merges `release` into `master`,
-  pushes release + master + tag atomically, and publishes the GitHub release
-  (latest) with `jpdf.exe` and `jpdf-setup-X.exe`. Keep `master` ahead of or
-  equal to `release`; work on `master`, push it first, then fast-forward
-  `release`; never force-push or rewrite a published tag. Edit
-  `RELEASE_NOTES.md` for deliberate notes (keep its "What's new in jpdf vX.Y.Z"
-  heading consistent with the release version) or leave it unchanged to let the
-  workflow generate notes from commit titles. `tests/test_release.py` must stay
-  green. Local test updates use `cargo test`, Python tests,
+  `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`,
+  `cargo check --all-targets`, `cargo test -- --test-threads=1` and the Python
+  release tests on `master` pushes and pull requests. The release workflow is
+  split into a read-only `build` job (no write token; same fmt/clippy/serial
+  tests, `scripts/prepare_release.py`, version verification, Inno Setup 6.3+
+  availability, `installer/build.ps1`, icon freshness check, then uploads
+  `dist/jpdf.exe`, `dist/jpdf-setup-X.exe`, `Cargo.toml`, `Cargo.lock` and
+  `RELEASE_NOTES.md` as an artifact) and a `publish` job (`contents: write`,
+  downloads the artifact, commits `chore: release vX` when needed, tags `vX`,
+  merges `release` into `master`, pushes release + master + tag atomically with
+  `git push --atomic`, and publishes the GitHub release with `gh`). The build job
+  never has a write token. `scripts/prepare_release.py` regenerates notes only
+  when `RELEASE_NOTES.md` is unchanged since the previous tag, from `feat:`,
+  `fix:` and `perf:` commit subjects only (optional scope accepted, type prefix
+  stripped, sentence-cased, deduplicated; docs/ci/chore/test/refactor and
+  unprefixed titles skipped), otherwise validates/updates the `What's new in
+  jpdf vX.Y.Z` heading. Keep `master` ahead of or equal to `release`; work on
+  `master`, push it first, then fast-forward `release`; never force-push or
+  rewrite a published tag. Edit `RELEASE_NOTES.md` for deliberate notes. `tests/test_release.py` must stay
+  green. Local test updates use `cargo test -- --test-threads=1`, Python tests,
   `installer/build.ps1`, and mock update servers.
 
 ### GitHub remote, pushing & publishing
@@ -1303,21 +1372,14 @@ Keep the behaviour contract intact:
   the run with `name == "Release jpdf"` and `head_branch == "release"`, and
   poll `GET .../actions/runs/{id}` about every 10 s until `status ==
   "completed"`; check `GET .../actions/runs/{id}/jobs` for step results. Expect
-  ~12 min, with "Build jpdf.exe and installer" as the long step. Steps: Test
-  app and release versioning (`cargo test` + Python tests) → Prepare version
-  and release notes (`scripts/prepare_release.py`: patch bump relative to the
-  newest tag unless `Cargo.toml` was raised; regenerates notes from non-release
-  commit titles only if `RELEASE_NOTES.md` is unchanged since the previous tag)
-  → Verify prepared version (`cargo metadata`) → Ensure Inno Setup 6 is
-  available (choco fallback) → Build jpdf.exe and installer
-  (`installer/build.ps1`, copy to `dist\jpdf.exe`) → Commit, tag, and sync
-  master (commit `Cargo.toml`/`Cargo.lock`/`RELEASE_NOTES.md` as
-  `chore: release vX` only when changed, tag `vX`, fetch `origin/master`, merge
-  `release` into it, `git push --atomic origin release master vX`) → Publish
-  release (`gh release create vX dist\jpdf.exe dist\jpdf-setup-X.exe
-  --verify-tag --title "jpdf vX" --notes-file RELEASE_NOTES.md --latest`). Any
-  test, build, merge or push failure stops the run before publishing; never
-  report a release until the run is `completed`/`success`.
+  ~12 min, with "Build jpdf.exe and installer" as the long step. Jobs: `build`
+  (read-only token: Check formatting, Lint, Test app and release versioning with
+  `cargo test -- --test-threads=1` + Python tests, Prepare version and release
+  notes, Verify prepared version, Ensure Inno Setup 6, Build jpdf.exe and
+  installer, Verify icon, Upload release artifacts) →
+  `publish` (write token: downloads the artifact, Commit, tag, and sync master,
+  Publish release). Any test, build, merge or push failure stops the run before
+  publishing; never report a release until the run is `completed`/`success`.
 - **Verify & sync after publishing:** `GET /releases/latest` must return the new
   `vX` tag with `draft: false`, `prerelease: false`, title `jpdf vX`, the notes
   body, and both assets (`jpdf.exe`, `jpdf-setup-X.exe`) with sizes and

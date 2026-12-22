@@ -6,7 +6,6 @@ pub struct ClipboardImage {
     pub bytes: Vec<u8>,
 }
 
-#[cfg(target_os = "windows")]
 pub fn read_image() -> Option<ClipboardImage> {
     use std::ffi::c_void;
 
@@ -105,11 +104,6 @@ pub fn read_image() -> Option<ClipboardImage> {
     result
 }
 
-#[cfg(not(target_os = "windows"))]
-pub fn read_image() -> Option<ClipboardImage> {
-    None
-}
-
 pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     {
@@ -194,7 +188,11 @@ pub fn decode_dib(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     } else {
         0
     };
-    let masks_bytes = if compression == 3 && header_size == 40 { 12 } else { 0 };
+    let masks_bytes = if compression == 3 && header_size == 40 {
+        12
+    } else {
+        0
+    };
     let pixel_offset = header_size
         .checked_add(masks_bytes)?
         .checked_add(palette_bytes)?;
@@ -206,7 +204,7 @@ pub fn decode_dib(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         (32, 0) | (32, 3) => 4usize,
         _ => return None,
     };
-    let row_stride = ((width as usize * bpp as usize + 31) / 32) * 4;
+    let row_stride = (width as usize * bpp as usize).div_ceil(32) * 4;
     let pixel_bytes = row_stride.checked_mul(height as usize)?;
     if pixel_offset.checked_add(pixel_bytes)? > data.len() {
         return None;

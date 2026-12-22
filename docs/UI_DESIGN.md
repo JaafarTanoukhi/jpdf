@@ -349,9 +349,10 @@ all-caps); concrete numerals for page counts.
   bookmark-logo markers on the track that jump to their page when clicked,
   tooltip "Page N of M · drag to jump"); status text right. When no tab is
   focused, the page/ribbon values come from the active document's main tab
-  viewer; rotate buttons, Scroll/Pages, scroll direction and zoom still apply to
-  every open tab (same layout/direction, each rotated by the same step), while navigation
-  (slider/ticks/bookmark jumps, page prev/next, typed jumps, Home/End,
+  viewer; rotate buttons, Scroll/Pages, scroll direction and layout apply to
+  every open tab (same layout/direction, each rotated by the same step), zoom
+  applies only to the active tabs of visible panes in the current window, while
+  navigation (slider/ticks/bookmark jumps, page prev/next, typed jumps, Home/End,
   PageUp/PageDown) applies to every open tab of the displayed main tab's
   document only — tabs of other documents must be focused explicitly. See the
   interaction rules below for the exact status order.
@@ -452,10 +453,13 @@ all-caps); concrete numerals for page counts.
     `hairline_soft`, `ink` `ui_medium` title. Clicking a tab focuses it (all
     per-view controls affect only it). Clicking the document stage/page/canvas
     focuses that pane's active tab; clicking empty tab-strip space focuses the
-    active tab in that strip; clicking empty chrome outside the tab strips — top
-    bar, tool rail or status bar — clears focus from all tabs. With no focused
+    active tab in that strip; clicking empty chrome outside the tab strips - top
+    bar, tool rail or status bar - clears focus from all tabs. With no focused
     tab zoom (wheel/pinch/shortcuts/zoom cluster/menu/Fit modes, same relative
-    step), layout Scroll/Pages and scroll direction, rotate left/right (same
+    step) applies only to the active tabs of visible panes in the originating
+    window (hidden tabs and other windows stay put; a pop-out's unfocused zoom
+    affects only its active tab), while layout Scroll/Pages and scroll direction,
+    rotate left/right (same
     rotation step) and rail tool/colour buttons apply to every open tab.
     Navigation (reading-ribbon
     slider/ticks/bookmark jumps, page prev/next, typed page jumps, Home/End,
@@ -624,7 +628,11 @@ all-caps); concrete numerals for page counts.
   "Remove N shortcuts?" and name the items, reset reads "Return N books to page 1
   next time they open."; Delete book on a shortcut explains the
   original stays; Reset progress returns the book to page 1 and keeps marks,
-  and also resets stored layout pages/live tabs.
+  and also resets stored layout pages/live tabs. Inside a folder-shortcut target
+  view modifying actions are greyed (`faint`) with `menu_item_disabled` rows;
+  hovering shows the tooltip "Enable changes inside folder shortcuts in Settings
+  → Library." until the setting is enabled, while the shortcut card itself can
+  always be removed/renamed as a `.lnk`.
 - **Inline folder naming/rename (Windows-style, no modals):** New folder creates
   `New folder` (unique) on disk immediately, then the folder card title becomes a
   focused 26 px input (`input_bg`, `accent` 1 px border, `ui_medium` 13.5) with
@@ -688,8 +696,10 @@ all-caps); concrete numerals for page counts.
   tabs/splits, adds a Recents shortcut, and
   shows the Add to Library modal (surface frame, 6 px radius, 20 px title, muted
   caption `Save "<name>" in the Library folder?`, Ghost No + Primary Yes); Yes
-  opens the existing Add PDF import modal (or applies the importing preference)
-  to save it in the Library.
+  imports the PDF and opens it like a Library card, rebinding the open document,
+  DB record, layouts and conversations to the copied Library path in Copy mode
+  (or tracking the original in Shortcut mode) so page, view, marks and progress
+  survive; Remember tabs/splits then keeps tracking it.
 - **Settings is a page, not a modal window**: same sidebar (Settings active),
   "Settings" heading in `ui_medium` 24 px + muted tagline "Reading, appearance and
   memory", centred column (max 680 px), groups as flat panels (radius 4, hairline, no
@@ -713,9 +723,14 @@ all-caps); concrete numerals for page counts.
     "For new books, and when a book has no saved view.", "Continuous scroll or one
     page at a time.", "Direction for Scroll layout in new books."
   - Library: When importing segmented (Ask every time default / Shortcut / Copy;
-    caption "Ask every time, add a shortcut, or copy into the Library folder.")
-    and Recents folder switch (default on; "Collect shortcuts to PDFs opened from
-    outside the Library.").
+    caption "Ask every time, add a shortcut, or copy into the Library folder."),
+    Recents folder switch (default on; "Collect shortcuts to PDFs opened from
+    outside the Library."), Allow changes inside folder shortcuts switch (default
+    off; caption "Delete, move, rename or import files inside folder shortcut
+    folders."), and Library folder row (path caption + Secondary "Change"
+    button opening a folder picker, then the 430 px confirmation modal "Change
+    Library folder?" with `No` / primary `Yes` and a "Move current content to
+    the new path" checkbox default on).
   - Marks: Group marks by segmented (By mark / By page; default By mark; shared
     with the Marks drawer toggle) and a Multiple bookmarks switch (default off;
     keeps more than one bookmark per book).

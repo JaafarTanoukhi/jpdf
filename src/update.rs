@@ -29,8 +29,7 @@ pub const BUNDLED_RELEASE_NOTES: &str = include_str!("../RELEASE_NOTES.md");
 
 /// Inno Setup uninstall entry created by `installer/jpdf.iss` (per-user HKCU).
 /// The updater keeps `DisplayVersion` in sync after an in-place update.
-const UNINSTALL_KEY: &str =
-    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{B6F1D0E2-7A4C-4E39-9C58-3D2A6F8B1E47}_is1";
+const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{B6F1D0E2-7A4C-4E39-9C58-3D2A6F8B1E47}_is1";
 
 const API_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -52,15 +51,25 @@ pub fn user_agent() -> String {
 
 /// Strict `[v]MAJOR.MINOR.PATCH` parsing (same rule as EtherDrop).
 pub fn version_tuple(value: &str) -> Result<[u64; 3], String> {
-    let parts = value.strip_prefix('v').unwrap_or(value).split('.').collect::<Vec<_>>();
-    if parts.len() != 3 || parts.iter().any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit())) {
-        return Err("Release versions must use vMAJOR.MINOR.PATCH, for example v1.0.1.".to_string());
+    let parts = value
+        .strip_prefix('v')
+        .unwrap_or(value)
+        .split('.')
+        .collect::<Vec<_>>();
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(
+            "Release versions must use vMAJOR.MINOR.PATCH, for example v1.0.1.".to_string(),
+        );
     }
     let mut out = [0u64; 3];
     for (slot, part) in out.iter_mut().zip(parts) {
-        *slot = part
-            .parse::<u64>()
-            .map_err(|_| "Release versions must use vMAJOR.MINOR.PATCH, for example v1.0.1.".to_string())?;
+        *slot = part.parse::<u64>().map_err(|_| {
+            "Release versions must use vMAJOR.MINOR.PATCH, for example v1.0.1.".to_string()
+        })?;
     }
     Ok(out)
 }
@@ -119,7 +128,8 @@ pub fn save_update_state(state: &UpdateState) -> Result<(), String> {
 
 pub fn save_state_to(path: &Path, state: &UpdateState) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| format!("Couldn't save update state: {error}"))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("Couldn't save update state: {error}"))?;
     }
     let json = serde_json::to_string(state).map_err(|error| error.to_string())?;
     std::fs::write(path, json).map_err(|error| format!("Couldn't save update state: {error}"))
@@ -154,7 +164,12 @@ fn interpret_release_response(
     if !(200..300).contains(&status) {
         let detail = serde_json::from_str::<serde_json::Value>(body)
             .ok()
-            .and_then(|value| value.get("message").and_then(|m| m.as_str()).map(str::to_string))
+            .and_then(|value| {
+                value
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string)
+            })
             .map(|message| message.trim().to_string())
             .filter(|message| !message.is_empty());
         return Err(match detail {
@@ -188,8 +203,8 @@ struct RawAsset {
 /// Parse the GitHub API `/releases/latest` payload. A newer release without
 /// the `jpdf.exe` asset is an error, matching EtherDrop's missing-asset rule.
 fn parse_release(body: &str, current_version: &str) -> Result<LatestRelease, String> {
-    let raw: RawRelease =
-        serde_json::from_str(body).map_err(|error| format!("Couldn't read GitHub's release information: {error}"))?;
+    let raw: RawRelease = serde_json::from_str(body)
+        .map_err(|error| format!("Couldn't read GitHub's release information: {error}"))?;
     let tag_version = version_tuple(&raw.tag_name)?;
     let asset = raw
         .assets
@@ -202,7 +217,9 @@ fn parse_release(body: &str, current_version: &str) -> Result<LatestRelease, Str
             digest: asset.digest.filter(|digest| !digest.is_empty()),
         });
     if tag_version > version_tuple(current_version)? && asset.is_none() {
-        return Err(format!("The latest release does not contain {RELEASE_ASSET} yet."));
+        return Err(format!(
+            "The latest release does not contain {RELEASE_ASSET} yet."
+        ));
     }
     let notes = raw
         .body
@@ -234,7 +251,8 @@ pub fn download_update(
         .map(|elapsed| elapsed.as_nanos())
         .unwrap_or(0);
     let staging = parent.join(format!(".jpdf-update-{}-{stamp}", std::process::id()));
-    std::fs::create_dir(&staging).map_err(|error| format!("Couldn't create the update folder: {error}"))?;
+    std::fs::create_dir(&staging)
+        .map_err(|error| format!("Couldn't create the update folder: {error}"))?;
     match download_into(&staging, asset, &mut on_progress) {
         Ok(()) => Ok(staging),
         Err(error) => {
@@ -292,7 +310,13 @@ fn download_into(
             }
             Ok(())
         };
-        http::download(&asset.url, &headers, DOWNLOAD_TIMEOUT, &mut on_status, &mut sink)?
+        http::download(
+            &asset.url,
+            &headers,
+            DOWNLOAD_TIMEOUT,
+            &mut on_status,
+            &mut sink,
+        )?
     };
     drop(file);
     if done != total || done == 0 {
@@ -405,17 +429,24 @@ pub fn launch_updater(staging: &Path, current_exe: &Path, version: &str) -> Resu
     let mut bytes = Vec::with_capacity(script.len() + 3);
     bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
     bytes.extend_from_slice(script.as_bytes());
-    std::fs::write(&script_path, bytes).map_err(|error| format!("Couldn't write the update script: {error}"))?;
+    std::fs::write(&script_path, bytes)
+        .map_err(|error| format!("Couldn't write the update script: {error}"))?;
     spawn_updater(&script_path, current_exe.parent())
 }
 
-#[cfg(target_os = "windows")]
 fn spawn_updater(script: &Path, folder: Option<&Path>) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut command = std::process::Command::new("powershell.exe");
     command
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ])
         .arg(script)
         .creation_flags(CREATE_NO_WINDOW);
     if let Some(folder) = folder {
@@ -425,11 +456,6 @@ fn spawn_updater(script: &Path, folder: Option<&Path>) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|error| format!("Couldn't start the updater: {error}"))
-}
-
-#[cfg(not(target_os = "windows"))]
-fn spawn_updater(_script: &Path, _folder: Option<&Path>) -> Result<(), String> {
-    Err("Updates are only supported on Windows.".to_string())
 }
 
 #[cfg(test)]
@@ -476,7 +502,11 @@ mod tests {
         for bad in ["v1.0", "v1.0.1-beta", "latest", "", "v1..2", "v1.0.x"] {
             assert!(version_tuple(bad).is_err(), "{bad} should be rejected");
         }
-        assert!(version_tuple("v1.0").unwrap_err().contains("vMAJOR.MINOR.PATCH"));
+        assert!(
+            version_tuple("v1.0")
+                .unwrap_err()
+                .contains("vMAJOR.MINOR.PATCH")
+        );
     }
 
     #[test]
@@ -504,11 +534,19 @@ mod tests {
 
         // Same or older versions are still returned so a manual check can show
         // the current notes, but they never require an asset.
-        let same = parse_release(&release_json("v1.0.0", Some("Old notes"), serde_json::json!([])), "1.0.0").unwrap();
+        let same = parse_release(
+            &release_json("v1.0.0", Some("Old notes"), serde_json::json!([])),
+            "1.0.0",
+        )
+        .unwrap();
         assert_eq!(same.version, "v1.0.0");
         assert_eq!(same.notes, "Old notes");
         assert!(same.asset.is_none());
-        let older = parse_release(&release_json("v0.9.0", None, serde_json::json!([])), "1.0.0").unwrap();
+        let older = parse_release(
+            &release_json("v0.9.0", None, serde_json::json!([])),
+            "1.0.0",
+        )
+        .unwrap();
         assert_eq!(older.version, "v0.9.0");
         assert_eq!(older.notes, "No update notes were provided.");
     }
@@ -522,23 +560,45 @@ mod tests {
         let body = release_json(
             "v1.0.1",
             Some("Notes"),
-            serde_json::json!([asset_json("jpdf-setup.exe", "https://example.test/x", 10, None)]),
+            serde_json::json!([asset_json(
+                "jpdf-setup.exe",
+                "https://example.test/x",
+                10,
+                None
+            )]),
         );
-        assert!(parse_release(&body, "1.0.0").unwrap_err().contains("does not contain"));
+        assert!(
+            parse_release(&body, "1.0.0")
+                .unwrap_err()
+                .contains("does not contain")
+        );
     }
 
     #[test]
     fn empty_or_missing_body_uses_default_notes() {
-        let empty = parse_release(&release_json("v1.0.0", Some("   "), serde_json::json!([])), "1.0.0").unwrap();
+        let empty = parse_release(
+            &release_json("v1.0.0", Some("   "), serde_json::json!([])),
+            "1.0.0",
+        )
+        .unwrap();
         assert_eq!(empty.notes, "No update notes were provided.");
-        let null = parse_release(&release_json("v1.0.0", None, serde_json::json!([])), "1.0.0").unwrap();
+        let null = parse_release(
+            &release_json("v1.0.0", None, serde_json::json!([])),
+            "1.0.0",
+        )
+        .unwrap();
         assert_eq!(null.notes, "No update notes were provided.");
     }
 
     #[test]
     fn release_response_statuses() {
-        assert_eq!(interpret_release_response(404, "{}", "1.0.0").unwrap(), None);
-        let forbidden = interpret_release_response(403, r#"{"message":"API rate limit exceeded"}"#, "1.0.0").unwrap_err();
+        assert_eq!(
+            interpret_release_response(404, "{}", "1.0.0").unwrap(),
+            None
+        );
+        let forbidden =
+            interpret_release_response(403, r#"{"message":"API rate limit exceeded"}"#, "1.0.0")
+                .unwrap_err();
         assert!(forbidden.contains("HTTP 403"), "{forbidden}");
         assert!(forbidden.contains("API rate limit exceeded"), "{forbidden}");
         let plain = interpret_release_response(500, "oops", "1.0.0").unwrap_err();
@@ -565,7 +625,13 @@ mod tests {
         let dir = test_dir("state");
         let path = dir.join("updates.json");
         assert_eq!(load_state_from(&path), UpdateState::default());
-        save_state_to(&path, &UpdateState { seen_version: Some("0.1.0".to_string()) }).unwrap();
+        save_state_to(
+            &path,
+            &UpdateState {
+                seen_version: Some("0.1.0".to_string()),
+            },
+        )
+        .unwrap();
         assert_eq!(
             load_state_from(&path),
             UpdateState {
@@ -582,7 +648,10 @@ mod tests {
 
     fn test_dir(name: &str) -> PathBuf {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("jpdf-update-test-{name}-{}-{id}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "jpdf-update-test-{name}-{}-{id}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -600,7 +669,9 @@ mod tests {
         {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
             let addr = listener.local_addr().expect("test server addr");
-            listener.set_nonblocking(true).expect("nonblocking listener");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking listener");
             let handle = thread::spawn(move || {
                 let deadline = Instant::now() + Duration::from_secs(10);
                 let mut served = 0;
@@ -685,13 +756,16 @@ mod tests {
         let server = serve_body("200 OK", data.clone());
         let asset = asset_for(&format!("{}/asset", server.base), &data, Some(digest));
         let mut progress = Vec::new();
-        let staging = download_update(&asset, &target, |event| progress.push(event)).expect("download");
+        let staging =
+            download_update(&asset, &target, |event| progress.push(event)).expect("download");
         assert!(staging.starts_with(&dir));
-        assert!(staging
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with(".jpdf-update-"));
+        assert!(
+            staging
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".jpdf-update-")
+        );
         assert_eq!(std::fs::read(staging.join("jpdf.exe")).unwrap(), data);
         assert_eq!(std::fs::read(&target).unwrap(), b"old executable");
         assert_eq!(progress.first().unwrap().done, 0);
@@ -710,14 +784,21 @@ mod tests {
         let target = dir.join("jpdf.exe");
         std::fs::write(&target, b"old").unwrap();
         let check_cleaned = |dir: &Path, target: &Path| {
-            let entries: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+            let entries: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
             assert_eq!(entries, vec![target.to_path_buf()]);
         };
 
         // Wrong checksum: valid size and MZ header, digest of different bytes.
         let data = b"MZgood executable".to_vec();
         let server = serve_body("200 OK", data.clone());
-        let asset = asset_for(&format!("{}/asset", server.base), &data, Some(sha256_digest(b"other")));
+        let asset = asset_for(
+            &format!("{}/asset", server.base),
+            &data,
+            Some(sha256_digest(b"other")),
+        );
         let error = download_update(&asset, &target, |_| {}).unwrap_err();
         assert!(error.contains("checksum does not match"), "{error}");
         check_cleaned(&dir, &target);
@@ -768,8 +849,13 @@ mod tests {
         let staging = Path::new(r"C:\Users\O'Brien\AppData\Local\Programs\jpdf\.jpdf-update-1");
         let target = Path::new(r"C:\Users\O'Brien\AppData\Local\Programs\jpdf\jpdf.exe");
         let script = updater_script(staging, target, "v0.2.0", 4242);
-        assert!(!script.contains('@'), "all placeholders must be substituted: {script}");
-        assert!(script.contains(r"$target = 'C:\Users\O''Brien\AppData\Local\Programs\jpdf\jpdf.exe'"));
+        assert!(
+            !script.contains('@'),
+            "all placeholders must be substituted: {script}"
+        );
+        assert!(
+            script.contains(r"$target = 'C:\Users\O''Brien\AppData\Local\Programs\jpdf\jpdf.exe'")
+        );
         assert!(script.contains(
             r"$staging = 'C:\Users\O''Brien\AppData\Local\Programs\jpdf\.jpdf-update-1'"
         ));

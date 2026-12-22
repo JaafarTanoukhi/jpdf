@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use super::crypto;
-use super::util::{random_uuid_v4, now_unix_secs};
+use super::util::{now_unix_secs, random_uuid_v4};
 
 fn process_lock() -> &'static Mutex<()> {
     static PROCESS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -80,7 +80,10 @@ impl ChatGptProfile {
     pub fn sharing_enabled(&self) -> bool {
         self.status == ProfileStatus::Connected
             && self.access_token.is_some()
-            && self.scopes.iter().any(|scope| scope == "chatgpt.tokens.use.direct")
+            && self
+                .scopes
+                .iter()
+                .any(|scope| scope == "chatgpt.tokens.use.direct")
     }
 
     pub fn display_label(&self) -> String {
@@ -275,7 +278,9 @@ impl CredentialStore {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                return Err(format!("Couldn't read the saved AI host identity ({error})."));
+                return Err(format!(
+                    "Couldn't read the saved AI host identity ({error})."
+                ));
             }
         }
         let id = format!("urn:uuid:{}", random_uuid_v4()?);
@@ -306,7 +311,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| "The AI storage path has no parent folder.".to_string())?;
-    fs::create_dir_all(parent).map_err(|error| format!("Couldn't create the AI data folder ({error})."))?;
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("Couldn't create the AI data folder ({error})."))?;
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -315,10 +321,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    let temp = parent.join(format!(
-        ".{name}.{}.{unique}.tmp",
-        std::process::id()
-    ));
+    let temp = parent.join(format!(".{name}.{}.{unique}.tmp", std::process::id()));
     let write_result = (|| -> Result<(), String> {
         let mut file = OpenOptions::new()
             .write(true)
@@ -350,7 +353,11 @@ impl FileLock {
         let started = Instant::now();
         loop {
             match OpenOptions::new().write(true).create_new(true).open(path) {
-                Ok(_) => return Ok(Self { path: path.to_path_buf() }),
+                Ok(_) => {
+                    return Ok(Self {
+                        path: path.to_path_buf(),
+                    });
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     if is_stale_lock(path) {
                         let _ = fs::remove_file(path);
@@ -391,7 +398,7 @@ fn is_stale_lock(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

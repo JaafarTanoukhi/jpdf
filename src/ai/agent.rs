@@ -199,8 +199,7 @@ fn resolve_request(
         ProviderId::ChatGpt => {
             let endpoints = match backend.chatgpt_endpoints.clone() {
                 Some(endpoints) => endpoints,
-                None => ChatGptEndpoints::production()
-                    .map_err(auth_failure)?,
+                None => ChatGptEndpoints::production().map_err(auth_failure)?,
             };
             let token = chatgpt::access_token_with(&backend.store, &endpoints, None)
                 .map_err(auth_failure)?;
@@ -212,16 +211,14 @@ fn resolve_request(
             ))
         }
         ProviderId::OpenCodeGo => {
-            let secrets = backend
-                .store
-                .load()
-                .map_err(auth_failure)?;
+            let secrets = backend.store.load().map_err(auth_failure)?;
             let key = secrets
                 .go_api_key
                 .filter(|key| !key.trim().is_empty())
                 .ok_or_else(|| {
                     auth_failure(
-                        "OpenCode Go isn't connected. Add a personal API key in Settings → AI.".to_string(),
+                        "OpenCode Go isn't connected. Add a personal API key in Settings → AI."
+                            .to_string(),
                     )
                 })?;
             let mut config =
@@ -235,7 +232,12 @@ fn resolve_request(
 }
 
 fn summarize_result(reply: &ToolReply) -> String {
-    let mut text = reply.result.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut text = reply
+        .result
+        .text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     let char_count = text.chars().count();
     if char_count > 220 {
         text = text.chars().take(220).collect::<String>();
@@ -248,7 +250,11 @@ fn summarize_result(reply: &ToolReply) -> String {
         text.push_str(&format!(
             "{} image{}",
             reply.result.images.len(),
-            if reply.result.images.len() == 1 { "" } else { "s" }
+            if reply.result.images.len() == 1 {
+                ""
+            } else {
+                "s"
+            }
         ));
     }
     if text.is_empty() {
@@ -417,12 +423,8 @@ pub fn run(job: AgentJob) {
         let mut reasoning_acc = String::new();
         let mut send_failed = false;
         let mut hidden_tool_calls: HashSet<String> = HashSet::new();
-        let response = responses::stream_response(
-            backend.provider,
-            &config,
-            &body,
-            &cancel,
-            &mut |event| {
+        let response =
+            responses::stream_response(backend.provider, &config, &body, &cancel, &mut |event| {
                 if send_failed {
                     return;
                 }
@@ -468,8 +470,7 @@ pub fn run(job: AgentJob) {
                     }
                     StreamEvent::Completed { .. } => {}
                 }
-            },
-        );
+            });
         if send_failed {
             return;
         }
@@ -516,7 +517,10 @@ pub fn run(job: AgentJob) {
                 let reply = ToolReply::error(
                     "Stopped: the tool step limit was reached. Answer with what you already have.",
                 );
-                history.push(responses::function_call_output_item(&call.call_id, &reply.result));
+                history.push(responses::function_call_output_item(
+                    &call.call_id,
+                    &reply.result,
+                ));
             }
             let _ = sink.history(&history);
             let error = ProviderError {
@@ -566,7 +570,10 @@ pub fn run(job: AgentJob) {
                     }
                 }
             };
-            history.push(responses::function_call_output_item(&call.call_id, &reply.result));
+            history.push(responses::function_call_output_item(
+                &call.call_id,
+                &reply.result,
+            ));
             // If cancel arrived while the tool was running, answer the remaining calls too.
             if cancel.is_cancelled() {
                 cancelled_during_tools = true;
@@ -613,7 +620,9 @@ mod tests {
             let recorded = Arc::clone(&bodies);
             let handle = std::thread::spawn(move || {
                 for response in responses {
-                    let Ok((mut stream, _)) = listener.accept() else { break };
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                     let mut raw = Vec::new();
                     let mut chunk = [0u8; 4096];
@@ -669,8 +678,8 @@ mod tests {
             if let Some(handle) = self.handle.take() {
                 let _ = handle.join();
             }
-            let bodies = self.bodies.lock().unwrap().clone();
-            bodies
+
+            self.bodies.lock().unwrap().clone()
         }
     }
 
@@ -777,7 +786,9 @@ mod tests {
                     assert_eq!(name, "get_page_text");
                     assert_eq!(arguments["page"], 2);
                     requested = true;
-                    reply.send(ToolReply::text("Page 2 text: nested fractions.")).unwrap();
+                    reply
+                        .send(ToolReply::text("Page 2 text: nested fractions."))
+                        .unwrap();
                 }
                 Ok(AgentEvent::HistoryUpdated { history, .. }) => {
                     last_history = history;
@@ -793,8 +804,12 @@ mod tests {
         assert!(requested, "agent should request the PDF tool");
         assert!(completed, "agent should complete its answer");
         assert!(
-            last_history.iter().any(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output")
-                && item.get("output").and_then(Value::as_str) == Some("Page 2 text: nested fractions.")),
+            last_history
+                .iter()
+                .any(|item| item.get("type").and_then(Value::as_str)
+                    == Some("function_call_output")
+                    && item.get("output").and_then(Value::as_str)
+                        == Some("Page 2 text: nested fractions.")),
             "history: {last_history:?}"
         );
         let bodies = server.finish();
@@ -805,14 +820,18 @@ mod tests {
         assert_eq!(first_body["stream"], true);
         assert_eq!(first_body["reasoning"]["effort"], "max");
         assert_eq!(first_body["input"][0]["role"], "user");
-        assert!(first_body["input"][0]["content"].as_array().is_some_and(|parts| {
-            parts.iter().any(|part| {
-                part["type"] == "input_text"
-                    && part["text"].as_str().is_some_and(|text| {
-                        text == "Attached file \"notes.txt\" (Text · 10 B):\nextra notes"
+        assert!(
+            first_body["input"][0]["content"]
+                .as_array()
+                .is_some_and(|parts| {
+                    parts.iter().any(|part| {
+                        part["type"] == "input_text"
+                            && part["text"].as_str().is_some_and(|text| {
+                                text == "Attached file \"notes.txt\" (Text · 10 B):\nextra notes"
+                            })
                     })
-            })
-        }));
+                })
+        );
         let second_body: Value = serde_json::from_str(&bodies[1]).unwrap();
         assert_eq!(second_body["input"].as_array().unwrap().len(), 3);
         assert_eq!(second_body["input"][2]["type"], "function_call_output");
@@ -970,8 +989,10 @@ mod tests {
         assert!(
             last_history.iter().any(|item| {
                 item.get("type").and_then(Value::as_str) == Some("function_call_output")
-                    && (item.get("output").and_then(Value::as_str) == Some("Error: Cancelled by the user.")
-                        || item.get("output").and_then(Value::as_str) == Some("Cancelled by the user."))
+                    && (item.get("output").and_then(Value::as_str)
+                        == Some("Error: Cancelled by the user.")
+                        || item.get("output").and_then(Value::as_str)
+                            == Some("Cancelled by the user."))
             }),
             "history: {last_history:?}"
         );
@@ -1126,8 +1147,20 @@ mod tests {
         assert_eq!(body["input"][0]["type"], "additional_tools");
         assert_eq!(body["input"][0]["role"], "developer");
         assert_eq!(body["input"][1]["role"], "user");
-        for unsupported in ["temperature", "top_p", "max_output_tokens", "previous_response_id", "metadata", "truncation", "background", "conversation"] {
-            assert!(body.get(unsupported).is_none(), "unexpected field {unsupported}");
+        for unsupported in [
+            "temperature",
+            "top_p",
+            "max_output_tokens",
+            "previous_response_id",
+            "metadata",
+            "truncation",
+            "background",
+            "conversation",
+        ] {
+            assert!(
+                body.get(unsupported).is_none(),
+                "unexpected field {unsupported}"
+            );
         }
         assert_eq!(body["store"], false);
         assert_eq!(body["stream"], true);
@@ -1137,7 +1170,8 @@ mod tests {
     #[test]
     fn tool_availability_respects_image_capability() {
         let with_images: HashSet<&str> = tools::tool_specs(true).iter().map(|t| t.name).collect();
-        let without_images: HashSet<&str> = tools::tool_specs(false).iter().map(|t| t.name).collect();
+        let without_images: HashSet<&str> =
+            tools::tool_specs(false).iter().map(|t| t.name).collect();
         assert!(with_images.contains("render_page"));
         assert!(without_images.contains("get_page_text"));
         assert!(!without_images.contains("render_page"));

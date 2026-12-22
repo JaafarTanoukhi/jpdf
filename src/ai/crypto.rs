@@ -7,16 +7,10 @@
 use std::ffi::c_void;
 
 /// Generate cryptographically secure random bytes.
-#[cfg(target_os = "windows")]
 pub fn random_bytes(len: usize) -> Result<Vec<u8>, String> {
     #[link(name = "bcrypt")]
     unsafe extern "system" {
-        fn BCryptGenRandom(
-            algorithm: *mut c_void,
-            buffer: *mut u8,
-            len: u32,
-            flags: u32,
-        ) -> i32;
+        fn BCryptGenRandom(algorithm: *mut c_void, buffer: *mut u8, len: u32, flags: u32) -> i32;
     }
     const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
     let len_u32 = u32::try_from(len).map_err(|_| "Random buffer is too large.".to_string())?;
@@ -39,17 +33,10 @@ pub fn random_bytes(len: usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-#[cfg(not(target_os = "windows"))]
-pub fn random_bytes(_len: usize) -> Result<Vec<u8>, String> {
-    Err("AI features are only supported on Windows.".to_string())
-}
-
-#[cfg(target_os = "windows")]
 fn nt_error(context: &str, status: i32) -> String {
     format!("{context} (Windows status 0x{:08X}).", status as u32)
 }
 
-#[cfg(target_os = "windows")]
 fn wide(text: &str) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     std::ffi::OsStr::new(text)
@@ -59,7 +46,6 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 /// Encrypt bytes for the current Windows user with DPAPI.
-#[cfg(target_os = "windows")]
 pub fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
     #[repr(C)]
     struct DataBlob {
@@ -128,7 +114,6 @@ pub fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-#[cfg(target_os = "windows")]
 pub fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
     #[repr(C)]
     struct DataBlob {
@@ -152,8 +137,8 @@ pub fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
     }
     const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
-    let len =
-        u32::try_from(ciphertext.len()).map_err(|_| "Encrypted secret is too large.".to_string())?;
+    let len = u32::try_from(ciphertext.len())
+        .map_err(|_| "Encrypted secret is too large.".to_string())?;
     if len == 0 {
         return Err("Saved credentials are empty.".to_string());
     }
@@ -196,19 +181,8 @@ pub fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-#[cfg(not(target_os = "windows"))]
-pub fn dpapi_protect(_plaintext: &[u8]) -> Result<Vec<u8>, String> {
-    Err("AI features are only supported on Windows.".to_string())
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn dpapi_unprotect(_ciphertext: &[u8]) -> Result<Vec<u8>, String> {
-    Err("AI features are only supported on Windows.".to_string())
-}
-
 /// Verify an RS256 JWT signature against a JWK's base64url modulus/exponent.
 /// Returns `Ok(false)` when the signature does not match.
-#[cfg(target_os = "windows")]
 pub fn verify_rs256(
     jwk_n: &str,
     jwk_e: &str,
@@ -253,12 +227,8 @@ pub fn verify_rs256(
             flags: u32,
         ) -> i32;
         fn BCryptHashData(hash: *mut c_void, input: *const u8, input_len: u32, flags: u32) -> i32;
-        fn BCryptFinishHash(
-            hash: *mut c_void,
-            output: *mut u8,
-            output_len: u32,
-            flags: u32,
-        ) -> i32;
+        fn BCryptFinishHash(hash: *mut c_void, output: *mut u8, output_len: u32, flags: u32)
+        -> i32;
         fn BCryptDestroyHash(hash: *mut c_void) -> i32;
     }
 
@@ -298,7 +268,10 @@ pub fn verify_rs256(
     let exponent_raw =
         super::util::base64url_decode(jwk_e).map_err(|_| "Invalid JWK exponent.".to_string())?;
     fn trim(bytes: &[u8]) -> &[u8] {
-        let first = bytes.iter().position(|byte| *byte != 0).unwrap_or(bytes.len());
+        let first = bytes
+            .iter()
+            .position(|byte| *byte != 0)
+            .unwrap_or(bytes.len());
         &bytes[first..]
     }
     let modulus = trim(&modulus_raw);
@@ -359,14 +332,25 @@ pub fn verify_rs256(
         BCryptOpenAlgorithmProvider(&mut hash_alg, sha_alg.as_ptr(), std::ptr::null(), 0)
     };
     if status != 0 {
-        return Err(nt_error("Couldn't open the Windows SHA-256 provider", status));
+        return Err(nt_error(
+            "Couldn't open the Windows SHA-256 provider",
+            status,
+        ));
     }
     let hash_alg = Alg(hash_alg);
 
     let mut hash = std::ptr::null_mut();
     // SAFETY: hash is a valid out-pointer; no hash object buffer is needed.
     let status = unsafe {
-        BCryptCreateHash(hash_alg.0, &mut hash, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0)
+        BCryptCreateHash(
+            hash_alg.0,
+            &mut hash,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            0,
+            0,
+        )
     };
     if status != 0 {
         return Err(nt_error("Couldn't create the SHA-256 hash", status));
@@ -415,19 +399,9 @@ pub fn verify_rs256(
     Ok(status == 0)
 }
 
-#[cfg(not(target_os = "windows"))]
-pub fn verify_rs256(
-    _jwk_n: &str,
-    _jwk_e: &str,
-    _signing_input: &[u8],
-    _signature: &[u8],
-) -> Result<bool, String> {
-    Err("AI features are only supported on Windows.".to_string())
-}
-
 /// Test-only RSA signing helper: generates an ephemeral CNG key pair so OAuth
 /// and ID-token tests can sign real RS256 tokens against a local JWKS server.
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(test)]
 pub(crate) mod test_support {
     use std::ffi::c_void;
 
@@ -467,12 +441,8 @@ pub(crate) mod test_support {
             flags: u32,
         ) -> i32;
         fn BCryptHashData(hash: *mut c_void, input: *const u8, input_len: u32, flags: u32) -> i32;
-        fn BCryptFinishHash(
-            hash: *mut c_void,
-            output: *mut u8,
-            output_len: u32,
-            flags: u32,
-        ) -> i32;
+        fn BCryptFinishHash(hash: *mut c_void, output: *mut u8, output_len: u32, flags: u32)
+        -> i32;
         fn BCryptDestroyHash(hash: *mut c_void) -> i32;
         fn BCryptSignHash(
             key: *mut c_void,
@@ -493,6 +463,10 @@ pub(crate) mod test_support {
         pub jwk_n: String,
         pub jwk_e: String,
     }
+    // SAFETY: test-only helper; CNG key handles are used by one thread in tests
+    // (or under a mutex) and the raw pointers are never dereferenced in Rust.
+    unsafe impl Send for SigningKey {}
+    unsafe impl Sync for SigningKey {}
 
     impl SigningKey {
         pub fn generate() -> Self {
@@ -501,39 +475,54 @@ pub(crate) mod test_support {
             let public_blob = super::wide("RSAPUBLICBLOB");
             let mut rsa_alg = std::ptr::null_mut();
             let mut sha_alg = std::ptr::null_mut();
-            assert_eq!(unsafe {
-                BCryptOpenAlgorithmProvider(&mut rsa_alg, rsa.as_ptr(), std::ptr::null(), 0)
-            }, 0);
-            assert_eq!(unsafe {
-                BCryptOpenAlgorithmProvider(&mut sha_alg, sha.as_ptr(), std::ptr::null(), 0)
-            }, 0);
+            assert_eq!(
+                unsafe {
+                    BCryptOpenAlgorithmProvider(&mut rsa_alg, rsa.as_ptr(), std::ptr::null(), 0)
+                },
+                0
+            );
+            assert_eq!(
+                unsafe {
+                    BCryptOpenAlgorithmProvider(&mut sha_alg, sha.as_ptr(), std::ptr::null(), 0)
+                },
+                0
+            );
             let mut key = std::ptr::null_mut();
-            assert_eq!(unsafe { BCryptGenerateKeyPair(rsa_alg, &mut key, 2048, 0) }, 0);
+            assert_eq!(
+                unsafe { BCryptGenerateKeyPair(rsa_alg, &mut key, 2048, 0) },
+                0
+            );
             assert_eq!(unsafe { BCryptFinalizeKeyPair(key, 0) }, 0);
             let mut len = 0u32;
-            assert_eq!(unsafe {
-                BCryptExportKey(
-                    key,
-                    std::ptr::null_mut(),
-                    public_blob.as_ptr(),
-                    std::ptr::null_mut(),
-                    0,
-                    &mut len,
-                    0,
-                )
-            }, 0);
+            assert_eq!(
+                unsafe {
+                    BCryptExportKey(
+                        key,
+                        std::ptr::null_mut(),
+                        public_blob.as_ptr(),
+                        std::ptr::null_mut(),
+                        0,
+                        &mut len,
+                        0,
+                    )
+                },
+                0
+            );
             let mut blob = vec![0u8; len as usize];
-            assert_eq!(unsafe {
-                BCryptExportKey(
-                    key,
-                    std::ptr::null_mut(),
-                    public_blob.as_ptr(),
-                    blob.as_mut_ptr(),
-                    len,
-                    &mut len,
-                    0,
-                )
-            }, 0);
+            assert_eq!(
+                unsafe {
+                    BCryptExportKey(
+                        key,
+                        std::ptr::null_mut(),
+                        public_blob.as_ptr(),
+                        blob.as_mut_ptr(),
+                        len,
+                        &mut len,
+                        0,
+                    )
+                },
+                0
+            );
             let exponent_len = u32::from_le_bytes(blob[8..12].try_into().unwrap()) as usize;
             let modulus_len = u32::from_le_bytes(blob[12..16].try_into().unwrap()) as usize;
             let exponent = &blob[24..24 + exponent_len];
@@ -554,24 +543,29 @@ pub(crate) mod test_support {
             }
             let sha = super::wide("SHA256");
             let mut hash = std::ptr::null_mut();
-            assert_eq!(unsafe {
-                BCryptCreateHash(
-                    self.sha_alg,
-                    &mut hash,
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                    0,
-                    0,
-                )
-            }, 0);
-            assert_eq!(unsafe {
-                BCryptHashData(hash, input.as_ptr(), input.len() as u32, 0)
-            }, 0);
+            assert_eq!(
+                unsafe {
+                    BCryptCreateHash(
+                        self.sha_alg,
+                        &mut hash,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        0,
+                    )
+                },
+                0
+            );
+            assert_eq!(
+                unsafe { BCryptHashData(hash, input.as_ptr(), input.len() as u32, 0) },
+                0
+            );
             let mut digest = [0u8; 32];
-            assert_eq!(unsafe {
-                BCryptFinishHash(hash, digest.as_mut_ptr(), digest.len() as u32, 0)
-            }, 0);
+            assert_eq!(
+                unsafe { BCryptFinishHash(hash, digest.as_mut_ptr(), digest.len() as u32, 0) },
+                0
+            );
             unsafe {
                 BCryptDestroyHash(hash);
             }
@@ -581,18 +575,21 @@ pub(crate) mod test_support {
             const BCRYPT_PAD_PKCS1: u32 = 0x0000_0002;
             let mut signature = vec![0u8; 256];
             let mut written = 0u32;
-            assert_eq!(unsafe {
-                BCryptSignHash(
-                    self.key,
-                    (&padding as *const Pkcs1PaddingInfo).cast::<c_void>(),
-                    digest.as_ptr(),
-                    digest.len() as u32,
-                    signature.as_mut_ptr(),
-                    signature.len() as u32,
-                    &mut written,
-                    BCRYPT_PAD_PKCS1,
-                )
-            }, 0);
+            assert_eq!(
+                unsafe {
+                    BCryptSignHash(
+                        self.key,
+                        (&padding as *const Pkcs1PaddingInfo).cast::<c_void>(),
+                        digest.as_ptr(),
+                        digest.len() as u32,
+                        signature.as_mut_ptr(),
+                        signature.len() as u32,
+                        &mut written,
+                        BCRYPT_PAD_PKCS1,
+                    )
+                },
+                0
+            );
             signature.truncate(written as usize);
             signature
         }
@@ -615,7 +612,7 @@ pub(crate) mod test_support {
     }
 }
 
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

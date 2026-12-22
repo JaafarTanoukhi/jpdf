@@ -14,7 +14,7 @@ const SIZES: [u32; 8] = [16, 24, 32, 40, 48, 64, 128, 256];
 /// A 32-bit icon image: BITMAPINFOHEADER + bottom-up BGRA pixels + 1-bit mask.
 fn dib_entry(size: u32, rgba: &[u8]) -> Vec<u8> {
     let n = size as usize;
-    let mask_row = (n + 31) / 32 * 4;
+    let mask_row = n.div_ceil(32) * 4;
     let xor_len = n * n * 4;
     let and_len = mask_row * n;
     let mut out = Vec::with_capacity(40 + xor_len + and_len);

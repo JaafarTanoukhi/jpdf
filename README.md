@@ -17,7 +17,9 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 **Library & settings**
 
 - Home sidebar (app icon + `jpdf` wordmark, **Quick open**, Library / Settings)
-  with a **real Windows folder-backed library** (`Documents\jpdf\Library`):
+  with a **real Windows folder-backed library** (`Documents\jpdf\Library` by
+  default, or a custom folder chosen in Settings → Library; changing it asks for
+  confirmation and can move the current content and stored book records):
   minimal header with clickable **Library** title and a **Folders / All books**
   segmented toggle on the canvas row, with the quiet count after the breadcrumb
   (or at the canvas start without one); no back button, action buttons or
@@ -58,7 +60,11 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   hidden `.jpdf-order` file in that folder; the managed **Recents** folder is
   always pinned first and never reordered. Dragging a folder onto another folder
   moves it inside. Rename folder in the folder menu also edits inline. Menu
-  labels and buttons have no trailing dots.
+  labels and buttons have no trailing dots. Inside a folder-shortcut target view
+  modifying actions (Delete, move, rename, New folder, Import, grouping, reorder)
+  are disabled by default and greyed with a hover hint until Settings → Library →
+  **Allow changes inside folder shortcuts** is enabled; removing the shortcut card
+  itself always only removes the `.lnk`.
 - All books lists every PDF recursively sorted by name; right-click there to
   switch back to folder view. Import PDFs/folders with a quick **Add shortcut /
   Copy** prompt (or pick a default in Settings → Library).
@@ -68,14 +74,17 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   replace the workspace with a single crowned tab ignoring Remember tabs and
   splits, add a shortcut to the managed **Recents** folder (hidden by a Settings
   switch while the real folder stays intact), and show an **Add to Library**
-  prompt (No / Yes); Yes opens the Add PDF popup (or follows the importing
-  preference) to save it in the Library. Multiple jpdf instances can run side by
-  side.
+  prompt (No / Yes); Yes imports it and opens it exactly like a Library card
+  (in Copy mode the open book's page, view, marks, progress and conversations are
+  rebound to the copied Library file; Remember tabs/splits then track it). Multiple
+  jpdf instances can run side by side.
 - **Settings is a page**, not a modal: Reading (reopen where I left off, remember
   view per book, remember tabs and splits per book — default on, reopen last
   session on launch — default off, default zoom,
   default layout, default scroll direction), Library (when importing: Ask every
-  time / Shortcut / Copy; Recents folder), Marks (group marks by — *By mark* by
+  time / Shortcut / Copy; Recents folder; Allow changes inside folder shortcuts
+  off by default; Library folder with a Change folder picker, confirmation
+  dialog and Move current content checkbox), Marks (group marks by - *By mark* by
   default, or *By page*; multiple bookmarks off by default), Appearance (System /
   Light / Dark theme — light and dark "Charcoal"), Memory (page cache slider),
   **Updates** (check for updates), and on Windows a **Windows** group with
@@ -108,10 +117,11 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   it (accent highlight), so per-view controls apply only to that tab; clicking
   the page or canvas focuses that pane's active tab, and clicking empty tab-strip
   space focuses the active tab in that strip. Clicking empty chrome outside the
-  tab strips (top bar, tool rail, status bar) clears tab focus; then zoom, layout
+  tab strips (top bar, tool rail, status bar) clears tab focus; then layout
   (Scroll/Pages) and scroll direction, rotation (same step per tab), and
-  tool/colour buttons apply to
-  every open tab, while navigation (page prev/next, typed jumps, Home/End,
+  tool/colour buttons apply to every open tab, while unfocused zoom applies only
+  to the active tab of each visible pane in the current window (hidden tabs and
+  other windows stay put). Navigation (page prev/next, typed jumps, Home/End,
   progress-bar slider/ticks and bookmark jumps) applies to every open tab of the
   displayed main tab's document — when unfocused, the page field and progress
   ribbon show the main tab's page/% so other documents' tabs stay put until
@@ -238,8 +248,9 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   OpenCode Go `capabilities.reasoning.effort`); only reported values are offered,
   and a selected effort is sent as `reasoning: { effort }` on requests for that
   model (Auto omits it).
-- **Per-book conversations** stored in jpdf's SQLite database: switch,
-  rename and delete conversations; each keeps its own model (with image/text
+- **Per-book conversations** stored in jpdf's SQLite database: opening AI chat
+  for a book starts a fresh conversation (new id, session and history); switch,
+  reopen, rename and delete saved conversations from the Clock popover; each keeps its own model (with image/text
   capability labels), stable session id and temporary overlays. A new chat is
   only a draft until its first reply arrives: the AI names the conversation
   itself with a short title on that first reply, then the conversation is saved
@@ -348,11 +359,12 @@ wizard. It is a **per-user install** - no administrator rights or UAC prompt:
   jpdf, or right-click a PDF → *Open with* → jpdf → *Always*.
 - **Uninstall**: Settings → Apps → Installed apps → jpdf → Uninstall (or right-click
   the Start Menu shortcut). The uninstaller removes the app, shortcut, registry
-  entries and file-type registration. It asks whether to also delete app data
-  (`%APPDATA%\jpdf`: settings, reading positions, highlights, notes and AI
-  credentials); **No** is the default, keeping the data for a later reinstall.
-  Your `Documents\jpdf\Library` folder is left untouched. Silent uninstalls
-  (`unins000.exe /VERYSILENT`) never prompt and keep the data.
+  entries and file-type registration. A dialog offers two checkboxes, both
+  unchecked by default: delete app data (`%APPDATA%\jpdf`: settings, reading
+  positions, highlights, notes and AI credentials) and delete the Library folder
+  (`Documents\jpdf\Library` or the custom folder remembered in
+  `%APPDATA%\jpdf\library-path.txt`). Silent uninstalls (`unins000.exe
+  /VERYSILENT`) never prompt and delete neither app data nor the Library folder.
 
 Rebuild the installer after changing the app (requires Rust and
 [Inno Setup 6.3+](https://jrsoftware.org/isdl.php)):
@@ -412,22 +424,32 @@ The repository uses the same release flow as EtherDrop, adapted to `master`:
 
 - Work on `master` first. `master` must contain every commit on `release` (equal
   or ahead, never behind). A push to `master` does not publish anything.
-- **Quick CI checks:** `.github/workflows/ci.yml` runs `cargo check --all-targets`,
-  `cargo test` and the Python release tests on pushes to `master` and pull requests.
+- **Quick CI checks:** `.github/workflows/ci.yml` runs `cargo fmt --all -- --check`,
+  `cargo clippy --all-targets -- -D warnings`, `cargo check --all-targets`,
+  `cargo test -- --test-threads=1` and the Python release tests on pushes to
+  `master` and pull requests. They also run locally (plus `cargo fmt --all` after
+  large changes); `cargo clippy --all-targets -- -D warnings` is the lint gate.
 - To publish, fast-forward `release` from `master` and push `release`. A push to
   `release` (or **Actions → Release jpdf → Run workflow**) runs
-  `.github/workflows/release.yml`, which:
-  1. runs `cargo test` and the Python release tests;
+  `.github/workflows/release.yml` in two jobs: a read-only **build** job (fmt,
+  clippy, serial `cargo test`, Python tests, version/notes preparation, installer
+  build, artifact upload) and a write-token **publish** job (downloads the
+  artifact, commits/tags, merges `release` into `master`, pushes atomically and
+  publishes the GitHub release). The build job runs:
+  1. formatting, clippy, `cargo test -- --test-threads=1` and the Python release tests;
   2. runs `scripts/prepare_release.py` - refuses an already-tagged HEAD with no
      new commits; the patch version increments automatically relative to the
      newest `vMAJOR.MINOR.PATCH` tag unless `[package] version` in `Cargo.toml`
-     was raised explicitly for a minor/major release; `Cargo.lock` and the
-     version are then built together;
+     was raised explicitly for a minor/major release; when `RELEASE_NOTES.md` is
+     unchanged since the previous tag, generated notes use only `feat:`, `fix:`
+     and `perf:` commit titles (type/scope stripped, sentence-cased,
+     deduplicated; docs/ci/chore/test/refactor skipped);
   3. builds `jpdf.exe` and the installer with `installer/build.ps1` (Inno Setup
-     6.3+ is installed on the runner if needed);
-  4. commits the version, `Cargo.lock` and `RELEASE_NOTES.md` as
-     `chore: release vX.Y.Z` when changed, tags `vX.Y.Z`, merges `release` into
-     `master` and pushes `release`, `master` and the tag atomically;
+     6.3+ is installed on the runner if needed) and uploads the build artifacts;
+  4. the **publish** job downloads the artifact, commits the version,
+     `Cargo.lock` and `RELEASE_NOTES.md` as `chore: release vX.Y.Z` when changed,
+     tags `vX.Y.Z`, merges `release` into `master` and pushes `release`,
+     `master` and the tag atomically, then
   5. publishes the GitHub release (marked latest) with **`jpdf.exe`** (the asset
      the updater downloads) and `jpdf-setup-X.Y.Z.exe` attached.
 - Edit **`RELEASE_NOTES.md`** before pushing to write the release notes (it is
@@ -457,7 +479,8 @@ target/release/jpdf.exe "C:\path\to\book.pdf"
 ```
 
 Without an argument it opens the Library page (folder-backed browser of
-`Documents\jpdf\Library`, with Quick open in the sidebar). The exe
+`Documents\jpdf\Library` by default, or the custom folder from Settings →
+Library, with Quick open in the sidebar). The exe
 embeds its icon and version info (`build.rs`, using the build-only `winresource`
 crate; if the Windows SDK resource compiler is missing the build still succeeds
 without the embedded resources).
@@ -474,7 +497,9 @@ cargo run --release --bin jpdf-cli -- bench <pdf> [pages] [width_px]
 ## Tests
 
 ```sh
-cargo test
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test -- --test-threads=1
 python -m unittest discover -s tests -p "test_*.py" -v   # release script tests
 ```
 
@@ -606,11 +631,14 @@ configurable cache budget in Settings.
 
 ## Where data lives
 
-- **Library files**: `Documents\jpdf\Library` (real Windows folders, PDF copies
-  and `.lnk` shortcuts); its managed `Recents` subfolder holds shortcuts to
+- **Library files**: `Documents\jpdf\Library` by default (or the custom Library
+  folder chosen in Settings → Library; real Windows folders, PDF copies and
+  `.lnk` shortcuts); its managed `Recents` subfolder holds shortcuts to
   quick-opened PDFs. Custom folder order lives in a hidden `.jpdf-order` file in
   each reordered folder. When `JPDF_DATA_DIR` is set (tests/portable), the Library
-  folder lives inside it instead.
+  folder lives inside it instead. The active Library path is also written to
+  `%APPDATA%\jpdf\library-path.txt` so the uninstaller offers to delete the right
+  folder.
 - Reading positions, marks, settings, remembered per-book layouts, AI
   conversations/overlays/search index (`ai_conversations.effort` and
   `ai_conversations.search_text`): `%APPDATA%\jpdf\jpdf.db` (SQLite). The schema

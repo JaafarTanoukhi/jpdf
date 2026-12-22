@@ -6,6 +6,9 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
+
+static CUSTOM_ROOT: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
 
 /// Hidden per-folder file storing a custom folder order: one on-disk folder
 /// entry name per line, in display order. Dot files are skipped by `scan_dir`.
@@ -35,8 +38,7 @@ pub fn write_folder_order(dir: &Path, names: &[String]) -> Result<(), String> {
     }
     let mut contents = names.join("\n");
     contents.push('\n');
-    std::fs::write(&path, contents)
-        .map_err(|error| format!("Couldn't save folder order: {error}"))
+    std::fs::write(&path, contents).map_err(|error| format!("Couldn't save folder order: {error}"))
 }
 
 /// Return the full folder order after removing `dragged` folders and inserting
@@ -58,10 +60,8 @@ pub fn reordered_folder_names_many(
         .filter(|name| is_dragged(name))
         .cloned()
         .collect();
-    let mut at = insert_at.min(names.len());
-    for name in block {
+    for (at, name) in (insert_at.min(names.len())..).zip(block) {
         names.insert(at, name);
-        at += 1;
     }
     names
 }
@@ -146,15 +146,118 @@ impl LibraryEntry {
 
 /// Root of the real Library folder. Uses Documents\jpdf\Library on Windows so
 /// clearing app caches never touches it; `JPDF_DATA_DIR` (tests/portable) keeps
-/// the Library inside that isolated folder instead.
-pub fn library_root() -> PathBuf {
+/// the Library inside that isolated folder instead. A custom setting overrides
+/// the default Documents location.
+pub fn default_library_root() -> PathBuf {
     if let Some(dir) = std::env::var_os("JPDF_DATA_DIR") {
         return PathBuf::from(dir).join("Library");
     }
     documents_dir().join("jpdf").join("Library")
 }
 
-#[cfg(target_os = "windows")]
+/// Resolve the `Settings.library_folder` string into an effective path.
+pub fn resolve_library_folder(setting: &str) -> PathBuf {
+    if std::env::var_os("JPDF_DATA_DIR").is_some() || setting.trim().is_empty() {
+        return default_library_root();
+    }
+    PathBuf::from(setting.trim())
+}
+
+pub fn set_custom_root(path: Option<PathBuf>) {
+    let lock = CUSTOM_ROOT.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = path;
+    }
+}
+
+pub fn library_root() -> PathBuf {
+    if let Some(dir) = std::env::var_os("JPDF_DATA_DIR") {
+        return PathBuf::from(dir).join("Library");
+    }
+    if let Some(root) = CUSTOM_ROOT
+        .get_or_init(|| RwLock::new(None))
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone())
+    {
+        return root;
+    }
+    default_library_root()
+}
+
+/// Small marker file the uninstaller reads to know which Library folder to
+/// offer to delete (custom folders are not discoverable from the uninstaller).
+pub fn library_root_marker_path() -> PathBuf {
+    crate::storage::data_dir().join("library-path.txt")
+}
+
+pub fn write_library_root_marker(root: &Path) {
+    let path = library_root_marker_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, root.to_string_lossy().as_bytes());
+}
+
+/// Move everything inside `old_root` into `new_root` (used when changing the
+/// Library folder with "Move current content" checked). Falls back to
+/// copy+delete across volumes and renames conflicts uniquely.
+pub fn move_library_contents(old_root: &Path, new_root: &Path) -> Result<(), String> {
+    let old_abs = absolute(old_root);
+    let new_abs = absolute(new_root);
+    if same_path(&old_abs, &new_abs) {
+        return Ok(());
+    }
+    let old_key = crate::storage::normalize_path(&old_abs)
+        .replace('/', "\\")
+        .to_lowercase();
+    let new_key = crate::storage::normalize_path(&new_abs)
+        .replace('/', "\\")
+        .to_lowercase();
+    if new_key.starts_with(&format!("{old_key}\\")) || old_key.starts_with(&format!("{new_key}\\"))
+    {
+        return Err("Choose a folder outside the current Library folder.".to_string());
+    }
+    std::fs::create_dir_all(&new_abs)
+        .map_err(|error| format!("Couldn't create {}: {error}", new_abs.display()))?;
+    let read = match std::fs::read_dir(&old_abs) {
+        Ok(read) => read,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("Couldn't read {}: {error}", old_abs.display())),
+    };
+    for item in read {
+        let item = item.map_err(|error| format!("Couldn't read {}: {error}", old_abs.display()))?;
+        let src = item.path();
+        let name = item.file_name().to_string_lossy().to_string();
+        let is_dir = item
+            .file_type()
+            .map(|kind| kind.is_dir())
+            .unwrap_or_else(|_| src.is_dir());
+        let mut dest = new_abs.join(&name);
+        if dest.exists() {
+            dest = unique_child(&new_abs, &name, is_dir);
+        }
+        move_path(&src, &dest, is_dir)
+            .map_err(|error| format!("Couldn't move {}: {error}", src.display()))?;
+    }
+    let _ = std::fs::remove_dir(&old_abs);
+    Ok(())
+}
+
+fn move_path(src: &Path, dest: &Path, is_dir: bool) -> Result<(), String> {
+    match std::fs::rename(src, dest) {
+        Ok(()) => Ok(()),
+        Err(_) if is_dir => {
+            copy_tree(src, dest)?;
+            std::fs::remove_dir_all(src).map_err(|error| error.to_string())
+        }
+        Err(_) => {
+            std::fs::copy(src, dest).map_err(|error| error.to_string())?;
+            std::fs::remove_file(src).map_err(|error| error.to_string())
+        }
+    }
+}
+
 fn documents_dir() -> PathBuf {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStringExt;
@@ -188,11 +291,6 @@ fn documents_dir() -> PathBuf {
             return PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
         }
     }
-    fallback_documents_dir()
-}
-
-#[cfg(not(target_os = "windows"))]
-fn documents_dir() -> PathBuf {
     fallback_documents_dir()
 }
 
@@ -307,7 +405,9 @@ fn scan_dir_with_recents(dir: &Path, recents: &Path) -> Vec<LibraryEntry> {
         }
         let Ok(meta) = std::fs::metadata(&path) else {
             // Broken shortcut/not accessible symlink: still try .lnk below.
-            if is_lnk(&path) && let Some(target) = resolve_shortcut(&path) {
+            if is_lnk(&path)
+                && let Some(target) = resolve_shortcut(&path)
+            {
                 let missing = !target.exists();
                 let is_dir = target.is_dir();
                 if is_dir || is_pdf(&target) {
@@ -366,8 +466,9 @@ fn scan_dir_with_recents(dir: &Path, recents: &Path) -> Vec<LibraryEntry> {
 #[derive(Clone, Debug)]
 pub struct NestedBook {
     pub entry: LibraryEntry,
-    /// Relative folders from the Library root (names and physical paths).
-    pub folders: Vec<(String, PathBuf)>,
+    /// Relative folders from the Library root: display name, physical path,
+    /// and whether the folder is a shortcut target (or inside one).
+    pub folders: Vec<(String, PathBuf, bool)>,
 }
 
 fn path_key(path: &Path) -> String {
@@ -427,7 +528,8 @@ pub fn preview_pdfs(dir: &Path, max: usize) -> Vec<PathBuf> {
 pub fn walk_books(root: &Path, include_recents: bool) -> Vec<NestedBook> {
     fn walk(
         dir: &Path,
-        folders: &mut Vec<(String, PathBuf)>,
+        folders: &mut Vec<(String, PathBuf, bool)>,
+        in_shortcut_target: bool,
         include_recents: bool,
         depth: usize,
         visited: &mut HashSet<String>,
@@ -448,8 +550,17 @@ pub fn walk_books(root: &Path, include_recents: bool) -> Vec<NestedBook> {
                 if depth == 0 && !include_recents && is_recents_dir(&entry.path) {
                     continue;
                 }
-                folders.push((entry.name.clone(), entry.target.clone()));
-                walk(&entry.target, folders, include_recents, depth + 1, visited, out);
+                let shortcut_root = in_shortcut_target || entry.shortcut;
+                folders.push((entry.name.clone(), entry.target.clone(), shortcut_root));
+                walk(
+                    &entry.target,
+                    folders,
+                    shortcut_root,
+                    include_recents,
+                    depth + 1,
+                    visited,
+                    out,
+                );
                 folders.pop();
             } else {
                 out.push(NestedBook {
@@ -462,7 +573,15 @@ pub fn walk_books(root: &Path, include_recents: bool) -> Vec<NestedBook> {
     let mut out = Vec::new();
     let mut visited = HashSet::new();
     let mut folders = Vec::new();
-    walk(root, &mut folders, include_recents, 0, &mut visited, &mut out);
+    walk(
+        root,
+        &mut folders,
+        false,
+        include_recents,
+        0,
+        &mut visited,
+        &mut out,
+    );
     out
 }
 
@@ -535,7 +654,7 @@ pub fn add_recent_shortcut(path: &Path) -> Result<PathBuf, String> {
 
 /// Move a file or folder into `dest_dir`, keeping its name (uniquified on
 /// conflict). Falls back to copy+remove across volumes.
-    /// Create a fresh uniquely-named folder under `parent`.
+/// Create a fresh uniquely-named folder under `parent`.
 pub fn create_unique_folder(parent: &Path, base_name: &str) -> Result<PathBuf, String> {
     let dest = unique_child(parent, base_name, true);
     std::fs::create_dir(&dest).map_err(|error| format!("Couldn't create folder: {error}"))?;
@@ -599,8 +718,7 @@ pub fn group_entries_into_new_folder(parent: &Path, items: &[PathBuf]) -> Result
         return Err("Nothing to group.".to_string());
     }
     let folder = unique_child(parent, "New folder", true);
-    std::fs::create_dir(&folder)
-        .map_err(|error| format!("Couldn't create folder: {error}"))?;
+    std::fs::create_dir(&folder).map_err(|error| format!("Couldn't create folder: {error}"))?;
     let mut moved: Vec<PathBuf> = Vec::new();
     for item in items {
         match move_entry_into(item, &folder) {
@@ -746,30 +864,15 @@ pub fn delete_entry(path: &Path) -> Result<(), String> {
 }
 
 /// Resolve a `.lnk` shortcut to its target path.
-#[cfg(target_os = "windows")]
 pub fn resolve_shortcut(path: &Path) -> Option<PathBuf> {
     win::resolve(path)
 }
 
-#[cfg(not(target_os = "windows"))]
-pub fn resolve_shortcut(_path: &Path) -> Option<PathBuf> {
-    None
-}
-
 /// Write a `.lnk` shortcut at `shortcut_path` pointing at `target`.
 pub fn create_shortcut(shortcut_path: &Path, target: &Path) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        win::create(shortcut_path, target)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (shortcut_path, target);
-        Err("Shortcuts are only supported on Windows.".to_string())
-    }
+    win::create(shortcut_path, target)
 }
 
-#[cfg(target_os = "windows")]
 mod win {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
@@ -856,7 +959,10 @@ mod win {
     }
 
     fn wide_path(path: &Path) -> Vec<u16> {
-        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
     unsafe fn query_interface(ptr: *mut c_void, iid: &Guid) -> Option<*mut c_void> {
@@ -886,7 +992,14 @@ mod win {
                 u32,
             ) -> i32 = std::mem::transmute(*vtable.add(3));
             let mut buf = vec![0u16; 32_768];
-            if get(link, buf.as_mut_ptr(), buf.len() as i32, std::ptr::null_mut(), 0) != 0 {
+            if get(
+                link,
+                buf.as_mut_ptr(),
+                buf.len() as i32,
+                std::ptr::null_mut(),
+                0,
+            ) != 0
+            {
                 return None;
             }
             let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
@@ -960,7 +1073,10 @@ mod win {
             )
         };
         if hr != 0 || link.is_null() {
-            return Err(format!("Couldn't create the shortcut (0x{:08X}).", hr as u32));
+            return Err(format!(
+                "Couldn't create the shortcut (0x{:08X}).",
+                hr as u32
+            ));
         }
         let link = ComPtr(link);
         // SAFETY: `link` is a live IShellLinkW; vtable slot 20 is SetPath.
@@ -972,7 +1088,10 @@ mod win {
             set_path(link.0, target_w.as_ptr())
         };
         if hr != 0 {
-            return Err(format!("Couldn't set the shortcut target (0x{:08X}).", hr as u32));
+            return Err(format!(
+                "Couldn't set the shortcut target (0x{:08X}).",
+                hr as u32
+            ));
         }
         // SAFETY: `link` is a live IShellLinkW.
         let persist = unsafe { query_interface(link.0, &IID_IPERSISTFILE) }
@@ -1086,7 +1205,11 @@ mod tests {
         // Even an order file that lists Recents elsewhere keeps it pinned first.
         write_folder_order(
             &dir,
-            &["Alpha".to_string(), "Recents".to_string(), "Zeta".to_string()],
+            &[
+                "Alpha".to_string(),
+                "Recents".to_string(),
+                "Zeta".to_string(),
+            ],
         )
         .unwrap();
         let entries = scan_dir_with_recents(&dir, &recents);
@@ -1127,7 +1250,11 @@ mod tests {
         rename_in_folder_order(&dir, "Beta", "Beta 2");
         assert_eq!(
             read_folder_order(&dir),
-            vec!["Alpha".to_string(), "Beta 2".to_string(), "Gamma".to_string()]
+            vec![
+                "Alpha".to_string(),
+                "Beta 2".to_string(),
+                "Gamma".to_string()
+            ]
         );
         remove_from_folder_order(&dir, "Gamma");
         assert_eq!(
@@ -1143,7 +1270,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
     fn pdf_shortcut_round_trips_and_is_listed_as_shortcut() {
         let dir = temp_dir("shortcut");
@@ -1170,7 +1296,10 @@ mod tests {
         assert!(!entries[0].is_dir);
         assert_eq!(entries[0].name, "Physics");
         assert!(entries[0].target.is_absolute());
-        assert_eq!(canonical_lower(&entries[0].target), canonical_lower(&target));
+        assert_eq!(
+            canonical_lower(&entries[0].target),
+            canonical_lower(&target)
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&target_dir).unwrap();
@@ -1182,11 +1311,23 @@ mod tests {
         std::fs::create_dir_all(dir.join("Alpha").join("Nested")).unwrap();
         std::fs::create_dir_all(dir.join("Empty")).unwrap();
         std::fs::write(dir.join("Root.pdf"), b"%PDF-1.4").unwrap();
-        std::fs::write(dir.join("Alpha").join("Nested").join("Deep.pdf"), b"%PDF-1.4").unwrap();
+        std::fs::write(
+            dir.join("Alpha").join("Nested").join("Deep.pdf"),
+            b"%PDF-1.4",
+        )
+        .unwrap();
         let root_books = walk_books(&dir, true);
         assert_eq!(root_books.len(), 2);
-        assert!(root_books.iter().any(|b| b.entry.name == "Deep" && b.folders.len() == 2));
-        assert!(root_books.iter().any(|b| b.entry.name == "Root" && b.folders.is_empty()));
+        assert!(
+            root_books
+                .iter()
+                .any(|b| b.entry.name == "Deep" && b.folders.len() == 2)
+        );
+        assert!(
+            root_books
+                .iter()
+                .any(|b| b.entry.name == "Root" && b.folders.is_empty())
+        );
         assert_eq!(preview_pdfs(&dir.join("Empty"), 3).len(), 0);
         assert_eq!(preview_pdfs(&dir, 3).len(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1201,7 +1342,10 @@ mod tests {
         let first = copy_pdf_into(&src, &dir).unwrap();
         let second = copy_pdf_into(&src, &dir).unwrap();
         assert_eq!(first.file_name().unwrap().to_string_lossy(), "Book.pdf");
-        assert_eq!(second.file_name().unwrap().to_string_lossy(), "Book (2).pdf");
+        assert_eq!(
+            second.file_name().unwrap().to_string_lossy(),
+            "Book (2).pdf"
+        );
         assert_eq!(std::fs::read(&first).unwrap(), b"one");
 
         let folder = src_dir.join("Course");
@@ -1247,5 +1391,25 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&src_dir).unwrap();
+    }
+
+    #[test]
+    fn move_library_contents_moves_tree_and_rejects_nested_target() {
+        let base = temp_dir("move-library");
+        let old_root = base.join("Old");
+        let new_root = base.join("New");
+        std::fs::create_dir_all(old_root.join("Course").join("Week 1")).unwrap();
+        std::fs::write(old_root.join("A.pdf"), b"a").unwrap();
+        std::fs::write(old_root.join("Course").join("Week 1").join("B.pdf"), b"b").unwrap();
+
+        assert!(move_library_contents(&old_root, &old_root.join("Nested")).is_err());
+        move_library_contents(&old_root, &new_root).unwrap();
+        assert!(!old_root.exists());
+        assert_eq!(std::fs::read(new_root.join("A.pdf")).unwrap(), b"a");
+        assert_eq!(
+            std::fs::read(new_root.join("Course").join("Week 1").join("B.pdf")).unwrap(),
+            b"b"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

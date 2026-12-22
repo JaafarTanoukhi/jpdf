@@ -21,7 +21,9 @@ use std::time::Instant;
 static PERF_LOCK: Mutex<()> = Mutex::new(());
 
 fn perf_guard() -> MutexGuard<'static, ()> {
-    PERF_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    PERF_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 // Budgets (milliseconds). Measured baseline at 900 px width on one worker:
@@ -106,7 +108,9 @@ fn analysis_book_math_pages_stay_fast() {
     let Some((avg, median, max, probe_ms)) =
         bench_book_pages("Analysis/Analysis Book.pdf", 4, 10, 900.0)
     else {
-        eprintln!("[perf] Analysis Book not found next to the repository — skipping real-book check");
+        eprintln!(
+            "[perf] Analysis Book not found next to the repository — skipping real-book check"
+        );
         return;
     };
     println!(
@@ -128,7 +132,9 @@ fn mechanics_book_figure_pages_stay_fast() {
     let Some((avg, median, max, probe_ms)) =
         bench_book_pages("Mechanics/Mechanics Book.pdf", 4, 10, 900.0)
     else {
-        eprintln!("[perf] Mechanics Book not found next to the repository — skipping real-book check");
+        eprintln!(
+            "[perf] Mechanics Book not found next to the repository — skipping real-book check"
+        );
         return;
     };
     println!(
@@ -148,7 +154,9 @@ fn mechanics_book_figure_pages_stay_fast() {
 fn mechanics_book_text_extraction_stays_fast() {
     let _guard = perf_guard();
     let Some(path) = book_path("Mechanics/Mechanics Book.pdf") else {
-        eprintln!("[perf] Mechanics Book not found next to the repository — skipping real-book check");
+        eprintln!(
+            "[perf] Mechanics Book not found next to the repository — skipping real-book check"
+        );
         return;
     };
     let bytes = Arc::new(std::fs::read(&path).expect("read book"));

@@ -303,10 +303,7 @@ pub fn parse_title_tool_arguments(arguments: &str) -> Option<String> {
 /// Normalize a model-supplied conversation title: one line, trimmed of quotes
 /// and trailing punctuation, capped at 60 characters.
 pub fn sanitize_generated_title(raw: &str) -> Option<String> {
-    let collapsed = raw
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let cleaned = collapsed
         .trim_matches(|ch| matches!(ch, '"' | '\'' | '`' | '“' | '”' | '‘' | '’'))
         .trim_end_matches(['.', ':', ';'])

@@ -7,15 +7,19 @@ on:
       - release
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: jpdf-release
   cancel-in-progress: false
 
 jobs:
-  release:
+  build:
     runs-on: windows-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -24,6 +28,8 @@ jobs:
         with:
           python-version: '3.14'
       - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          components: rustfmt, clippy
       - uses: actions/cache@v4
         with:
           path: |
@@ -33,10 +39,20 @@ jobs:
           key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-release-
+      - name: Check formatting
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Lint
+        shell: pwsh
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test app and release versioning
         shell: pwsh
         run: |
-          cargo test
+          cargo test -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s tests -p "test_*.py" -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -69,15 +85,43 @@ jobs:
         run: |
           .\installer\build.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Commit, tag, and sync master
+      - name: Verify icon is up to date
         shell: pwsh
-        env:
-          RELEASE_VERSION: ${{ steps.prepare.outputs.version }}
         run: |
           git diff --exit-code -- assets/jpdf.ico
           if ($LASTEXITCODE -ne 0) {
             throw "assets\jpdf.ico is out of date; run cargo run --release --example gen_icon and commit it."
           }
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-artifacts
+          path: |
+            dist/jpdf.exe
+            dist/jpdf-setup-${{ steps.prepare.outputs.version }}.exe
+            Cargo.toml
+            Cargo.lock
+            RELEASE_NOTES.md
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts
+          path: .
+      - name: Commit, tag, and sync master
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+        run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Cargo.toml Cargo.lock RELEASE_NOTES.md
@@ -105,7 +149,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ steps.prepare.outputs.version }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
         run: |
           gh release create "v$env:RELEASE_VERSION" "dist\jpdf.exe" "dist\jpdf-setup-$env:RELEASE_VERSION.exe" --verify-tag --title "jpdf v$env:RELEASE_VERSION" --notes-file RELEASE_NOTES.md --latest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

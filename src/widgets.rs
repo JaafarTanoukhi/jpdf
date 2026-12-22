@@ -8,8 +8,8 @@ use crate::model::{LayoutMode, MarkColor, ScrollDirection};
 use crate::theme::{Palette, fonts, popover_shadow};
 use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{
-    Align, Color32, CornerRadius, CursorIcon, FontId, Id, Layout, Pos2, Popup, PopupCloseBehavior,
-    PopupKind, Rect, RectAlign, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, FontId, Id, Layout, Popup, PopupCloseBehavior,
+    PopupKind, Pos2, Rect, RectAlign, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 pub fn text_width(ui: &Ui, text: &str, font: FontId) -> f32 {
@@ -35,8 +35,14 @@ pub fn icon_button(
     active: bool,
     enabled: bool,
 ) -> Response {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::splat(30.0), if enabled { Sense::click() } else { Sense::hover() });
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::splat(30.0),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
     let painter = ui.painter().with_clip_rect(ui.clip_rect());
     let hovered = enabled && response.hovered();
     let radius = CornerRadius::same(4);
@@ -44,7 +50,12 @@ pub fn icon_button(
         pal.faint
     } else if active {
         painter.rect_filled(rect, radius, pal.accent_soft);
-        painter.rect_stroke(rect.shrink(0.5), radius, Stroke::new(1.0, pal.accent_soft_border), StrokeKind::Inside);
+        painter.rect_stroke(
+            rect.shrink(0.5),
+            radius,
+            Stroke::new(1.0, pal.accent_soft_border),
+            StrokeKind::Inside,
+        );
         pal.accent_text
     } else if hovered {
         painter.rect_filled(rect, radius, pal.hover);
@@ -52,7 +63,13 @@ pub fn icon_button(
     } else {
         pal.muted
     };
-    paint_icon(&painter, Rect::from_center_size(rect.center(), Vec2::splat(17.0)), icon, fg, 1.6);
+    paint_icon(
+        &painter,
+        Rect::from_center_size(rect.center(), Vec2::splat(17.0)),
+        icon,
+        fg,
+        1.6,
+    );
     if enabled {
         hover_cursor(ui, &response);
     }
@@ -75,7 +92,11 @@ pub fn compact_icon_button(
 ) -> Response {
     let (rect, response) = ui.allocate_exact_size(
         Vec2::splat(28.0),
-        if enabled { Sense::click() } else { Sense::hover() },
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
     );
     let painter = ui.painter().with_clip_rect(ui.clip_rect());
     let hovered = enabled && response.hovered();
@@ -132,7 +153,10 @@ pub fn rail_button(
     let fg = if active {
         painter.rect_filled(rect, radius, pal.accent_soft);
         // Edge indicator: a second, non-colour cue at the rail's left edge.
-        let bar = Rect::from_min_size(pos2(rect.min.x - 6.0, rect.center().y - 9.0), vec2(2.0, 18.0));
+        let bar = Rect::from_min_size(
+            pos2(rect.min.x - 6.0, rect.center().y - 9.0),
+            vec2(2.0, 18.0),
+        );
         painter.rect_filled(bar, CornerRadius::same(1), pal.accent);
         pal.accent_text
     } else if response.hovered() {
@@ -141,7 +165,13 @@ pub fn rail_button(
     } else {
         pal.text
     };
-    paint_icon(&painter, Rect::from_center_size(rect.center(), Vec2::splat(18.0)), icon, fg, 1.65);
+    paint_icon(
+        &painter,
+        Rect::from_center_size(rect.center(), Vec2::splat(18.0)),
+        icon,
+        fg,
+        1.65,
+    );
     if response.hovered() {
         hover_cursor(ui, &response);
     }
@@ -199,7 +229,9 @@ pub fn button_width(ui: &Ui, label: &str, icon: Option<Icon>, min_width: f32) ->
     let label_width = text_width(ui, label, fonts::ui_medium(13.0));
     let icon_width = if icon.is_some() { 15.0 } else { 0.0 };
     let gap = if icon.is_some() { 6.0 } else { 0.0 };
-    (icon_width + gap + label_width + 24.0).max(min_width).max(30.0)
+    (icon_width + gap + label_width + 24.0)
+        .max(min_width)
+        .max(30.0)
 }
 
 /// Labelled button (30 px tall, 4 px radius).
@@ -219,8 +251,14 @@ pub fn button(
     let label_width = text_width(ui, label, font.clone());
     let icon_width = if icon.is_some() { icon_size } else { 0.0 };
     let gap = if icon.is_some() { 6.0 } else { 0.0 };
-    let width = (icon_width + gap + label_width + pad * 2.0).max(min_width).max(height);
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let width = (icon_width + gap + label_width + pad * 2.0)
+        .max(min_width)
+        .max(height);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), sense);
     let hovered = enabled && response.hovered();
     let painter = ui.painter().with_clip_rect(ui.clip_rect());
@@ -251,12 +289,20 @@ pub fn button(
             )
         }
         ButtonKind::Ghost => (
-            if hovered { pal.hover } else { Color32::TRANSPARENT },
+            if hovered {
+                pal.hover
+            } else {
+                Color32::TRANSPARENT
+            },
             None,
             if enabled { pal.text } else { pal.faint },
         ),
         ButtonKind::Danger => (
-            if hovered { pal.danger_bg } else { Color32::TRANSPARENT },
+            if hovered {
+                pal.danger_bg
+            } else {
+                Color32::TRANSPARENT
+            },
             Some(pal.danger_border),
             if enabled { pal.danger } else { pal.faint },
         ),
@@ -265,21 +311,35 @@ pub fn button(
         painter.rect_filled(rect, radius, fill);
     }
     if let Some(border) = border {
-        painter.rect_stroke(rect.shrink(0.5), radius, Stroke::new(1.0, border), StrokeKind::Inside);
+        painter.rect_stroke(
+            rect.shrink(0.5),
+            radius,
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
     }
     let content = icon_width + gap + label_width;
     let mut x = rect.center().x - content / 2.0;
     if let Some(icon) = icon {
         paint_icon(
             &painter,
-            Rect::from_center_size(pos2(x + icon_size / 2.0, rect.center().y), Vec2::splat(icon_size)),
+            Rect::from_center_size(
+                pos2(x + icon_size / 2.0, rect.center().y),
+                Vec2::splat(icon_size),
+            ),
             icon,
             fg,
             1.65,
         );
         x += icon_size + gap;
     }
-    painter.text(pos2(x, rect.center().y), eframe::egui::Align2::LEFT_CENTER, label, font, fg);
+    painter.text(
+        pos2(x, rect.center().y),
+        eframe::egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        fg,
+    );
     if enabled {
         hover_cursor(ui, &response);
     }
@@ -298,7 +358,11 @@ pub fn compact_action_button(
 ) -> Response {
     let (rect, response) = ui.allocate_exact_size(
         Vec2::splat(28.0),
-        if enabled { Sense::click() } else { Sense::hover() },
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
     );
     let hovered = enabled && response.hovered();
     let painter = ui.painter().with_clip_rect(ui.clip_rect());
@@ -328,12 +392,20 @@ pub fn compact_action_button(
             )
         }
         ButtonKind::Ghost => (
-            if hovered { pal.hover } else { Color32::TRANSPARENT },
+            if hovered {
+                pal.hover
+            } else {
+                Color32::TRANSPARENT
+            },
             None,
             if enabled { pal.text } else { pal.faint },
         ),
         ButtonKind::Danger => (
-            if hovered { pal.danger_bg } else { Color32::TRANSPARENT },
+            if hovered {
+                pal.danger_bg
+            } else {
+                Color32::TRANSPARENT
+            },
             Some(pal.danger_border),
             if enabled { pal.danger } else { pal.faint },
         ),
@@ -415,7 +487,11 @@ pub fn segmented<T: Copy + PartialEq>(
             pos2(rect.min.x + 2.0 + index as f32 * seg_w, rect.min.y + 2.0),
             vec2(seg_w, rect.size().y - 4.0),
         );
-        let response = ui.interact(seg, ui.scope_id().with(("segmented", index, label)), Sense::click());
+        let response = ui.interact(
+            seg,
+            ui.scope_id().with(("segmented", index, label)),
+            Sense::click(),
+        );
         let active = *value == selected;
         if active {
             painter.rect_filled(seg, CornerRadius::same(3), pal.surface);
@@ -437,7 +513,11 @@ pub fn segmented<T: Copy + PartialEq>(
             seg.center(),
             eframe::egui::Align2::CENTER_CENTER,
             *label,
-            if active { font_active.clone() } else { font.clone() },
+            if active {
+                font_active.clone()
+            } else {
+                font.clone()
+            },
             color,
         );
         if !active {
@@ -511,8 +591,7 @@ pub fn scroll_layout_switch(
     let scroll_button = Rect::from_min_size(pos2(x0, inner_y), vec2(button_w, inner_h));
     let pages = Rect::from_min_size(pos2(x0 + button_w, inner_y), vec2(button_w, inner_h));
     let scroll_content_w = scroll_text_w + SCROLL_ARROW_GAP + SCROLL_ARROW_ICON;
-    let scroll_content_left =
-        scroll_button.min.x + ((button_w - scroll_content_w) * 0.5).floor();
+    let scroll_content_left = scroll_button.min.x + ((button_w - scroll_content_w) * 0.5).floor();
     let scroll_text_right = scroll_content_left + scroll_text_w;
     let scroll_icon_left = scroll_text_right + SCROLL_ARROW_GAP;
     let scroll_icon_center = pos2(
@@ -606,7 +685,8 @@ pub fn scroll_layout_switch(
         painter.rect_filled(pages, seg_radius, pal.hover);
     }
 
-    let scroll_color = if scroll_active || scroll_resp.hovered() || arrow_resp.hovered() || is_open {
+    let scroll_color = if scroll_active || scroll_resp.hovered() || arrow_resp.hovered() || is_open
+    {
         pal.ink
     } else {
         pal.muted
@@ -719,9 +799,19 @@ pub fn switch(ui: &mut Ui, pal: &Palette, on: &mut bool, tooltip: &str) -> bool 
     let radius = CornerRadius::same(9);
     let hovered = response.hovered();
     let (fill, knob) = if *on {
-        (if hovered { pal.accent_hover } else { pal.accent }, pal.on_accent)
+        (
+            if hovered {
+                pal.accent_hover
+            } else {
+                pal.accent
+            },
+            pal.on_accent,
+        )
     } else {
-        (if hovered { pal.hover } else { pal.surface_alt }, pal.surface)
+        (
+            if hovered { pal.hover } else { pal.surface_alt },
+            pal.surface,
+        )
     };
     painter.rect_filled(track, radius, fill);
     painter.rect_stroke(
@@ -730,7 +820,11 @@ pub fn switch(ui: &mut Ui, pal: &Palette, on: &mut bool, tooltip: &str) -> bool 
         Stroke::new(1.0, if *on { fill } else { pal.hairline }),
         StrokeKind::Inside,
     );
-    let knob_x = if *on { track.max.x - 9.0 } else { track.min.x + 9.0 };
+    let knob_x = if *on {
+        track.max.x - 9.0
+    } else {
+        track.min.x + 9.0
+    };
     let knob_center = pos2(knob_x, track.center().y);
     // An "on" knob is white on the signal-red fill; the "off" knob is surface with a hairline.
     if *on {
@@ -740,7 +834,11 @@ pub fn switch(ui: &mut Ui, pal: &Palette, on: &mut bool, tooltip: &str) -> bool 
         painter.circle_stroke(knob_center, 6.0, Stroke::new(1.0, pal.hairline));
     }
     hover_cursor(ui, &response);
-    let response = if tooltip.is_empty() { response } else { response.on_hover_text(tooltip) };
+    let response = if tooltip.is_empty() {
+        response
+    } else {
+        response.on_hover_text(tooltip)
+    };
     if response.clicked() {
         *on = !*on;
         true
@@ -805,6 +903,38 @@ pub fn menu_item(
     response
 }
 
+/// Disabled row inside a popover menu, showing a tooltip on hover.
+pub fn menu_item_disabled(
+    ui: &mut Ui,
+    pal: &Palette,
+    icon: Option<Icon>,
+    label: &str,
+    tooltip: &str,
+) -> Response {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+    let painter = ui.painter().with_clip_rect(ui.clip_rect());
+    let mut x = rect.min.x + 8.0;
+    if let Some(icon) = icon {
+        paint_icon(
+            &painter,
+            Rect::from_center_size(pos2(x + 7.5, rect.center().y), Vec2::splat(15.0)),
+            icon,
+            pal.faint,
+            1.55,
+        );
+        x += 15.0 + 8.0;
+    }
+    painter.text(
+        pos2(x, rect.center().y),
+        eframe::egui::Align2::LEFT_CENTER,
+        label,
+        fonts::ui(13.0),
+        pal.faint,
+    );
+    response.on_hover_text(tooltip)
+}
+
 /// Checkable row for a multi-pick popover list (settings "Undo/Redo applies
 /// on"). Shows a 14 px checkbox square on the right; returns the clickable
 /// response.
@@ -824,7 +954,8 @@ pub fn check_item(ui: &mut Ui, pal: &Palette, label: &str, checked: bool) -> Res
         fonts::ui(13.0),
         fg,
     );
-    let box_rect = Rect::from_center_size(pos2(rect.max.x - 16.0, rect.center().y), Vec2::splat(14.0));
+    let box_rect =
+        Rect::from_center_size(pos2(rect.max.x - 16.0, rect.center().y), Vec2::splat(14.0));
     if checked {
         painter.rect_filled(box_rect, CornerRadius::same(4), pal.accent);
         paint_icon(
@@ -977,13 +1108,25 @@ pub fn popover_frame(pal: &Palette) -> eframe::egui::Frame {
 }
 
 /// Small accent count badge (drawn on top of an icon button).
-pub fn paint_count_badge(painter: &eframe::egui::Painter, center: Pos2, count: usize, pal: &Palette) {
+pub fn paint_count_badge(
+    painter: &eframe::egui::Painter,
+    center: Pos2,
+    count: usize,
+    pal: &Palette,
+) {
     if count == 0 {
         return;
     }
-    let text = if count > 99 { "99+".to_string() } else { count.to_string() };
+    let text = if count > 99 {
+        "99+".to_string()
+    } else {
+        count.to_string()
+    };
     let font = fonts::ui_medium(9.0);
-    let text_w = painter.layout_no_wrap(text.clone(), font.clone(), pal.on_accent).size().x;
+    let text_w = painter
+        .layout_no_wrap(text.clone(), font.clone(), pal.on_accent)
+        .size()
+        .x;
     let radius = (text_w / 2.0 + 4.0).max(7.0);
     // Paper halo so the badge stays legible over the icon.
     painter.circle_filled(center, radius + 1.5, pal.surface);
@@ -1012,7 +1155,6 @@ pub fn paint_truncated(
         max_rows: 1,
         break_anywhere: true,
         overflow_character: Some('…'),
-        ..Default::default()
     };
     let galley = painter.layout_job(job);
     let size = galley.size();
@@ -1037,7 +1179,6 @@ pub fn paint_centered_truncated(
         max_rows: 1,
         break_anywhere: true,
         overflow_character: Some('…'),
-        ..Default::default()
     };
     let galley = painter.layout_job(job);
     let size = galley.size();
@@ -1046,6 +1187,7 @@ pub fn paint_centered_truncated(
 }
 
 /// Paint wrapped text clamped to `max_rows` lines, centered on `center_x`.
+#[allow(clippy::too_many_arguments)]
 pub fn paint_centered_clamped(
     painter: &eframe::egui::Painter,
     center_x: f32,

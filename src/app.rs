@@ -27,7 +27,9 @@ use crate::http::CancelToken;
 use crate::icon;
 use crate::icons::{Icon, paint_icon};
 use crate::library::{self, LibraryEntry};
-use crate::model::{Annotation, LayoutMode, MarkColor, NormPoint, NormRect, Rotation, ScrollDirection, ZoomMode};
+use crate::model::{
+    Annotation, LayoutMode, MarkColor, NormPoint, NormRect, Rotation, ScrollDirection, ZoomMode,
+};
 use crate::shell;
 use crate::storage::{
     AiConversationRecord, AiConversationSearchResult, BookRecord, DefaultZoom, ImportPreference,
@@ -40,10 +42,10 @@ use crate::viewer::{
 };
 use crate::widgets::{
     ButtonKind, button, button_width, check_item, compact_action_button, compact_icon_button,
-    icon_button, menu_divider, menu_item, paint_centered_clamped, paint_centered_truncated,
-    paint_clamped, paint_truncated, popover_frame, rail_button, scroll_layout_switch,
-    scroll_layout_switch_width, segmented, segmented_width, swatch_dot, switch, text_width,
-    toolbar_button, toolbar_button_width,
+    icon_button, menu_divider, menu_item, menu_item_disabled, paint_centered_clamped,
+    paint_centered_truncated, paint_clamped, paint_truncated, popover_frame, rail_button,
+    scroll_layout_switch, scroll_layout_switch_width, segmented, segmented_width, swatch_dot,
+    switch, text_width, toolbar_button, toolbar_button_width,
 };
 use crate::workspace::{
     DropZone, LayoutNode, Pane, PaneId, Popout, PopoutId, SplitAxis, TabId, Workspace,
@@ -52,9 +54,9 @@ use crate::workspace::{
 use eframe::egui::text::LayoutJob;
 use eframe::egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Key, KeyboardShortcut, Layout,
-    Margin, Modifiers, Order, Pos2, Popup, PopupCloseBehavior, PopupKind, Rect, RectAlign, Response,
-    RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, UiBuilder,
-    Vec2, ViewportBuilder, ViewportCommand, ViewportId, pos2, vec2,
+    Margin, Modifiers, Order, Popup, PopupCloseBehavior, PopupKind, Pos2, Rect, RectAlign,
+    Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
+    UiBuilder, Vec2, ViewportBuilder, ViewportCommand, ViewportId, pos2, vec2,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -99,6 +101,8 @@ enum AppCmd {
 struct LibrarySegment {
     name: String,
     path: PathBuf,
+    /// True when this segment is a folder shortcut target or inside one.
+    shortcut_root: bool,
 }
 
 /// Library presentation: the real folder browser or every book in one grid.
@@ -225,6 +229,16 @@ struct LibrarySelectionItem {
     nav: Option<Vec<LibrarySegment>>,
 }
 
+impl LibrarySelectionItem {
+    /// True when this item lives inside a folder shortcut target (its
+    /// containing folder breadcrumb belongs to a shortcut target).
+    fn in_shortcut_target(&self) -> bool {
+        self.nav
+            .as_ref()
+            .is_some_and(|nav| nav.iter().any(|segment| segment.shortcut_root))
+    }
+}
+
 /// One item in a multi-delete confirmation.
 #[derive(Clone, Debug)]
 struct LibraryDeleteItem {
@@ -257,6 +271,7 @@ struct LibraryUiActions {
     group_items: Option<Vec<PathBuf>>,
     reorder_folders: Option<(PathBuf, Vec<String>)>,
     rename_inline: Option<InlineRename>,
+    toast: Option<String>,
 }
 
 /// Small task dialogs for the folder-backed Library.
@@ -268,6 +283,7 @@ enum LibraryDialog {
         source: PathBuf,
         is_dir: bool,
         open_after: bool,
+        replace_workspace: bool,
         dest_dir: PathBuf,
     },
     ConfirmDeleteFolder {
@@ -289,6 +305,11 @@ enum LibraryDialog {
     },
     ConfirmResetProgressSelection {
         books: Vec<(String, String)>,
+    },
+    ChangeLibraryFolder {
+        old_root: PathBuf,
+        new_root: PathBuf,
+        move_content: bool,
     },
 }
 
@@ -503,6 +524,7 @@ fn ai_reasoning_section_ui(
     ui.add_space(4.0);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ai_tool_call_row_ui(
     ui: &mut Ui,
     pal: &Palette,
@@ -591,6 +613,7 @@ fn ai_tool_call_row_ui(
     ui.add_space(4.0);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ai_work_entry_ui(
     ui: &mut Ui,
     pal: &Palette,
@@ -667,23 +690,29 @@ fn ai_assistant_turn_ui(
         Some(ChatEntry::Assistant { text, .. }) if !text.trim().is_empty() => Some(end - 1),
         _ => None,
     };
-    let duration_ms = entries[start..end].iter().rev().find_map(|entry| match entry {
-        ChatEntry::Assistant { duration_ms, .. } => *duration_ms,
-        _ => None,
-    });
-    let has_work = entries[start..end].iter().enumerate().any(|(offset, entry)| {
-        let index = start + offset;
-        match entry {
-            ChatEntry::Assistant {
-                text, reasoning, ..
-            } => {
-                !reasoning.trim().is_empty()
-                    || (Some(index) != final_index && !text.trim().is_empty())
+    let duration_ms = entries[start..end]
+        .iter()
+        .rev()
+        .find_map(|entry| match entry {
+            ChatEntry::Assistant { duration_ms, .. } => *duration_ms,
+            _ => None,
+        });
+    let has_work = entries[start..end]
+        .iter()
+        .enumerate()
+        .any(|(offset, entry)| {
+            let index = start + offset;
+            match entry {
+                ChatEntry::Assistant {
+                    text, reasoning, ..
+                } => {
+                    !reasoning.trim().is_empty()
+                        || (Some(index) != final_index && !text.trim().is_empty())
+                }
+                ChatEntry::ToolCall { .. } => true,
+                ChatEntry::User { .. } => false,
             }
-            ChatEntry::ToolCall { .. } => true,
-            ChatEntry::User { .. } => false,
-        }
-    });
+        });
     if duration_ms.is_some() || has_work {
         let label = match duration_ms {
             Some(duration_ms) => {
@@ -700,14 +729,14 @@ fn ai_assistant_turn_ui(
             .id_salt(("jpdf-ai-worked-header", tab_id, start))
             .default_open(false)
             .show(ui, |ui| {
-                for index in start..end {
+                for (index, entry) in entries.iter().enumerate().take(end).skip(start) {
                     ai_work_entry_ui(
                         ui,
                         pal,
                         zoom,
                         tab_id,
                         index,
-                        &entries[index],
+                        entry,
                         tool_feedback,
                         Some(index) != final_index,
                     );
@@ -739,11 +768,7 @@ fn ai_live_turn_ui(
     tool_feedback: &HashMap<String, (String, bool)>,
 ) {
     ui.ctx().request_repaint_after(Duration::from_millis(250));
-    let elapsed_ms = live
-        .started_at
-        .elapsed()
-        .as_millis()
-        .min(u64::MAX as u128) as u64;
+    let elapsed_ms = live.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
     let label = format!("Working for {}", ai_ui::format_elapsed_ms(elapsed_ms));
     ui.push_id(("jpdf-ai-working", tab_id), |ui| {
         egui::CollapsingHeader::new(
@@ -754,17 +779,8 @@ fn ai_live_turn_ui(
         .id_salt(("jpdf-ai-working-header", tab_id))
         .default_open(false)
         .show(ui, |ui| {
-            for index in start..entries.len() {
-                ai_work_entry_ui(
-                    ui,
-                    pal,
-                    zoom,
-                    tab_id,
-                    index,
-                    &entries[index],
-                    tool_feedback,
-                    true,
-                );
+            for (index, entry) in entries.iter().enumerate().skip(start) {
+                ai_work_entry_ui(ui, pal, zoom, tab_id, index, entry, tool_feedback, true);
             }
             if !live.reasoning.trim().is_empty() {
                 ai_reasoning_section_ui(
@@ -812,8 +828,10 @@ struct AiTab {
     /// Provider-reported reasoning effort; empty means Auto.
     effort: String,
     session_id: String,
-    history: Vec<serde_json::Value>,
-    entries: Vec<ChatEntry>,
+    /// Shared between duplicate tabs of the same conversation; replaced as a
+    /// whole when the turn updates the history.
+    history: Arc<Vec<serde_json::Value>>,
+    entries: Arc<Vec<ChatEntry>>,
     composer_text: String,
     composer_images: Vec<ImageAttachment>,
     composer_files: Vec<ComposerFile>,
@@ -835,7 +853,8 @@ struct AiTab {
 
 impl AiTab {
     fn from_record(record: &AiConversationRecord, history: Vec<serde_json::Value>) -> Self {
-        let entries = ai_ui::parse_history(&history);
+        let history = Arc::new(history);
+        let entries = Arc::new(ai_ui::parse_history(&history));
         Self {
             conversation_id: record.id.clone(),
             created_at: record.created_at,
@@ -892,8 +911,8 @@ impl AiTab {
             model: self.model.clone(),
             effort: self.effort.clone(),
             session_id: self.session_id.clone(),
-            entries: ai_ui::parse_history(&self.history),
-            history: self.history.clone(),
+            entries: Arc::clone(&self.entries),
+            history: Arc::clone(&self.history),
             composer_text: String::new(),
             composer_images: Vec::new(),
             composer_files: Vec::new(),
@@ -1000,24 +1019,13 @@ struct TopbarResult {
     redo: bool,
 }
 
+#[derive(Default)]
 struct AiTopbarResult {
     cmd: Option<AppCmd>,
     zoom: Option<ZoomAction>,
     unfocus: bool,
     undo: bool,
     redo: bool,
-}
-
-impl Default for AiTopbarResult {
-    fn default() -> Self {
-        Self {
-            cmd: None,
-            zoom: None,
-            unfocus: false,
-            undo: false,
-            redo: false,
-        }
-    }
 }
 
 struct AiTopbarParams<'a> {
@@ -1163,6 +1171,8 @@ const UPDATE_CHECK_DELAY: Duration = Duration::from_millis(500);
 const STARTUP_NOTES_DELAY: Duration = Duration::from_millis(300);
 /// Retry cadence while another update dialog is open (EtherDrop's 1 s timers).
 const UPDATE_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// Coalesce bursts of workspace changes before writing workspace.json/book layouts.
+const WORKSPACE_SAVE_DELAY: Duration = Duration::from_millis(350);
 
 pub struct JpdfApp {
     storage: Storage,
@@ -1206,6 +1216,8 @@ pub struct JpdfApp {
     next_popout_id: PopoutId,
     show_library: bool,
     workspace_dirty: bool,
+    /// Deadline for the trailing workspace/book-layout save once dirty.
+    workspace_save_at: Option<Instant>,
     covers_paused: bool,
     window_title: String,
     tab_drag: Option<TabDrag>,
@@ -1281,7 +1293,8 @@ impl JpdfApp {
         let load_logo = |name: &str, variant: icon::Variant| {
             let (size, rgba) = icon::logo_texture_rgba(variant);
             let image = egui::ColorImage::from_rgba_unmultiplied([size, size], &rgba);
-            cc.egui_ctx.load_texture(name, image, TextureOptions::LINEAR)
+            cc.egui_ctx
+                .load_texture(name, image, TextureOptions::LINEAR)
         };
         let logo_dark = load_logo("jpdf-logo-dark", icon::Variant::Dark);
         let logo_light = load_logo("jpdf-logo-light", icon::Variant::Light);
@@ -1305,7 +1318,8 @@ impl JpdfApp {
         let now = Instant::now();
         // Like EtherDrop: release notes once per installed version (300 ms after
         // launch), then a quiet automatic release check (500 ms after launch).
-        let startup_notes_at = if update_state.seen_version.as_deref() == Some(update::APP_VERSION) {
+        let startup_notes_at = if update_state.seen_version.as_deref() == Some(update::APP_VERSION)
+        {
             None
         } else {
             Some(now + STARTUP_NOTES_DELAY)
@@ -1353,6 +1367,7 @@ impl JpdfApp {
             next_popout_id: 1,
             show_library: true,
             workspace_dirty: false,
+            workspace_save_at: None,
             covers_paused: false,
             window_title: "jpdf".to_string(),
             tab_drag: None,
@@ -1412,11 +1427,18 @@ impl JpdfApp {
 
     /// Logo texture matching the active theme (inverted tile in light mode).
     fn logo(&self, dark: bool) -> &TextureHandle {
-        if dark { &self.logo_dark } else { &self.logo_light }
+        if dark {
+            &self.logo_dark
+        } else {
+            &self.logo_light
+        }
     }
 
     /// Prepare the real Library folder: create it and scan the root folder.
     fn init_library(&mut self) {
+        let configured = library::resolve_library_folder(&self.settings.library_folder);
+        library::set_custom_root(Some(configured.clone()));
+        library::write_library_root_marker(&configured);
         let root = match library::ensure_root() {
             Ok(root) => root,
             Err(error) => {
@@ -1429,6 +1451,116 @@ impl JpdfApp {
         }
         self.library.nav = vec![library_root_segment(root.clone())];
         self.refresh_library();
+    }
+
+    /// Apply a confirmed Settings → Library folder change, optionally moving
+    /// all files and rewriting stored paths so progress, marks and layouts
+    /// follow the moved books.
+    fn apply_library_folder_change(
+        &mut self,
+        old_root: &Path,
+        new_root: &Path,
+        move_content: bool,
+    ) {
+        let old_norm = crate::storage::normalize_path(old_root);
+        let new_norm = crate::storage::normalize_path(new_root);
+        if old_norm.eq_ignore_ascii_case(&new_norm) {
+            return;
+        }
+        let new_path = PathBuf::from(&new_norm);
+        let mut records_error: Option<String> = None;
+        if move_content {
+            if let Err(error) = library::move_library_contents(Path::new(&old_norm), &new_path) {
+                self.set_toast(error);
+                return;
+            }
+            if let Err(error) = self
+                .storage
+                .move_library_paths(Path::new(&old_norm), Path::new(&new_norm))
+            {
+                records_error = Some(format!(
+                    "Library files moved, but book records couldn't be updated: {error}"
+                ));
+            }
+            let document_keys: Vec<String> = self.documents.keys().cloned().collect();
+            for key in document_keys {
+                if let Some(updated) = replace_library_path_prefix(&key, &old_norm, &new_norm)
+                    && let Some(doc) = self.documents.remove(&key)
+                {
+                    {
+                        let mut doc_ref = doc.borrow_mut();
+                        doc_ref.path = updated.clone();
+                        doc_ref.title = crate::storage::title_from_path(&updated);
+                    }
+                    self.documents.insert(updated, doc);
+                }
+            }
+            let layout_keys: Vec<String> = self.book_layouts.keys().cloned().collect();
+            for key in layout_keys {
+                if let Some(updated) = replace_library_path_prefix(&key, &old_norm, &new_norm)
+                    && let Some(layout) = self.book_layouts.remove(&key)
+                {
+                    self.book_layouts.insert(updated, layout);
+                }
+            }
+            for tab in self.ai_tabs.values_mut() {
+                if let Some(updated) =
+                    replace_library_path_prefix(&tab.book_path, &old_norm, &new_norm)
+                {
+                    tab.book_path = updated;
+                }
+            }
+            let active_keys: Vec<String> = self.ai_active_conversation.keys().cloned().collect();
+            for key in active_keys {
+                if let Some(updated) = replace_library_path_prefix(&key, &old_norm, &new_norm)
+                    && let Some(conversation) = self.ai_active_conversation.remove(&key)
+                {
+                    self.ai_active_conversation.insert(updated, conversation);
+                }
+            }
+        } else {
+            for doc in self.documents.values() {
+                let mut doc = doc.borrow_mut();
+                if replace_library_path_prefix(&doc.path, &old_norm, &new_norm).is_some() {
+                    doc.in_library = false;
+                }
+            }
+        }
+        self.settings.library_folder = new_norm;
+        if let Err(error) = self.storage.save_settings(&self.settings) {
+            records_error.get_or_insert(format!("Couldn't save settings: {error}"));
+        }
+        self.activate_library_root(new_path);
+        self.set_toast(records_error.unwrap_or_else(|| {
+            if move_content {
+                "Library folder changed and content moved.".to_string()
+            } else {
+                "Library folder changed.".to_string()
+            }
+        }));
+    }
+
+    /// Switch the live Library root and rebuild the library/cover views for it.
+    fn activate_library_root(&mut self, new_path: PathBuf) {
+        library::set_custom_root(Some(new_path.clone()));
+        library::write_library_root_marker(&new_path);
+        if let Err(error) = library::ensure_root() {
+            self.set_toast(error);
+        }
+        if self.settings.recents_enabled {
+            let _ = library::ensure_recents();
+        }
+        self.cover_textures.clear();
+        self.covers_requested.clear();
+        self.tab_picker = None;
+        self.last_tab_picker_nav = None;
+        self.library.nav = vec![library_root_segment(new_path)];
+        self.library.drag = None;
+        self.library.inline_edit = None;
+        clear_library_selection(&mut self.library);
+        self.invalidate_library_previews();
+        self.refresh_library();
+        self.workspace_dirty = true;
     }
 
     fn library_current_dir(&self) -> &Path {
@@ -1516,6 +1648,7 @@ impl JpdfApp {
         source: PathBuf,
         is_dir: bool,
         open_after: bool,
+        replace_workspace: bool,
         dest_dir: PathBuf,
     ) {
         match self.settings.import_preference {
@@ -1524,18 +1657,36 @@ impl JpdfApp {
                     source,
                     is_dir,
                     open_after,
+                    replace_workspace,
                     dest_dir,
                 });
             }
             ImportPreference::Shortcut => {
-                self.import_and_open(ctx, &source, is_dir, false, open_after, &dest_dir);
+                self.import_and_open(
+                    ctx,
+                    &source,
+                    is_dir,
+                    false,
+                    open_after,
+                    replace_workspace,
+                    &dest_dir,
+                );
             }
             ImportPreference::Copy => {
-                self.import_and_open(ctx, &source, is_dir, true, open_after, &dest_dir);
+                self.import_and_open(
+                    ctx,
+                    &source,
+                    is_dir,
+                    true,
+                    open_after,
+                    replace_workspace,
+                    &dest_dir,
+                );
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn import_and_open(
         &mut self,
         ctx: &egui::Context,
@@ -1543,12 +1694,17 @@ impl JpdfApp {
         is_dir: bool,
         copy: bool,
         open_after: bool,
+        replace_workspace: bool,
         dest_dir: &Path,
     ) {
         if let Some(imported) = self.perform_import(source, is_dir, copy, dest_dir)
             && open_after
         {
-            self.open_imported_for_tab(ctx, &imported);
+            if replace_workspace {
+                self.open_imported_as_library_book(ctx, source, &imported);
+            } else {
+                self.open_imported_for_tab(ctx, &imported);
+            }
         }
     }
 
@@ -1560,6 +1716,100 @@ impl JpdfApp {
             library::resolve_shortcut(imported).unwrap_or_else(|| imported.to_path_buf())
         };
         self.open_path_inner(ctx, &target, false);
+    }
+
+    /// Open an imported PDF exactly as if its Library card was double-clicked,
+    /// rebinding an already-open external document to the copied Library file
+    /// (progress, view and marks stay attached to the book record).
+    fn open_imported_as_library_book(
+        &mut self,
+        ctx: &egui::Context,
+        source: &Path,
+        imported: &Path,
+    ) {
+        self.tab_picker = None;
+        let target = if library::is_pdf(imported) {
+            imported.to_path_buf()
+        } else {
+            library::resolve_shortcut(imported).unwrap_or_else(|| imported.to_path_buf())
+        };
+        let target_key = crate::storage::normalize_path(&target);
+        let source_key = crate::storage::normalize_path(source);
+        if source_key != target_key {
+            let title = crate::storage::title_from_path(&target_key);
+            let open_doc = self.documents.remove(&source_key);
+            let page_count = open_doc
+                .as_ref()
+                .map(|doc| doc.borrow().page_count)
+                .or_else(|| {
+                    self.storage
+                        .book_by_path(&source_key)
+                        .map(|record| record.page_count)
+                });
+            if let Some(page_count) = page_count {
+                match self
+                    .storage
+                    .rekey_book(&source_key, &target_key, &title, page_count)
+                {
+                    Ok(record) => {
+                        if let Some(doc_rc) = open_doc {
+                            let info = doc_rc.borrow().info.clone();
+                            let mut doc = doc_rc.borrow_mut();
+                            doc.path = target_key.clone();
+                            doc.title = title;
+                            doc.book_id = record.id;
+                            doc.in_library = true;
+                            doc.info = info;
+                            drop(doc);
+                            self.documents.insert(target_key.clone(), doc_rc);
+                        }
+                        self.move_book_path_references(&source_key, &target_key);
+                    }
+                    Err(error) => {
+                        if let Some(doc_rc) = open_doc {
+                            self.documents.insert(source_key.clone(), doc_rc);
+                        }
+                        self.set_toast(format!(
+                            "Couldn't attach the Library copy to the open book: {error}"
+                        ));
+                        return;
+                    }
+                }
+            }
+        } else if let Some(doc) = self.documents.get(&target_key) {
+            doc.borrow_mut().in_library = true;
+        }
+        // With Remember tabs off a Library click would add a new tab; for the
+        // book that is already open, keep its live tab so the reading position
+        // and view survive Add to Library.
+        let already_open = self
+            .tabs
+            .values()
+            .any(|tab| tab.doc.borrow().path == target_key);
+        if !self.settings.remember_tabs && already_open {
+            self.crown_document_tab(&target_key);
+            self.after_open_book();
+            ctx.request_repaint();
+            return;
+        }
+        self.open_book_from_library(ctx, &target);
+    }
+
+    /// Move in-memory layout/conversation references after a book record was
+    /// rekeyed from one path to another.
+    fn move_book_path_references(&mut self, source_key: &str, target_key: &str) {
+        if let Some(layout) = self.book_layouts.remove(source_key) {
+            self.book_layouts.insert(target_key.to_string(), layout);
+        }
+        if let Some(conversation) = self.ai_active_conversation.remove(source_key) {
+            self.ai_active_conversation
+                .insert(target_key.to_string(), conversation);
+        }
+        for tab in self.ai_tabs.values_mut() {
+            if tab.book_path.eq_ignore_ascii_case(source_key) {
+                tab.book_path = target_key.to_string();
+            }
+        }
     }
 
     /// Add a PDF/folder to `dest_dir` as a shortcut or copy.
@@ -1732,7 +1982,8 @@ impl JpdfApp {
                 Ok(()) => {
                     if let (Some(parent), Some(file_name)) = (
                         path.parent(),
-                        path.file_name().map(|name| name.to_string_lossy().to_string()),
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().to_string()),
                     ) {
                         library::remove_from_folder_order(parent, &file_name);
                     }
@@ -1827,8 +2078,7 @@ impl JpdfApp {
                 )
             });
             let pointer_press = i.pointer.any_pressed() || i.pointer.any_released();
-            let non_zoom_scroll =
-                !zooming && !wheel_zoom && i.smooth_scroll_delta != Vec2::ZERO;
+            let non_zoom_scroll = !zooming && !wheel_zoom && i.smooth_scroll_delta != Vec2::ZERO;
             let key_press = i
                 .events
                 .iter()
@@ -1916,9 +2166,7 @@ impl JpdfApp {
             return;
         }
         let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        if library::is_recents_dir(&abs)
-            || abs.parent().is_some_and(library::is_recents_dir)
-        {
+        if library::is_recents_dir(&abs) || abs.parent().is_some_and(library::is_recents_dir) {
             return;
         }
         if library::add_recent_shortcut(&abs).is_ok() {
@@ -1970,6 +2218,7 @@ impl JpdfApp {
                     next.push(LibrarySegment {
                         name: entry.name.clone(),
                         path: entry.path.clone(),
+                        shortcut_root: false,
                     });
                     let children = library::scan_dir(&entry.path);
                     if let Some(found) = search(&children, &next, target, depth + 1) {
@@ -1989,7 +2238,8 @@ impl JpdfApp {
     /// picker popup is visible. Returns true if entries changed.
     fn poll_library_external(&mut self) -> bool {
         let mut changed = false;
-        if self.show_library && self.home_page == HomePage::Library && self.library_dialog.is_none() {
+        if self.show_library && self.home_page == HomePage::Library && self.library_dialog.is_none()
+        {
             let before = self.library.entries.clone();
             refresh_library_browser(&mut self.library, self.settings.recents_enabled);
             changed = before != self.library.entries;
@@ -2227,12 +2477,11 @@ impl JpdfApp {
             };
             let needs_main = {
                 let doc = tab.doc.borrow();
-                doc.main_tab.is_none_or(|main| !self.tabs.contains_key(&main))
+                doc.main_tab
+                    .is_none_or(|main| !self.tabs.contains_key(&main))
             };
-            if needs_main {
-                if let Some(tab) = self.tabs.get(&live) {
-                    tab.doc.borrow_mut().main_tab = Some(live);
-                }
+            if needs_main && let Some(tab) = self.tabs.get(&live) {
+                tab.doc.borrow_mut().main_tab = Some(live);
             }
         }
         if self.main_tab.is_none_or(|id| !self.tabs.contains_key(&id)) {
@@ -2314,14 +2563,13 @@ impl JpdfApp {
                 .storage
                 .touch_book(&normalized, &title, page_count)
                 .map_err(|error| format!("Couldn't update the library database: {error}"))?;
-            let config =
-                restore_view.unwrap_or_else(|| self.view_config_for(&record, had_book));
+            let config = restore_view.unwrap_or_else(|| self.view_config_for(&record, had_book));
             let viewer = Viewer::new(doc.clone(), config);
             return Ok(Tab { doc, viewer });
         }
 
-        let raw =
-            std::fs::read(path).map_err(|error| format!("Couldn't read {}: {error}", path.display()))?;
+        let raw = std::fs::read(path)
+            .map_err(|error| format!("Couldn't read {}: {error}", path.display()))?;
         if raw.is_empty() {
             return Err(format!("{} is empty.", path.display()));
         }
@@ -2363,9 +2611,7 @@ impl JpdfApp {
                 .main_tab
                 .is_none_or(|main| !self.tabs.contains_key(&main))
         });
-        if needs_writer
-            && let Some(tab) = self.tabs.get(&id)
-        {
+        if needs_writer && let Some(tab) = self.tabs.get(&id) {
             tab.doc.borrow_mut().main_tab = Some(id);
         }
         let placed = if self.workspace.is_empty() {
@@ -2466,8 +2712,7 @@ impl JpdfApp {
             self.home_page = HomePage::Library;
             self.drawer_open = false;
         }
-        let live_popouts: HashSet<PopoutId> =
-            self.workspace.popouts.iter().map(|p| p.id).collect();
+        let live_popouts: HashSet<PopoutId> = self.workspace.popouts.iter().map(|p| p.id).collect();
         self.popout_ui.retain(|id, _| live_popouts.contains(id));
         self.ensure_main_tab();
     }
@@ -2605,8 +2850,7 @@ impl JpdfApp {
             self.workspace.set_root_pane(pane, tab);
         }
         // Drop the popout UI state if the pop-out window became empty.
-        let live_popouts: HashSet<PopoutId> =
-            self.workspace.popouts.iter().map(|p| p.id).collect();
+        let live_popouts: HashSet<PopoutId> = self.workspace.popouts.iter().map(|p| p.id).collect();
         self.popout_ui.retain(|id, _| live_popouts.contains(id));
         self.show_library = false;
         self.workspace_dirty = true;
@@ -2615,14 +2859,7 @@ impl JpdfApp {
     }
 
     /// Pop a tab out into its own OS window at `(x, y)` with the given size.
-    fn popout_tab(
-        &mut self,
-        tab: TabId,
-        x: f32,
-        y: f32,
-        width: f32,
-        height: f32,
-    ) {
+    fn popout_tab(&mut self, tab: TabId, x: f32, y: f32, width: f32, height: f32) {
         let popout_id = self.next_popout_id;
         if self
             .workspace
@@ -2646,12 +2883,21 @@ impl JpdfApp {
         let outer = ctx.input(|i| i.viewport().outer_rect);
         let base = outer.map(|r| r.min).unwrap_or_else(|| pos2(80.0, 80.0));
         let step = (self.workspace.popouts.len() as f32 * 28.0) % 160.0;
-        let width = outer.map(|r| r.width()).unwrap_or(1100.0).clamp(640.0, 1100.0);
+        let width = outer
+            .map(|r| r.width())
+            .unwrap_or(1100.0)
+            .clamp(640.0, 1100.0);
         let height = outer
             .map(|r| r.height())
             .unwrap_or(760.0)
             .clamp(480.0, 820.0);
-        self.popout_tab(tab, base.x + 48.0 + step, base.y + 48.0 + step, width, height);
+        self.popout_tab(
+            tab,
+            base.x + 48.0 + step,
+            base.y + 48.0 + step,
+            width,
+            height,
+        );
     }
 
     /// Persist reading progress, dirty mark pages (shared per document) and
@@ -2703,7 +2949,9 @@ impl JpdfApp {
             }
             if is_main {
                 if progress_dirty {
-                    let _ = self.storage.save_progress(book_id, tab.viewer.page);
+                    let _ = self
+                        .storage
+                        .save_progress(book_id, tab.viewer.workspace_page);
                 }
                 if view_dirty {
                     let _ = self.storage.save_view(
@@ -2739,8 +2987,11 @@ impl JpdfApp {
     /// Collect engine results for all open documents. Page bitmaps a view is
     /// no longer waiting for are dropped before GPU upload; finished textures
     /// land in the shared document cache so every tab/pane/window sees them.
+    /// At most `MAX_PAGE_UPLOADS_PER_FRAME` page textures are uploaded in one
+    /// frame so a burst of finished renders can't stall the UI thread.
     fn drain_engine_results(&mut self, ctx: &egui::Context, budget: usize) {
-        for result in self.engine.drain() {
+        const MAX_PAGE_UPLOADS_PER_FRAME: usize = 4;
+        for result in self.engine.drain_limited(MAX_PAGE_UPLOADS_PER_FRAME) {
             match result {
                 RenderResult::Page {
                     generation,
@@ -2752,8 +3003,7 @@ impl JpdfApp {
                     };
                     let wanted = doc.borrow().desired_render.contains(&key);
                     if wanted {
-                        doc.borrow_mut()
-                            .on_page_rendered(ctx, key, result, budget);
+                        doc.borrow_mut().on_page_rendered(ctx, key, result, budget);
                     }
                 }
                 RenderResult::Text {
@@ -2767,6 +3017,9 @@ impl JpdfApp {
                     doc.borrow_mut().on_text_extracted(page, result);
                 }
             }
+        }
+        if self.engine.has_ready_results() {
+            ctx.request_repaint();
         }
     }
 
@@ -2860,7 +3113,7 @@ impl JpdfApp {
             tabs.push(SavedTab {
                 id: *id,
                 path: doc.path.clone(),
-                page: tab.viewer.page,
+                page: tab.viewer.workspace_page,
                 zoom: tab.viewer.zoom,
                 layout: tab.viewer.layout,
                 rotation: tab.viewer.rotation,
@@ -2950,6 +3203,16 @@ impl JpdfApp {
                 failed += 1;
                 continue;
             };
+            if let Some(existing) = restored_ai
+                .values()
+                .find(|tab| tab.conversation_id == record.id)
+            {
+                let mut tab = existing.duplicate();
+                tab.focus_composer_frames = 0;
+                tab.zoom = ai_zoom_clamp(saved_ai.zoom);
+                restored_ai.insert(saved_ai.id, tab);
+                continue;
+            }
             let (history, overlays) = self.storage.load_ai_conversation_state(&record.id);
             self.ai_overlays.insert(record.id.clone(), overlays);
             let mut tab = AiTab::from_record(&record, history);
@@ -3056,7 +3319,7 @@ impl JpdfApp {
                 SavedTab {
                     id: *id,
                     path: doc.path.clone(),
-                    page: tab.viewer.page,
+                    page: tab.viewer.workspace_page,
                     zoom: tab.viewer.zoom,
                     layout: tab.viewer.layout,
                     rotation: tab.viewer.rotation,
@@ -3192,6 +3455,7 @@ impl JpdfApp {
         }
         self.ai_poll_pending_crops();
         self.ai_poll_pending_attachments();
+        self.ai_image_textures.poll(ctx);
         if self.update_closing {
             return;
         }
@@ -3444,14 +3708,18 @@ impl JpdfApp {
                     message: format!("Couldn't locate the running jpdf.exe: {error}"),
                 },
                 Ok(exe) => {
-                    match update::download_update(&asset, &exe, move |progress: DownloadProgress| {
-                        let _ = progress_tx.send(UpdateEvent::DownloadProgress {
-                            done: progress.done,
-                            total: progress.total,
-                            speed: progress.speed,
-                        });
-                        progress_wake.request_repaint();
-                    }) {
+                    match update::download_update(
+                        &asset,
+                        &exe,
+                        move |progress: DownloadProgress| {
+                            let _ = progress_tx.send(UpdateEvent::DownloadProgress {
+                                done: progress.done,
+                                total: progress.total,
+                                speed: progress.speed,
+                            });
+                            progress_wake.request_repaint();
+                        },
+                    ) {
                         Ok(staging) => UpdateEvent::DownloadFinished { staging },
                         Err(message) => UpdateEvent::DownloadFailed { message },
                     }
@@ -3671,7 +3939,10 @@ impl JpdfApp {
         // Update dialogs own the keyboard while open; only Esc on closable
         // dialogs does anything (and closing release notes acknowledges it).
         if self.update_dialog.is_some() {
-            if self.update_dialog.as_ref().is_some_and(UpdateDialog::closable)
+            if self
+                .update_dialog
+                .as_ref()
+                .is_some_and(UpdateDialog::closable)
                 && ctx.input(|i| i.key_pressed(Key::Escape))
             {
                 self.close_update_dialog();
@@ -3702,12 +3973,13 @@ impl JpdfApp {
             return;
         }
         let wants_keyboard = ctx.egui_wants_keyboard_input();
-        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::O))) {
+        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::O)))
+        {
             self.open_dialog(ctx);
             return;
         }
         if !wants_keyboard && ctx.input(|i| i.key_pressed(Key::F11)) {
-            let _ = self.handle_cmd(ctx, AppCmd::ToggleFullscreen);
+            self.handle_cmd(ctx, AppCmd::ToggleFullscreen);
         }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.page_input.is_some() {
@@ -3802,6 +4074,7 @@ impl JpdfApp {
         if !shortcuts.actions.is_empty() {
             let focus = self.main_pdf_command_focus();
             let nav_doc = tab_doc(&self.tabs, tab_id);
+            let visible = self.workspace.visible_tabs();
             let history = self.history.clone();
             for action in shortcuts.actions {
                 apply_viewer_action_to_tabs_scoped(
@@ -3809,6 +4082,7 @@ impl JpdfApp {
                     focus,
                     action,
                     nav_doc.as_ref(),
+                    Some(&visible),
                     Some(&history),
                 );
             }
@@ -3819,21 +4093,34 @@ impl JpdfApp {
     /// PDF tab displayed by the chrome.
     fn main_pdf_command_focus(&self) -> Option<TabId> {
         let active = self.workspace.active_tab()?;
-        let chrome =
-            main_chrome_tab(&self.workspace, &self.tabs, &self.ai_tabs, active, self.zoom_focus)?;
+        let chrome = main_chrome_tab(
+            &self.workspace,
+            &self.tabs,
+            &self.ai_tabs,
+            active,
+            self.zoom_focus,
+        )?;
         main_pdf_focus(&self.workspace, &self.tabs, self.zoom_focus, chrome)
     }
 
     fn apply_zoom_action(&mut self, action: ZoomAction) {
         let focus = self.main_pdf_command_focus();
+        let visible = self.workspace.visible_tabs();
         let history = self.history.clone();
-        apply_zoom_action_to_tabs_recorded(&mut self.tabs, focus, action, &history);
+        apply_zoom_action_to_tabs_recorded(&mut self.tabs, focus, action, &visible, &history);
     }
 
     fn apply_zoom_factor(&mut self, factor: f32) {
         let focus = self.main_pdf_command_focus();
+        let visible = self.workspace.visible_tabs();
         let history = self.history.clone();
-        apply_zoom_factor_to_tabs_scoped(&mut self.tabs, focus, factor, Some(&history));
+        apply_zoom_factor_to_tabs_scoped(
+            &mut self.tabs,
+            focus,
+            Some(&visible),
+            factor,
+            Some(&history),
+        );
     }
 
     fn undo_history_action(&mut self) {
@@ -3982,20 +4269,35 @@ impl JpdfApp {
             let _ = title_resp.on_hover_text(format!("{title}\n{book_title}"));
         }
 
-        let history_rect =
-            Rect::from_min_size(pos2(right_start, cy - 15.0), vec2(history_w, 30.0));
+        let history_rect = Rect::from_min_size(pos2(right_start, cy - 15.0), vec2(history_w, 30.0));
         {
             let mut child = ui.new_child(
                 UiBuilder::new()
                     .max_rect(history_rect)
                     .layout(Layout::left_to_right(Align::Center)),
             );
-            if icon_button(&mut child, pal, Icon::Undo, "Undo (Ctrl+Z)", false, can_undo).clicked()
+            if icon_button(
+                &mut child,
+                pal,
+                Icon::Undo,
+                "Undo (Ctrl+Z)",
+                false,
+                can_undo,
+            )
+            .clicked()
             {
                 result.undo = true;
             }
             child.add_space(2.0);
-            if icon_button(&mut child, pal, Icon::Redo, "Redo (Ctrl+Y)", false, can_redo).clicked()
+            if icon_button(
+                &mut child,
+                pal,
+                Icon::Redo,
+                "Redo (Ctrl+Y)",
+                false,
+                can_redo,
+            )
+            .clicked()
             {
                 result.redo = true;
             }
@@ -4156,11 +4458,7 @@ impl JpdfApp {
         let fullscreen_gap = 4.0;
         let (marks_count, title, path) = {
             let doc = viewer.doc.borrow();
-            (
-                doc.annotations.len(),
-                doc.title.clone(),
-                doc.path.clone(),
-            )
+            (doc.annotations.len(), doc.title.clone(), doc.path.clone())
         };
         let show_marks = marks_count > 0 && !popout;
         let marks_w = if show_marks {
@@ -4185,7 +4483,11 @@ impl JpdfApp {
         let of_w = text_width(ui, &of_text, of_font.clone());
         let label_w = (page_w + of_w + 16.0).max(64.0);
         let field_w = (page_w + 34.0).max(52.0);
-        let center_body_w = if page_input.is_some() { field_w + 4.0 + of_w } else { label_w };
+        let center_body_w = if page_input.is_some() {
+            field_w + 4.0 + of_w
+        } else {
+            label_w
+        };
         let center_w = prev_w + inner_gap + center_body_w + inner_gap + next_w;
         let center_x0 = bar.center().x - center_w * 0.5;
 
@@ -4276,9 +4578,11 @@ impl JpdfApp {
                     // Select the current page number so typing replaces it.
                     let mut state =
                         egui::text_edit::TextEditState::load(ui.ctx(), edit_id).unwrap_or_default();
-                    state.cursor.set_char_range(Some(egui::text::CCursorRange::select_all_str(
-                        &input.text,
-                    )));
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::select_all_str(
+                            &input.text,
+                        )));
                     state.store(ui.ctx(), edit_id);
                 }
                 input.fresh -= 1;
@@ -4406,11 +4710,10 @@ impl JpdfApp {
             pos2(right_start + history_w + history_gap, cy - 15.0),
             vec2(zoom_w, 30.0),
         );
-        let (zoom_hit, pct_resp) = zoom_cluster(ui, pal, zoom_rect, base.with("zoom"), viewer.last_scale);
+        let (zoom_hit, pct_resp) =
+            zoom_cluster(ui, pal, zoom_rect, base.with("zoom"), viewer.last_scale);
         match zoom_hit {
-            Some(ZoomHit::Out) => {
-                result.action = Some(ViewerAction::Zoom(ZoomAction::ZoomOut))
-            }
+            Some(ZoomHit::Out) => result.action = Some(ViewerAction::Zoom(ZoomAction::ZoomOut)),
             Some(ZoomHit::In) => result.action = Some(ViewerAction::Zoom(ZoomAction::ZoomIn)),
             Some(ZoomHit::Menu) => {
                 *open_menu = if *open_menu == Some(MenuId::Zoom) {
@@ -4753,9 +5056,16 @@ impl JpdfApp {
                 fonts::ui_medium(19.0),
                 pal.ink,
             );
-            painter.hline(head.x_range(), head.max.y - 0.5, Stroke::new(1.0, pal.hairline));
+            painter.hline(
+                head.x_range(),
+                head.max.y - 0.5,
+                Stroke::new(1.0, pal.hairline),
+            );
         }
-        let close_rect = Rect::from_min_size(pos2(head.max.x - 10.0 - 30.0, head.min.y + 9.0), vec2(30.0, 30.0));
+        let close_rect = Rect::from_min_size(
+            pos2(head.max.x - 10.0 - 30.0, head.min.y + 9.0),
+            vec2(30.0, 30.0),
+        );
         {
             let mut child = ui.new_child(
                 UiBuilder::new()
@@ -4772,7 +5082,8 @@ impl JpdfApp {
             (MarkGrouping::ByMark, "By mark"),
             (MarkGrouping::ByPage, "By page"),
         ];
-        let (toggle_row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+        let (toggle_row, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
         let seg_w = segmented_width(ui, &options);
         let seg_rect = Rect::from_min_size(
             pos2(toggle_row.min.x + 16.0, toggle_row.center().y - 13.0),
@@ -4888,13 +5199,20 @@ impl JpdfApp {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add_space(6.0);
                 for (title, rows) in &grouped {
-                    let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+                    let (header, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
                     {
                         let painter = ui.painter().with_clip_rect(ui.clip_rect());
                         let font = fonts::ui_medium(11.5);
                         let tw = text_width(ui, title, font.clone());
                         let x = header.min.x + 16.0;
-                        painter.text(pos2(x, header.center().y), Align2::LEFT_CENTER, title, font, pal.muted);
+                        painter.text(
+                            pos2(x, header.center().y),
+                            Align2::LEFT_CENTER,
+                            title,
+                            font,
+                            pal.muted,
+                        );
                         painter.hline(
                             (x + tw + 8.0)..=(header.max.x - 16.0),
                             header.center().y.round() + 0.5,
@@ -4905,12 +5223,18 @@ impl JpdfApp {
                         let row_w = ui.available_width();
                         let is_focused = focused.as_deref() == Some(row.id.as_str());
                         let text_w = (row_w - 16.0 - 76.0).max(90.0);
-                        let mut job = LayoutJob::simple(row.snippet.clone(), fonts::ui(12.0), pal.muted, text_w);
+                        let mut job = LayoutJob::simple(
+                            row.snippet.clone(),
+                            fonts::ui(12.0),
+                            pal.muted,
+                            text_w,
+                        );
                         job.wrap.max_rows = 2;
                         job.wrap.overflow_character = Some('…');
                         let galley = ui.painter().layout_job(job);
                         let height = 10.0 + 18.0 + 2.0 + galley.size().y + 10.0;
-                        let (rect, response) = ui.allocate_exact_size(vec2(row_w, height), Sense::click());
+                        let (rect, response) =
+                            ui.allocate_exact_size(vec2(row_w, height), Sense::click());
                         let bg = rect.shrink2(vec2(8.0, 0.0));
                         // The delete button is always registered (so hovering it
                         // can't flip `response.hovered()` off and make it vanish),
@@ -4919,7 +5243,11 @@ impl JpdfApp {
                             pos2(bg.max.x - 17.0, rect.min.y + 21.0),
                             Vec2::splat(26.0),
                         );
-                        let del = ui.interact(del_rect, ui.scope_id().with(("jpdf-mark-delete", &row.id)), Sense::click());
+                        let del = ui.interact(
+                            del_rect,
+                            ui.scope_id().with(("jpdf-mark-delete", &row.id)),
+                            Sense::click(),
+                        );
                         let del_hover = del.hovered();
                         let hovered = response.hovered() || del_hover;
                         {
@@ -4956,7 +5284,11 @@ impl JpdfApp {
                                 fonts::ui_medium(12.5),
                                 label_color,
                             );
-                            painter.galley(pos2(bg.min.x + 28.0, rect.min.y + 28.0), galley, pal.muted);
+                            painter.galley(
+                                pos2(bg.min.x + 28.0, rect.min.y + 28.0),
+                                galley,
+                                pal.muted,
+                            );
                         }
                         // Delete is revealed on hover and kept visible on the focused row.
                         if hovered || is_focused {
@@ -4965,7 +5297,11 @@ impl JpdfApp {
                                 painter.rect_filled(
                                     del_rect,
                                     CornerRadius::same(4),
-                                    if is_focused { pal.surface } else { pal.surface_alt },
+                                    if is_focused {
+                                        pal.surface
+                                    } else {
+                                        pal.surface_alt
+                                    },
                                 );
                             }
                             paint_icon(
@@ -5053,10 +5389,8 @@ impl JpdfApp {
             }
         }
 
-        let rotate_right_rect = Rect::from_min_size(
-            pos2(seg_rect.max.x + 6.0, cy - 15.0),
-            vec2(30.0, 30.0),
-        );
+        let rotate_right_rect =
+            Rect::from_min_size(pos2(seg_rect.max.x + 6.0, cy - 15.0), vec2(30.0, 30.0));
         {
             let mut child = ui.new_child(
                 UiBuilder::new()
@@ -5087,7 +5421,8 @@ impl JpdfApp {
         };
         let ribbon_w = (ribbon_right - ribbon_left).max(0.0);
         if ribbon_w >= 80.0 {
-            let ribbon_rect = Rect::from_min_size(pos2(ribbon_left, cy - 13.0), vec2(ribbon_w, 26.0));
+            let ribbon_rect =
+                Rect::from_min_size(pos2(ribbon_left, cy - 13.0), vec2(ribbon_w, 26.0));
             let mut child = ui.new_child(
                 UiBuilder::new()
                     .max_rect(ribbon_rect)
@@ -5155,7 +5490,8 @@ impl JpdfApp {
             (HomePage::Settings, Icon::Gear, "Settings"),
         ] {
             let row = Rect::from_min_size(pos2(left, y), vec2(width, 34.0));
-            let response = ui.interact(row, ui.scope_id().with(("jpdf-nav", label)), Sense::click());
+            let response =
+                ui.interact(row, ui.scope_id().with(("jpdf-nav", label)), Sense::click());
             let active = *page == target;
             let hovered = response.hovered();
             {
@@ -5179,7 +5515,10 @@ impl JpdfApp {
                 };
                 paint_icon(
                     &painter,
-                    Rect::from_center_size(pos2(row.min.x + 22.0, row.center().y), Vec2::splat(16.0)),
+                    Rect::from_center_size(
+                        pos2(row.min.x + 22.0, row.center().y),
+                        Vec2::splat(16.0),
+                    ),
                     icon,
                     fg,
                     1.6,
@@ -5215,6 +5554,7 @@ impl JpdfApp {
     fn library_ui(&mut self, ui: &mut Ui, pal: &Palette) -> Option<AppCmd> {
         let logo = self.logo(pal.dark).clone();
         let allow_shortcuts = self.library_dialog.is_none() && self.update_dialog.is_none();
+        let allow_shortcut_folder_changes = self.settings.allow_shortcut_folder_changes;
         let actions = library_browser_ui(
             ui,
             pal,
@@ -5223,6 +5563,7 @@ impl JpdfApp {
             &self.cover_textures,
             &logo,
             allow_shortcuts,
+            allow_shortcut_folder_changes,
         );
         let LibraryUiActions {
             open_book,
@@ -5240,7 +5581,11 @@ impl JpdfApp {
             group_items,
             reorder_folders,
             rename_inline,
+            toast,
         } = actions;
+        if let Some(message) = toast {
+            self.set_toast(message);
+        }
         let mut cmd = None;
         if go_root {
             self.library.view = LibraryView::Folders;
@@ -5280,18 +5625,17 @@ impl JpdfApp {
         if let Some(dialog) = dialog {
             self.library_dialog = Some(dialog);
         }
-        if let Some(rename) = rename_inline {
-            if let Err(error) =
+        if let Some(rename) = rename_inline
+            && let Err(error) =
                 self.rename_library_folder_entry(&rename.path, &rename.name, rename.shortcut)
-            {
-                self.set_toast(error);
-                self.library.inline_edit = Some(InlineFolderEdit {
-                    path: rename.path,
-                    name: rename.name,
-                    shortcut: rename.shortcut,
-                    focus: true,
-                });
-            }
+        {
+            self.set_toast(error);
+            self.library.inline_edit = Some(InlineFolderEdit {
+                path: rename.path,
+                name: rename.name,
+                shortcut: rename.shortcut,
+                focus: true,
+            });
         }
         if let Some((srcs, dest)) = move_entries {
             self.move_library_entries(&srcs, &dest);
@@ -5328,7 +5672,7 @@ impl JpdfApp {
                 .set_title("Import file")
                 .pick_file()
             {
-                self.begin_import(ui.ctx(), path, false, false, dest_dir);
+                self.begin_import(ui.ctx(), path, false, false, false, dest_dir);
             }
         }
         if import_folder {
@@ -5337,7 +5681,7 @@ impl JpdfApp {
                 .set_title("Import folder")
                 .pick_folder()
             {
-                self.begin_import(ui.ctx(), path, true, false, dest_dir);
+                self.begin_import(ui.ctx(), path, true, false, false, dest_dir);
             }
         }
         cmd
@@ -5352,6 +5696,7 @@ impl JpdfApp {
         let content_w = (screen.width() - 96.0).clamp(480.0, 1040.0);
         let content_h = (screen.height() - 96.0).clamp(320.0, 720.0);
         let recents_enabled = self.settings.recents_enabled;
+        let allow_shortcut_folder_changes = self.settings.allow_shortcut_folder_changes;
         let logo = self.logo(pal.dark).clone();
         let storage = &self.storage;
         let cover_textures = &self.cover_textures;
@@ -5391,6 +5736,7 @@ impl JpdfApp {
                             cover_textures,
                             &logo,
                             !dialog_on_top,
+                            allow_shortcut_folder_changes,
                         ));
                     },
                 );
@@ -5398,8 +5744,10 @@ impl JpdfApp {
                 let (footer, _) = ui.allocate_exact_size(vec2(content_w, 34.0), Sense::hover());
                 let quick_w = button_width(ui, "Quick open", Some(Icon::FolderOpen), 0.0);
                 let cancel_w = button_width(ui, "Cancel", None, 0.0);
-                let quick_rect =
-                    Rect::from_min_size(pos2(footer.min.x, footer.min.y + 2.0), vec2(quick_w, 30.0));
+                let quick_rect = Rect::from_min_size(
+                    pos2(footer.min.x, footer.min.y + 2.0),
+                    vec2(quick_w, 30.0),
+                );
                 let cancel_rect = Rect::from_min_size(
                     pos2(footer.max.x - cancel_w, footer.min.y + 2.0),
                     vec2(cancel_w, 30.0),
@@ -5430,7 +5778,16 @@ impl JpdfApp {
                             .max_rect(cancel_rect)
                             .layout(Layout::left_to_right(Align::Center)),
                     );
-                    if button(&mut child, pal, "Cancel", None, ButtonKind::Ghost, true, 0.0).clicked()
+                    if button(
+                        &mut child,
+                        pal,
+                        "Cancel",
+                        None,
+                        ButtonKind::Ghost,
+                        true,
+                        0.0,
+                    )
+                    .clicked()
                     {
                         cancel = true;
                     }
@@ -5451,6 +5808,9 @@ impl JpdfApp {
             return;
         }
         let mut actions = actions.unwrap_or_default();
+        if let Some(message) = actions.toast.take() {
+            self.set_toast(message);
+        }
         let mut nav_changed = false;
         if actions.go_root {
             picker.browser.view = LibraryView::Folders;
@@ -5565,22 +5925,20 @@ impl JpdfApp {
         if actions.new_folder {
             self.create_new_folder_inline(&current_dir, true);
         }
-        if actions.import_pdf {
-            if let Some(path) = rfd::FileDialog::new()
+        if actions.import_pdf
+            && let Some(path) = rfd::FileDialog::new()
                 .add_filter("PDF documents", &["pdf"])
                 .set_title("Import file")
                 .pick_file()
-            {
-                self.begin_import(ctx, path, false, true, current_dir.clone());
-            }
+        {
+            self.begin_import(ctx, path, false, true, false, current_dir.clone());
         }
-        if actions.import_folder {
-            if let Some(path) = rfd::FileDialog::new()
+        if actions.import_folder
+            && let Some(path) = rfd::FileDialog::new()
                 .set_title("Import folder")
                 .pick_folder()
-            {
-                self.begin_import(ctx, path, true, false, current_dir.clone());
-            }
+        {
+            self.begin_import(ctx, path, true, false, false, current_dir.clone());
         }
     }
 
@@ -5592,6 +5950,7 @@ impl JpdfApp {
         let mut import_copy = false;
         let mut add_to_library = false;
         let mut confirm_delete = false;
+        let mut confirm_change_library = false;
         let mut cancel = false;
 
         let modal = egui::Modal::new(Id::unique("jpdf-library-dialog"))
@@ -5695,6 +6054,51 @@ impl JpdfApp {
                             ui.add_space(8.0);
                             if button(ui, pal, "Cancel", None, ButtonKind::Ghost, true, 0.0)
                                 .clicked()
+                            {
+                                cancel = true;
+                            }
+                        });
+                    }
+                    LibraryDialog::ChangeLibraryFolder {
+                        old_root,
+                        new_root,
+                        move_content,
+                    } => {
+                        ui.label(
+                            RichText::new("Change Library folder?")
+                                .font(fonts::ui_medium(20.0))
+                                .color(pal.ink),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Move the Library from \"{}\" to \"{}\"?",
+                                old_root.display(),
+                                new_root.display()
+                            ))
+                            .font(fonts::ui(12.5))
+                            .color(pal.muted),
+                        );
+                        ui.add_space(12.0);
+                        if check_item(
+                            ui,
+                            pal,
+                            "Move current content to the new path",
+                            *move_content,
+                        )
+                        .clicked()
+                        {
+                            *move_content = !*move_content;
+                        }
+                        ui.add_space(12.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if button(ui, pal, "Yes", None, ButtonKind::Primary, true, 0.0)
+                                .clicked()
+                            {
+                                confirm_change_library = true;
+                            }
+                            ui.add_space(8.0);
+                            if button(ui, pal, "No", None, ButtonKind::Ghost, true, 0.0).clicked()
                             {
                                 cancel = true;
                             }
@@ -5942,7 +6346,7 @@ impl JpdfApp {
         match dialog {
             LibraryDialog::AddToLibrary { path } => {
                 if add_to_library {
-                    self.begin_import(ctx, path, false, false, library::library_root());
+                    self.begin_import(ctx, path, false, true, true, library::library_root());
                 } else {
                     self.library_dialog = Some(LibraryDialog::AddToLibrary { path });
                 }
@@ -5951,17 +6355,35 @@ impl JpdfApp {
                 source,
                 is_dir,
                 open_after,
+                replace_workspace,
                 dest_dir,
             } => {
                 if import_shortcut {
-                    self.import_and_open(ctx, &source, is_dir, false, open_after, &dest_dir);
+                    self.import_and_open(
+                        ctx,
+                        &source,
+                        is_dir,
+                        false,
+                        open_after,
+                        replace_workspace,
+                        &dest_dir,
+                    );
                 } else if import_copy {
-                    self.import_and_open(ctx, &source, is_dir, true, open_after, &dest_dir);
+                    self.import_and_open(
+                        ctx,
+                        &source,
+                        is_dir,
+                        true,
+                        open_after,
+                        replace_workspace,
+                        &dest_dir,
+                    );
                 } else {
                     self.library_dialog = Some(LibraryDialog::ImportChoice {
                         source,
                         is_dir,
                         open_after,
+                        replace_workspace,
                         dest_dir,
                     });
                 }
@@ -6017,10 +6439,29 @@ impl JpdfApp {
                         self.reset_book_progress(key);
                     }
                     if books.len() > 1 {
-                        self.set_toast(format!("Reading progress reset for {} books.", books.len()));
+                        self.set_toast(format!(
+                            "Reading progress reset for {} books.",
+                            books.len()
+                        ));
                     }
                 } else {
-                    self.library_dialog = Some(LibraryDialog::ConfirmResetProgressSelection { books });
+                    self.library_dialog =
+                        Some(LibraryDialog::ConfirmResetProgressSelection { books });
+                }
+            }
+            LibraryDialog::ChangeLibraryFolder {
+                old_root,
+                new_root,
+                move_content,
+            } => {
+                if confirm_change_library {
+                    self.apply_library_folder_change(&old_root, &new_root, move_content);
+                } else {
+                    self.library_dialog = Some(LibraryDialog::ChangeLibraryFolder {
+                        old_root,
+                        new_root,
+                        move_content,
+                    });
                 }
             }
         }
@@ -6035,8 +6476,10 @@ impl JpdfApp {
         let before = self.settings.clone();
         let history = self.history.clone();
         let db_display = self.storage.path().display().to_string();
+        let library_folder_display = library::library_root().display().to_string();
         let mut reset = false;
         let mut check_updates = false;
+        let mut change_library_folder = false;
         let mut ai_actions: Vec<AiSettingsAction> = Vec::new();
         let update_busy = self.update_busy;
         let undo_open = &mut self.settings_undo_open;
@@ -6210,6 +6653,8 @@ impl JpdfApp {
                         group_label(ui, pal, "Library");
                         let import_pref = &mut settings.import_preference;
                         let recents = &mut settings.recents_enabled;
+                        let shortcut_changes = &mut settings.allow_shortcut_folder_changes;
+                        let library_folder_caption = library_folder_display.clone();
                         settings_panel(ui, pal, |ui| {
                             let picked_import = setting_row(
                                 ui,
@@ -6243,6 +6688,37 @@ impl JpdfApp {
                                 56.0,
                                 |ui| switch(ui, pal, recents, ""),
                             );
+                            setting_row(
+                                ui,
+                                pal,
+                                "Allow changes inside folder shortcuts",
+                                "Delete, move, rename or import files inside folder shortcut folders.",
+                                true,
+                                56.0,
+                                |ui| switch(ui, pal, shortcut_changes, ""),
+                            );
+                            let response = setting_row(
+                                ui,
+                                pal,
+                                "Library folder",
+                                &library_folder_caption,
+                                true,
+                                110.0,
+                                |ui| {
+                                    button(
+                                        ui,
+                                        pal,
+                                        "Change",
+                                        Some(Icon::FolderOpen),
+                                        ButtonKind::Secondary,
+                                        true,
+                                        0.0,
+                                    )
+                                },
+                            );
+                            if response.clicked() {
+                                change_library_folder = true;
+                            }
                         });
 
                         // ---- Marks ----
@@ -6330,34 +6806,31 @@ impl JpdfApp {
                         });
 
                         // ---- Windows integration (installer registers jpdf as a handler) ----
-                        #[cfg(target_os = "windows")]
-                        {
-                            group_label(ui, pal, "Windows");
-                            settings_panel(ui, pal, |ui| {
-                                let response = setting_row(
-                                    ui,
-                                    pal,
-                                    "Default PDF app",
-                                    "Open Windows Default apps to choose jpdf for PDF files.",
-                                    true,
-                                    168.0,
-                                    |ui| {
-                                        button(
-                                            ui,
-                                            pal,
-                                            "Set as default",
-                                            Some(Icon::ArrowUpRight),
-                                            ButtonKind::Secondary,
-                                            true,
-                                            0.0,
-                                        )
-                                    },
-                                );
-                                if response.clicked() {
-                                    crate::shell::open_default_apps();
-                                }
-                            });
-                        }
+                        group_label(ui, pal, "Windows");
+                        settings_panel(ui, pal, |ui| {
+                            let response = setting_row(
+                                ui,
+                                pal,
+                                "Default PDF app",
+                                "Open Windows Default apps to choose jpdf for PDF files.",
+                                true,
+                                168.0,
+                                |ui| {
+                                    button(
+                                        ui,
+                                        pal,
+                                        "Set as default",
+                                        Some(Icon::ArrowUpRight),
+                                        ButtonKind::Secondary,
+                                        true,
+                                        0.0,
+                                    )
+                                },
+                            );
+                            if response.clicked() {
+                                crate::shell::open_default_apps();
+                            }
+                        });
 
                         // ---- Updates ----
                         group_label(ui, pal, "Updates");
@@ -6473,10 +6946,45 @@ impl JpdfApp {
                 self.invalidate_library_previews();
                 self.refresh_library();
             }
+            if self.settings.library_folder != before.library_folder {
+                let old_root = library::library_root();
+                let new_root = library::resolve_library_folder(&self.settings.library_folder);
+                if !old_root
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&new_root.to_string_lossy())
+                {
+                    let old_norm = crate::storage::normalize_path(&old_root);
+                    for doc in self.documents.values() {
+                        let mut doc = doc.borrow_mut();
+                        if replace_library_path_prefix(&doc.path, &old_norm, &old_norm).is_some() {
+                            doc.in_library = false;
+                        }
+                    }
+                    self.activate_library_root(new_root);
+                }
+            }
             ctx.request_repaint();
         }
         if check_updates {
             self.start_update_check(ctx, true);
+        }
+        if change_library_folder {
+            let current = library::library_root();
+            if let Some(picked) = rfd::FileDialog::new()
+                .set_title("Choose Library folder")
+                .set_directory(&current)
+                .pick_folder()
+            {
+                let old_norm = crate::storage::normalize_path(&current);
+                let new_norm = crate::storage::normalize_path(&picked);
+                if !old_norm.eq_ignore_ascii_case(&new_norm) {
+                    self.library_dialog = Some(LibraryDialog::ChangeLibraryFolder {
+                        old_root: PathBuf::from(old_norm),
+                        new_root: PathBuf::from(new_norm),
+                        move_content: true,
+                    });
+                }
+            }
         }
     }
 
@@ -6634,11 +7142,13 @@ impl JpdfApp {
             history.borrow_mut().record_selection(before, after);
         }
         if let Some(action) = result.action {
+            let visible = workspace.visible_tabs();
             apply_viewer_action_to_tabs_scoped(
                 tabs,
                 focus,
                 action,
                 nav_doc.as_ref(),
+                Some(&visible),
                 Some(history),
             );
         }
@@ -6648,9 +7158,7 @@ impl JpdfApp {
                 *workspace_dirty = true;
                 *open_menu = None;
             }
-        } else if result.redo
-            && redo_history(&history_handle, tabs, workspace, zoom_focus, None)
-        {
+        } else if result.redo && redo_history(&history_handle, tabs, workspace, zoom_focus, None) {
             *workspace_dirty = true;
             *open_menu = None;
         }
@@ -6678,7 +7186,8 @@ impl JpdfApp {
             let tab_id = if tabs.contains_key(&active_tab) {
                 active_tab
             } else {
-                let Some(tab_id) = main_chrome_tab(workspace, tabs, ai_tabs, active_tab, *zoom_focus)
+                let Some(tab_id) =
+                    main_chrome_tab(workspace, tabs, ai_tabs, active_tab, *zoom_focus)
                 else {
                     return;
                 };
@@ -6705,11 +7214,13 @@ impl JpdfApp {
             }
             if let Some(action) = result.action {
                 let focus = main_pdf_focus(workspace, tabs, *zoom_focus, tab_id);
+                let visible = workspace.visible_tabs();
                 apply_viewer_action_to_tabs_scoped(
                     tabs,
                     focus,
                     action,
                     nav_doc.as_ref(),
+                    Some(&visible),
                     Some(history),
                 );
             }
@@ -6753,14 +7264,8 @@ impl JpdfApp {
         };
         let (doc, selected) = {
             let tab = tabs.get_mut(&tab_id)?;
-            let selected = JpdfApp::drawer_ui(
-                ui,
-                pal,
-                &mut tab.viewer,
-                settings,
-                storage,
-                drawer_open,
-            );
+            let selected =
+                JpdfApp::drawer_ui(ui, pal, &mut tab.viewer, settings, storage, drawer_open);
             (tab.doc.clone(), selected)
         };
         if let Some(id) = selected {
@@ -6832,7 +7337,8 @@ impl JpdfApp {
         let Some(tab_id) = workspace.active_tab() else {
             return;
         };
-        let Some(display_id) = main_chrome_tab(workspace, tabs, ai_tabs, tab_id, *zoom_focus) else {
+        let Some(display_id) = main_chrome_tab(workspace, tabs, ai_tabs, tab_id, *zoom_focus)
+        else {
             return;
         };
         let nav_doc = tab_doc(tabs, display_id);
@@ -6850,11 +7356,13 @@ impl JpdfApp {
             history.borrow_mut().record_selection(before, after);
         }
         if let Some(action) = result.action {
+            let visible = workspace.visible_tabs();
             apply_viewer_action_to_tabs_scoped(
                 tabs,
                 focus,
                 action,
                 nav_doc.as_ref(),
+                Some(&visible),
                 Some(history),
             );
         }
@@ -6877,11 +7385,7 @@ impl JpdfApp {
             pos2(left_x, cy - 16.0),
             vec2(6.0 + wm_icon + 7.0 + wm_text_w + 8.0, 32.0),
         );
-        let wm = ui.interact(
-            wm_rect,
-            Id::unique("jpdf-ai-only-wordmark"),
-            Sense::click(),
-        );
+        let wm = ui.interact(wm_rect, Id::unique("jpdf-ai-only-wordmark"), Sense::click());
         {
             let painter = ui.painter().with_clip_rect(rect);
             if wm.hovered() {
@@ -6914,9 +7418,7 @@ impl JpdfApp {
         if let Some(tab) = self.ai_tabs.get(&id) {
             return Some(tab.title.clone());
         }
-        self.tabs
-            .get(&id)
-            .map(|tab| tab.doc.borrow().title.clone())
+        self.tabs.get(&id).map(|tab| tab.doc.borrow().title.clone())
     }
 
     fn after_tab_focus_change(&mut self) {
@@ -6942,8 +7444,14 @@ impl JpdfApp {
                 }
                 let outer = ctx.input(|i| i.viewport().outer_rect);
                 let base = outer.map(|r| r.min).unwrap_or_else(|| pos2(80.0, 80.0));
-                let width = outer.map(|r| r.width()).unwrap_or(1100.0).clamp(640.0, 1100.0);
-                let height = outer.map(|r| r.height()).unwrap_or(760.0).clamp(480.0, 820.0);
+                let width = outer
+                    .map(|r| r.width())
+                    .unwrap_or(1100.0)
+                    .clamp(640.0, 1100.0);
+                let height = outer
+                    .map(|r| r.height())
+                    .unwrap_or(760.0)
+                    .clamp(480.0, 820.0);
                 let x = base.x + drag.pointer.x - drag.grab_x;
                 let y = base.y + drag.pointer.y - 14.0;
                 self.popout_tab(drag.tab, x, y, width, height);
@@ -7012,42 +7520,38 @@ impl JpdfApp {
         };
         let overlays_by_book = self.ai_current_overlays_by_book();
         let history = self.history.clone();
-        let selection_before =
-            SelectionSnapshot::capture(&self.workspace, self.zoom_focus, None);
+        let selection_before = SelectionSnapshot::capture(&self.workspace, self.zoom_focus, None);
         let mut selection_interaction = false;
         let mut structural_change = false;
         let mut clicked_strip_pane: Option<PaneId> = None;
 
         // Clicking inside a pane focuses it for the shell chrome/shortcuts.
         // Clicking the stage focuses that pane's active tab for per-view commands.
-        if self.tab_drag.is_none() && ui.input(|i| i.pointer.any_pressed()) {
-            if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
-                if !blocked.iter().any(|r| r.contains(pos)) && layout.divider_at(pos).is_none() {
-                    if let Some(pane_layout) = layout.panes.iter().find(|pl| pl.rect.contains(pos)) {
-                        let before_click = (self.workspace.active_pane(), self.zoom_focus);
-                        let pane = pane_layout.pane;
-                        if self.workspace.active_pane() != Some(pane) {
-                            self.workspace.set_active_pane(pane);
-                            self.workspace_dirty = true;
-                        }
-                        let strip_bottom = pane_layout.rect.min.y
-                            + metrics::TABSTRIP_HEIGHT.min(pane_layout.rect.height());
-                        let changed = (self.workspace.active_pane(), self.zoom_focus) != before_click;
-                        if pos.y >= strip_bottom {
-                            self.zoom_focus = self
-                                .workspace
-                                .pane(pane)
-                                .and_then(|pane| pane.active);
-                            if (self.workspace.active_pane(), self.zoom_focus) != before_click {
-                                selection_interaction = true;
-                            }
-                        } else if changed && self.zoom_focus == before_click.1 {
-                            // Wait for the tab-strip click itself (activate/empty)
-                            // so one click records one combined selection entry.
-                            clicked_strip_pane = Some(pane);
-                        }
-                    }
+        if self.tab_drag.is_none()
+            && ui.input(|i| i.pointer.any_pressed())
+            && let Some(pos) = ui.input(|i| i.pointer.latest_pos())
+            && !blocked.iter().any(|r| r.contains(pos))
+            && layout.divider_at(pos).is_none()
+            && let Some(pane_layout) = layout.panes.iter().find(|pl| pl.rect.contains(pos))
+        {
+            let before_click = (self.workspace.active_pane(), self.zoom_focus);
+            let pane = pane_layout.pane;
+            if self.workspace.active_pane() != Some(pane) {
+                self.workspace.set_active_pane(pane);
+                self.workspace_dirty = true;
+            }
+            let strip_bottom =
+                pane_layout.rect.min.y + metrics::TABSTRIP_HEIGHT.min(pane_layout.rect.height());
+            let changed = (self.workspace.active_pane(), self.zoom_focus) != before_click;
+            if pos.y >= strip_bottom {
+                self.zoom_focus = self.workspace.pane(pane).and_then(|pane| pane.active);
+                if (self.workspace.active_pane(), self.zoom_focus) != before_click {
+                    selection_interaction = true;
                 }
+            } else if changed && self.zoom_focus == before_click.1 {
+                // Wait for the tab-strip click itself (activate/empty)
+                // so one click records one combined selection entry.
+                clicked_strip_pane = Some(pane);
             }
         }
         let mut cmd: Option<AppCmd> = None;
@@ -7065,17 +7569,13 @@ impl JpdfApp {
             }
             let strip_h = metrics::TABSTRIP_HEIGHT.min(pane_rect.height());
             let strip_rect = Rect::from_min_size(pane_rect.min, vec2(pane_rect.width(), strip_h));
-            let stage_rect = Rect::from_min_max(
-                pos2(pane_rect.min.x, strip_rect.max.y),
-                pane_rect.max,
-            );
+            let stage_rect =
+                Rect::from_min_max(pos2(pane_rect.min.x, strip_rect.max.y), pane_rect.max);
             let accent_active = self
                 .zoom_focus
                 .is_some_and(|focus| pane.active == Some(focus));
             let entries = self.tab_entries(&pane.tabs);
-            let pane_active_is_ai = pane
-                .active
-                .is_some_and(|id| self.ai_tabs.contains_key(&id));
+            let pane_active_is_ai = pane.active.is_some_and(|id| self.ai_tabs.contains_key(&id));
             let out = tabstrip_paint(
                 ui,
                 pal,
@@ -7161,10 +7661,7 @@ impl JpdfApp {
             if self.workspace.pane(pane_id).is_none() {
                 continue;
             }
-            let Some(active_tab_id) = self
-                .workspace
-                .pane(pane_id)
-                .and_then(|pane| pane.active)
+            let Some(active_tab_id) = self.workspace.pane(pane_id).and_then(|pane| pane.active)
             else {
                 continue;
             };
@@ -7203,9 +7700,9 @@ impl JpdfApp {
                         .get(&path)
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
-                    zoom_handled = tab
-                        .viewer
-                        .stage_ui(&mut child, pal, blocked, allow_local_zoom, overlays);
+                    zoom_handled =
+                        tab.viewer
+                            .stage_ui(&mut child, pal, blocked, allow_local_zoom, overlays);
                     if allow_local_zoom
                         && let Some(before_view) = before_view
                         && tab.viewer.zoom != before_zoom
@@ -7296,34 +7793,26 @@ impl JpdfApp {
         }
 
         // Update the drag target/preview for a main-window tab drag.
-        if let Some(drag) = self.tab_drag.as_mut() {
-            if matches!(drag.origin, DragOrigin::Pane(_)) {
-                let pointer_now = ui.input(|i| i.pointer.latest_pos());
-                if let Some(pointer) = pointer_now {
-                    drag.pointer = pointer;
-                }
-                let content = ctx.content_rect();
-                let target = if pointer_now.is_none() || !content.contains(drag.pointer) {
-                    Some(DragTarget::Outside)
-                } else {
-                    compute_main_drop_target(&layout, &pane_tab_rects, drag.pointer)
-                };
-                drag.target = target;
+        if let Some(drag) = self.tab_drag.as_mut()
+            && matches!(drag.origin, DragOrigin::Pane(_))
+        {
+            let pointer_now = ui.input(|i| i.pointer.latest_pos());
+            if let Some(pointer) = pointer_now {
+                drag.pointer = pointer;
             }
+            let content = ctx.content_rect();
+            let target = if pointer_now.is_none() || !content.contains(drag.pointer) {
+                Some(DragTarget::Outside)
+            } else {
+                compute_main_drop_target(&layout, &pane_tab_rects, drag.pointer)
+            };
+            drag.target = target;
         }
-        if let Some(drag) = &self.tab_drag {
-            if matches!(drag.origin, DragOrigin::Pane(_)) {
-                if let Some(target) = drag.target {
-                    paint_drop_preview(
-                        ui,
-                        pal,
-                        rect,
-                        &layout,
-                        &pane_tab_rects,
-                        target,
-                    );
-                }
-            }
+        if let Some(drag) = &self.tab_drag
+            && matches!(drag.origin, DragOrigin::Pane(_))
+            && let Some(target) = drag.target
+        {
+            paint_drop_preview(ui, pal, rect, &layout, &pane_tab_rects, target);
         }
         if !ui.input(|i| i.pointer.primary_down())
             && self
@@ -7335,16 +7824,17 @@ impl JpdfApp {
             structural_change = true;
             self.finish_main_tab_drag(&ctx, drag, &layout, &pane_tab_rects);
         }
-        if let Some(drag) = &self.tab_drag {
-            if matches!(drag.origin, DragOrigin::Pane(_)) {
-                if let Some(title) = self.tab_title(drag.tab) {
-                    paint_tab_ghost(&ctx, pal, &title, drag.pointer, drag.grab_x);
-                }
-            }
+        if let Some(drag) = &self.tab_drag
+            && matches!(drag.origin, DragOrigin::Pane(_))
+            && let Some(title) = self.tab_title(drag.tab)
+        {
+            paint_tab_ghost(&ctx, pal, &title, drag.pointer, drag.grab_x);
         }
         if selection_interaction && !structural_change {
             let after = SelectionSnapshot::capture(&self.workspace, self.zoom_focus, None);
-            history.borrow_mut().record_selection(selection_before, after);
+            history
+                .borrow_mut()
+                .record_selection(selection_before, after);
         }
         cmd
     }
@@ -7487,11 +7977,8 @@ impl JpdfApp {
             outcome.close_requested = true;
             return;
         }
-        let selection_before = SelectionSnapshot::capture(
-            workspace,
-            *zoom_focus,
-            Some((popout.id, popout.active)),
-        );
+        let selection_before =
+            SelectionSnapshot::capture(workspace, *zoom_focus, Some((popout.id, popout.active)));
         let mut selection_interaction = false;
         let mut structural_change = false;
 
@@ -7562,43 +8049,39 @@ impl JpdfApp {
                     structural_change = true;
                     outcome.actions.push(PopoutAction::DockAll);
                 }
-                if let Some(drag) = tab_drag.as_mut() {
-                    if drag.origin == DragOrigin::Popout(popout.id) {
-                        let pointer_now = ui.input(|i| i.pointer.latest_pos());
-                        if let Some(pointer) = pointer_now {
-                            drag.pointer = pointer;
-                        }
-                        let target = if pointer_now.is_none()
-                            || !screen_rect.contains(drag.pointer)
-                        {
-                            Some(DragTarget::Outside)
-                        } else if drag.pointer.y <= rect.max.y
-                            && drag.pointer.y >= rect.min.y
-                            && drag.pointer.x >= rect.min.x
-                            && drag.pointer.x <= rect.max.x
-                        {
-                            let index = strip_tabs
-                                .iter()
-                                .filter(|(_, r)| drag.pointer.x > r.center().x)
-                                .count();
-                            Some(DragTarget::PopoutStrip {
-                                popout: popout.id,
-                                index,
-                            })
-                        } else {
-                            None
-                        };
-                        drag.target = target;
+                if let Some(drag) = tab_drag.as_mut()
+                    && drag.origin == DragOrigin::Popout(popout.id)
+                {
+                    let pointer_now = ui.input(|i| i.pointer.latest_pos());
+                    if let Some(pointer) = pointer_now {
+                        drag.pointer = pointer;
                     }
+                    let target = if pointer_now.is_none() || !screen_rect.contains(drag.pointer) {
+                        Some(DragTarget::Outside)
+                    } else if drag.pointer.y <= rect.max.y
+                        && drag.pointer.y >= rect.min.y
+                        && drag.pointer.x >= rect.min.x
+                        && drag.pointer.x <= rect.max.x
+                    {
+                        let index = strip_tabs
+                            .iter()
+                            .filter(|(_, r)| drag.pointer.x > r.center().x)
+                            .count();
+                        Some(DragTarget::PopoutStrip {
+                            popout: popout.id,
+                            index,
+                        })
+                    } else {
+                        None
+                    };
+                    drag.target = target;
                 }
-                if let Some(drag) = tab_drag.as_ref() {
-                    if drag.origin == DragOrigin::Popout(popout.id) {
-                        if let Some(DragTarget::PopoutStrip { popout: pid, index }) = drag.target
-                            && pid == popout.id
-                        {
-                            paint_strip_insertion(ui, pal, rect, &strip_tabs, index);
-                        }
-                    }
+                if let Some(drag) = tab_drag.as_ref()
+                    && drag.origin == DragOrigin::Popout(popout.id)
+                    && let Some(DragTarget::PopoutStrip { popout: pid, index }) = drag.target
+                    && pid == popout.id
+                {
+                    paint_strip_insertion(ui, pal, rect, &strip_tabs, index);
                 }
                 if !ui.input(|i| i.pointer.primary_down())
                     && tab_drag
@@ -7607,12 +8090,10 @@ impl JpdfApp {
                 {
                     let drag = tab_drag.take().expect("checked");
                     match drag.target {
-                        Some(DragTarget::PopoutStrip {
-                            popout: pid,
-                            index,
-                        }) if pid == popout.id => {
-                            if let Some(from_idx) =
-                                popout.tabs.iter().position(|&t| t == drag.tab)
+                        Some(DragTarget::PopoutStrip { popout: pid, index })
+                            if pid == popout.id =>
+                        {
+                            if let Some(from_idx) = popout.tabs.iter().position(|&t| t == drag.tab)
                             {
                                 let target_idx = if from_idx < index {
                                     index.saturating_sub(1)
@@ -7637,15 +8118,15 @@ impl JpdfApp {
                         _ => {}
                     }
                 }
-                if let Some(drag) = tab_drag.as_ref() {
-                    if drag.origin == DragOrigin::Popout(popout.id) {
-                        let title = tabs
-                            .get(&drag.tab)
-                            .map(|tab| tab.doc.borrow().title.clone())
-                            .or_else(|| ai_tabs.get(&drag.tab).map(|tab| tab.title.clone()));
-                        if let Some(title) = title {
-                            paint_tab_ghost(&ctx, pal, &title, drag.pointer, drag.grab_x);
-                        }
+                if let Some(drag) = tab_drag.as_ref()
+                    && drag.origin == DragOrigin::Popout(popout.id)
+                {
+                    let title = tabs
+                        .get(&drag.tab)
+                        .map(|tab| tab.doc.borrow().title.clone())
+                        .or_else(|| ai_tabs.get(&drag.tab).map(|tab| tab.title.clone()));
+                    if let Some(title) = title {
+                        paint_tab_ghost(&ctx, pal, &title, drag.pointer, drag.grab_x);
                     }
                 }
             });
@@ -7671,42 +8152,27 @@ impl JpdfApp {
             pui.fullscreen = !pui.fullscreen;
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(pui.fullscreen));
         }
-        if pui.page_input.is_none()
-            && pui.open_menu.is_none()
-            && !ctx.egui_wants_keyboard_input()
-        {
+        if pui.page_input.is_none() && pui.open_menu.is_none() && !ctx.egui_wants_keyboard_input() {
             if let Some(action) = consume_zoom_shortcuts(&ctx) {
                 let focus = popout_action_focus(popout, *zoom_focus);
-                apply_zoom_action_to_tabs_recorded(tabs, focus, action, &history);
+                let visible = popout_visible_tabs(popout);
+                apply_zoom_action_to_tabs_recorded(tabs, focus, action, &visible, &history);
             }
             let active_id = popout.active;
-            let shortcuts =
-                if let Some(tab) = active_id.and_then(|id| tabs.get_mut(&id)) {
-                    viewer_shortcuts(&ctx, &mut tab.viewer)
-                } else {
-                    ViewerShortcutResult::default()
-                };
+            let shortcuts = if let Some(tab) = active_id.and_then(|id| tabs.get_mut(&id)) {
+                viewer_shortcuts(&ctx, &mut tab.viewer)
+            } else {
+                ViewerShortcutResult::default()
+            };
             if shortcuts.undo
-                && undo_history(
-                    &history,
-                    tabs,
-                    workspace,
-                    zoom_focus,
-                    Some(&mut *popout),
-                )
+                && undo_history(&history, tabs, workspace, zoom_focus, Some(&mut *popout))
             {
                 outcome.changed = true;
                 pui.page_input = None;
                 pui.open_menu = None;
             }
             if shortcuts.redo
-                && redo_history(
-                    &history,
-                    tabs,
-                    workspace,
-                    zoom_focus,
-                    Some(&mut *popout),
-                )
+                && redo_history(&history, tabs, workspace, zoom_focus, Some(&mut *popout))
             {
                 outcome.changed = true;
                 pui.page_input = None;
@@ -7715,12 +8181,14 @@ impl JpdfApp {
             if !shortcuts.actions.is_empty() {
                 let focus = popout_action_focus(popout, *zoom_focus);
                 let nav_doc = active_id.and_then(|id| tab_doc(tabs, id));
+                let visible = popout_visible_tabs(popout);
                 for action in shortcuts.actions {
                     apply_viewer_action_to_tabs_scoped(
                         tabs,
                         focus,
                         action,
                         nav_doc.as_ref(),
+                        Some(&visible),
                         Some(&history),
                     );
                 }
@@ -7792,35 +8260,21 @@ impl JpdfApp {
         }
         if let Some(action) = topbar_action {
             let focus = popout_action_focus(popout, *zoom_focus);
+            let visible = popout_visible_tabs(popout);
             apply_viewer_action_to_tabs_scoped(
                 tabs,
                 focus,
                 action,
                 topbar_nav_doc.as_ref(),
+                Some(&visible),
                 Some(&history),
             );
         }
-        if topbar_undo
-            && undo_history(
-                &history,
-                tabs,
-                workspace,
-                zoom_focus,
-                Some(&mut *popout),
-            )
-        {
-            outcome.changed = true;
-            pui.page_input = None;
-            pui.open_menu = None;
-        } else if topbar_redo
-            && redo_history(
-                &history,
-                tabs,
-                workspace,
-                zoom_focus,
-                Some(&mut *popout),
-            )
-        {
+        let changed = (topbar_undo
+            && undo_history(&history, tabs, workspace, zoom_focus, Some(&mut *popout)))
+            || (topbar_redo
+                && redo_history(&history, tabs, workspace, zoom_focus, Some(&mut *popout)));
+        if changed {
             outcome.changed = true;
             pui.page_input = None;
             pui.open_menu = None;
@@ -7854,11 +8308,13 @@ impl JpdfApp {
         }
         if let Some(action) = status_action {
             let focus = popout_action_focus(popout, *zoom_focus);
+            let visible = popout_visible_tabs(popout);
             apply_viewer_action_to_tabs_scoped(
                 tabs,
                 focus,
                 action,
                 status_nav_doc.as_ref(),
+                Some(&visible),
                 Some(&history),
             );
         }
@@ -7897,11 +8353,13 @@ impl JpdfApp {
             if let Some(action) = result.action {
                 let focus = popout_action_focus(popout, *zoom_focus);
                 let nav_doc = popout.active.and_then(|id| tab_doc(tabs, id));
+                let visible = popout_visible_tabs(popout);
                 apply_viewer_action_to_tabs_scoped(
                     tabs,
                     focus,
                     action,
                     nav_doc.as_ref(),
+                    Some(&visible),
                     Some(&history),
                 );
             }
@@ -7999,24 +8457,31 @@ impl JpdfApp {
             });
         if (zoom_input - 1.0).abs() > 0.0005 && !focused_stage_drawn {
             let focus = popout_action_focus(popout, *zoom_focus);
-            apply_zoom_factor_to_tabs_scoped(tabs, focus, zoom_input, Some(&history));
+            let visible = popout_visible_tabs(popout);
+            apply_zoom_factor_to_tabs_scoped(
+                tabs,
+                focus,
+                Some(&visible),
+                zoom_input,
+                Some(&history),
+            );
         }
 
-        if pui.bookmark_drag {
-            if let Some(pos) = ctx.pointer_latest_pos() {
-                let painter = ctx.layer_painter(egui::LayerId::new(
-                    Order::Foreground,
-                    Id::unique(("jpdf-popout-bookmark-ghost", popout.id)),
-                ));
-                paint_icon(
-                    &painter,
-                    Rect::from_center_size(pos + vec2(8.0, 10.0), Vec2::splat(18.0)),
-                    Icon::Bookmark,
-                    pal.accent_text,
-                    1.7,
-                );
-                ctx.set_cursor_icon(CursorIcon::Grabbing);
-            }
+        if pui.bookmark_drag
+            && let Some(pos) = ctx.pointer_latest_pos()
+        {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                Order::Foreground,
+                Id::unique(("jpdf-popout-bookmark-ghost", popout.id)),
+            ));
+            paint_icon(
+                &painter,
+                Rect::from_center_size(pos + vec2(8.0, 10.0), Vec2::splat(18.0)),
+                Icon::Bookmark,
+                pal.accent_text,
+                1.7,
+            );
+            ctx.set_cursor_icon(CursorIcon::Grabbing);
         }
     }
 
@@ -8082,8 +8547,11 @@ impl JpdfApp {
             outcome.close_requested = true;
             return;
         }
-        let selection_before =
-            SelectionSnapshot::capture(&self.workspace, self.zoom_focus, Some((popout.id, popout.active)));
+        let selection_before = SelectionSnapshot::capture(
+            &self.workspace,
+            self.zoom_focus,
+            Some((popout.id, popout.active)),
+        );
         let mut selection_interaction = false;
         let mut activate = None;
         let mut close = None;
@@ -8094,7 +8562,9 @@ impl JpdfApp {
             .show(ui, |ui| {
                 let rect = ui.max_rect();
                 let entries = self.tab_entries(&popout.tabs);
-                let accent_active = self.zoom_focus.is_some_and(|focus| popout.active == Some(focus));
+                let accent_active = self
+                    .zoom_focus
+                    .is_some_and(|focus| popout.active == Some(focus));
                 let out = tabstrip_paint(
                     ui,
                     pal,
@@ -8358,15 +8828,10 @@ impl JpdfApp {
                     model: configured.clone(),
                 };
             }
-            if let Some(info) = self
-                .ai_state
-                .models
-                .iter()
-                .find(|info| {
-                    info.provider == provider
-                        && ai_model_enabled(&self.settings, info.provider, &info.id)
-                })
-            {
+            if let Some(info) = self.ai_state.models.iter().find(|info| {
+                info.provider == provider
+                    && ai_model_enabled(&self.settings, info.provider, &info.id)
+            }) {
                 return info.selection();
             }
         }
@@ -8406,23 +8871,27 @@ impl JpdfApp {
             if !tab.model.is_empty() {
                 continue;
             }
-            let choice = if provider_ready(default.provider)
-                && !default.model.is_empty()
-                && ai_model_enabled(&self.settings, default.provider, &default.model)
-                && (self.ai_state.models.is_empty()
-                    || self
-                        .ai_state
-                        .models
-                        .iter()
-                        .any(|info| info.provider == default.provider && info.id == default.model))
-            {
-                Some(default.clone())
-            } else {
-                fallback.clone()
-            };
+            let choice =
+                if provider_ready(default.provider)
+                    && !default.model.is_empty()
+                    && ai_model_enabled(&self.settings, default.provider, &default.model)
+                    && (self.ai_state.models.is_empty()
+                        || self.ai_state.models.iter().any(|info| {
+                            info.provider == default.provider && info.id == default.model
+                        }))
+                {
+                    Some(default.clone())
+                } else {
+                    fallback.clone()
+                };
             if let Some(choice) = choice {
-                let effort =
-                    ai_resolve_effort_for_model(settings, models, choice.provider, &choice.model, &tab.effort);
+                let effort = ai_resolve_effort_for_model(
+                    settings,
+                    models,
+                    choice.provider,
+                    &choice.model,
+                    &tab.effort,
+                );
                 tab.provider = choice.provider;
                 tab.model = choice.model.clone();
                 tab.effort = effort.clone();
@@ -8838,6 +9307,9 @@ impl JpdfApp {
         }
     }
 
+    /// Open a fresh AI chat for a book. Existing conversations stay available
+    /// through the Clock popover; only the tab-strip `+` duplicates a tab onto
+    /// an existing conversation.
     fn ai_open_for_book(
         &mut self,
         ctx: &egui::Context,
@@ -8846,25 +9318,6 @@ impl JpdfApp {
         focus_composer: bool,
     ) -> Option<TabId> {
         self.ai_ensure_loaded(ctx);
-        if let Some(existing) = self
-            .ai_tabs
-            .iter()
-            .find(|(_, tab)| tab.book_path == book_path)
-            .map(|(id, _)| *id)
-        {
-            self.ai_ensure_tab_in_own_pane(existing);
-            self.ai_activate_tab(existing);
-            if let Some(tab) = self.ai_tabs.get_mut(&existing) {
-                if focus_composer {
-                    tab.focus_composer_frames = 2;
-                }
-                tab.scroll_to_bottom = true;
-                let conversation_id = tab.conversation_id.clone();
-                self.ai_active_conversation
-                    .insert(book_path.to_string(), conversation_id);
-            }
-            return Some(existing);
-        }
         let tab = self.ai_create_draft_tab(book_path, book_title)?;
         let id = self.ai_insert_tab_in_own_pane(tab);
         if let Some(tab) = self.ai_tabs.get_mut(&id) {
@@ -8992,7 +9445,8 @@ impl JpdfApp {
             return;
         }
         self.ai_overlays.remove(id);
-        self.ai_active_conversation.retain(|_, conversation| conversation != id);
+        self.ai_active_conversation
+            .retain(|_, conversation| conversation != id);
         let tab_ids: Vec<TabId> = self
             .ai_tabs
             .iter()
@@ -9121,7 +9575,7 @@ impl JpdfApp {
             return;
         }
         let history = match tab {
-            Some(tab) => tab.history.clone(),
+            Some(tab) => (*tab.history).clone(),
             None => self.storage.load_ai_conversation_state(conversation_id).0,
         };
         let overlays = match self.ai_overlays.get(conversation_id) {
@@ -9258,12 +9712,7 @@ impl JpdfApp {
         }
         let provider = snapshot.provider;
         let model = snapshot.model.clone();
-        let effort = ai_effective_effort(
-            &self.ai_state.models,
-            provider,
-            &model,
-            &snapshot.effort,
-        );
+        let effort = ai_effective_effort(&self.ai_state.models, provider, &model, &snapshot.effort);
         let supports_images = self
             .ai_model_info(provider, &model)
             .map(|info| info.supports_images)
@@ -9327,7 +9776,7 @@ impl JpdfApp {
                 tab.book_path.clone(),
                 tab.book_title.clone(),
                 tab.session_id.clone(),
-                tab.history.clone(),
+                (*tab.history).clone(),
                 suggest_title,
                 cancel,
                 text,
@@ -9552,8 +10001,10 @@ impl JpdfApp {
     }
 
     fn ai_poll_pending_attachments(&mut self) {
-        let mut finished: Vec<(PendingAttachment, Result<PdfAttachmentText, PdfAttachmentError>)> =
-            Vec::new();
+        let mut finished: Vec<(
+            PendingAttachment,
+            Result<PdfAttachmentText, PdfAttachmentError>,
+        )> = Vec::new();
         let mut index = 0;
         while index < self.ai_pending_attachments.len() {
             match self.ai_pending_attachments[index].receiver.try_recv() {
@@ -9633,6 +10084,8 @@ impl JpdfApp {
                 history,
             } => {
                 let mut updated = false;
+                let history = Arc::new(history);
+                let entries = Arc::new(ai_ui::parse_history(&history));
                 for tab in self
                     .ai_tabs
                     .values_mut()
@@ -9641,8 +10094,8 @@ impl JpdfApp {
                     if tab.active_turn_id.is_some() && tab.active_turn_id != Some(turn_id) {
                         continue;
                     }
-                    tab.history = history.clone();
-                    tab.entries = ai_ui::parse_history(&tab.history);
+                    tab.history = Arc::clone(&history);
+                    tab.entries = Arc::clone(&entries);
                     if tab.active_turn_id == Some(turn_id)
                         && let Some(live) = tab.live.as_mut()
                     {
@@ -9664,8 +10117,7 @@ impl JpdfApp {
                 delta,
             } => {
                 for tab in self.ai_tabs.values_mut().filter(|tab| {
-                    tab.conversation_id == conversation_id
-                        && tab.active_turn_id == Some(turn_id)
+                    tab.conversation_id == conversation_id && tab.active_turn_id == Some(turn_id)
                 }) {
                     if let Some(live) = tab.live.as_mut() {
                         live.text.push_str(&delta);
@@ -9679,8 +10131,7 @@ impl JpdfApp {
                 delta,
             } => {
                 for tab in self.ai_tabs.values_mut().filter(|tab| {
-                    tab.conversation_id == conversation_id
-                        && tab.active_turn_id == Some(turn_id)
+                    tab.conversation_id == conversation_id && tab.active_turn_id == Some(turn_id)
                 }) {
                     if let Some(live) = tab.live.as_mut() {
                         live.reasoning.push_str(&delta);
@@ -9694,8 +10145,7 @@ impl JpdfApp {
                 name,
             } => {
                 for tab in self.ai_tabs.values_mut().filter(|tab| {
-                    tab.conversation_id == conversation_id
-                        && tab.active_turn_id == Some(turn_id)
+                    tab.conversation_id == conversation_id && tab.active_turn_id == Some(turn_id)
                 }) {
                     if let Some(live) = tab.live.as_mut()
                         && !live.tools.iter().any(|tool| tool.call_id == call_id)
@@ -9715,8 +10165,7 @@ impl JpdfApp {
                 delta,
             } => {
                 for tab in self.ai_tabs.values_mut().filter(|tab| {
-                    tab.conversation_id == conversation_id
-                        && tab.active_turn_id == Some(turn_id)
+                    tab.conversation_id == conversation_id && tab.active_turn_id == Some(turn_id)
                 }) {
                     if let Some(live) = tab.live.as_mut() {
                         if let Some(tool) =
@@ -9834,9 +10283,29 @@ impl JpdfApp {
                             && tab.active_turn_id == Some(turn_id)
                     })
                     .and_then(|tab| tab.live.as_ref())
-                    .map(|live| {
-                        live.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64
-                    });
+                    .map(|live| live.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64);
+                let updated_history = if let Some(duration_ms) = duration_ms {
+                    self.ai_tabs
+                        .values()
+                        .find(|tab| tab.conversation_id == conversation_id)
+                        .map(|tab| {
+                            let already_timed = tab.history.last().and_then(|item| {
+                                item.get("type").and_then(serde_json::Value::as_str)
+                            }) == Some(responses::TURN_TIMING_ITEM_TYPE);
+                            if already_timed {
+                                Arc::clone(&tab.history)
+                            } else {
+                                let mut next = (*tab.history).clone();
+                                next.push(responses::turn_timing_item(duration_ms));
+                                Arc::new(next)
+                            }
+                        })
+                } else {
+                    None
+                };
+                let updated_entries = updated_history
+                    .as_ref()
+                    .map(|history| Arc::new(ai_ui::parse_history(history)));
                 let mut any_tab = false;
                 for tab in self
                     .ai_tabs
@@ -9845,16 +10314,9 @@ impl JpdfApp {
                 {
                     any_tab = true;
                     let had_live = tab.active_turn_id == Some(turn_id);
-                    if let Some(duration_ms) = duration_ms {
-                        let already_timed = tab
-                            .history
-                            .last()
-                            .and_then(|item| item.get("type").and_then(serde_json::Value::as_str))
-                            == Some(responses::TURN_TIMING_ITEM_TYPE);
-                        if !already_timed {
-                            tab.history.push(responses::turn_timing_item(duration_ms));
-                        }
-                        tab.entries = ai_ui::parse_history(&tab.history);
+                    if let (Some(history), Some(entries)) = (&updated_history, &updated_entries) {
+                        tab.history = Arc::clone(history);
+                        tab.entries = Arc::clone(entries);
                     }
                     if had_live {
                         tab.cancel = None;
@@ -9868,6 +10330,7 @@ impl JpdfApp {
                     self.ai_persist_conversation(&conversation_id);
                     self.workspace_dirty = true;
                 }
+                self.ai_release_pdf_cache_if_idle();
             }
             AgentEvent::Failed {
                 conversation_id,
@@ -9878,8 +10341,7 @@ impl JpdfApp {
             } => {
                 let _ = ctx;
                 for tab in self.ai_tabs.values_mut().filter(|tab| {
-                    tab.conversation_id == conversation_id
-                        && tab.active_turn_id == Some(turn_id)
+                    tab.conversation_id == conversation_id && tab.active_turn_id == Some(turn_id)
                 }) {
                     tab.cancel = None;
                     tab.active_turn_id = None;
@@ -9889,21 +10351,29 @@ impl JpdfApp {
                     tab.scroll_to_bottom = true;
                     tab.focus_composer_frames = 1;
                 }
+                self.ai_release_pdf_cache_if_idle();
             }
             AgentEvent::Cancelled {
                 conversation_id,
                 turn_id,
             } => {
                 for tab in self.ai_tabs.values_mut().filter(|tab| {
-                    tab.conversation_id == conversation_id
-                        && tab.active_turn_id == Some(turn_id)
+                    tab.conversation_id == conversation_id && tab.active_turn_id == Some(turn_id)
                 }) {
                     tab.cancel = None;
                     tab.active_turn_id = None;
                     tab.live = None;
                     tab.focus_composer_frames = 1;
                 }
+                self.ai_release_pdf_cache_if_idle();
             }
+        }
+    }
+
+    /// Drop the AI PDF worker's parsed document once no turn is running.
+    fn ai_release_pdf_cache_if_idle(&self) {
+        if !self.ai_tabs.values().any(AiTab::running) {
+            self.ai_pdf.request(PdfJob::ClearCache);
         }
     }
 
@@ -9923,11 +10393,21 @@ impl JpdfApp {
             for doc_rc in self.documents.values() {
                 let doc = doc_rc.borrow();
                 if doc.title.eq_ignore_ascii_case(name) {
-                    exact = Some((doc.path.clone(), doc.title.clone(), Some(doc.page_count()), true));
+                    exact = Some((
+                        doc.path.clone(),
+                        doc.title.clone(),
+                        Some(doc.page_count()),
+                        true,
+                    ));
                     break;
                 }
                 if doc.title.to_ascii_lowercase().contains(&lower) && partial.is_none() {
-                    partial = Some((doc.path.clone(), doc.title.clone(), Some(doc.page_count()), true));
+                    partial = Some((
+                        doc.path.clone(),
+                        doc.title.clone(),
+                        Some(doc.page_count()),
+                        true,
+                    ));
                 }
             }
             if let Some(found) = exact.or(partial) {
@@ -9938,7 +10418,11 @@ impl JpdfApp {
                     .documents
                     .get(book_path)
                     .map(|doc| doc.borrow().page_count())
-                    .or_else(|| self.storage.book_by_path(book_path).map(|book| book.page_count));
+                    .or_else(|| {
+                        self.storage
+                            .book_by_path(book_path)
+                            .map(|book| book.page_count)
+                    });
                 return Ok((
                     book_path.to_string(),
                     book_title.to_string(),
@@ -9964,7 +10448,11 @@ impl JpdfApp {
             .documents
             .get(book_path)
             .map(|doc| doc.borrow().page_count())
-            .or_else(|| self.storage.book_by_path(book_path).map(|book| book.page_count));
+            .or_else(|| {
+                self.storage
+                    .book_by_path(book_path)
+                    .map(|book| book.page_count)
+            });
         Ok((
             book_path.to_string(),
             book_title.to_string(),
@@ -10052,8 +10540,8 @@ impl JpdfApp {
                     Err(message) => ToolReply::error(message),
                 });
             }
-            "get_outline" | "search_document" | "get_page_text" | "render_page" | "render_region"
-            | "highlight_text" => {
+            "get_outline" | "search_document" | "get_page_text" | "render_page"
+            | "render_region" | "highlight_text" => {
                 let resolved = self.ai_resolve_document(&book_path, &book_title, &arguments);
                 let (path, _title, _pages, _open) = match resolved {
                     Ok(value) => value,
@@ -10072,7 +10560,8 @@ impl JpdfApp {
                             let _ = reply.send(ToolReply::error("Search query is missing."));
                             return;
                         };
-                        let max_results = Self::ai_arg_usize(&arguments, "max_results").unwrap_or(8);
+                        let max_results =
+                            Self::ai_arg_usize(&arguments, "max_results").unwrap_or(8);
                         Some(PdfJob::Search {
                             path,
                             query: query.to_string(),
@@ -10092,7 +10581,8 @@ impl JpdfApp {
                             let _ = reply.send(ToolReply::error("Page number is missing."));
                             return;
                         };
-                        let max_width = Self::ai_arg_usize(&arguments, "max_width").map(|v| v as u32);
+                        let max_width =
+                            Self::ai_arg_usize(&arguments, "max_width").map(|v| v as u32);
                         Some(PdfJob::RenderPage {
                             path,
                             page,
@@ -10116,7 +10606,8 @@ impl JpdfApp {
                             ));
                             return;
                         };
-                        let max_width = Self::ai_arg_usize(&arguments, "max_width").map(|v| v as u32);
+                        let max_width =
+                            Self::ai_arg_usize(&arguments, "max_width").map(|v| v as u32);
                         Some(PdfJob::RenderRegion {
                             path,
                             page,
@@ -10137,7 +10628,7 @@ impl JpdfApp {
                             let _ = reply.send(ToolReply::error("Text to highlight is missing."));
                             return;
                         };
-                        if self.documents.get(&path).is_some() {
+                        if self.documents.contains_key(&path) {
                             self.ai_active_conversation
                                 .insert(book_path.clone(), conversation_id.clone());
                         }
@@ -10172,9 +10663,9 @@ impl JpdfApp {
                     }
                 }
                 let _ = reply.send(match best {
-                    Some((page, text)) => ToolReply::text(format!(
-                        "Selected text on page {page}:\n{text}"
-                    )),
+                    Some((page, text)) => {
+                        ToolReply::text(format!("Selected text on page {page}:\n{text}"))
+                    }
                     None => ToolReply::text(
                         "No text is currently selected in the PDF viewer.".to_string(),
                     ),
@@ -10190,8 +10681,9 @@ impl JpdfApp {
                     }
                 };
                 let Some(doc_rc) = self.documents.get(&path) else {
-                    let _ = reply
-                        .send(ToolReply::error("This book isn't open in a viewer right now."));
+                    let _ = reply.send(ToolReply::error(
+                        "This book isn't open in a viewer right now.",
+                    ));
                     return;
                 };
                 let page_filter = Self::ai_arg_usize(&arguments, "page");
@@ -10203,7 +10695,11 @@ impl JpdfApp {
                     {
                         continue;
                     }
-                    let snippet = annotation.snippet().split_whitespace().collect::<Vec<_>>().join(" ");
+                    let snippet = annotation
+                        .snippet()
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
                     let snippet: String = if snippet.chars().count() > 140 {
                         let mut text: String = snippet.chars().take(140).collect();
                         text.push('…');
@@ -10280,7 +10776,8 @@ impl JpdfApp {
                     return;
                 };
                 let label = Self::ai_arg_str(&arguments, "label").map(str::to_string);
-                let Some(mark) = OverlayMark::from_input(page, NormRect::new(x, y, width, height), label)
+                let Some(mark) =
+                    OverlayMark::from_input(page, NormRect::new(x, y, width, height), label)
                 else {
                     let _ = reply.send(ToolReply::error(
                         "The rectangle coordinates are outside the page.",
@@ -10335,15 +10832,12 @@ impl JpdfApp {
                 )));
             }
             "clear_overlays" => {
-                self.ai_overlays
-                    .insert(conversation_id.clone(), Vec::new());
+                self.ai_overlays.insert(conversation_id.clone(), Vec::new());
                 self.ai_persist_conversation(&conversation_id);
                 let _ = reply.send(ToolReply::text("Cleared the temporary AI overlays."));
             }
             other => {
-                let _ = reply.send(ToolReply::error(format!(
-                    "Unknown tool \"{other}\"."
-                )));
+                let _ = reply.send(ToolReply::error(format!("Unknown tool \"{other}\".")));
             }
         }
     }
@@ -10417,8 +10911,7 @@ impl JpdfApp {
         };
         if tab.running() {
             self.set_toast(
-                "Finish or stop the current response before asking about a passage."
-                    .to_string(),
+                "Finish or stop the current response before asking about a passage.".to_string(),
             );
             return;
         }
@@ -10572,12 +11065,7 @@ impl JpdfApp {
             .as_ref()
             .map(|info| info.reasoning_efforts.clone())
             .unwrap_or_default();
-        let effort = ai_effective_effort(
-            &self.ai_state.models,
-            provider,
-            &model,
-            &snapshot.effort,
-        );
+        let effort = ai_effective_effort(&self.ai_state.models, provider, &model, &snapshot.effort);
         let effort_label = ai_effort_label(&effort);
         let show_effort = provider_ready && !model.is_empty() && !effort_options.is_empty();
 
@@ -10598,7 +11086,7 @@ impl JpdfApp {
         }
         let mut actions: Vec<Action> = Vec::new();
 
-        let composer_side = (((ui.available_width() - 780.0) * 0.5).max(16.0)).min(240.0) as i8;
+        let composer_side = ((ui.available_width() - 780.0) * 0.5).clamp(16.0, 240.0) as i8;
         let mut model_anchor: Option<Response> = None;
         let mut effort_anchor: Option<Response> = None;
         let mut history_anchor: Option<Response> = None;
@@ -10631,10 +11119,8 @@ impl JpdfApp {
                         let mut text = false;
                         for event in &input.events {
                             match event {
-                                egui::Event::PasteImage(image_event) => {
-                                    if image.is_none() {
-                                        image = Some(image_event.clone());
-                                    }
+                                egui::Event::PasteImage(image_event) if image.is_none() => {
+                                    image = Some(image_event.clone());
                                 }
                                 egui::Event::Paste(_) => text = true,
                                 _ => {}
@@ -10702,7 +11188,11 @@ impl JpdfApp {
                     .fill(pal.input_bg)
                     .stroke(Stroke::new(
                         1.0,
-                        if was_focused { pal.accent } else { pal.hairline_soft },
+                        if was_focused {
+                            pal.accent
+                        } else {
+                            pal.hairline_soft
+                        },
                     ))
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::same(8))
@@ -10798,10 +11288,9 @@ impl JpdfApp {
                         ui.add_space(6.0);
                         let row_w = ui.available_width();
                         let model_label_w = text_width(ui, &model_label, fonts::ui(12.5));
-                        let effort_label_w = show_effort
-                            .then(|| text_width(ui, &effort_label, fonts::ui(12.5)));
-                        let footer =
-                            composer_footer_layout(row_w, model_label_w, effort_label_w);
+                        let effort_label_w =
+                            show_effort.then(|| text_width(ui, &effort_label, fonts::ui(12.5)));
+                        let footer = composer_footer_layout(row_w, model_label_w, effort_label_w);
                         let (row_rect, _) = ui.allocate_exact_size(
                             vec2(row_w, COMPOSER_CONTROL_SIZE),
                             Sense::hover(),
@@ -11179,9 +11668,10 @@ impl JpdfApp {
                 &snapshot.model,
                 &snapshot.effort,
             );
-            let options = ai_model_efforts(&self.ai_state.models, snapshot.provider, &snapshot.model)
-                .map(|values| values.to_vec())
-                .unwrap_or_default();
+            let options =
+                ai_model_efforts(&self.ai_state.models, snapshot.provider, &snapshot.model)
+                    .map(|values| values.to_vec())
+                    .unwrap_or_default();
             Popup::from_response(&anchor)
                 .open_bool(&mut is_open)
                 .kind(PopupKind::Menu)
@@ -11194,29 +11684,15 @@ impl JpdfApp {
                 .show(|ui| {
                     ui.set_width(148.0);
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    if menu_item(
-                        ui,
-                        pal,
-                        None,
-                        "Auto",
-                        None,
-                        Some(current_effort.is_empty()),
-                    )
-                    .clicked()
+                    if menu_item(ui, pal, None, "Auto", None, Some(current_effort.is_empty()))
+                        .clicked()
                     {
                         actions.push(Action::SetEffort(String::new()));
                     }
                     for value in &options {
                         let label = ai_effort_label(value);
-                        if menu_item(
-                            ui,
-                            pal,
-                            None,
-                            &label,
-                            None,
-                            Some(current_effort == *value),
-                        )
-                        .clicked()
+                        if menu_item(ui, pal, None, &label, None, Some(current_effort == *value))
+                            .clicked()
                         {
                             actions.push(Action::SetEffort(value.clone()));
                         }
@@ -11601,6 +12077,10 @@ impl JpdfApp {
         };
         let Some(texture) = ai_ui::image_texture(ctx, &mut self.ai_image_textures, &lightbox.image)
         else {
+            if ai_ui::image_pending(&self.ai_image_textures, &lightbox.image) {
+                ctx.request_repaint_after(Duration::from_millis(30));
+                return;
+            }
             self.ai_image_lightbox = None;
             return;
         };
@@ -11648,8 +12128,7 @@ enum AiSettingsAction {
     },
 }
 
-const AI_CHATGPT_USAGE_NOTE: &str =
-    "ChatGPT plan usage isn't available through the API. Use Manage usage to open ChatGPT settings.";
+const AI_CHATGPT_USAGE_NOTE: &str = "ChatGPT plan usage isn't available through the API. Use Manage usage to open ChatGPT settings.";
 
 /// Quiet one-line provider summary for the main Settings → AI group.
 fn ai_providers_summary(ai_state: &AiUiState) -> String {
@@ -11875,12 +12354,7 @@ fn ai_provider_divider(ui: &mut Ui, pal: &Palette) {
 }
 
 /// Secondary-style 30 px dropdown trigger for Settings → AI pickers.
-fn ai_settings_dropdown_button(
-    ui: &mut Ui,
-    pal: &Palette,
-    width: f32,
-    label: &str,
-) -> Response {
+fn ai_settings_dropdown_button(ui: &mut Ui, pal: &Palette, width: f32, label: &str) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
     let painter = ui.painter().with_clip_rect(ui.clip_rect());
     let hovered = response.hovered();
@@ -11927,7 +12401,11 @@ fn multi_pick_picker(
     let width = 220.0_f32;
     let (rect, response) = ui.allocate_exact_size(
         vec2(width, 30.0),
-        if enabled { Sense::click() } else { Sense::hover() },
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
     );
     let painter = ui.painter().with_clip_rect(ui.clip_rect());
     let hovered = enabled && response.hovered();
@@ -11982,7 +12460,11 @@ fn multi_pick_picker(
 
 /// Summary shown on a provider's model picker button, matching the
 /// "Undo/Redo applies on" summary style.
-fn ai_models_picker_summary(models: &[ModelInfo], provider: ProviderId, settings: &Settings) -> String {
+fn ai_models_picker_summary(
+    models: &[ModelInfo],
+    provider: ProviderId,
+    settings: &Settings,
+) -> String {
     let names: Vec<&str> = models
         .iter()
         .filter(|info| ai_model_enabled(settings, provider, &info.id))
@@ -12043,9 +12525,7 @@ fn ai_models_picker(
                 if let Some(error) = error {
                     ui.add(
                         egui::Label::new(
-                            RichText::new(error)
-                                .font(fonts::ui(11.5))
-                                .color(pal.danger),
+                            RichText::new(error).font(fonts::ui(11.5)).color(pal.danger),
                         )
                         .wrap(),
                     );
@@ -12099,29 +12579,21 @@ impl JpdfApp {
         settings_panel(ui, pal, |ui| {
             let summary = ai_providers_summary(ai_state);
             let manage_w = button_width(ui, "Manage providers", None, 0.0);
-            setting_row(
-                ui,
-                pal,
-                "Providers",
-                &summary,
-                false,
-                manage_w,
-                |ui| {
-                    if button(
-                        ui,
-                        pal,
-                        "Manage providers",
-                        None,
-                        ButtonKind::Secondary,
-                        true,
-                        0.0,
-                    )
-                    .clicked()
-                    {
-                        actions.push(AiSettingsAction::OpenProviders);
-                    }
-                },
-            );
+            setting_row(ui, pal, "Providers", &summary, false, manage_w, |ui| {
+                if button(
+                    ui,
+                    pal,
+                    "Manage providers",
+                    None,
+                    ButtonKind::Secondary,
+                    true,
+                    0.0,
+                )
+                .clicked()
+                {
+                    actions.push(AiSettingsAction::OpenProviders);
+                }
+            });
 
             let chatgpt_ready = ai_state.chatgpt_ready();
             let go_ready = ai_state.go_key_set;
@@ -12203,7 +12675,9 @@ impl JpdfApp {
                                             .iter()
                                             .filter(|info| {
                                                 info.provider == provider
-                                                    && ai_model_enabled(settings, provider, &info.id)
+                                                    && ai_model_enabled(
+                                                        settings, provider, &info.id,
+                                                    )
                                             })
                                             .collect();
                                         if list.is_empty() {
@@ -12411,77 +12885,51 @@ impl JpdfApp {
                     button_width(ui, "Continue with ChatGPT", None, 0.0),
                 )
             };
-            setting_row(
-                ui,
-                pal,
-                "ChatGPT plan",
-                &caption,
-                false,
-                control_w,
-                |ui| {
-                    if pending {
-                        if button(ui, pal, "Cancel", None, ButtonKind::Secondary, true, 0.0)
-                            .clicked()
-                        {
-                            actions.push(AiSettingsAction::CancelSignIn);
-                        }
-                        return;
+            setting_row(ui, pal, "ChatGPT plan", &caption, false, control_w, |ui| {
+                if pending {
+                    if button(ui, pal, "Cancel", None, ButtonKind::Secondary, true, 0.0).clicked() {
+                        actions.push(AiSettingsAction::CancelSignIn);
                     }
-                    if let Some(profile) = &active {
-                        if profile.sharing {
-                            if button(
-                                ui,
-                                pal,
-                                "Disconnect",
-                                None,
-                                ButtonKind::Secondary,
-                                !busy,
-                                0.0,
-                            )
-                            .clicked()
-                            {
-                                actions.push(AiSettingsAction::RequestDisconnectChatGpt(
-                                    profile.id.clone(),
-                                ));
-                            }
-                        } else if profile.status == ProfileStatus::Connected {
-                            if button(
-                                ui,
-                                pal,
-                                "Disconnect",
-                                None,
-                                ButtonKind::Secondary,
-                                !busy,
-                                0.0,
-                            )
-                            .clicked()
-                            {
-                                actions.push(AiSettingsAction::RequestDisconnectChatGpt(
-                                    profile.id.clone(),
-                                ));
-                            }
-                            ui.add_space(6.0);
-                            if button(
-                                ui,
-                                pal,
-                                "Enable plan usage",
-                                None,
-                                ButtonKind::Primary,
-                                true,
-                                0.0,
-                            )
-                            .clicked()
-                            {
-                                actions.push(AiSettingsAction::ContinueChatGpt {
-                                    profile_id: Some(profile.id.clone()),
-                                    new_profile: false,
-                                    reconsent: true,
-                                });
-                            }
-                        } else if button(
+                    return;
+                }
+                if let Some(profile) = &active {
+                    if profile.sharing {
+                        if button(
                             ui,
                             pal,
-                            "Continue with ChatGPT",
+                            "Disconnect",
+                            None,
+                            ButtonKind::Secondary,
+                            !busy,
+                            0.0,
+                        )
+                        .clicked()
+                        {
+                            actions.push(AiSettingsAction::RequestDisconnectChatGpt(
+                                profile.id.clone(),
+                            ));
+                        }
+                    } else if profile.status == ProfileStatus::Connected {
+                        if button(
+                            ui,
+                            pal,
+                            "Disconnect",
+                            None,
+                            ButtonKind::Secondary,
+                            !busy,
+                            0.0,
+                        )
+                        .clicked()
+                        {
+                            actions.push(AiSettingsAction::RequestDisconnectChatGpt(
+                                profile.id.clone(),
+                            ));
+                        }
+                        ui.add_space(6.0);
+                        if button(
+                            ui,
+                            pal,
+                            "Enable plan usage",
                             None,
                             ButtonKind::Primary,
                             true,
@@ -12492,7 +12940,7 @@ impl JpdfApp {
                             actions.push(AiSettingsAction::ContinueChatGpt {
                                 profile_id: Some(profile.id.clone()),
                                 new_profile: false,
-                                reconsent: false,
+                                reconsent: true,
                             });
                         }
                     } else if button(
@@ -12507,13 +12955,29 @@ impl JpdfApp {
                     .clicked()
                     {
                         actions.push(AiSettingsAction::ContinueChatGpt {
-                            profile_id: None,
+                            profile_id: Some(profile.id.clone()),
                             new_profile: false,
                             reconsent: false,
                         });
                     }
-                },
-            );
+                } else if button(
+                    ui,
+                    pal,
+                    "Continue with ChatGPT",
+                    None,
+                    ButtonKind::Primary,
+                    true,
+                    0.0,
+                )
+                .clicked()
+                {
+                    actions.push(AiSettingsAction::ContinueChatGpt {
+                        profile_id: None,
+                        new_profile: false,
+                        reconsent: false,
+                    });
+                }
+            });
             if let Some(error) = &sign_in_error {
                 ai_settings_error_line(ui, pal, error);
                 ai_provider_divider(ui, pal);
@@ -12574,28 +13038,20 @@ impl JpdfApp {
             let loading = ai_state.models_loading;
             let error = ai_state.chatgpt_models_error.clone();
             ai_provider_divider(ui, pal);
-            setting_row(
-                ui,
-                pal,
-                "Models",
-                caption,
-                true,
-                220.0,
-                |ui| {
-                    ai_models_picker(
-                        ui,
-                        pal,
-                        ProviderId::ChatGpt,
-                        &models,
-                        loading,
-                        error.as_deref(),
-                        settings,
-                        chatgpt_ready,
-                        &mut ai_state.chatgpt_models_open,
-                        actions,
-                    );
-                },
-            );
+            setting_row(ui, pal, "Models", caption, true, 220.0, |ui| {
+                ai_models_picker(
+                    ui,
+                    pal,
+                    ProviderId::ChatGpt,
+                    &models,
+                    loading,
+                    error.as_deref(),
+                    settings,
+                    chatgpt_ready,
+                    &mut ai_state.chatgpt_models_open,
+                    actions,
+                );
+            });
         });
 
         // ---- OpenCode Go ----
@@ -12612,8 +13068,16 @@ impl JpdfApp {
                     !has_usage_body,
                     button_width(ui, "Disconnect", None, 0.0),
                     |ui| {
-                        if button(ui, pal, "Disconnect", None, ButtonKind::Secondary, true, 0.0)
-                            .clicked()
+                        if button(
+                            ui,
+                            pal,
+                            "Disconnect",
+                            None,
+                            ButtonKind::Secondary,
+                            true,
+                            0.0,
+                        )
+                        .clicked()
                         {
                             actions.push(AiSettingsAction::DisconnectGo);
                         }
@@ -12640,9 +13104,7 @@ impl JpdfApp {
                         for (index, (label, meter)) in meters.iter().enumerate() {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(*label)
-                                        .font(fonts::ui(12.0))
-                                        .color(pal.text),
+                                    RichText::new(*label).font(fonts::ui(12.0)).color(pal.text),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let text = if meter.limited() {
@@ -12650,15 +13112,13 @@ impl JpdfApp {
                                     } else {
                                         format!("{}% used", meter.percent)
                                     };
-                                    ui.label(
-                                        RichText::new(text)
-                                            .font(fonts::ui(11.5))
-                                            .color(if meter.limited() {
-                                                pal.danger
-                                            } else {
-                                                pal.muted
-                                            }),
-                                    );
+                                    ui.label(RichText::new(text).font(fonts::ui(11.5)).color(
+                                        if meter.limited() {
+                                            pal.danger
+                                        } else {
+                                            pal.muted
+                                        },
+                                    ));
                                 });
                             });
                             ui.add_space(4.0);
@@ -12677,7 +13137,11 @@ impl JpdfApp {
                                 ui.painter().rect_filled(
                                     fill,
                                     CornerRadius::same(2),
-                                    if meter.limited() { pal.danger } else { pal.accent },
+                                    if meter.limited() {
+                                        pal.danger
+                                    } else {
+                                        pal.accent
+                                    },
                                 );
                             }
                             if index + 1 < meters.len() {
@@ -12723,8 +13187,12 @@ impl JpdfApp {
             let key_error = ai_state.go_key_error.clone();
             settings_panel(ui, pal, |ui| {
                 const KEY_INPUT_W: f32 = 120.0;
-                let connect_w = button_width(ui, "Connect", None, 0.0)
-                    .max(button_width(ui, "Checking…", None, 0.0));
+                let connect_w = button_width(ui, "Connect", None, 0.0).max(button_width(
+                    ui,
+                    "Checking…",
+                    None,
+                    0.0,
+                ));
                 let control_w = KEY_INPUT_W + 18.0 + 6.0 + connect_w;
                 setting_row(
                     ui,
@@ -12759,15 +13227,13 @@ impl JpdfApp {
                                     .inner_margin(Margin::symmetric(8, 4))
                                     .show(ui, |ui| {
                                         ui.add(
-                                            egui::TextEdit::singleline(
-                                                &mut ai_state.go_key_input,
-                                            )
-                                            .password(true)
-                                            .hint_text("oc_sk_...")
-                                            .font(fonts::ui(12.5))
-                                            .text_color(pal.ink)
-                                            .frame(Frame::NONE)
-                                            .desired_width(KEY_INPUT_W),
+                                            egui::TextEdit::singleline(&mut ai_state.go_key_input)
+                                                .password(true)
+                                                .hint_text("oc_sk_...")
+                                                .font(fonts::ui(12.5))
+                                                .text_color(pal.ink)
+                                                .frame(Frame::NONE)
+                                                .desired_width(KEY_INPUT_W),
                                         );
                                     });
                             },
@@ -12858,13 +13324,7 @@ impl JpdfApp {
                     ui.vertical(|ui| {
                         ui.set_width(content_w);
                         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                        JpdfApp::ai_providers_page_ui(
-                            ui,
-                            pal,
-                            ai_state,
-                            settings,
-                            &mut ai_actions,
-                        );
+                        JpdfApp::ai_providers_page_ui(ui, pal, ai_state, settings, &mut ai_actions);
                         ui.add_space(26.0);
                     });
                 });
@@ -12872,11 +13332,7 @@ impl JpdfApp {
         self.ai_handle_settings_actions(ctx, ai_actions);
     }
 
-    fn ai_handle_settings_actions(
-        &mut self,
-        ctx: &egui::Context,
-        actions: Vec<AiSettingsAction>,
-    ) {
+    fn ai_handle_settings_actions(&mut self, ctx: &egui::Context, actions: Vec<AiSettingsAction>) {
         for action in actions {
             match action {
                 AiSettingsAction::ContinueChatGpt {
@@ -13054,8 +13510,7 @@ impl JpdfApp {
                     }
                     ui.add_space(18.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if button(ui, pal, "Rename", None, ButtonKind::Primary, true, 0.0)
-                            .clicked()
+                        if button(ui, pal, "Rename", None, ButtonKind::Primary, true, 0.0).clicked()
                         {
                             apply = true;
                         }
@@ -13309,7 +13764,11 @@ impl eframe::App for JpdfApp {
                         Stroke::new(1.0, pal.hairline),
                     );
                     if let Some(rect) = drawer_rect {
-                        painter.vline(rect.min.x + 0.5, rect.y_range(), Stroke::new(1.0, pal.hairline));
+                        painter.vline(
+                            rect.min.x + 0.5,
+                            rect.y_range(),
+                            Stroke::new(1.0, pal.hairline),
+                        );
                     }
                 }
 
@@ -13359,7 +13818,11 @@ impl eframe::App for JpdfApp {
                 }
             }
         } else {
-            let home_logo = if pal.dark { &self.logo_dark } else { &self.logo_light };
+            let home_logo = if pal.dark {
+                &self.logo_dark
+            } else {
+                &self.logo_light
+            };
             let mut nav_clicked = false;
             let side = egui::Panel::left("jpdf-sidebar")
                 .exact_size(metrics::SIDEBAR_WIDTH)
@@ -13404,21 +13867,21 @@ impl eframe::App for JpdfApp {
         self.show_popouts(&ctx, &pal);
         self.ai_handle_view_actions(&ctx);
 
-        if self.bookmark_drag {
-            if let Some(pos) = ctx.pointer_latest_pos() {
-                let painter = ctx.layer_painter(egui::LayerId::new(
-                    Order::Foreground,
-                    Id::unique("jpdf-bookmark-ghost"),
-                ));
-                paint_icon(
-                    &painter,
-                    Rect::from_center_size(pos + vec2(8.0, 10.0), Vec2::splat(18.0)),
-                    Icon::Bookmark,
-                    pal.accent_text,
-                    1.7,
-                );
-                ctx.set_cursor_icon(CursorIcon::Grabbing);
-            }
+        if self.bookmark_drag
+            && let Some(pos) = ctx.pointer_latest_pos()
+        {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                Order::Foreground,
+                Id::unique("jpdf-bookmark-ghost"),
+            ));
+            paint_icon(
+                &painter,
+                Rect::from_center_size(pos + vec2(8.0, 10.0), Vec2::splat(18.0)),
+                Icon::Bookmark,
+                pal.accent_text,
+                1.7,
+            );
+            ctx.set_cursor_icon(CursorIcon::Grabbing);
         }
         if let Some(cmd) = cmd {
             self.handle_cmd(&ctx, cmd);
@@ -13437,8 +13900,19 @@ impl eframe::App for JpdfApp {
         self.sync_covers();
         self.sync_window_title(&ctx);
         if self.workspace_dirty {
-            self.save_workspace();
-            self.workspace_dirty = false;
+            let now = Instant::now();
+            let deadline = *self
+                .workspace_save_at
+                .get_or_insert(now + WORKSPACE_SAVE_DELAY);
+            if now >= deadline {
+                self.save_workspace();
+                self.workspace_dirty = false;
+                self.workspace_save_at = None;
+            } else {
+                ctx.request_repaint_after(deadline - now);
+            }
+        } else {
+            self.workspace_save_at = None;
         }
     }
 
@@ -13643,6 +14117,11 @@ fn popout_action_focus(popout: &Popout, zoom_focus: Option<TabId>) -> Option<Tab
     }
 }
 
+/// Tabs on screen in one pop-out window: only its active tab.
+fn popout_visible_tabs(popout: &Popout) -> Vec<TabId> {
+    popout.active.into_iter().collect()
+}
+
 /// Apply one undo entry. Returns the matching redo entry, or `None` when the
 /// entry no longer has live targets (e.g. its document/tab was closed).
 fn undo_history_entry(
@@ -13650,7 +14129,7 @@ fn undo_history_entry(
     tabs: &mut HashMap<TabId, Tab>,
     workspace: &mut Workspace,
     zoom_focus: &mut Option<TabId>,
-    mut current_popout: Option<&mut Popout>,
+    current_popout: Option<&mut Popout>,
 ) -> Option<HistoryEntry> {
     match entry {
         HistoryEntry::Marks { doc, before, .. } => {
@@ -13686,7 +14165,7 @@ fn undo_history_entry(
             })
         }
         HistoryEntry::Selection { before, after } => before
-            .restore(workspace, zoom_focus, current_popout.as_deref_mut())
+            .restore(workspace, zoom_focus, current_popout)
             .then_some(HistoryEntry::Selection { before, after }),
     }
 }
@@ -13696,7 +14175,7 @@ fn redo_history_entry(
     tabs: &mut HashMap<TabId, Tab>,
     workspace: &mut Workspace,
     zoom_focus: &mut Option<TabId>,
-    mut current_popout: Option<&mut Popout>,
+    current_popout: Option<&mut Popout>,
 ) -> Option<HistoryEntry> {
     match entry {
         HistoryEntry::Marks { doc, after, .. } => {
@@ -13731,7 +14210,7 @@ fn redo_history_entry(
             })
         }
         HistoryEntry::Selection { before, after } => after
-            .restore(workspace, zoom_focus, current_popout.as_deref_mut())
+            .restore(workspace, zoom_focus, current_popout)
             .then_some(HistoryEntry::Selection { before, after }),
     }
 }
@@ -13789,9 +14268,9 @@ fn viewer_action_history(action: ViewerAction) -> Option<(UndoCategory, bool)> {
         ViewerAction::Layout(_) | ViewerAction::ScrollDirection(_) => {
             Some((UndoCategory::Layout, false))
         }
-        ViewerAction::NextPage
-        | ViewerAction::PreviousPage
-        | ViewerAction::GoToPage(_) => Some((UndoCategory::Navigation, false)),
+        ViewerAction::NextPage | ViewerAction::PreviousPage | ViewerAction::GoToPage(_) => {
+            Some((UndoCategory::Navigation, false))
+        }
         ViewerAction::GoToProgress(_) => Some((UndoCategory::Navigation, true)),
         ViewerAction::ScrollStep(_)
         | ViewerAction::Tool(_)
@@ -13811,10 +14290,7 @@ fn viewer_action_uses_navigation_scope(action: ViewerAction) -> bool {
     )
 }
 
-fn capture_view_snapshots(
-    tabs: &HashMap<TabId, Tab>,
-    ids: &[TabId],
-) -> Vec<(TabId, ViewSnapshot)> {
+fn capture_view_snapshots(tabs: &HashMap<TabId, Tab>, ids: &[TabId]) -> Vec<(TabId, ViewSnapshot)> {
     ids.iter()
         .filter_map(|id| tabs.get(id).map(|tab| (*id, tab.viewer.view_snapshot())))
         .collect()
@@ -13834,18 +14310,22 @@ fn record_view_change(
             (before != after).then_some(ViewChange { tab, before, after })
         })
         .collect();
-    history.borrow_mut().record_view(category, changes, coalescable);
+    history
+        .borrow_mut()
+        .record_view(category, changes, coalescable);
 }
 
 /// View-command dispatch with history. With a focused tab only that tab
-/// changes; with no focused tab zoom/layout/rotation/tools apply to every open
-/// tab, while navigation applies to every open tab of the displayed main tab's
-/// document (`navigation_doc`).
+/// changes; with no focused tab navigation applies to every open tab of the
+/// displayed main tab's document (`navigation_doc`), tools/layout/rotation
+/// apply to every open tab, and zoom applies only to `visible_tabs` (the
+/// visible pane tabs in the window the command comes from).
 fn apply_viewer_action_to_tabs_scoped(
     tabs: &mut HashMap<TabId, Tab>,
     focused: Option<TabId>,
     action: ViewerAction,
     navigation_doc: Option<&Rc<RefCell<Document>>>,
+    visible_tabs: Option<&[TabId]>,
     history: Option<&HistoryHandle>,
 ) {
     let focused_tab = focused.filter(|id| tabs.contains_key(id));
@@ -13869,6 +14349,16 @@ fn apply_viewer_action_to_tabs_scoped(
     }
     let targets: Vec<TabId> = if let Some(id) = focused_tab {
         vec![id]
+    } else if matches!(action, ViewerAction::Zoom(_)) && visible_tabs.is_some() {
+        let mut ids: Vec<TabId> = visible_tabs
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .filter(|id| tabs.contains_key(id))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     } else {
         let doc_filter = viewer_action_uses_navigation_scope(action)
             .then_some(navigation_doc)
@@ -13895,8 +14385,7 @@ fn apply_viewer_action_to_tabs_scoped(
             apply_viewer_action_to_viewer(&mut tab.viewer, action);
         }
     }
-    if let (Some(history), Some((category, coalescable))) =
-        (history, viewer_action_history(action))
+    if let (Some(history), Some((category, coalescable))) = (history, viewer_action_history(action))
     {
         record_view_change(history, tabs, before, category, coalescable);
     }
@@ -13908,7 +14397,7 @@ fn apply_viewer_action_to_tabs(
     focused: Option<TabId>,
     action: ViewerAction,
 ) {
-    apply_viewer_action_to_tabs_scoped(tabs, focused, action, None, None);
+    apply_viewer_action_to_tabs_scoped(tabs, focused, action, None, None, None);
 }
 
 /// Mark selection: with a focused tab only that tab jumps to and pulses the
@@ -13945,13 +14434,7 @@ fn apply_focus_annotation_to_tabs(
         }
     }
     if let Some(history) = history {
-        record_view_change(
-            history,
-            tabs,
-            before,
-            UndoCategory::Navigation,
-            false,
-        );
+        record_view_change(history, tabs, before, UndoCategory::Navigation, false);
     }
 }
 
@@ -13963,13 +14446,14 @@ fn apply_zoom_action_to_tabs(
     focused: Option<TabId>,
     action: ZoomAction,
 ) {
-    apply_viewer_action_to_tabs_scoped(tabs, focused, ViewerAction::Zoom(action), None, None);
+    apply_viewer_action_to_tabs_scoped(tabs, focused, ViewerAction::Zoom(action), None, None, None);
 }
 
 fn apply_zoom_action_to_tabs_recorded(
     tabs: &mut HashMap<TabId, Tab>,
     focused: Option<TabId>,
     action: ZoomAction,
+    visible_tabs: &[TabId],
     history: &HistoryHandle,
 ) {
     apply_viewer_action_to_tabs_scoped(
@@ -13977,6 +14461,7 @@ fn apply_zoom_action_to_tabs_recorded(
         focused,
         ViewerAction::Zoom(action),
         None,
+        Some(visible_tabs),
         Some(history),
     );
 }
@@ -13984,12 +14469,22 @@ fn apply_zoom_action_to_tabs_recorded(
 fn apply_zoom_factor_to_tabs_scoped(
     tabs: &mut HashMap<TabId, Tab>,
     focused: Option<TabId>,
+    visible_tabs: Option<&[TabId]>,
     factor: f32,
     history: Option<&HistoryHandle>,
 ) {
     let focused_tab = focused.filter(|id| tabs.contains_key(id));
     let targets: Vec<TabId> = if let Some(id) = focused_tab {
         vec![id]
+    } else if let Some(visible) = visible_tabs {
+        let mut ids: Vec<TabId> = visible
+            .iter()
+            .copied()
+            .filter(|id| tabs.contains_key(id))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     } else {
         let mut ids: Vec<TabId> = tabs.keys().copied().collect();
         ids.sort_unstable();
@@ -14011,18 +14506,15 @@ fn apply_zoom_factor_to_tabs_scoped(
 }
 
 #[cfg(test)]
-fn apply_zoom_factor_to_tabs(
-    tabs: &mut HashMap<TabId, Tab>,
-    focused: Option<TabId>,
-    factor: f32,
-) {
-    apply_zoom_factor_to_tabs_scoped(tabs, focused, factor, None);
+fn apply_zoom_factor_to_tabs(tabs: &mut HashMap<TabId, Tab>, focused: Option<TabId>, factor: f32) {
+    apply_zoom_factor_to_tabs_scoped(tabs, focused, None, factor, None);
 }
 
 /// Keyboard zoom shortcuts (`Ctrl+0`, `Ctrl+=`/`+`, `Ctrl+-`), consumed once
 /// per frame and dispatched with the focused/all-tab rule.
 fn consume_zoom_shortcuts(ctx: &egui::Context) -> Option<ZoomAction> {
-    if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Num0))) {
+    if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Num0)))
+    {
         return Some(ZoomAction::ActualSize);
     }
     if ctx.input_mut(|i| {
@@ -14031,7 +14523,8 @@ fn consume_zoom_shortcuts(ctx: &egui::Context) -> Option<ZoomAction> {
     }) {
         return Some(ZoomAction::ZoomIn);
     }
-    if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Minus))) {
+    if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Minus)))
+    {
         return Some(ZoomAction::ZoomOut);
     }
     None
@@ -14064,11 +14557,11 @@ fn viewer_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) -> ViewerShortcutR
     });
     let copy_shortcut =
         ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::C)));
-    if copy_event || copy_shortcut {
-        if let Some(text) = viewer.selected_text().map(str::to_string) {
-            ctx.copy_text(text);
-            viewer.set_notice("Text copied to clipboard.");
-        }
+    if (copy_event || copy_shortcut)
+        && let Some(text) = viewer.selected_text().map(str::to_string)
+    {
+        ctx.copy_text(text);
+        viewer.set_notice("Text copied to clipboard.");
     }
     let mut result = ViewerShortcutResult::default();
     if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Z))) {
@@ -14146,10 +14639,28 @@ fn collect_cover_requests(
     }
 }
 
+fn replace_library_path_prefix(value: &str, old_prefix: &str, new_prefix: &str) -> Option<String> {
+    if value.len() < old_prefix.len()
+        || !value.is_char_boundary(old_prefix.len())
+        || !value[..old_prefix.len()].eq_ignore_ascii_case(old_prefix)
+    {
+        return None;
+    }
+    let rest = &value[old_prefix.len()..];
+    if rest.is_empty() {
+        return Some(new_prefix.to_string());
+    }
+    if rest.starts_with('\\') || rest.starts_with('/') {
+        return Some(format!("{new_prefix}{rest}"));
+    }
+    None
+}
+
 fn library_root_segment(path: PathBuf) -> LibrarySegment {
     LibrarySegment {
         name: "Library".to_string(),
         path,
+        shortcut_root: false,
     }
 }
 
@@ -14294,8 +14805,7 @@ fn drag_crumb_pointer(
 fn library_grid_metrics(content_w: f32, entry_count: usize) -> (usize, f32, f32) {
     let gap_x = 28.0_f32;
     let min_card_w = 168.0_f32;
-    let capacity = (((content_w + gap_x) / (min_card_w + gap_x)).floor() as usize)
-        .clamp(1, 5);
+    let capacity = (((content_w + gap_x) / (min_card_w + gap_x)).floor() as usize).clamp(1, 5);
     let cols = capacity.min(entry_count).max(1);
     let card_w = ((content_w - gap_x * (cols - 1) as f32) / cols as f32).min(214.0);
     let visual_w = (card_w * 0.78).max(96.0).min(card_w);
@@ -14324,8 +14834,7 @@ fn breadcrumb_slots(
             .collect();
     }
     for start in 1..count {
-        let tail: f32 =
-            widths[start..].iter().sum::<f32>() + sep * (count - 1 - start) as f32;
+        let tail: f32 = widths[start..].iter().sum::<f32>() + sep * (count - 1 - start) as f32;
         if ellipsis_w + sep + tail <= max_w {
             let mut slots = Vec::with_capacity(1 + count - start);
             slots.push((None, ellipsis_w));
@@ -14344,6 +14853,7 @@ fn breadcrumb_slots(
 /// Overlong paths keep trailing folders with a leading "…".
 /// Returns the target ancestor (with whether drag-hover triggered it) and the
 /// x coordinate just past the painted trail.
+#[allow(clippy::too_many_arguments)]
 fn library_breadcrumbs_ui(
     ui: &mut Ui,
     pal: &Palette,
@@ -14432,8 +14942,11 @@ fn library_breadcrumbs_ui(
             x += width.min(remaining);
         } else {
             let hit = Rect::from_min_size(pos2(x - 2.0, top - 2.0), vec2(width + 4.0, 20.0));
-            let response =
-                ui.interact(hit, ui.scope_id().with(("jpdf-crumb", index)), Sense::click());
+            let response = ui.interact(
+                hit,
+                ui.scope_id().with(("jpdf-crumb", index)),
+                Sense::click(),
+            );
             let hovered = response.hovered();
             let drag_hover = drag_pointer.is_some_and(|pointer| hit.contains(pointer)) && !locked;
             let highlighted = (hovered || drag_hover) && !locked;
@@ -14456,10 +14969,7 @@ fn library_breadcrumbs_ui(
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
             if (response.clicked() || drag_hover) && !locked {
-                clicked = Some(BreadcrumbHit {
-                    index,
-                    drag_hover,
-                });
+                clicked = Some(BreadcrumbHit { index, drag_hover });
             }
             x += width;
         }
@@ -14476,8 +14986,12 @@ fn build_all_books_list(recents_enabled: bool) -> Vec<LibraryBookItem> {
         let key = nested_book.entry.key.clone();
         let mut nav = Vec::with_capacity(1 + nested_book.folders.len());
         nav.push(root_segment.clone());
-        for (name, path) in nested_book.folders {
-            nav.push(LibrarySegment { name, path });
+        for (name, path, shortcut) in nested_book.folders {
+            nav.push(LibrarySegment {
+                name,
+                path,
+                shortcut_root: shortcut,
+            });
         }
         let is_recents = nav
             .last()
@@ -14515,10 +15029,10 @@ fn build_all_books_list(recents_enabled: bool) -> Vec<LibraryBookItem> {
 }
 
 fn library_entry_can_drag(entry: &LibraryEntry, in_recents: bool) -> bool {
-    !in_recents && !entry.missing && !(entry.is_dir && library::is_recents_dir(&entry.path))
+    !(in_recents || entry.missing || entry.is_dir && library::is_recents_dir(&entry.path))
 }
 
-fn library_entry_segment(entry: &LibraryEntry) -> LibrarySegment {
+fn library_entry_segment(entry: &LibraryEntry, parent_shortcut_root: bool) -> LibrarySegment {
     LibrarySegment {
         name: entry.name.clone(),
         path: if entry.shortcut {
@@ -14526,6 +15040,7 @@ fn library_entry_segment(entry: &LibraryEntry) -> LibrarySegment {
         } else {
             entry.path.clone()
         },
+        shortcut_root: parent_shortcut_root || entry.shortcut,
     }
 }
 
@@ -14685,7 +15200,11 @@ fn library_delete_dialog_for_items(items: &[LibrarySelectionItem]) -> Option<Lib
     })
 }
 
+const SHORTCUT_FOLDER_EDIT_HINT: &str =
+    "Enable changes inside folder shortcuts in Settings → Library.";
+
 /// Shared right-click menu for the current selection (single or multi).
+#[allow(clippy::too_many_arguments)]
 fn library_context_menu(
     ui: &mut Ui,
     pal: &Palette,
@@ -14693,6 +15212,8 @@ fn library_context_menu(
     items: &[LibrarySelectionItem],
     actions: &mut LibraryUiActions,
     pending_edit: &mut Option<InlineFolderEdit>,
+    in_shortcut_target: bool,
+    can_edit_folder: bool,
 ) {
     if items.is_empty() {
         return;
@@ -14718,6 +15239,7 @@ fn library_context_menu(
                     } else {
                         item.path.clone()
                     },
+                    shortcut_root: in_shortcut_target || item.shortcut,
                 });
             } else {
                 actions.open_book = Some(item.target.clone());
@@ -14728,7 +15250,15 @@ fn library_context_menu(
     if view == LibraryView::AllBooks
         && single
         && let Some(nav) = items[0].nav.clone()
-        && menu_item(ui, pal, Some(Icon::Folder), "Show in folder view", None, None).clicked()
+        && menu_item(
+            ui,
+            pal,
+            Some(Icon::Folder),
+            "Show in folder view",
+            None,
+            None,
+        )
+        .clicked()
     {
         actions.navigate = Some(nav);
         ui.close();
@@ -14747,33 +15277,32 @@ fn library_context_menu(
         actions.show_in_explorer = Some(items[0].path.clone());
         ui.close();
     }
-    if single
-        && items[0].is_dir
-        && !items[0].managed
-        && menu_item(ui, pal, Some(Icon::PenLine), "Rename folder", None, None).clicked()
-    {
-        *pending_edit = Some(InlineFolderEdit {
-            path: items[0].path.clone(),
-            name: items[0].name.clone(),
-            shortcut: items[0].shortcut,
-            focus: true,
-        });
-        ui.close();
+    if single && items[0].is_dir && !items[0].managed {
+        if can_edit_folder {
+            if menu_item(ui, pal, Some(Icon::PenLine), "Rename folder", None, None).clicked() {
+                *pending_edit = Some(InlineFolderEdit {
+                    path: items[0].path.clone(),
+                    name: items[0].name.clone(),
+                    shortcut: items[0].shortcut,
+                    focus: true,
+                });
+                ui.close();
+            }
+        } else {
+            menu_item_disabled(
+                ui,
+                pal,
+                Some(Icon::PenLine),
+                "Rename folder",
+                SHORTCUT_FOLDER_EDIT_HINT,
+            );
+        }
     }
 
     let all_files = !items.is_empty() && items.iter().all(|item| !item.is_dir);
     let mut has_above_delete = false;
     if all_files {
-        if menu_item(
-            ui,
-            pal,
-            Some(Icon::Undo),
-            "Reset book progress",
-            None,
-            None,
-        )
-        .clicked()
-        {
+        if menu_item(ui, pal, Some(Icon::Undo), "Reset book progress", None, None).clicked() {
             actions.dialog = Some(if single {
                 LibraryDialog::ConfirmResetProgress {
                     path: items[0].book_key.clone(),
@@ -14805,9 +15334,13 @@ fn library_context_menu(
         } else {
             "Delete"
         };
-        if menu_item(ui, pal, Some(Icon::Trash), label, None, None).clicked() {
-            actions.dialog = Some(dialog);
-            ui.close();
+        if can_edit_folder {
+            if menu_item(ui, pal, Some(Icon::Trash), label, None, None).clicked() {
+                actions.dialog = Some(dialog);
+                ui.close();
+            }
+        } else {
+            menu_item_disabled(ui, pal, Some(Icon::Trash), label, SHORTCUT_FOLDER_EDIT_HINT);
         }
     }
 }
@@ -14815,12 +15348,7 @@ fn library_context_menu(
 /// Shared Library browser used by the main Library page and by the tab "+"
 /// open-panel popup: header with clickable Library title and Folders / All
 /// books toggle, folder illustration/cover grid, drag/drop and context menus.
-fn paint_library_card_tile(
-    painter: &egui::Painter,
-    pal: &Palette,
-    tile: Rect,
-    selected: bool,
-) {
+fn paint_library_card_tile(painter: &egui::Painter, pal: &Palette, tile: Rect, selected: bool) {
     if selected {
         painter.rect_filled(tile, CornerRadius::same(4), pal.accent_soft);
         painter.rect_stroke(
@@ -14887,10 +15415,14 @@ fn library_card_selection_rect(
     };
     Rect::from_min_max(
         pos2(cell.min.x, visual.min.y - 8.0),
-        pos2(cell.max.x, (content_bottom + bottom_pad).min(cell.max.y - 4.0)),
+        pos2(
+            cell.max.x,
+            (content_bottom + bottom_pad).min(cell.max.y - 4.0),
+        ),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn library_browser_ui(
     ui: &mut Ui,
     pal: &Palette,
@@ -14899,6 +15431,7 @@ fn library_browser_ui(
     cover_textures: &HashMap<String, (TextureHandle, f32)>,
     logo: &TextureHandle,
     allow_shortcuts: bool,
+    allow_shortcut_folder_changes: bool,
 ) -> LibraryUiActions {
     let mut actions = LibraryUiActions::default();
     let ctx = ui.ctx().clone();
@@ -14939,6 +15472,8 @@ fn library_browser_ui(
     let entries = browser.entries.as_slice();
     let nav = browser.nav.as_slice();
     let view = browser.view;
+    let in_shortcut_target = nav.iter().any(|segment| segment.shortcut_root);
+    let can_edit_folder = !in_shortcut_target || allow_shortcut_folder_changes;
     let all_books = browser.all_books.as_slice();
     let folder_previews = &browser.folder_previews;
     let records = &browser.records;
@@ -15029,8 +15564,11 @@ fn library_browser_ui(
                 pos2(left - 4.0, header.min.y + 12.0),
                 vec2(title_w + 8.0, 40.0),
             );
-            let title_resp =
-                ui.interact(title_rect, ui.scope_id().with("jpdf-library-title"), Sense::click());
+            let title_resp = ui.interact(
+                title_rect,
+                ui.scope_id().with("jpdf-library-title"),
+                Sense::click(),
+            );
             if title_resp.clicked() && can_go_root && !had_inline_edit {
                 actions.go_root = true;
             }
@@ -15044,8 +15582,11 @@ fn library_browser_ui(
             };
             {
                 let painter = ui.painter().with_clip_rect(ui.clip_rect());
-                let galley =
-                    painter.layout_no_wrap("Library".to_string(), fonts::ui_medium(24.0), title_color);
+                let galley = painter.layout_no_wrap(
+                    "Library".to_string(),
+                    fonts::ui_medium(24.0),
+                    title_color,
+                );
                 painter.galley(pos2(left, header.min.y + 18.0), galley, title_color);
             }
             let count = if view == LibraryView::AllBooks {
@@ -15067,10 +15608,8 @@ fn library_browser_ui(
                 (LibraryView::AllBooks, "All books"),
             ];
             let seg_w = segmented_width(ui, &view_options);
-            let seg_rect = Rect::from_min_size(
-                pos2(canvas_right - seg_w, row_cy - 13.0),
-                vec2(seg_w, 26.0),
-            );
+            let seg_rect =
+                Rect::from_min_size(pos2(canvas_right - seg_w, row_cy - 13.0), vec2(seg_w, 26.0));
             {
                 let mut child = ui.new_child(
                     UiBuilder::new()
@@ -15100,7 +15639,7 @@ fn library_browser_ui(
                 let (hit, crumb_end) = library_breadcrumbs_ui(
                     ui,
                     pal,
-                    &nav,
+                    nav,
                     canvas_left,
                     crumbs_max_w,
                     crumb_top,
@@ -15128,7 +15667,10 @@ fn library_browser_ui(
             ui.add_space(8.0);
             let viewport_clip = ui.clip_rect().intersect(browser_area);
             let body = Rect::from_min_max(
-                pos2(viewport_clip.min.x, (header.max.y + 4.0).max(viewport_clip.min.y)),
+                pos2(
+                    viewport_clip.min.x,
+                    (header.max.y + 4.0).max(viewport_clip.min.y),
+                ),
                 viewport_clip.max,
             );
             if body.is_positive() {
@@ -15240,9 +15782,8 @@ fn library_browser_ui(
                     row_y.push(row_top);
                     row_top += height + gap_y;
                 }
-                let grid_h = row_heights.iter().sum::<f32>()
-                    + rows.saturating_sub(1) as f32 * gap_y
-                    + 36.0;
+                let grid_h =
+                    row_heights.iter().sum::<f32>() + rows.saturating_sub(1) as f32 * gap_y + 36.0;
                 let (grid, _) = ui.allocate_exact_size(vec2(avail_w, grid_h), Sense::hover());
                 let clip = ui.clip_rect();
                 let painter = ui.painter().with_clip_rect(clip);
@@ -15289,7 +15830,7 @@ fn library_browser_ui(
                     if !cell.intersects(clip) {
                         continue;
                     }
-                    let can_drag = library_entry_can_drag(entry, in_recents);
+                    let can_drag = library_entry_can_drag(entry, in_recents) && can_edit_folder;
                     let key = entry.key.as_str();
                     let record = if is_folder { None } else { records.get(key) };
                     let sense = if can_drag {
@@ -15351,20 +15892,20 @@ fn library_browser_ui(
                             modifier_shift,
                         );
                     }
-                    if !had_inline_edit && response.secondary_clicked() {
-                        if !selected.contains(&entry.path) {
-                            selected.clear();
-                            selected.insert(entry.path.clone());
-                            selection_anchor = Some(entry.path.clone());
-                        }
+                    if !had_inline_edit
+                        && response.secondary_clicked()
+                        && !selected.contains(&entry.path)
+                    {
+                        selected.clear();
+                        selected.insert(entry.path.clone());
+                        selection_anchor = Some(entry.path.clone());
                     }
                     let is_selected = selected.contains(&entry.path);
                     let card_hovered = response.hovered();
                     let hovered = card_hovered || response.dragged();
                     if is_selected || (card_hovered && !had_inline_edit) {
-                        let has_progress = !missing
-                            && !is_folder
-                            && record.is_some_and(|book| book.last_page > 1);
+                        let has_progress =
+                            !missing && !is_folder && record.is_some_and(|book| book.last_page > 1);
                         let tile = library_card_selection_rect(
                             &painter,
                             cell,
@@ -15536,8 +16077,8 @@ fn library_browser_ui(
                         && let Some(book) = record
                         && book.last_page > 1
                     {
-                        let progress = (book.last_page as f32 / book.page_count.max(1) as f32)
-                            .clamp(0.0, 1.0);
+                        let progress =
+                            (book.last_page as f32 / book.page_count.max(1) as f32).clamp(0.0, 1.0);
                         let bar_y = meta_y + 19.0;
                         let track = Rect::from_min_max(
                             pos2(visual.min.x, bar_y),
@@ -15563,12 +16104,8 @@ fn library_browser_ui(
                             .layout(Layout::top_down_justified(Align::Min))
                             .width(220.0)
                             .show(|ui| {
-                                let items = selected_library_items(
-                                    view,
-                                    &entries,
-                                    &all_books,
-                                    &selected,
-                                );
+                                let items =
+                                    selected_library_items(view, entries, all_books, &selected);
                                 library_context_menu(
                                     ui,
                                     pal,
@@ -15576,12 +16113,21 @@ fn library_browser_ui(
                                     &items,
                                     &mut actions,
                                     &mut pending_edit,
+                                    in_shortcut_target
+                                        || items
+                                            .iter()
+                                            .any(LibrarySelectionItem::in_shortcut_target),
+                                    allow_shortcut_folder_changes
+                                        || !items.iter().any(|item| {
+                                            item.in_shortcut_target() || in_shortcut_target
+                                        }),
                                 );
                             });
                     }
                     if !had_inline_edit && response.double_clicked() && !missing {
                         if is_folder {
-                            actions.enter_folder = Some(library_entry_segment(entry));
+                            actions.enter_folder =
+                                Some(library_entry_segment(entry, in_shortcut_target));
                         } else {
                             actions.open_book = Some(entry.target.clone());
                         }
@@ -15590,9 +16136,10 @@ fn library_browser_ui(
                         ctx.set_cursor_icon(CursorIcon::PointingHand);
                     }
                 }
-                if let Some(drag) = drag_previous.as_ref().filter(|drag| {
-                    !drag.items.is_empty() && drag.items.iter().all(|item| item.is_dir)
-                })
+                if can_edit_folder
+                    && let Some(drag) = drag_previous.as_ref().filter(|drag| {
+                        !drag.items.is_empty() && drag.items.iter().all(|item| item.is_dir)
+                    })
                     && view == LibraryView::Folders
                     && !in_recents
                     && let Some(current_dir) = nav.last().map(|segment| segment.path.as_path())
@@ -15607,9 +16154,7 @@ fn library_browser_ui(
                     if !over_card && grid.contains(drag.pointer) {
                         let remaining: Vec<&FolderGeom> = folder_geoms
                             .iter()
-                            .filter(|card| {
-                                !card.managed && !drag_paths.contains(&card.path)
-                            })
+                            .filter(|card| !card.managed && !drag_paths.contains(&card.path))
                             .collect();
                         if !remaining.is_empty() {
                             let index = folder_insertion_index(&remaining, drag.pointer);
@@ -15628,10 +16173,8 @@ fn library_browser_ui(
                                     prev.visual.max.y,
                                 )
                             };
-                            let line = Rect::from_min_max(
-                                pos2(x - 1.0, top),
-                                pos2(x + 1.0, bottom),
-                            );
+                            let line =
+                                Rect::from_min_max(pos2(x - 1.0, top), pos2(x + 1.0, bottom));
                             painter.rect_filled(line, CornerRadius::same(1), pal.accent);
                         }
                     }
@@ -15677,8 +16220,7 @@ fn library_browser_ui(
                 let text_h = 82.0_f32;
                 let cell_h = cover_h + text_h;
                 let rows = all_books.len().div_ceil(cols);
-                let grid_h =
-                    rows as f32 * cell_h + rows.saturating_sub(1) as f32 * gap_y + 36.0;
+                let grid_h = rows as f32 * cell_h + rows.saturating_sub(1) as f32 * gap_y + 36.0;
                 let (grid, _) = ui.allocate_exact_size(vec2(avail_w, grid_h), Sense::hover());
                 let clip = ui.clip_rect();
                 let painter = ui.painter().with_clip_rect(clip);
@@ -15704,8 +16246,11 @@ fn library_browser_ui(
                     let missing = entry.missing;
                     let shortcut = entry.shortcut;
                     let record = records.get(&book.key);
-                    let response =
-                        ui.interact(cell, ui.scope_id().with(("jpdf-book", index)), Sense::click());
+                    let response = ui.interact(
+                        cell,
+                        ui.scope_id().with(("jpdf-book", index)),
+                        Sense::click(),
+                    );
                     card_geoms.push(LibraryCardGeom {
                         path: entry.path.clone(),
                         cell,
@@ -15724,12 +16269,13 @@ fn library_browser_ui(
                             modifier_shift,
                         );
                     }
-                    if !had_inline_edit && response.secondary_clicked() {
-                        if !selected.contains(&entry.path) {
-                            selected.clear();
-                            selected.insert(entry.path.clone());
-                            selection_anchor = Some(entry.path.clone());
-                        }
+                    if !had_inline_edit
+                        && response.secondary_clicked()
+                        && !selected.contains(&entry.path)
+                    {
+                        selected.clear();
+                        selected.insert(entry.path.clone());
+                        selection_anchor = Some(entry.path.clone());
                     }
                     let is_selected = selected.contains(&entry.path);
                     let hovered = response.hovered();
@@ -15824,12 +16370,8 @@ fn library_browser_ui(
                             .layout(Layout::top_down_justified(Align::Min))
                             .width(220.0)
                             .show(|ui| {
-                                let items = selected_library_items(
-                                    view,
-                                    &entries,
-                                    &all_books,
-                                    &selected,
-                                );
+                                let items =
+                                    selected_library_items(view, entries, all_books, &selected);
                                 library_context_menu(
                                     ui,
                                     pal,
@@ -15837,6 +16379,14 @@ fn library_browser_ui(
                                     &items,
                                     &mut actions,
                                     &mut pending_edit,
+                                    in_shortcut_target
+                                        || items
+                                            .iter()
+                                            .any(LibrarySelectionItem::in_shortcut_target),
+                                    allow_shortcut_folder_changes
+                                        || !items.iter().any(|item| {
+                                            item.in_shortcut_target() || in_shortcut_target
+                                        }),
                                 );
                             });
                     }
@@ -15856,16 +16406,14 @@ fn library_browser_ui(
         inline_edit = Some(edit);
     } else if inline_cancel {
         inline_edit = None;
-    } else if inline_commit {
-        if let Some(edit) = inline_edit.take() {
-            let trimmed = edit.name.trim().to_string();
-            if !trimmed.is_empty() {
-                actions.rename_inline = Some(InlineRename {
-                    path: edit.path,
-                    name: trimmed,
-                    shortcut: edit.shortcut,
-                });
-            }
+    } else if inline_commit && let Some(edit) = inline_edit.take() {
+        let trimmed = edit.name.trim().to_string();
+        if !trimmed.is_empty() {
+            actions.rename_inline = Some(InlineRename {
+                path: edit.path,
+                name: trimmed,
+                shortcut: edit.shortcut,
+            });
         }
     }
     browser.inline_edit = inline_edit;
@@ -15883,15 +16431,10 @@ fn library_browser_ui(
     {
         drag.pointer = pointer;
     }
-    if !pointer_down
-        && let Some(drag) = browser.drag.take()
-    {
+    if !pointer_down && let Some(drag) = browser.drag.take() {
         browser.drag_nav_latched = false;
-        let drag_paths: HashSet<PathBuf> = drag
-            .items
-            .iter()
-            .map(|item| item.path.clone())
-            .collect();
+        let drag_paths: HashSet<PathBuf> =
+            drag.items.iter().map(|item| item.path.clone()).collect();
         let mut dropped = false;
         if let Some(card) = card_geoms
             .iter()
@@ -15901,8 +16444,11 @@ fn library_browser_ui(
             dropped = true;
             if !drag_paths.contains(&card.path) && !card.managed && !card.missing {
                 if card.is_dir {
+                    let target_is_shortcut = card.folder_target != card.path;
                     if card.folder_target.is_dir()
                         && !library::is_recents_dir(&card.folder_target)
+                        && can_edit_folder
+                        && (!target_is_shortcut || allow_shortcut_folder_changes)
                     {
                         let items: Vec<PathBuf> = drag
                             .items
@@ -15915,17 +16461,14 @@ fn library_browser_ui(
                         }
                     }
                 } else {
-                    let mut items: Vec<PathBuf> = drag
-                        .items
-                        .iter()
-                        .map(|item| item.path.clone())
-                        .collect();
+                    let mut items: Vec<PathBuf> =
+                        drag.items.iter().map(|item| item.path.clone()).collect();
                     items.push(card.path.clone());
                     actions.group_items = Some(items);
                 }
             }
         }
-        if !dropped && view == LibraryView::Folders && !in_recents {
+        if !dropped && view == LibraryView::Folders && !in_recents && can_edit_folder {
             let current_dir = nav.last().map(|segment| segment.path.clone());
             let all_dirs = drag.items.iter().all(|item| item.is_dir);
             let same_parent = current_dir.as_ref().is_some_and(|dir| {
@@ -15955,11 +16498,8 @@ fn library_browser_ui(
                     .filter(|card| !drag_paths.contains(&card.path))
                     .collect();
                 let index = folder_insertion_index(&remaining, drag.pointer);
-                let new_order = library::reordered_folder_names_many(
-                    &original,
-                    &dragged_names,
-                    index,
-                );
+                let new_order =
+                    library::reordered_folder_names_many(&original, &dragged_names, index);
                 dropped = true;
                 if new_order != original {
                     actions.reorder_folders = Some((current_dir, new_order));
@@ -15969,6 +16509,7 @@ fn library_browser_ui(
         // Releasing anywhere else in folder view drops the selection into
         // the open folder (e.g. after hover-navigating to an ancestor crumb).
         if !dropped
+            && can_edit_folder
             && browser_area.contains(drag.pointer)
             && view == LibraryView::Folders
             && !in_recents
@@ -15990,8 +16531,10 @@ fn library_browser_ui(
             Order::Foreground,
             Id::unique("jpdf-library-drag"),
         ));
-        let rect =
-            Rect::from_min_size(pos2(drag.pointer.x + 10.0, drag.pointer.y + 12.0), vec2(190.0, 28.0));
+        let rect = Rect::from_min_size(
+            pos2(drag.pointer.x + 10.0, drag.pointer.y + 12.0),
+            vec2(190.0, 28.0),
+        );
         painter.rect_filled(rect, CornerRadius::same(4), pal.surface);
         painter.rect_stroke(
             rect.shrink(0.5),
@@ -16013,10 +16556,8 @@ fn library_browser_ui(
     let primary_pressed = ctx.input(|input| input.pointer.primary_pressed());
     if let Some(body) = body_rect {
         let pointer = ctx.pointer_latest_pos();
-        let layer_ok = pointer.is_none_or(|pos| {
-            ctx.layer_id_at(pos)
-                .is_none_or(|layer| layer == base_layer)
-        });
+        let layer_ok =
+            pointer.is_none_or(|pos| ctx.layer_id_at(pos).is_none_or(|layer| layer == base_layer));
         if marquee.is_none()
             && !had_inline_edit
             && primary_pressed
@@ -16067,12 +16608,7 @@ fn library_browser_ui(
             let painter = painter.with_clip_rect(body);
             let rect = Rect::from_two_pos(m.start, m.current);
             painter.rect_filled(rect, 0.0, with_alpha(pal.accent, 0.12));
-            painter.rect_stroke(
-                rect,
-                0.0,
-                Stroke::new(1.0, pal.accent),
-                StrokeKind::Inside,
-            );
+            painter.rect_stroke(rect, 0.0, Stroke::new(1.0, pal.accent), StrokeKind::Inside);
         }
     }
 
@@ -16094,8 +16630,12 @@ fn library_browser_ui(
         && !ctx.egui_wants_keyboard_input()
         && ctx.input(|input| input.key_pressed(Key::Delete))
     {
-        let items = selected_library_items(view, &entries, &all_books, &selected);
-        if let Some(dialog) = library_delete_dialog_for_items(&items) {
+        let items = selected_library_items(view, entries, all_books, &selected);
+        let selection_shortcut_target =
+            in_shortcut_target || items.iter().any(LibrarySelectionItem::in_shortcut_target);
+        if !items.is_empty() && selection_shortcut_target && !allow_shortcut_folder_changes {
+            actions.toast = Some(SHORTCUT_FOLDER_EDIT_HINT.to_string());
+        } else if let Some(dialog) = library_delete_dialog_for_items(&items) {
             actions.dialog = Some(dialog);
         }
     }
@@ -16139,7 +16679,7 @@ fn library_browser_ui(
                         actions.refresh = true;
                         ui.close();
                     }
-                    if !in_recents {
+                    if !in_recents && can_edit_folder {
                         if menu_item(ui, pal, Some(Icon::FolderPlus), "New folder", None, None)
                             .clicked()
                         {
@@ -16159,6 +16699,29 @@ fn library_browser_ui(
                             actions.import_folder = true;
                             ui.close();
                         }
+                    } else if !in_recents {
+                        menu_item_disabled(
+                            ui,
+                            pal,
+                            Some(Icon::FolderPlus),
+                            "New folder",
+                            SHORTCUT_FOLDER_EDIT_HINT,
+                        );
+                        menu_divider(ui, pal);
+                        menu_item_disabled(
+                            ui,
+                            pal,
+                            Some(Icon::BookOpen),
+                            "Import file",
+                            SHORTCUT_FOLDER_EDIT_HINT,
+                        );
+                        menu_item_disabled(
+                            ui,
+                            pal,
+                            Some(Icon::FolderOpen),
+                            "Import folder",
+                            SHORTCUT_FOLDER_EDIT_HINT,
+                        );
                     }
                 }
             });
@@ -16199,7 +16762,10 @@ fn valid_folder_name(name: &str) -> Result<&str, String> {
 }
 
 fn paint_shortcut_badge(painter: &egui::Painter, pal: &Palette, cover: Rect) {
-    let rect = Rect::from_min_size(pos2(cover.min.x + 8.0, cover.max.y - 30.0), Vec2::splat(22.0));
+    let rect = Rect::from_min_size(
+        pos2(cover.min.x + 8.0, cover.max.y - 30.0),
+        Vec2::splat(22.0),
+    );
     painter.rect_filled(rect, CornerRadius::same(4), pal.surface);
     painter.rect_stroke(
         rect.shrink(0.5),
@@ -16218,12 +16784,7 @@ fn paint_shortcut_badge(painter: &egui::Painter, pal: &Palette, cover: Rect) {
 
 /// Three-step soft shadow shared by Library folder and paper cards; hover
 /// deepens it slightly for both.
-fn paint_library_card_shadow(
-    painter: &egui::Painter,
-    pal: &Palette,
-    rect: Rect,
-    hovered: bool,
-) {
+fn paint_library_card_shadow(painter: &egui::Painter, pal: &Palette, rect: Rect, hovered: bool) {
     let strength = if hovered { 1.35 } else { 1.0 };
     let base_alpha = pal.page_shadow.a() as f32 / 255.0;
     for (expand, dy, mul) in [
@@ -16259,10 +16820,7 @@ fn paint_library_folder(
     let tab_h = (folder.height() * 0.14).clamp(8.0, 14.0);
     let tab_w = folder.width() * 0.38;
     let body_top = y0 + tab_h;
-    let stroke = Stroke::new(
-        1.0,
-        if hovered { pal.muted } else { pal.page_border },
-    );
+    let stroke = Stroke::new(1.0, if hovered { pal.muted } else { pal.page_border });
 
     let body = Rect::from_min_max(pos2(x0, body_top), pos2(x1, y1));
     paint_library_card_shadow(painter, pal, body, hovered);
@@ -16274,10 +16832,7 @@ fn paint_library_folder(
     painter.rect_stroke(tab, CornerRadius::same(4), stroke, StrokeKind::Inside);
 
     // Hollow interior of the open folder.
-    let opening = Rect::from_min_max(
-        pos2(x0 + 5.0, body_top + 5.0),
-        pos2(x1 - 5.0, y1 - 6.0),
-    );
+    let opening = Rect::from_min_max(pos2(x0 + 5.0, body_top + 5.0), pos2(x1 - 5.0, y1 - 6.0));
     painter.rect_filled(opening, CornerRadius::same(2), pal.desk);
     painter.rect_stroke(
         opening,
@@ -16350,6 +16905,7 @@ fn paint_library_folder(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_pdf_cover(
     painter: &egui::Painter,
     pal: &Palette,
@@ -16379,7 +16935,10 @@ fn paint_pdf_cover(
         let image = if *aspect > card_aspect {
             Rect::from_center_size(cover.center(), vec2(cover.width(), cover.width() / aspect))
         } else {
-            Rect::from_center_size(cover.center(), vec2(cover.height() * aspect, cover.height()))
+            Rect::from_center_size(
+                cover.center(),
+                vec2(cover.height() * aspect, cover.height()),
+            )
         };
         painter.image(
             texture.id(),
@@ -16462,16 +17021,11 @@ fn remap_workspace(
             .and_then(|tab| tab_map.get(&tab).copied())
             .filter(|tab| tabs.contains(tab))
             .or_else(|| tabs.first().copied());
-        panes.insert(
-            id,
-            Pane {
-                id,
-                tabs,
-                active,
-            },
-        );
+        panes.insert(id, Pane { id, tabs, active });
     }
-    let active_pane = saved.active_pane.and_then(|pane| pane_map.get(&pane).copied());
+    let active_pane = saved
+        .active_pane
+        .and_then(|pane| pane_map.get(&pane).copied());
     let mut workspace = Workspace {
         root,
         panes,
@@ -16525,9 +17079,7 @@ fn tab_entries_for(
                 let doc = tab.doc.borrow();
                 return Some((*id, doc.title.clone(), main_tab == Some(*id)));
             }
-            ai_tabs
-                .get(id)
-                .map(|tab| (*id, tab.title.clone(), false))
+            ai_tabs.get(id).map(|tab| (*id, tab.title.clone(), false))
         })
         .collect()
 }
@@ -16592,6 +17144,7 @@ fn tab_widths(ui: &Ui, entries: &[(TabId, String, bool)], available: f32) -> Vec
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tabstrip_paint(
     ui: &mut Ui,
     pal: &Palette,
@@ -16643,33 +17196,23 @@ fn tabstrip_paint(
 
         let tab_resp = ui.interact(tab_rect, id.with(("tab", *tab_id)), Sense::click_and_drag());
         let close_rect = Rect::from_center_size(
-            pos2(
-                tab_rect.max.x - 6.0 - close_size * 0.5,
-                tab_rect.center().y,
-            ),
+            pos2(tab_rect.max.x - 6.0 - close_size * 0.5, tab_rect.center().y),
             Vec2::splat(close_size),
         );
         let close_resp = if *is_main {
             None
         } else {
-            Some(ui.interact(
-                close_rect,
-                id.with(("close", *tab_id)),
-                Sense::click(),
-            ))
+            Some(ui.interact(close_rect, id.with(("close", *tab_id)), Sense::click()))
         };
         let crown_resp = if *is_main {
-            Some(ui.interact(
-                close_rect,
-                id.with(("crown", *tab_id)),
-                Sense::hover(),
-            ))
+            Some(ui.interact(close_rect, id.with(("crown", *tab_id)), Sense::hover()))
         } else {
             None
         };
         let close_hovered = close_resp.as_ref().is_some_and(|resp| resp.hovered());
         let crown_hovered = crown_resp.as_ref().is_some_and(|resp| resp.hovered());
-        let tab_hovered = tab_resp.hovered() || close_hovered || crown_hovered || tab_resp.dragged();
+        let tab_hovered =
+            tab_resp.hovered() || close_hovered || crown_hovered || tab_resp.dragged();
         let show_close = !*is_main && (is_active || tab_hovered);
 
         if close_resp.as_ref().is_some_and(|resp| resp.clicked()) {
@@ -16794,7 +17337,10 @@ fn tabstrip_paint(
 
     if show_plus {
         let plus_rect = Rect::from_center_size(
-            pos2((x + 1.0 + 13.0).min(strip_rect.max.x - 14.0), strip_rect.center().y),
+            pos2(
+                (x + 1.0 + 13.0).min(strip_rect.max.x - 14.0),
+                strip_rect.center().y,
+            ),
             Vec2::splat(26.0),
         );
         let resp = ui.interact(plus_rect, id.with("plus"), Sense::click());
@@ -16947,9 +17493,7 @@ fn paint_drop_preview(
                 DropZone::Right => {
                     Rect::from_min_max(pos2(stage.center().x, stage.min.y), stage.max)
                 }
-                DropZone::Top => {
-                    Rect::from_min_max(stage.min, pos2(stage.max.x, stage.center().y))
-                }
+                DropZone::Top => Rect::from_min_max(stage.min, pos2(stage.max.x, stage.center().y)),
                 DropZone::Bottom => {
                     Rect::from_min_max(pos2(stage.min.x, stage.center().y), stage.max)
                 }
@@ -16972,13 +17516,7 @@ fn paint_drop_preview(
     }
 }
 
-fn paint_tab_ghost(
-    ctx: &egui::Context,
-    pal: &Palette,
-    title: &str,
-    pointer: Pos2,
-    grab_x: f32,
-) {
+fn paint_tab_ghost(ctx: &egui::Context, pal: &Palette, title: &str, pointer: Pos2, grab_x: f32) {
     let painter = ctx.layer_painter(egui::LayerId::new(
         Order::Foreground,
         Id::unique("jpdf-tab-drag-ghost"),
@@ -16991,10 +17529,7 @@ fn paint_tab_ghost(
         .min(180.0);
     let w = (text_w + 24.0).clamp(72.0, 204.0);
     let h = 28.0;
-    let rect = Rect::from_min_size(
-        pos2(pointer.x - grab_x, pointer.y - h * 0.5),
-        vec2(w, h),
-    );
+    let rect = Rect::from_min_size(pos2(pointer.x - grab_x, pointer.y - h * 0.5), vec2(w, h));
     painter.rect_filled(rect, CornerRadius::same(4), pal.surface);
     painter.rect_stroke(
         rect.shrink(0.5),
@@ -17073,11 +17608,7 @@ fn update_notes_well(ui: &mut Ui, pal: &Palette, notes: &str) {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new(notes)
-                            .font(fonts::ui(12.5))
-                            .color(pal.text),
-                    );
+                    ui.label(RichText::new(notes).font(fonts::ui(12.5)).color(pal.text));
                 });
         });
 }
@@ -17124,7 +17655,10 @@ fn zoom_cluster(
     let inner = rect.shrink(1.5);
     let out_rect = Rect::from_min_max(inner.min, pos2(inner.min.x + 28.0, inner.max.y));
     let in_rect = Rect::from_min_max(pos2(inner.max.x - 28.0, inner.min.y), inner.max);
-    let pct_rect = Rect::from_min_max(pos2(out_rect.max.x, inner.min.y), pos2(in_rect.min.x, inner.max.y));
+    let pct_rect = Rect::from_min_max(
+        pos2(out_rect.max.x, inner.min.y),
+        pos2(in_rect.min.x, inner.max.y),
+    );
     let mut hit = None;
 
     for (area, id_part, icon, tip, kind) in [
@@ -17182,7 +17716,15 @@ fn open_pdf_button(ui: &mut Ui, pal: &Palette, rect: Rect) -> Response {
     let fg = pal.on_accent;
     {
         let painter = ui.painter().with_clip_rect(ui.clip_rect());
-        painter.rect_filled(rect, radius, if hovered { pal.accent_hover } else { pal.accent });
+        painter.rect_filled(
+            rect,
+            radius,
+            if hovered {
+                pal.accent_hover
+            } else {
+                pal.accent
+            },
+        );
         paint_icon(
             &painter,
             Rect::from_center_size(pos2(rect.min.x + 19.5, rect.center().y), Vec2::splat(15.0)),
@@ -17312,8 +17854,10 @@ fn cache_slider(ui: &mut Ui, pal: &Palette, value_mb: &mut u32) -> bool {
     let value_w = 68.0_f32;
     let gap = 10.0_f32;
     let height = 28.0_f32;
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(rail_w + gap + value_w, height), Sense::click_and_drag());
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(rail_w + gap + value_w, height),
+        Sense::click_and_drag(),
+    );
     let value_rect = Rect::from_min_size(
         pos2(rect.max.x - value_w, rect.center().y - 13.0),
         vec2(value_w, 26.0),
@@ -17361,7 +17905,14 @@ fn cache_slider(ui: &mut Ui, pal: &Palette, value_mb: &mut u32) -> bool {
         painter.rect_stroke(
             value_rect.shrink(0.5),
             CornerRadius::same(4),
-            Stroke::new(1.0, if active { pal.hairline } else { pal.hairline_soft }),
+            Stroke::new(
+                1.0,
+                if active {
+                    pal.hairline
+                } else {
+                    pal.hairline_soft
+                },
+            ),
             StrokeKind::Inside,
         );
         painter.text(
@@ -17400,12 +17951,7 @@ fn status_line(viewer: &Viewer, pal: &Palette) -> (String, Color32) {
 
 /// Reading ribbon: a thin page-position track with a draggable knob showing
 /// the reading percentage, plus bookmark ticks that jump straight to a page.
-fn reading_ribbon(
-    ui: &mut Ui,
-    pal: &Palette,
-    viewer: &Viewer,
-    width: f32,
-) -> Option<ViewerAction> {
+fn reading_ribbon(ui: &mut Ui, pal: &Palette, viewer: &Viewer, width: f32) -> Option<ViewerAction> {
     let mut action = None;
     let (rect, response) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click_and_drag());
     let count = viewer.page_count().max(1);
@@ -17466,7 +18012,8 @@ fn reading_ribbon(
     } else {
         0.0
     };
-    let active = enabled && (response.hovered() || response.dragged() || response.is_pointer_button_down_on());
+    let active = enabled
+        && (response.hovered() || response.dragged() || response.is_pointer_button_down_on());
     let x = track.min.x + track.width() * progress;
     {
         let painter = ui.painter().with_clip_rect(ui.clip_rect());
@@ -17479,7 +18026,11 @@ fn reading_ribbon(
             );
         }
         if active {
-            painter.circle_filled(pos2(x, track.center().y), 15.0, with_alpha(pal.accent, 0.16));
+            painter.circle_filled(
+                pos2(x, track.center().y),
+                15.0,
+                with_alpha(pal.accent, 0.16),
+            );
         }
         for &page in &bookmarks {
             let bx = track.min.x + track.width() * bookmark_t(page);
@@ -17500,11 +18051,7 @@ fn reading_ribbon(
             11.0,
             Stroke::new(1.8, if enabled { pal.accent } else { pal.faint }),
         );
-        let percent = if count <= 1 {
-            100.0
-        } else {
-            progress * 100.0
-        };
+        let percent = if count <= 1 { 100.0 } else { progress * 100.0 };
         let label = format!("{}%", percent.round() as u32);
         let color = if enabled { pal.accent_text } else { pal.faint };
         painter.text(
@@ -17534,7 +18081,7 @@ fn ai_lightbox_display_size(native: Vec2, viewport: Vec2) -> Vec2 {
     }
     let max_w = (viewport.x - AI_LIGHTBOX_PAD * 2.0).max(1.0);
     let max_h = (viewport.y - AI_LIGHTBOX_PAD * 2.0).max(1.0);
-    let scale = (max_w / native.x).min(max_h / native.y).min(1.0).max(0.05);
+    let scale = (max_w / native.x).min(max_h / native.y).clamp(0.05, 1.0);
     native * scale
 }
 
@@ -17589,9 +18136,8 @@ fn composer_footer_layout(
         && remaining >= required
     {
         let conv_w = COMPOSER_CONTROL_SIZE;
-        let model_w = model_natural.min(
-            remaining - COMPOSER_CONTROL_GAP - effort_w - COMPOSER_CONTROL_GAP - conv_w,
-        );
+        let model_w = model_natural
+            .min(remaining - COMPOSER_CONTROL_GAP - effort_w - COMPOSER_CONTROL_GAP - conv_w);
         layout.model_x = cursor;
         layout.model_w = model_w;
         layout.effort_x = cursor + model_w + COMPOSER_CONTROL_GAP;
@@ -17660,10 +18206,10 @@ const MAX_ATTACHMENT_FILE_CHARS: usize = 100_000;
 const MAX_ATTACHMENT_TOTAL_CHARS: usize = 300_000;
 const ATTACHMENT_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
 const ATTACHMENT_TEXT_EXTENSIONS: &[&str] = &[
-    "txt", "md", "markdown", "csv", "tsv", "json", "yaml", "yml", "toml", "xml", "html",
-    "htm", "css", "js", "jsx", "ts", "tsx", "py", "rs", "c", "h", "cpp", "hpp", "cs",
-    "java", "kt", "go", "rb", "php", "sh", "bash", "ps1", "bat", "tex", "bib", "log",
-    "sql", "cfg", "ini", "conf", "lua", "r", "swift", "dart", "scala", "vue", "svelte",
+    "txt", "md", "markdown", "csv", "tsv", "json", "yaml", "yml", "toml", "xml", "html", "htm",
+    "css", "js", "jsx", "ts", "tsx", "py", "rs", "c", "h", "cpp", "hpp", "cs", "java", "kt", "go",
+    "rb", "php", "sh", "bash", "ps1", "bat", "tex", "bib", "log", "sql", "cfg", "ini", "conf",
+    "lua", "r", "swift", "dart", "scala", "vue", "svelte",
 ];
 
 fn attachment_file_count_error() -> String {
@@ -17717,11 +18263,9 @@ fn read_text_attachment(
     name: &str,
     allowlisted: bool,
 ) -> Result<FileAttachment, String> {
-    let unsupported = || {
-        format!("\"{name}\" isn't a supported attachment. Attach images, PDFs or text files.")
-    };
-    let metadata =
-        std::fs::metadata(path).map_err(|_| format!("\"{name}\" couldn't be read."))?;
+    let unsupported =
+        || format!("\"{name}\" isn't a supported attachment. Attach images, PDFs or text files.");
+    let metadata = std::fs::metadata(path).map_err(|_| format!("\"{name}\" couldn't be read."))?;
     if !metadata.is_file() {
         return Err(unsupported());
     }
@@ -17768,7 +18312,10 @@ fn read_text_attachment(
 fn pdf_attachment_detail(extracted: &PdfAttachmentText) -> String {
     let page_word = |count: usize| if count == 1 { "page" } else { "pages" };
     if extracted.pages_read < extracted.total_pages {
-        format!("{} of {} pages", extracted.pages_read, extracted.total_pages)
+        format!(
+            "{} of {} pages",
+            extracted.pages_read, extracted.total_pages
+        )
     } else if extracted.truncated {
         format!(
             "{} {} · truncated",
@@ -17776,7 +18323,11 @@ fn pdf_attachment_detail(extracted: &PdfAttachmentText) -> String {
             page_word(extracted.total_pages)
         )
     } else {
-        format!("{} {}", extracted.total_pages, page_word(extracted.total_pages))
+        format!(
+            "{} {}",
+            extracted.total_pages,
+            page_word(extracted.total_pages)
+        )
     }
 }
 
@@ -17784,9 +18335,9 @@ fn pdf_attachment_error_message(name: &str, error: PdfAttachmentError) -> String
     let name = sanitize_attachment_name(name);
     match error {
         PdfAttachmentError::Read => format!("\"{name}\" couldn't be read."),
-        PdfAttachmentError::Open => format!(
-            "\"{name}\" couldn't be opened. It may be damaged or password-protected."
-        ),
+        PdfAttachmentError::Open => {
+            format!("\"{name}\" couldn't be opened. It may be damaged or password-protected.")
+        }
         PdfAttachmentError::NoText => {
             format!("\"{name}\" has no extractable text. It may be a scanned PDF.")
         }
@@ -17907,9 +18458,7 @@ fn pick_conversation_highlight<'a>(
     {
         return Some(id);
     }
-    if query_is_empty
-        && let Some(id) = ids.iter().find(|id| id.as_str() == current_id)
-    {
+    if query_is_empty && let Some(id) = ids.iter().find(|id| id.as_str() == current_id) {
         return Some(id.as_str());
     }
     ids.first().map(String::as_str)
@@ -17984,9 +18533,7 @@ fn conversations_popover_ui(
             results.len(),
             if move_down { 1 } else { -1 },
         ) {
-            state.highlighted = results
-                .get(index)
-                .map(|result| result.record.id.clone());
+            state.highlighted = results.get(index).map(|result| result.record.id.clone());
         }
     }
     if enter && let Some(id) = state.highlighted.clone() {
@@ -18014,8 +18561,7 @@ fn conversations_popover_ui(
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 7.0;
-                    let (icon_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                     paint_icon(ui.painter(), icon_rect, Icon::Search, pal.muted, 1.6);
                     let clear_space = if state.query.is_empty() { 0.0 } else { 36.0 };
                     let response = ui.add(
@@ -18162,10 +18708,7 @@ fn conversation_row_ui(
     if current {
         paint_icon(
             &painter,
-            Rect::from_center_size(
-                pos2(rect.min.x + 14.0, rect.center().y),
-                Vec2::splat(13.0),
-            ),
+            Rect::from_center_size(pos2(rect.min.x + 14.0, rect.center().y), Vec2::splat(13.0)),
             Icon::Check,
             pal.accent_text,
             1.75,
@@ -18306,6 +18849,69 @@ mod tests {
     }
 
     #[test]
+    fn unfocused_zoom_only_changes_visible_tabs() {
+        let mut tabs = HashMap::new();
+        tabs.insert(1, make_tab_with_pages(ZoomMode::Width, 1.0, 5));
+        tabs.insert(2, make_tab_with_pages(ZoomMode::Width, 1.0, 5));
+        tabs.insert(3, make_tab_with_pages(ZoomMode::Width, 1.0, 5));
+        let visible = [1, 3];
+
+        apply_viewer_action_to_tabs_scoped(
+            &mut tabs,
+            None,
+            ViewerAction::Zoom(ZoomAction::ZoomIn),
+            None,
+            Some(&visible),
+            None,
+        );
+        assert!(custom_scale(&tabs[&1]).is_some());
+        assert!(custom_scale(&tabs[&3]).is_some());
+        assert_eq!(tabs[&2].viewer.zoom, ZoomMode::Width);
+
+        let zoomed = custom_scale(&tabs[&1]).unwrap();
+        apply_zoom_factor_to_tabs_scoped(&mut tabs, None, Some(&[2]), 1.2, None);
+        assert!((custom_scale(&tabs[&2]).unwrap() - 1.2).abs() < 1e-4);
+        assert!((custom_scale(&tabs[&1]).unwrap() - zoomed).abs() < 1e-4);
+        assert!((custom_scale(&tabs[&3]).unwrap() - zoomed).abs() < 1e-4);
+
+        // A focused tab still targets only itself regardless of the visible list.
+        apply_viewer_action_to_tabs_scoped(
+            &mut tabs,
+            Some(2),
+            ViewerAction::Zoom(ZoomAction::ZoomIn),
+            None,
+            Some(&[1]),
+            None,
+        );
+        assert!((custom_scale(&tabs[&2]).unwrap() - 1.44).abs() < 1e-4);
+        assert!((custom_scale(&tabs[&1]).unwrap() - zoomed).abs() < 1e-4);
+    }
+
+    #[test]
+    fn duplicate_ai_tab_shares_history_and_entries() {
+        let record = AiConversationRecord {
+            id: "conv_shared".to_string(),
+            book_path: r"C:\Books\Math.pdf".to_string(),
+            book_title: "Math".to_string(),
+            title: "Chat".to_string(),
+            provider: "chatgpt".to_string(),
+            model: "gpt".to_string(),
+            effort: String::new(),
+            session_id: "ses_shared".to_string(),
+            created_at: 1,
+            updated_at: 1,
+        };
+        let tab = AiTab::from_record(
+            &record,
+            vec![serde_json::json!({"role": "user", "content": "Hello"})],
+        );
+        let duplicate = tab.duplicate();
+        assert!(Arc::ptr_eq(&tab.history, &duplicate.history));
+        assert!(Arc::ptr_eq(&tab.entries, &duplicate.entries));
+        assert_eq!(tab.conversation_id, duplicate.conversation_id);
+    }
+
+    #[test]
     fn zoom_action_targets_focused_tab_only_or_every_tab_when_unfocused() {
         let mut tabs = HashMap::new();
         tabs.insert(1, make_tab(ZoomMode::Width, 1.0));
@@ -18388,9 +18994,13 @@ mod tests {
             Some(1),
             ViewerAction::ScrollDirection(ScrollDirection::Horizontal),
             None,
+            None,
             Some(&history),
         );
-        assert_eq!(tabs[&1].viewer.scroll_direction, ScrollDirection::Horizontal);
+        assert_eq!(
+            tabs[&1].viewer.scroll_direction,
+            ScrollDirection::Horizontal
+        );
         assert_eq!(tabs[&2].viewer.scroll_direction, ScrollDirection::Vertical);
         assert!(undo_history(
             &history,
@@ -18407,10 +19017,17 @@ mod tests {
             None,
             ViewerAction::ScrollDirection(ScrollDirection::Horizontal),
             None,
+            None,
             Some(&history),
         );
-        assert_eq!(tabs[&1].viewer.scroll_direction, ScrollDirection::Horizontal);
-        assert_eq!(tabs[&2].viewer.scroll_direction, ScrollDirection::Horizontal);
+        assert_eq!(
+            tabs[&1].viewer.scroll_direction,
+            ScrollDirection::Horizontal
+        );
+        assert_eq!(
+            tabs[&2].viewer.scroll_direction,
+            ScrollDirection::Horizontal
+        );
         assert!(undo_history(
             &history,
             &mut tabs,
@@ -18431,24 +19048,38 @@ mod tests {
             Some(1),
             ViewerAction::ScrollDirection(ScrollDirection::Horizontal),
             None,
+            None,
             Some(&gated),
         );
-        assert_eq!(tabs[&1].viewer.scroll_direction, ScrollDirection::Horizontal);
+        assert_eq!(
+            tabs[&1].viewer.scroll_direction,
+            ScrollDirection::Horizontal
+        );
         assert!(!gated.borrow().can_undo());
 
         // Picking a direction from the split menu activates Scroll as one undo step.
         let split_history = Rc::new(RefCell::new(History::new(UndoCategories::default())));
-        tabs.get_mut(&1).unwrap().viewer.set_layout(LayoutMode::Paged);
-        tabs.get_mut(&1).unwrap().viewer.set_scroll_direction(ScrollDirection::Vertical);
+        tabs.get_mut(&1)
+            .unwrap()
+            .viewer
+            .set_layout(LayoutMode::Paged);
+        tabs.get_mut(&1)
+            .unwrap()
+            .viewer
+            .set_scroll_direction(ScrollDirection::Vertical);
         apply_viewer_action_to_tabs_scoped(
             &mut tabs,
             Some(1),
             ViewerAction::ScrollDirection(ScrollDirection::Horizontal),
             None,
+            None,
             Some(&split_history),
         );
         assert_eq!(tabs[&1].viewer.layout, LayoutMode::Scroll);
-        assert_eq!(tabs[&1].viewer.scroll_direction, ScrollDirection::Horizontal);
+        assert_eq!(
+            tabs[&1].viewer.scroll_direction,
+            ScrollDirection::Horizontal
+        );
         assert!(undo_history(
             &split_history,
             &mut tabs,
@@ -18550,8 +19181,8 @@ mod tests {
         let history = Rc::new(RefCell::new(History::new(UndoCategories::default())));
 
         // Two continuous all-tab wheel zoom frames merge into one undo step.
-        apply_zoom_factor_to_tabs_scoped(&mut tabs, None, 1.2, Some(&history));
-        apply_zoom_factor_to_tabs_scoped(&mut tabs, None, 1.2, Some(&history));
+        apply_zoom_factor_to_tabs_scoped(&mut tabs, None, None, 1.2, Some(&history));
+        apply_zoom_factor_to_tabs_scoped(&mut tabs, None, None, 1.2, Some(&history));
         let all_zoomed = custom_scale(&tabs[&1]).unwrap();
         assert!((all_zoomed - 1.44).abs() < 1e-4);
         assert!((custom_scale(&tabs[&2]).unwrap() - all_zoomed).abs() < 1e-4);
@@ -18562,6 +19193,7 @@ mod tests {
             None,
             ViewerAction::NextPage,
             Some(&doc),
+            None,
             Some(&history),
         );
         assert_eq!(tabs[&1].viewer.page, 2);
@@ -18586,6 +19218,7 @@ mod tests {
             Some(2),
             ViewerAction::Zoom(ZoomAction::ZoomIn),
             Some(&doc),
+            None,
             Some(&history),
         );
         let tab2_zoomed = custom_scale(&tabs[&2]).unwrap();
@@ -18709,6 +19342,7 @@ mod tests {
             ViewerAction::GoToPage(4),
             Some(&a_doc),
             None,
+            None,
         );
         assert_eq!(tabs[&1].viewer.page, 4);
         assert_eq!(tabs[&2].viewer.page, 4);
@@ -18719,13 +19353,21 @@ mod tests {
             ViewerAction::NextPage,
             Some(&a_doc),
             None,
+            None,
         );
         assert_eq!(tabs[&1].viewer.page, 5);
         assert_eq!(tabs[&2].viewer.page, 5);
         assert_eq!(tabs[&3].viewer.page, 1);
 
         // Explicitly focusing another document's tab navigates only that tab.
-        apply_viewer_action_to_tabs_scoped(&mut tabs, Some(3), ViewerAction::NextPage, Some(&a_doc), None);
+        apply_viewer_action_to_tabs_scoped(
+            &mut tabs,
+            Some(3),
+            ViewerAction::NextPage,
+            Some(&a_doc),
+            None,
+            None,
+        );
         assert_eq!(tabs[&3].viewer.page, 2);
         assert_eq!(tabs[&1].viewer.page, 5);
         assert_eq!(tabs[&2].viewer.page, 5);
@@ -18749,10 +19391,10 @@ mod tests {
         let mut zoom_focus = None;
 
         // Closing the pending gesture splits two wheel bursts into two steps.
-        apply_zoom_factor_to_tabs_scoped(&mut tabs, Some(1), 1.2, Some(&history));
-        apply_zoom_factor_to_tabs_scoped(&mut tabs, Some(1), 1.2, Some(&history));
+        apply_zoom_factor_to_tabs_scoped(&mut tabs, Some(1), None, 1.2, Some(&history));
+        apply_zoom_factor_to_tabs_scoped(&mut tabs, Some(1), None, 1.2, Some(&history));
         history.borrow_mut().close_pending();
-        apply_zoom_factor_to_tabs_scoped(&mut tabs, Some(1), 1.2, Some(&history));
+        apply_zoom_factor_to_tabs_scoped(&mut tabs, Some(1), None, 1.2, Some(&history));
         assert!(undo_history(
             &history,
             &mut tabs,
@@ -18789,12 +19431,14 @@ mod tests {
             &mut zoom_focus,
             None
         ));
-        assert!(!tabs[&1]
-            .doc
-            .borrow()
-            .annotations
-            .iter()
-            .any(|ann| ann.id == "m1"));
+        assert!(
+            !tabs[&1]
+                .doc
+                .borrow()
+                .annotations
+                .iter()
+                .any(|ann| ann.id == "m1")
+        );
         assert!(redo_history(
             &history,
             &mut tabs,
@@ -18802,12 +19446,14 @@ mod tests {
             &mut zoom_focus,
             None
         ));
-        assert!(tabs[&1]
-            .doc
-            .borrow()
-            .annotations
-            .iter()
-            .any(|ann| ann.id == "m1"));
+        assert!(
+            tabs[&1]
+                .doc
+                .borrow()
+                .annotations
+                .iter()
+                .any(|ann| ann.id == "m1")
+        );
 
         // Disabling categories stops recording them and prunes existing ones.
         let mut categories = UndoCategories::default();
@@ -18815,14 +19461,23 @@ mod tests {
         categories.set(UndoCategory::Marks, false);
         let gated = Rc::new(RefCell::new(History::new(categories)));
         let tab = make_tab_with_pages(ZoomMode::Width, 1.0, 5);
-        tab.doc.borrow_mut().attach_history(gated.clone(), Rc::downgrade(&tab.doc));
+        tab.doc
+            .borrow_mut()
+            .attach_history(gated.clone(), Rc::downgrade(&tab.doc));
         let mut tabs = HashMap::new();
         tabs.insert(1, tab);
-        apply_zoom_factor_to_tabs_scoped(&mut tabs, Some(1), 1.2, Some(&gated));
+        apply_zoom_factor_to_tabs_scoped(&mut tabs, Some(1), None, 1.2, Some(&gated));
         assert!(!gated.borrow().can_undo());
         tabs[&1].doc.borrow_mut().bookmark_page(2, true, false);
         assert!(!gated.borrow().can_undo());
-        apply_viewer_action_to_tabs_scoped(&mut tabs, Some(1), ViewerAction::NextPage, None, Some(&gated));
+        apply_viewer_action_to_tabs_scoped(
+            &mut tabs,
+            Some(1),
+            ViewerAction::NextPage,
+            None,
+            None,
+            Some(&gated),
+        );
         assert!(gated.borrow().can_undo());
         let before = SelectionSnapshot::capture(&workspace, zoom_focus, None);
         let after = SelectionSnapshot::capture(&workspace, Some(1), None);
@@ -18994,7 +19649,10 @@ mod tests {
         let popout = &remapped.popouts[0];
         assert_eq!(popout.id, 9);
         assert_eq!(popout.tabs, vec![101]);
-        assert_eq!((popout.x, popout.y, popout.width, popout.height), (40.0, 50.0, 640.0, 480.0));
+        assert_eq!(
+            (popout.x, popout.y, popout.width, popout.height),
+            (40.0, 50.0, 640.0, 480.0)
+        );
     }
 
     #[test]
@@ -19040,7 +19698,10 @@ mod tests {
             ])
         );
         library_apply_click_selection(&mut selected, &mut anchor, &order, &order[3], true, false);
-        assert_eq!(selected, HashSet::from([order[0].clone(), order[1].clone(), order[2].clone()]));
+        assert_eq!(
+            selected,
+            HashSet::from([order[0].clone(), order[1].clone(), order[2].clone()])
+        );
         assert_eq!(anchor, Some(order[3].clone()));
         library_apply_click_selection(&mut selected, &mut anchor, &order, &order[3], true, false);
         assert_eq!(anchor, Some(order[3].clone()));
@@ -19050,7 +19711,10 @@ mod tests {
         anchor = None;
         library_apply_click_selection(&mut selected, &mut anchor, &order, &order[0], false, false);
         library_apply_click_selection(&mut selected, &mut anchor, &order, &order[2], true, false);
-        assert_eq!(selected, HashSet::from([order[0].clone(), order[2].clone()]));
+        assert_eq!(
+            selected,
+            HashSet::from([order[0].clone(), order[2].clone()])
+        );
         library_apply_click_selection(&mut selected, &mut anchor, &order, &order[3], true, true);
         assert_eq!(
             selected,
@@ -19109,17 +19773,17 @@ mod tests {
         let recents = item("Recents", true, true, false);
 
         assert!(library_delete_dialog_for_items(&[]).is_none());
-        assert!(library_delete_dialog_for_items(&[recents.clone()]).is_none());
-        assert!(library_delete_dialog_for_items(&[book.clone(), recents.clone()]).is_none());
+        assert!(library_delete_dialog_for_items(std::slice::from_ref(&recents)).is_none());
+        assert!(library_delete_dialog_for_items(&[book.clone(), recents]).is_none());
         assert!(matches!(
-            library_delete_dialog_for_items(&[folder.clone()]),
+            library_delete_dialog_for_items(std::slice::from_ref(&folder)),
             Some(LibraryDialog::ConfirmDeleteFolder { .. })
         ));
         assert!(matches!(
-            library_delete_dialog_for_items(&[book.clone()]),
+            library_delete_dialog_for_items(std::slice::from_ref(&book)),
             Some(LibraryDialog::ConfirmDeleteBook { .. })
         ));
-        match library_delete_dialog_for_items(&[folder.clone(), book.clone()]) {
+        match library_delete_dialog_for_items(&[folder, book]) {
             Some(LibraryDialog::ConfirmDeleteSelection { items }) => assert_eq!(items.len(), 2),
             _ => panic!("expected multi-selection delete dialog"),
         }
@@ -19147,9 +19811,18 @@ mod tests {
             shortcut: false,
             missing,
         };
-        assert!(library_entry_can_drag(&entry("Book.pdf", false, false), false));
-        assert!(!library_entry_can_drag(&entry("Book.pdf", false, false), true));
-        assert!(!library_entry_can_drag(&entry("Book.pdf", false, true), false));
+        assert!(library_entry_can_drag(
+            &entry("Book.pdf", false, false),
+            false
+        ));
+        assert!(!library_entry_can_drag(
+            &entry("Book.pdf", false, false),
+            true
+        ));
+        assert!(!library_entry_can_drag(
+            &entry("Book.pdf", false, true),
+            false
+        ));
         assert!(library_entry_can_drag(&entry("Alpha", true, false), false));
         let recents_entry = LibraryEntry {
             name: "Recents".to_string(),
@@ -19165,8 +19838,13 @@ mod tests {
 
     #[test]
     fn folder_names_reject_windows_reserved_devices() {
-        for name in ["CON", "con.txt", "PRN", "AUX.log", "NUL", "COM1", "lpt9.pdf"] {
-            assert!(valid_folder_name(name).is_err(), "{name} should be rejected");
+        for name in [
+            "CON", "con.txt", "PRN", "AUX.log", "NUL", "COM1", "lpt9.pdf",
+        ] {
+            assert!(
+                valid_folder_name(name).is_err(),
+                "{name} should be rejected"
+            );
         }
         assert_eq!(valid_folder_name("Studio Notes").unwrap(), "Studio Notes");
         assert_eq!(valid_folder_name("COM10").unwrap(), "COM10");
@@ -19198,7 +19876,10 @@ mod tests {
         other.doc.borrow_mut().main_tab = Some(3);
         tabs.insert(3, other);
         let mut ai_tabs = HashMap::new();
-        ai_tabs.insert(2, make_ai_tab("conv_1", r"C:\Books\Math.pdf", "Explain chapter 2"));
+        ai_tabs.insert(
+            2,
+            make_ai_tab("conv_1", r"C:\Books\Math.pdf", "Explain chapter 2"),
+        );
         let entries = tab_entries_for(&tabs, &ai_tabs, &[1, 2, 3, 99], Some(1));
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0], (1, "Test".to_string(), true));
@@ -19219,7 +19900,10 @@ mod tests {
         let portrait = ai_lightbox_display_size(vec2(800.0, 2400.0), vec2(1440.0, 900.0));
         assert!((portrait.y - (900.0 - AI_LIGHTBOX_PAD * 2.0)).abs() < 0.01);
         assert!((portrait.x / portrait.y - 800.0 / 2400.0).abs() < 0.001);
-        assert_eq!(ai_lightbox_display_size(vec2(0.0, 100.0), vec2(1440.0, 900.0)), Vec2::ZERO);
+        assert_eq!(
+            ai_lightbox_display_size(vec2(0.0, 100.0), vec2(1440.0, 900.0)),
+            Vec2::ZERO
+        );
     }
 
     #[test]
@@ -19232,7 +19916,9 @@ mod tests {
         assert_eq!(wide.send_x + wide.send_w, 744.0);
         assert!(wide.model_w >= 160.0);
         assert_eq!(wide.conversation_w, 28.0);
-        assert!(wide.conversation_x + wide.conversation_w <= wide.send_x - COMPOSER_SEND_GAP + 0.001);
+        assert!(
+            wide.conversation_x + wide.conversation_w <= wide.send_x - COMPOSER_SEND_GAP + 0.001
+        );
         assert!(wide.model_x + wide.model_w <= wide.conversation_x);
 
         // Half-split pane: the Clock button still fits and the model slot takes
@@ -19241,14 +19927,19 @@ mod tests {
         assert_eq!(split.conversation_w, 28.0);
         assert!(split.model_w > 48.0);
         assert!(split.model_x + split.model_w <= split.conversation_x);
-        assert!(split.conversation_x + split.conversation_w <= split.send_x - COMPOSER_SEND_GAP + 0.001);
+        assert!(
+            split.conversation_x + split.conversation_w <= split.send_x - COMPOSER_SEND_GAP + 0.001
+        );
         assert!(split.send_x + split.send_w <= 338.0 + 0.001);
 
         // Narrow split: the Clock button keeps its slot while the model shrinks.
         let narrow = composer_footer_layout(220.0, 240.0, None);
         assert_eq!(narrow.conversation_w, 28.0);
         assert!(narrow.model_w >= 48.0);
-        assert!(narrow.conversation_x + narrow.conversation_w <= narrow.send_x - COMPOSER_SEND_GAP + 0.001);
+        assert!(
+            narrow.conversation_x + narrow.conversation_w
+                <= narrow.send_x - COMPOSER_SEND_GAP + 0.001
+        );
         assert!(narrow.model_x + narrow.model_w <= narrow.conversation_x);
 
         // Very narrow: model only, never overlapping the send button.
@@ -19293,8 +19984,10 @@ mod tests {
 
     #[test]
     fn ai_effort_lists_and_defaults_follow_provider_values() {
-        let mut settings = Settings::default();
-        settings.ai_default_effort = "max".to_string();
+        let mut settings = Settings {
+            ai_default_effort: "max".to_string(),
+            ..Default::default()
+        };
         let models = vec![
             ModelInfo {
                 provider: ProviderId::OpenCodeGo,
@@ -19414,7 +20107,10 @@ mod tests {
         tabs.insert(20, b_main);
         let mut ai_tabs = HashMap::new();
         ai_tabs.insert(100, make_ai_tab("c1", r"C:\Books\Math.pdf", "Math chat"));
-        ai_tabs.insert(101, make_ai_tab("c2", r"C:\Books\Missing.pdf", "Missing chat"));
+        ai_tabs.insert(
+            101,
+            make_ai_tab("c2", r"C:\Books\Missing.pdf", "Missing chat"),
+        );
 
         // Split: pane 1 holds the Math main tab, pane 2 holds the Math AI tab
         // (active and focused). The chrome follows the AI tab's book.
@@ -19424,7 +20120,10 @@ mod tests {
         ws.add_tab(2, 100, None);
         ws.set_active_pane(2);
         assert_eq!(ws.active_tab(), Some(100));
-        assert_eq!(main_chrome_tab(&ws, &tabs, &ai_tabs, 100, Some(100)), Some(10));
+        assert_eq!(
+            main_chrome_tab(&ws, &tabs, &ai_tabs, 100, Some(100)),
+            Some(10)
+        );
         assert_eq!(main_pdf_focus(&ws, &tabs, Some(100), 10), Some(10));
         assert_eq!(main_pdf_focus(&ws, &tabs, Some(999), 10), Some(10));
         assert_eq!(main_pdf_focus(&ws, &tabs, None, 10), None);
@@ -19437,23 +20136,38 @@ mod tests {
         // AI tab for a book with no open PDF: prefer a PDF in the active pane,
         // then any PDF in the workspace.
         ws.set_active_tab(2, 101);
-        assert_eq!(main_chrome_tab(&ws, &tabs, &ai_tabs, 101, Some(101)), Some(11));
+        assert_eq!(
+            main_chrome_tab(&ws, &tabs, &ai_tabs, 101, Some(101)),
+            Some(11)
+        );
         ws.remove_tab(11);
         ws.set_active_tab(2, 101);
-        assert_eq!(main_chrome_tab(&ws, &tabs, &ai_tabs, 101, Some(101)), Some(10));
+        assert_eq!(
+            main_chrome_tab(&ws, &tabs, &ai_tabs, 101, Some(101)),
+            Some(10)
+        );
 
         // Active PDF tabs keep the existing display_tab_id rule.
         let mut pdf_ws = Workspace::new();
         pdf_ws.set_root_pane(4, 11);
-        assert_eq!(main_chrome_tab(&pdf_ws, &tabs, &ai_tabs, 11, None), Some(10));
-        assert_eq!(main_chrome_tab(&pdf_ws, &tabs, &ai_tabs, 11, Some(11)), Some(11));
+        assert_eq!(
+            main_chrome_tab(&pdf_ws, &tabs, &ai_tabs, 11, None),
+            Some(10)
+        );
+        assert_eq!(
+            main_chrome_tab(&pdf_ws, &tabs, &ai_tabs, 11, Some(11)),
+            Some(11)
+        );
         assert_eq!(main_pdf_focus(&pdf_ws, &tabs, Some(11), 10), Some(11));
         assert_eq!(main_pdf_focus(&pdf_ws, &tabs, None, 10), None);
 
         // AI-only workspace has no PDF chrome.
         let mut ai_only = Workspace::new();
         ai_only.set_root_pane(3, 100);
-        assert_eq!(main_chrome_tab(&ai_only, &tabs, &ai_tabs, 100, Some(100)), None);
+        assert_eq!(
+            main_chrome_tab(&ai_only, &tabs, &ai_tabs, 100, Some(100)),
+            None
+        );
         assert_eq!(main_chrome_tab(&ai_only, &tabs, &ai_tabs, 101, None), None);
     }
 
@@ -19564,9 +20278,17 @@ mod tests {
         let mut settings = Settings::default();
         assert!(ai_model_enabled(&settings, ProviderId::OpenCodeGo, "glm-5"));
         ai_set_model_enabled(&mut settings, ProviderId::OpenCodeGo, "glm-5", false);
-        assert!(!ai_model_enabled(&settings, ProviderId::OpenCodeGo, "glm-5"));
+        assert!(!ai_model_enabled(
+            &settings,
+            ProviderId::OpenCodeGo,
+            "glm-5"
+        ));
         assert!(ai_model_enabled(&settings, ProviderId::ChatGpt, "glm-5"));
-        assert!(ai_model_enabled(&settings, ProviderId::OpenCodeGo, "kimi-k2"));
+        assert!(ai_model_enabled(
+            &settings,
+            ProviderId::OpenCodeGo,
+            "kimi-k2"
+        ));
         // Repeated hides stay deduplicated.
         ai_set_model_enabled(&mut settings, ProviderId::OpenCodeGo, "glm-5", false);
         assert_eq!(settings.ai_opencode_go_disabled_models, vec!["glm-5"]);
@@ -19586,12 +20308,30 @@ mod tests {
         assert_eq!(move_conversation_highlight(Some(1), 3, -1), Some(0));
 
         let ids = vec!["a".to_string(), "b".to_string(), "c".to_string()];
-        assert_eq!(pick_conversation_highlight(None, &ids, "b", true), Some("b"));
-        assert_eq!(pick_conversation_highlight(None, &ids, "missing", true), Some("a"));
-        assert_eq!(pick_conversation_highlight(None, &ids, "b", false), Some("a"));
-        assert_eq!(pick_conversation_highlight(Some("c"), &ids, "b", true), Some("c"));
-        assert_eq!(pick_conversation_highlight(Some("gone"), &ids, "c", true), Some("c"));
-        assert_eq!(pick_conversation_highlight(Some("gone"), &[], "c", true), None);
+        assert_eq!(
+            pick_conversation_highlight(None, &ids, "b", true),
+            Some("b")
+        );
+        assert_eq!(
+            pick_conversation_highlight(None, &ids, "missing", true),
+            Some("a")
+        );
+        assert_eq!(
+            pick_conversation_highlight(None, &ids, "b", false),
+            Some("a")
+        );
+        assert_eq!(
+            pick_conversation_highlight(Some("c"), &ids, "b", true),
+            Some("c")
+        );
+        assert_eq!(
+            pick_conversation_highlight(Some("gone"), &ids, "c", true),
+            Some("c")
+        );
+        assert_eq!(
+            pick_conversation_highlight(Some("gone"), &[], "c", true),
+            None
+        );
     }
 
     #[test]
@@ -19675,12 +20415,10 @@ mod tests {
         assert!(run(vec![egui::Event::Text("partial".to_string())], &mut state).is_empty());
         assert_eq!(state.query, "partial");
         assert_eq!(state.highlighted.as_deref(), Some("conv_b"));
-        assert!(
-            matches!(
-                run(vec![key(Key::Escape)], &mut state).as_slice(),
-                [ConversationPopoverAction::Close]
-            )
-        );
+        assert!(matches!(
+            run(vec![key(Key::Escape)], &mut state).as_slice(),
+            [ConversationPopoverAction::Close]
+        ));
 
         // Empty results state still allows typing and keeps no highlight.
         state.query = "zzzz-no-match".to_string();
@@ -19729,7 +20467,10 @@ mod tests {
         // Oversized text files fail with a clear message.
         let big = write("big.txt", &vec![b'a'; MAX_TEXT_FILE_BYTES + 1]);
         let error = read_text_attachment(&big, "big.txt", true).unwrap_err();
-        assert_eq!(error, "\"big.txt\" is larger than 256 KB and couldn't be attached.");
+        assert_eq!(
+            error,
+            "\"big.txt\" is larger than 256 KB and couldn't be attached."
+        );
         let unknown_big = write("blob.bin", &vec![b'a'; MAX_TEXT_FILE_BYTES + 1]);
         let error = read_text_attachment(&unknown_big, "blob.bin", false).unwrap_err();
         assert!(error.contains("isn't a supported attachment"));
@@ -19755,8 +20496,14 @@ mod tests {
         };
         assert_eq!(pdf_attachment_detail(&extracted(2, 2, false)), "2 pages");
         assert_eq!(pdf_attachment_detail(&extracted(1, 1, false)), "1 page");
-        assert_eq!(pdf_attachment_detail(&extracted(30, 200, true)), "30 of 200 pages");
-        assert_eq!(pdf_attachment_detail(&extracted(1, 1, true)), "1 page · truncated");
+        assert_eq!(
+            pdf_attachment_detail(&extracted(30, 200, true)),
+            "30 of 200 pages"
+        );
+        assert_eq!(
+            pdf_attachment_detail(&extracted(1, 1, true)),
+            "1 page · truncated"
+        );
         assert_eq!(
             pdf_attachment_error_message("scan.pdf", PdfAttachmentError::NoText),
             "\"scan.pdf\" has no extractable text. It may be a scanned PDF."
