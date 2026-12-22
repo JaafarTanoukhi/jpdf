@@ -3,10 +3,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Sender};
-use std::sync::Arc;
 use std::thread;
 
-use hayro::hayro_interpret::{InterpreterCache, InterpreterSettings};
+use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
 use hayro::hayro_syntax::object::dict::Dict;
 use hayro::hayro_syntax::object::{Array, Object, ObjectIdentifier};
@@ -18,7 +17,7 @@ use super::responses::{ImageAttachment, ToolResultContent};
 use super::tools::{ToolReply, ToolReplySender};
 use crate::engine::text::{TextPage, extract_text};
 use crate::engine::{PageInfo, render_target};
-use crate::model::{NormPoint, NormRect, clamp_to_page};
+use crate::model::{NormRect, clamp_to_page};
 
 const MAX_TEXT_CHARS: usize = 24_000;
 const MAX_OUTLINE_ENTRIES: usize = 300;
@@ -797,10 +796,6 @@ fn job_outline(path: &str) -> ToolReply {
         ToolReply::text(format!("Outline:\n{}", lines.join("\n")))
     }
 }
-
-// Keep imports used only by tooling/tests quiet on platforms where no job needs them yet.
-#[allow(dead_code)]
-fn _keep_types(_: Arc<Vec<u8>>, _: InterpreterCache, _: NormPoint) {}
 
 #[cfg(test)]
 mod tests {

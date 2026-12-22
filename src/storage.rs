@@ -62,7 +62,6 @@ pub enum ImportPreference {
 
 /// User preferences, editable from the settings window and stored as one JSON row.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct Settings {
     /// Reopen books at the last page read.
     pub resume_last_position: bool,
@@ -287,7 +286,6 @@ CREATE TABLE IF NOT EXISTS ai_conversation_state (
     history TEXT NOT NULL,
     overlays TEXT NOT NULL DEFAULT '[]'
 );
-PRAGMA user_version = 5;
 ";
 
 pub struct Storage {
@@ -307,76 +305,10 @@ impl Storage {
         conn.busy_timeout(std::time::Duration::from_secs(3))?;
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
         conn.execute_batch(SCHEMA)?;
-        Self::migrate(&conn)?;
         Ok(Storage {
             conn,
             path: path.to_path_buf(),
         })
-    }
-
-    /// Bring databases created by older versions up to the current schema.
-    fn migrate(conn: &Connection) -> rusqlite::Result<()> {
-        if !Self::column_exists(conn, "books", "scroll_direction")? {
-            conn.execute_batch(
-                "ALTER TABLE books ADD COLUMN scroll_direction TEXT NOT NULL DEFAULT 'vertical';",
-            )?;
-        }
-        if !Self::column_exists(conn, "ai_conversations", "search_text")? {
-            conn.execute_batch(
-                "ALTER TABLE ai_conversations ADD COLUMN search_text TEXT NOT NULL DEFAULT '';",
-            )?;
-            Self::backfill_ai_search_text(conn)?;
-        }
-        if !Self::column_exists(conn, "ai_conversations", "effort")? {
-            conn.execute_batch(
-                "ALTER TABLE ai_conversations ADD COLUMN effort TEXT NOT NULL DEFAULT '';",
-            )?;
-        }
-        conn.execute_batch("PRAGMA user_version = 5;")?;
-        Ok(())
-    }
-
-    /// Fill `search_text` for conversations created before the search index
-    /// column existed, parsing each stored history defensively.
-    fn backfill_ai_search_text(conn: &Connection) -> rusqlite::Result<()> {
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT c.id, s.history FROM ai_conversations c
-             LEFT JOIN ai_conversation_state s ON s.conversation_id = c.id
-             WHERE c.search_text = ''",
-        ) else {
-            return Ok(());
-        };
-        let rows: Vec<(String, Option<String>)> = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map(|rows| rows.filter_map(|row| row.ok()).collect())
-            .unwrap_or_default();
-        for (id, history) in rows {
-            let Some(history) = history else { continue };
-            let Ok(parsed) = serde_json::from_str::<Vec<serde_json::Value>>(&history) else {
-                continue;
-            };
-            let text = search_text_from_history(&parsed);
-            if text.is_empty() {
-                continue;
-            }
-            let _ = conn.execute(
-                "UPDATE ai_conversations SET search_text = ?2 WHERE id = ?1",
-                params![id, text],
-            );
-        }
-        Ok(())
-    }
-
-    fn column_exists(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
-        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let name: String = row.get(1)?;
-            if name == column {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     /// Open the default per-user database.
@@ -387,9 +319,7 @@ impl Storage {
     /// In-memory database, for tests.
     pub fn open_in_memory() -> rusqlite::Result<Storage> {
         let conn = Connection::open_in_memory()?;
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         conn.execute_batch(SCHEMA)?;
-        Self::migrate(&conn)?;
         Ok(Storage {
             conn,
             path: PathBuf::from(":memory:"),
@@ -419,29 +349,6 @@ impl Storage {
             "INSERT INTO settings (key, value) VALUES ('app', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![json],
-        )?;
-        Ok(())
-    }
-
-    // ----- small metadata flags (e.g. one-time library migration) -----------
-
-    pub fn meta(&self, key: &str) -> Option<String> {
-        self.conn
-            .query_row(
-                "SELECT value FROM settings WHERE key = ?1",
-                params![key],
-                |row| row.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-    }
-
-    pub fn set_meta(&self, key: &str, value: &str) -> rusqlite::Result<()> {
-        self.conn.execute(
-            "INSERT INTO settings (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
         )?;
         Ok(())
     }
@@ -615,6 +522,32 @@ impl Storage {
         book_path: &str,
         query: &str,
     ) -> Vec<AiConversationSearchResult> {
+        let needle_text = query
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        if needle_text.is_empty() {
+            let Ok(mut stmt) = self.conn.prepare(
+                "SELECT id, book_path, book_title, title, provider, model, effort, session_id, created_at, updated_at
+                 FROM ai_conversations WHERE book_path = ?1 ORDER BY updated_at DESC, created_at DESC",
+            ) else {
+                return Vec::new();
+            };
+            return stmt
+                .query_map(params![book_path], Self::row_to_ai_conversation)
+                .map(|rows| {
+                    rows.filter_map(|row| row.ok())
+                        .map(|record| AiConversationSearchResult {
+                            record,
+                            snippet: None,
+                            title_match: false,
+                            match_count: 0,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
         let Ok(mut stmt) = self.conn.prepare(
             "SELECT id, book_path, book_title, title, provider, model, effort, session_id, created_at, updated_at, search_text
              FROM ai_conversations WHERE book_path = ?1 ORDER BY updated_at DESC, created_at DESC",
@@ -630,22 +563,6 @@ impl Storage {
             })
             .map(|rows| rows.filter_map(|row| row.ok()).collect())
             .unwrap_or_default();
-        let needle_text = query
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase();
-        if needle_text.is_empty() {
-            return rows
-                .into_iter()
-                .map(|(record, _)| AiConversationSearchResult {
-                    record,
-                    snippet: None,
-                    title_match: false,
-                    match_count: 0,
-                })
-                .collect();
-        }
         let needle: Vec<char> = needle_text.chars().collect();
         let mut ranked: Vec<RankedConversation> = Vec::new();
         for (record, search_text) in rows {
@@ -736,17 +653,22 @@ impl Storage {
         let search_text = search_text_from_history(history);
         let history = serde_json::to_string(history).unwrap_or_else(|_| "[]".to_string());
         let overlays = serde_json::to_string(overlays).unwrap_or_else(|_| "[]".to_string());
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO ai_conversation_state (conversation_id, history, overlays)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(conversation_id) DO UPDATE SET history = excluded.history, overlays = excluded.overlays",
             params![id, history, overlays],
         )?;
-        self.conn.execute(
+        tx.execute(
             "UPDATE ai_conversations SET search_text = ?2 WHERE id = ?1",
             params![id, search_text],
         )?;
-        self.touch_ai_conversation(id, updated_at)?;
+        tx.execute(
+            "UPDATE ai_conversations SET updated_at = ?2 WHERE id = ?1",
+            params![id, updated_at],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -834,9 +756,14 @@ impl Storage {
                 last_page = MIN(books.last_page, excluded.page_count)",
             params![path, title, page_count as i64, now],
         )?;
-        Ok(self
-            .book_by_path(path)
-            .expect("book row exists right after upsert"))
+        self.conn
+            .query_row(
+                &format!("SELECT {} FROM books WHERE path = ?1", Self::BOOK_COLUMNS),
+                params![path],
+                Self::row_to_book,
+            )
+            .optional()?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)
     }
 
     pub fn remove_book(&self, id: i64) -> rusqlite::Result<()> {
@@ -970,12 +897,6 @@ impl Storage {
         tx.commit()
     }
 
-    /// Delete a single mark.
-    pub fn delete_annotation(&self, id: &str) -> rusqlite::Result<()> {
-        self.conn
-            .execute("DELETE FROM annotations WHERE id = ?1", params![id])?;
-        Ok(())
-    }
 }
 
 struct RankedConversation {
@@ -1053,12 +974,23 @@ fn push_search_part(parts: &mut Vec<String>, total: &mut usize, text: &str) {
     if remaining == 0 {
         return;
     }
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut collapsed = String::with_capacity(text.len().min(remaining));
+    for word in text.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
     if collapsed.is_empty() {
         return;
     }
-    let piece: String = collapsed.chars().take(remaining).collect();
-    let len = piece.chars().count();
+    let len = collapsed.chars().count();
+    let piece: String = if len > remaining {
+        collapsed.chars().take(remaining).collect()
+    } else {
+        collapsed
+    };
+    let len = len.min(remaining);
     if len == 0 {
         return;
     }
@@ -1081,6 +1013,41 @@ fn lowercase_with_map(text: &str) -> (Vec<char>, Vec<usize>) {
 fn find_content_match(text: &str, needle: &[char]) -> Option<ContentMatch> {
     if needle.is_empty() || text.is_empty() {
         return None;
+    }
+    if text.is_ascii() && needle.iter().all(|ch| ch.is_ascii()) {
+        let needle_bytes: Vec<u8> = needle.iter().map(|ch| *ch as u8).collect();
+        let haystack = text.as_bytes();
+        if needle_bytes.len() > haystack.len() {
+            return None;
+        }
+        let mut count = 0usize;
+        let mut first = None;
+        let mut index = 0usize;
+        while index + needle_bytes.len() <= haystack.len() {
+            if haystack[index..index + needle_bytes.len()]
+                .iter()
+                .zip(&needle_bytes)
+                .all(|(byte, expected)| byte.to_ascii_lowercase() == *expected)
+            {
+                count += 1;
+                if first.is_none() {
+                    first = Some(index);
+                }
+                index += needle_bytes.len();
+            } else {
+                index += 1;
+            }
+        }
+        let first = first?;
+        let end = first + needle_bytes.len() - 1;
+        let from = first.saturating_sub(60);
+        let to = (end + 1 + 80).min(text.len());
+        let snippet = bounded_snippet(&text[from..to], from > 0, to < text.len());
+        return Some(ContentMatch {
+            count,
+            first_pos: first,
+            snippet,
+        });
     }
     let (haystack, origin) = lowercase_with_map(text);
     if needle.len() > haystack.len() {
@@ -1106,23 +1073,34 @@ fn find_content_match(text: &str, needle: &[char]) -> Option<ContentMatch> {
     let end = origin[first + needle.len() - 1].min(chars.len().saturating_sub(1));
     let from = start.saturating_sub(60);
     let to = (end + 1 + 80).min(chars.len());
-    let mut snippet = chars[from..to].iter().collect::<String>();
-    snippet = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
-    if from > 0 {
-        snippet.insert(0, '…');
-    }
-    if to < chars.len() {
-        snippet.push('…');
-    }
-    if snippet.chars().count() > 180 {
-        snippet = snippet.chars().take(179).collect();
-        snippet.push('…');
-    }
+    let raw: String = chars[from..to].iter().collect();
+    let snippet = bounded_snippet(&raw, from > 0, to < chars.len());
     Some(ContentMatch {
         count,
         first_pos: first,
         snippet,
     })
+}
+
+fn bounded_snippet(raw: &str, truncated_start: bool, truncated_end: bool) -> String {
+    let mut collapsed = String::with_capacity(raw.len() + 2);
+    for word in raw.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
+    if truncated_start {
+        collapsed.insert(0, '…');
+    }
+    if truncated_end {
+        collapsed.push('…');
+    }
+    if collapsed.chars().count() > 180 {
+        collapsed = collapsed.chars().take(179).collect();
+        collapsed.push('…');
+    }
+    collapsed
 }
 
 /// Normalize a path string for library lookups (absolute, forward slashes kept as-is).
@@ -1168,6 +1146,9 @@ pub mod limits {
 
 /// Clamp and round a normalized coordinate the way the site stores it.
 pub fn round_norm(value: f32) -> f32 {
+    if !value.is_finite() {
+        return 0.0;
+    }
     let clamped = value.clamp(0.0, 1.0);
     (clamped * 100_000.0).round() / 100_000.0
 }
@@ -1181,6 +1162,9 @@ pub fn clamp_point(point: NormPoint) -> NormPoint {
 
 /// Validate and normalize a rectangle coming from gesture input.
 pub fn normalize_rect(rect: NormRect) -> Option<NormRect> {
+    if !rect.x.is_finite() || !rect.y.is_finite() || !rect.w.is_finite() || !rect.h.is_finite() {
+        return None;
+    }
     let x = round_norm(rect.x);
     let y = round_norm(rect.y);
     let w = round_norm(rect.w).min(1.0 - x);
@@ -1283,16 +1267,6 @@ mod tests {
         assert!(loaded.undo_categories.marks);
         assert!(loaded.undo_categories.layout);
         assert!(loaded.undo_categories.rotation);
-        // Older settings JSON without newer fields defaults them cleanly.
-        let legacy: Settings = serde_json::from_str("{\"theme\":\"dark\"}").unwrap();
-        assert!(!legacy.reopen_last_session);
-        assert_eq!(legacy.undo_categories, UndoCategories::default());
-        assert_eq!(legacy.default_scroll_direction, ScrollDirection::Vertical);
-        assert!(legacy.ai_default_provider.is_empty());
-        assert!(legacy.ai_default_model.is_empty());
-        assert!(legacy.ai_default_effort.is_empty());
-        assert!(legacy.ai_chatgpt_disabled_models.is_empty());
-        assert!(legacy.ai_opencode_go_disabled_models.is_empty());
     }
 
     #[test]
@@ -1380,60 +1354,6 @@ mod tests {
         assert_eq!(s.ai_conversations_for_book(r"C:\Books\Math.pdf").len(), 1);
     }
 
-    #[test]
-    fn older_databases_gain_ai_tables() {
-        let path = std::env::temp_dir().join(format!(
-            "jpdf-ai-migration-{}.db",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE books (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    path TEXT NOT NULL UNIQUE,
-                    title TEXT NOT NULL,
-                    page_count INTEGER NOT NULL,
-                    last_page INTEGER NOT NULL DEFAULT 1,
-                    zoom TEXT NOT NULL DEFAULT 'width',
-                    custom_scale REAL NOT NULL DEFAULT 1.0,
-                    layout TEXT NOT NULL DEFAULT 'scroll',
-                    rotation INTEGER NOT NULL DEFAULT 0,
-                    added_at INTEGER NOT NULL,
-                    last_opened_at INTEGER NOT NULL,
-                    scroll_direction TEXT NOT NULL DEFAULT 'vertical'
-                );
-                PRAGMA user_version = 2;",
-            )
-            .unwrap();
-        }
-        let s = Storage::open(&path).unwrap();
-        s.insert_ai_conversation(&AiConversationRecord {
-            id: "conv_old".to_string(),
-            book_path: r"C:\Books\Legacy.pdf".to_string(),
-            book_title: "Legacy".to_string(),
-            title: "Question".to_string(),
-            provider: "chatgpt".to_string(),
-            model: "gpt-6.2-sol".to_string(),
-            effort: String::new(),
-            session_id: "ses_old".to_string(),
-            created_at: 1,
-            updated_at: 2,
-        })
-        .unwrap();
-        assert_eq!(s.ai_all_conversations().len(), 1);
-        let version: i64 = s
-            .conn
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, 5);
-        drop(s);
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(path.with_extension("db-wal"));
-        let _ = std::fs::remove_file(path.with_extension("db-shm"));
-    }
-
     fn test_conversation(id: &str, title: &str, updated_at: i64) -> AiConversationRecord {
         AiConversationRecord {
             id: id.to_string(),
@@ -1466,11 +1386,11 @@ mod tests {
         other_book.book_path = r"C:\Books\Bio.pdf".to_string();
         s.insert_ai_conversation(&other_book).unwrap();
 
-        let image = crate::ai::responses::ImageAttachment {
-            name: "crop.png".to_string(),
-            media_type: "image/png".to_string(),
-            base64: "ZGVyaXZhdGl2ZSBzZWNyZXQ=".to_string(),
-        };
+        let image = crate::ai::responses::ImageAttachment::new(
+            "crop.png",
+            "image/png",
+            "ZGVyaXZhdGl2ZSBzZWNyZXQ=",
+        );
         let history = |turns: Vec<(&str, &str, Vec<crate::ai::responses::ImageAttachment>)>| {
             let mut items = Vec::new();
             for (user, assistant, images) in turns {
@@ -1566,69 +1486,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_backfills_search_text_for_existing_conversations() {
-        let path = std::env::temp_dir().join(format!(
-            "jpdf-ai-search-backfill-{}.db",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(path.with_extension("db-wal"));
-        let _ = std::fs::remove_file(path.with_extension("db-shm"));
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE ai_conversations (
-                    id TEXT PRIMARY KEY,
-                    book_path TEXT NOT NULL,
-                    book_title TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    provider TEXT NOT NULL,
-                    model TEXT NOT NULL,
-                    session_id TEXT NOT NULL,
-                    created_at INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL
-                );
-                CREATE TABLE ai_conversation_state (
-                    conversation_id TEXT PRIMARY KEY,
-                    history TEXT NOT NULL,
-                    overlays TEXT NOT NULL DEFAULT '[]'
-                );
-                INSERT INTO ai_conversations VALUES
-                    ('conv_a', 'C:\\Books\\Old.pdf', 'Old', 'Legacy chat', 'chatgpt', 'gpt-6.2-sol', 'ses_a', 1, 5),
-                    ('conv_b', 'C:\\Books\\Old.pdf', 'Old', 'Malformed', 'chatgpt', 'gpt-6.2-sol', 'ses_b', 1, 6),
-                    ('conv_c', 'C:\\Books\\Old.pdf', 'Old', 'Title only', 'chatgpt', 'gpt-6.2-sol', 'ses_c', 1, 7);
-                INSERT INTO ai_conversation_state VALUES
-                    ('conv_a', '[{\"role\":\"user\",\"content\":\"Explain eigenvectors in chapter four\"},{\"role\":\"assistant\",\"content\":null}]', '[]'),
-                    ('conv_b', 'not json at all', '[]');
-                PRAGMA user_version = 3;",
-            )
-            .unwrap();
-        }
-        let s = Storage::open(&path).unwrap();
-        let version: i64 = s
-            .conn
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, 5);
-        let results = s.ai_search_conversations(r"C:\Books\Old.pdf", "eigenvectors");
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].record.id, "conv_a");
-        assert!(results[0].record.effort.is_empty());
-        assert!(results[0].snippet.as_deref().unwrap().contains("eigenvectors"));
-        let by_title = s.ai_search_conversations(r"C:\Books\Old.pdf", "title only");
-        assert_eq!(by_title.len(), 1);
-        assert_eq!(by_title[0].record.id, "conv_c");
-        assert!(by_title[0].title_match);
-        // Malformed history rows are skipped without breaking the migration.
-        assert_eq!(s.ai_all_conversations().len(), 3);
-        drop(s);
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(path.with_extension("db-wal"));
-        let _ = std::fs::remove_file(path.with_extension("db-shm"));
-    }
-
-    #[test]
-    fn per_book_layouts_and_meta_round_trip() {
+    fn per_book_layouts_round_trip() {
         let s = Storage::open_in_memory().unwrap();
         assert!(s.book_layouts().is_empty());
         s.save_book_layout(r"C:\Books\Math.pdf", r#"{"v":1}"#).unwrap();
@@ -1647,9 +1505,6 @@ mod tests {
         assert_eq!(s.book_layouts().len(), 1);
         s.clear_book_layouts().unwrap();
         assert!(s.book_layouts().is_empty());
-        assert!(s.meta("library_fs_v1").is_none());
-        s.set_meta("library_fs_v1", "1").unwrap();
-        assert_eq!(s.meta("library_fs_v1").as_deref(), Some("1"));
     }
 
     #[test]
@@ -1718,57 +1573,6 @@ mod tests {
         // Deleting the book cascades to marks.
         s.remove_book(b.id).unwrap();
         assert!(s.annotations_for_book(b.id).is_empty());
-    }
-
-    #[test]
-    fn old_databases_gain_scroll_direction_with_vertical_default() {
-        let path = std::env::temp_dir().join(format!(
-            "jpdf-scroll-direction-migration-{}.db",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE books (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    path TEXT NOT NULL UNIQUE,
-                    title TEXT NOT NULL,
-                    page_count INTEGER NOT NULL,
-                    last_page INTEGER NOT NULL DEFAULT 1,
-                    zoom TEXT NOT NULL DEFAULT 'width',
-                    custom_scale REAL NOT NULL DEFAULT 1.0,
-                    layout TEXT NOT NULL DEFAULT 'scroll',
-                    rotation INTEGER NOT NULL DEFAULT 0,
-                    added_at INTEGER NOT NULL,
-                    last_opened_at INTEGER NOT NULL
-                );
-                INSERT INTO books (path, title, page_count, added_at, last_opened_at)
-                VALUES ('C:\\Books\\Old.pdf', 'Old', 10, 0, 0);",
-            )
-            .unwrap();
-        }
-        let s = Storage::open(&path).unwrap();
-        let old = s.book_by_path(r"C:\Books\Old.pdf").unwrap();
-        assert_eq!(old.scroll_direction, ScrollDirection::Vertical);
-        let b = s.touch_book(r"C:\Books\New.pdf", "New", 5).unwrap();
-        assert_eq!(b.scroll_direction, ScrollDirection::Vertical);
-        s.save_view(
-            b.id,
-            ZoomMode::Width,
-            LayoutMode::Scroll,
-            Rotation::ZERO,
-            ScrollDirection::Horizontal,
-        )
-        .unwrap();
-        assert_eq!(
-            s.book_by_id(b.id).unwrap().scroll_direction,
-            ScrollDirection::Horizontal
-        );
-        drop(s);
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(path.with_extension("db-wal"));
-        let _ = std::fs::remove_file(path.with_extension("db-shm"));
     }
 
     #[test]

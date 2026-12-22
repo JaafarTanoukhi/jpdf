@@ -7,7 +7,7 @@
 
 pub mod text;
 
-use hayro::hayro_interpret::{InterpreterCache, InterpreterSettings};
+use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{render, PixmapSettings, RenderCache, RenderSettings};
@@ -504,7 +504,6 @@ fn run_document(
         }
     };
 
-    let interpreter_cache = InterpreterCache::new();
     let render_cache = RenderCache::new();
     let interpreter_settings = InterpreterSettings::default();
     let render_settings = RenderSettings::default();
@@ -516,7 +515,6 @@ fn run_document(
     loop {
         process_job(
             &pdf,
-            &interpreter_cache,
             &render_cache,
             &interpreter_settings,
             &render_settings,
@@ -562,7 +560,6 @@ fn send_failure(
 
 fn process_job<'a>(
     pdf: &'a Pdf,
-    interpreter_cache: &InterpreterCache<'a>,
     render_cache: &RenderCache<'a>,
     interpreter_settings: &InterpreterSettings,
     render_settings: &RenderSettings,
@@ -570,7 +567,6 @@ fn process_job<'a>(
     wake: &Arc<dyn Fn() + Send + Sync>,
     job: &Job,
 ) {
-    let _ = interpreter_cache;
     match &job.kind {
         JobKind::Render { scale, key } => {
             let start = Instant::now();
@@ -627,7 +623,6 @@ pub struct RenderManager {
     workers: Vec<JoinHandle<()>>,
     generation: u64,
     documents: HashMap<u64, Arc<Vec<u8>>>,
-    last_generation: Option<u64>,
     pending_pages: HashSet<(u64, RenderKey)>,
     pending_text: HashSet<(u64, usize)>,
 }
@@ -659,7 +654,6 @@ impl RenderManager {
             workers,
             generation: 0,
             documents: HashMap::new(),
-            last_generation: None,
             pending_pages: HashSet::new(),
             pending_text: HashSet::new(),
         }
@@ -675,22 +669,8 @@ impl RenderManager {
         self.generation += 1;
         let generation = self.generation;
         self.documents.insert(generation, bytes);
-        self.last_generation = Some(generation);
         self.queue.open_generation(generation);
         generation
-    }
-
-    /// Close every open document: queued and in-flight work is discarded and
-    /// workers free their parsed documents and caches.
-    pub fn close_document(&mut self) {
-        let generations: Vec<u64> = self.documents.keys().copied().collect();
-        for generation in generations {
-            self.close_generation(generation);
-        }
-        self.documents.clear();
-        self.pending_pages.clear();
-        self.pending_text.clear();
-        self.last_generation = None;
     }
 
     /// Close one document: its queued and in-flight results are discarded and
@@ -702,9 +682,6 @@ impl RenderManager {
         self.queue.close_generation(generation);
         self.pending_pages.retain(|(g, _)| *g != generation);
         self.pending_text.retain(|(g, _)| *g != generation);
-        if self.last_generation == Some(generation) {
-            self.last_generation = self.documents.keys().copied().max();
-        }
     }
 
     pub fn is_generation_open(&self, generation: u64) -> bool {
@@ -755,24 +732,6 @@ impl RenderManager {
         true
     }
 
-    /// Compatibility wrapper: queue a page render for the most recently opened
-    /// still-open document.
-    pub fn request_render(&mut self, key: RenderKey, scale: f32, priority: i64) -> bool {
-        let Some(generation) = self.last_generation else {
-            return false;
-        };
-        self.request_render_for(generation, key, scale, priority)
-    }
-
-    /// Compatibility wrapper: queue text extraction for the most recently
-    /// opened still-open document.
-    pub fn request_text(&mut self, page: usize, priority: i64) -> bool {
-        let Some(generation) = self.last_generation else {
-            return false;
-        };
-        self.request_text_for(generation, page, priority)
-    }
-
     /// Drop queued (not yet started) render/text jobs outside the desired sets
     /// across all open documents, so skipping pages can't leave a backlog of
     /// stale work. Returns cancelled text `(generation, page)` pairs.
@@ -781,6 +740,9 @@ impl RenderManager {
         pages: &HashSet<(u64, RenderKey)>,
         text_pages: &HashSet<(u64, usize)>,
     ) -> Vec<(u64, usize)> {
+        if self.pending_pages.is_empty() && self.pending_text.is_empty() {
+            return Vec::new();
+        }
         let generations: Vec<u64> = self.documents.keys().copied().collect();
         let mut dropped_text = Vec::new();
         for generation in generations {
@@ -801,47 +763,6 @@ impl RenderManager {
             }
         }
         dropped_text
-    }
-
-    /// Compatibility wrapper: drop stale queued jobs for the most recently
-    /// opened still-open document. Returns cancelled text pages.
-    pub fn retain_desired(
-        &mut self,
-        pages: &HashSet<RenderKey>,
-        text_pages: &HashSet<usize>,
-    ) -> Vec<usize> {
-        let Some(generation) = self.last_generation else {
-            return Vec::new();
-        };
-        let dropped = self.queue.retain_queued(generation, |job| match &job.kind {
-            JobKind::Render { key, .. } => pages.contains(key),
-            JobKind::Text => text_pages.contains(&job.page),
-        });
-        let mut dropped_text = Vec::new();
-        for job in dropped {
-            match &job.kind {
-                JobKind::Render { key, .. } => {
-                    self.pending_pages.remove(&(job.generation, *key));
-                }
-                JobKind::Text => {
-                    self.pending_text.remove(&(job.generation, job.page));
-                    dropped_text.push(job.page);
-                }
-            }
-        }
-        dropped_text
-    }
-
-    /// Compatibility check against the most recently opened document.
-    pub fn is_page_pending(&self, key: &RenderKey) -> bool {
-        self.last_generation
-            .map_or(false, |generation| self.pending_pages.contains(&(generation, *key)))
-    }
-
-    /// Compatibility check against the most recently opened document.
-    pub fn is_text_pending(&self, page: usize) -> bool {
-        self.last_generation
-            .map_or(false, |generation| self.pending_text.contains(&(generation, page)))
     }
 
     pub fn has_pending(&self) -> bool {

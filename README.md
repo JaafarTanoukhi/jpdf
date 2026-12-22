@@ -4,7 +4,7 @@ A fast, lightweight desktop PDF reader in Rust for university books and generate
 documents (math, physics, figures, tables). Built with [egui](https://github.com/emilk/egui)
 on top of the pure-Rust [hayro](https://github.com/LaurenzV/hayro) PDF engine.
 
-Its feature set mirrors the PDF viewer of **Rawan's Concour** (`Rawan Quizzes/src/PdfViewer.tsx`),
+Its feature set mirrors the PDF viewer of **Rawan's Concour** (`../../Rawan Quizzes/src/PdfViewer.tsx` relative to the main checkout),
 adapted as a native desktop app with its own visual identity — "Charcoal & Red", a
 plain 2018–2020 desktop look: neutral gray chrome, near-black ink, white paper, one
 signal red, bundled Source Sans 3 and a black-tile / red-J app icon (inverted to a
@@ -61,18 +61,16 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   labels and buttons have no trailing dots.
 - All books lists every PDF recursively sorted by name; right-click there to
   switch back to folder view. Import PDFs/folders with a quick **Add shortcut /
-  Copy** prompt (or pick a default in Settings → Library). Existing database
-  books are migrated into the Library root as shortcuts once.
+  Copy** prompt (or pick a default in Settings → Library).
 - **Quick open** (`Ctrl`+`O`, drop, or double-clicking a PDF in Windows): a PDF
   already in the Library (stored there or the target of a non-Recents Library
   shortcut) opens exactly like double-clicking it in the Library. External PDFs
-  exactly like double-clicking it in the Library. External PDFs replace the
-  workspace with a single crowned tab ignoring Remember tabs and splits, add a
-  shortcut to the
-  managed **Recents** folder (hidden by a Settings switch while the real folder
-  stays intact), and show an **Add to Library** prompt (No / Yes); Yes opens the
-  Add PDF popup (or follows the importing preference) to save it in the Library.
-  Multiple jpdf instances can run side by side.
+  replace the workspace with a single crowned tab ignoring Remember tabs and
+  splits, add a shortcut to the managed **Recents** folder (hidden by a Settings
+  switch while the real folder stays intact), and show an **Add to Library**
+  prompt (No / Yes); Yes opens the Add PDF popup (or follows the importing
+  preference) to save it in the Library. Multiple jpdf instances can run side by
+  side.
 - **Settings is a page**, not a modal: Reading (reopen where I left off, remember
   view per book, remember tabs and splits per book — default on, reopen last
   session on launch — default off, default zoom,
@@ -330,8 +328,8 @@ type a page.
 
 ## Install on Windows
 
-Run **`dist\jpdf-setup-0.1.0.exe`** (built with the steps below) and follow the
-wizard. It is a **per-user install** — no administrator rights or UAC prompt:
+Run **`dist\jpdf-setup-<version>.exe`** (built with the steps below) and follow the
+wizard. It is a **per-user install** - no administrator rights or UAC prompt:
 
 - Copies `jpdf.exe` to `%LOCALAPPDATA%\Programs\jpdf`.
 - Adds a **jpdf** shortcut to the Start Menu (an optional Desktop shortcut on the
@@ -350,13 +348,14 @@ wizard. It is a **per-user install** — no administrator rights or UAC prompt:
   jpdf, or right-click a PDF → *Open with* → jpdf → *Always*.
 - **Uninstall**: Settings → Apps → Installed apps → jpdf → Uninstall (or right-click
   the Start Menu shortcut). The uninstaller removes the app, shortcut, registry
-  entries and file-type registration. It asks whether to also delete your reading
-  data (`%APPDATA%\jpdf`: library, progress, highlights, notes, settings); **No** is
-  the default, keeping the data for a later reinstall. Silent uninstalls
+  entries and file-type registration. It asks whether to also delete app data
+  (`%APPDATA%\jpdf`: settings, reading positions, highlights, notes and AI
+  credentials); **No** is the default, keeping the data for a later reinstall.
+  Your `Documents\jpdf\Library` folder is left untouched. Silent uninstalls
   (`unins000.exe /VERYSILENT`) never prompt and keep the data.
 
 Rebuild the installer after changing the app (requires Rust and
-[Inno Setup 6](https://jrsoftware.org/isdl.php)):
+[Inno Setup 6.3+](https://jrsoftware.org/isdl.php)):
 
 ```powershell
 .\installer\build.ps1
@@ -364,11 +363,11 @@ Rebuild the installer after changing the app (requires Rust and
 
 It regenerates `assets\jpdf.ico` from `src\icon.rs`, runs `cargo build --release
 --bin jpdf`, reads the version from `Cargo.toml`, and compiles
-`installer\jpdf.iss` into `dist\jpdf-setup-<version>.exe` (Inno compiles in a
-scratch folder and the setup exe is copied into `dist\`, so antivirus scanners
-can't lock the resource-update step inside the repo). Use `-SkipIcon` or
-`-SkipCargo` to reuse the existing icon / release exe. The setup file itself is
-~7.5 MB.
+`installer\jpdf.iss` into `dist\jpdf-setup-<version>.exe` and copies the release
+exe to `dist\jpdf.exe` (Inno compiles in a scratch folder and the outputs are
+copied into `dist\`, so antivirus scanners can't lock the resource-update step
+inside the repo). It honors `CARGO_TARGET_DIR` for shared worktree builds. Use
+`-SkipIcon` or `-SkipCargo` to reuse the existing icon / release exe.
 
 Self-updates replace `jpdf.exe` in `%LOCALAPPDATA%\Programs\jpdf` in place (that
 folder is writable without admin), keep the shortcut and uninstaller, and update
@@ -413,16 +412,19 @@ The repository uses the same release flow as EtherDrop, adapted to `master`:
 
 - Work on `master` first. `master` must contain every commit on `release` (equal
   or ahead, never behind). A push to `master` does not publish anything.
+- **Quick CI checks:** `.github/workflows/ci.yml` runs `cargo check --all-targets`,
+  `cargo test` and the Python release tests on pushes to `master` and pull requests.
 - To publish, fast-forward `release` from `master` and push `release`. A push to
   `release` (or **Actions → Release jpdf → Run workflow**) runs
   `.github/workflows/release.yml`, which:
   1. runs `cargo test` and the Python release tests;
-  2. runs `scripts/prepare_release.py` — the patch version increments
-     automatically relative to the newest `vMAJOR.MINOR.PATCH` tag unless
-     `[package] version` in `Cargo.toml` was raised explicitly for a minor/major
-     release; `Cargo.lock` and the version are then built together;
-  3. builds `jpdf.exe` and the installer with `installer/build.ps1` (Inno Setup 6
-     is installed on the runner if needed);
+  2. runs `scripts/prepare_release.py` - refuses an already-tagged HEAD with no
+     new commits; the patch version increments automatically relative to the
+     newest `vMAJOR.MINOR.PATCH` tag unless `[package] version` in `Cargo.toml`
+     was raised explicitly for a minor/major release; `Cargo.lock` and the
+     version are then built together;
+  3. builds `jpdf.exe` and the installer with `installer/build.ps1` (Inno Setup
+     6.3+ is installed on the runner if needed);
   4. commits the version, `Cargo.lock` and `RELEASE_NOTES.md` as
      `chore: release vX.Y.Z` when changed, tags `vX.Y.Z`, merges `release` into
      `master` and pushes `release`, `master` and the tag atomically;
@@ -430,14 +432,15 @@ The repository uses the same release flow as EtherDrop, adapted to `master`:
      the updater downloads) and `jpdf-setup-X.Y.Z.exe` attached.
 - Edit **`RELEASE_NOTES.md`** before pushing to write the release notes (it is
   also bundled into the executable and shown in the update dialog). Keep its
-  heading matching the release version, or leave the file unchanged since the
-  previous tag to let the workflow generate notes from the commit titles. Write
-  meaningful commit titles.
+  `What's new in jpdf vX.Y.Z` heading matching the release version (the release
+  script updates that heading and rejects notes without it), or leave the file
+  unchanged since the previous tag to let the workflow generate notes from
+  commit titles. Write meaningful commit titles.
 - The first release is **v0.1.0**; subsequent releases default to patch bumps
   (`0.1.1`, `0.1.2`, …) unless you raise the version in `Cargo.toml`.
 - Pull the workflow's release commit after a release completes before making the
-  next change. If a merge conflicts or either branch moves during the build, the
-  workflow stops without publishing; reconcile and push `release` again. Stable
+  next change. If a merge conflicts or the push is rejected, the workflow stops
+  without publishing; reconcile and push `release` again. Stable
   `vX.Y.Z` tags only — never move or delete a published release tag, and never
   force-push.
 
@@ -446,7 +449,7 @@ HTTP endpoint serving a `/releases/latest` payload and `jpdf.exe` asset.
 
 ## Build & run
 
-Requires a recent stable Rust toolchain (MSVC on Windows).
+Requires Rust 1.95 or newer (MSVC on Windows).
 
 ```sh
 cargo build --release --bin jpdf
@@ -463,6 +466,7 @@ A console helper with the same engine is available for diagnostics and benchmark
 
 ```sh
 cargo run --release --bin jpdf-cli -- info  <pdf>
+cargo run --release --bin jpdf-cli -- text  <pdf> <page> [chars]
 cargo run --release --bin jpdf-cli -- render <pdf> <page> <width_px> <out.png>
 cargo run --release --bin jpdf-cli -- bench <pdf> [pages] [width_px]
 ```
@@ -490,7 +494,7 @@ assertions are meaningful without a separate benchmark command:
   checks, DPAPI/credential storage, Go usage parsing, Responses request shapes and
   SSE decoding, the agent tool loop and cancellation with mock providers, context
   trimming/image omitting, the hand-rolled Markdown + LaTeX math renderer,
-  conversation search index/ranking/migration, multi-kind attachment encoding and
+  conversation search index/ranking, multi-kind attachment encoding and
   PDF extraction, the background PDF worker (text, search, page/region PNG renders,
   highlights), and clipboard DIB decoding. No test contacts a real provider or the
   real `%APPDATA%\jpdf` folder.
@@ -506,9 +510,9 @@ assertions are meaningful without a separate benchmark command:
     the already in-flight pages;
   - text-layer extraction budget on a ~5,700-glyph page;
   - dedupe/caching invariants (`RenderManager` requests, texture cache budget).
-- `tests/real_books.rs` — budgets on the actual **Analysis** and **Mechanics**
+- `tests/real_books.rs` - budgets on the actual **Analysis** and **Mechanics**
   books (render ms/page and text extraction). Skipped automatically if those
-  files aren't next to the repo.
+  files aren't present in the sibling `Rawan Quizzes` folder.
 - Unit tests in `src/viewer.rs` also guard layout cost for a 2000-page book and
   the LRU texture-cache budget/preview selection.
 
@@ -588,11 +592,10 @@ other. For ad-hoc profiling on any PDF use `jpdf-cli bench <pdf> [pages] [width_
 With the worker pool (one worker per core up to 8), the pages visible on screen at open are
 typically ready in a few tens of milliseconds.
 
-Release binary: **17.1 MB single exe** (including the black-tile / red-J icon,
-three bundled Source Sans 3 faces, version resource and self-updater), no runtime
-dependencies; window handle up in ~0.45 s including wgpu/DX12 init. The installer
-(`jpdf-setup-0.1.0.exe`) is a 7.7 MB download. Memory (measured after the UI
-redesign): library
+Release binary: **~19.5 MB single exe** (including the black-tile / red-J icon,
+three bundled Source Sans 3 faces, version resource, native AI harness and
+self-updater), no runtime dependencies. The installer is built from the same exe.
+Memory (measured after the UI redesign): library
 with 9 books and rendered covers **227 MB** working set / 428 MB private; Analysis
 Book at open 232 MB / 432 MB; Mechanics Book 260 MB / 460 MB at open, rising to
 ~291 MB / 489 MB after browsing, and dropping back to the idle level when the book is
@@ -610,8 +613,8 @@ configurable cache budget in Settings.
   folder lives inside it instead.
 - Reading positions, marks, settings, remembered per-book layouts, AI
   conversations/overlays/search index (`ai_conversations.effort` and
-  `ai_conversations.search_text`, schema `user_version = 5`, backfilled on
-  migration) and the library-migration flag: `%APPDATA%\jpdf\jpdf.db` (SQLite).
+  `ai_conversations.search_text`): `%APPDATA%\jpdf\jpdf.db` (SQLite). The schema
+  is created fresh on open; older development databases are not migrated.
 - AI provider credentials (ChatGPT OAuth tokens and the OpenCode Go key):
   `%APPDATA%\jpdf\ai\credentials.bin`, DPAPI-encrypted for the current Windows
   user; `host.json` holds the installation's stable agent host id.
@@ -628,7 +631,7 @@ assets/jpdf.ico      generated multi-size app icon (window, exe resource, instal
 assets/fonts/        bundled Source Sans 3 (Regular / SemiBold / Bold) + OFL.txt
 src/
   main.rs            desktop entry point (jpdf.exe); `--default-apps` helper flag
-  bin/jpdf-cli.rs    console info/render/bench helper
+  bin/jpdf-cli.rs    console info/text/render/bench helper
   app.rs             app shell: sidebar, library, settings page, workspace tabs/splits,
                      pop-out OS windows, top bar + menus, tool rail, marks drawer,
                      status bar + reading ribbon, shortcuts, workspace persistence
@@ -668,10 +671,11 @@ src/
   widgets.rs         buttons, segmented control, switch, swatches, menus, text helpers
 build.rs             Windows build resources: embeds icon + version info into the exe
 examples/gen_icon.rs regenerates assets/jpdf.ico from src/icon.rs
-installer/jpdf.iss   Inno Setup 6 script (per-user install, PDF handler, uninstaller)
-installer/build.ps1  one-command installer build -> dist/jpdf-setup-<version>.exe
+installer/jpdf.iss   Inno Setup 6.3+ script (per-user install, PDF handler, uninstaller)
+installer/build.ps1  one-command installer build -> dist/jpdf.exe + dist/jpdf-setup-<version>.exe
 RELEASE_NOTES.md     notes for the upcoming release (bundled + GitHub release body)
 scripts/prepare_release.py  auto version/notes prep used by the release workflow
+.github/workflows/ci.yml       check + tests on master pushes and pull requests
 .github/workflows/release.yml  test, build, tag, sync master and publish release
 tests/engine.rs      end-to-end engine tests on a generated PDF
 tests/performance.rs performance regression guards on synthetic heavy fixtures

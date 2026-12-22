@@ -14,16 +14,18 @@
 ; which runs `jpdf.exe --default-apps` to open Settings > Default apps for jpdf.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #error AppVersion must be passed by installer\build.ps1
 #endif
 #ifndef AppVersion4
-  #define AppVersion4 "0.1.0.0"
+  #error AppVersion4 must be passed by installer\build.ps1
+#endif
+#ifndef TargetReleaseDir
+  #error TargetReleaseDir must be passed by installer\build.ps1
 #endif
 
 #define AppName "jpdf"
 #define AppExe "jpdf.exe"
 #define AppPublisher "jpdf"
-#define AppIdValue "{B6F1D0E2-7A4C-4E39-9C58-3D2A6F8B1E47}"
 
 [Setup]
 AppId={{B6F1D0E2-7A4C-4E39-9C58-3D2A6F8B1E47}
@@ -65,7 +67,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "..\target\release\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#TargetReleaseDir}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{userprograms}\jpdf"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; IconFilename: "{app}\{#AppExe}"; Comment: "jpdf - fast, lightweight PDF reader"
@@ -107,15 +109,17 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: String;
 begin
-  // Ask before removing the user's library/marks/settings; keep them by default.
+  // Ask before removing the app data (settings, reading positions, highlights,
+  // notes, AI credentials); keep it by default. The Documents\jpdf\Library
+  // folder is never deleted by the uninstaller.
   // Silent uninstalls (`/VERYSILENT`) never prompt and always keep the data.
   if (CurUninstallStep = usUninstall) and (not UninstallSilent) then
   begin
     DataDir := ExpandConstant('{userappdata}\jpdf');
     if DirExists(DataDir) then
     begin
-      if MsgBox('Also delete your jpdf library, reading positions, highlights and notes?' + #13#10 +
-                'Choose No to keep them for a later install.' + #13#10#13#10 + DataDir,
+      if MsgBox('Also delete your jpdf app data (settings, reading positions, highlights, notes and AI credentials)?' + #13#10 +
+                'Choose No to keep it for a later install. Your Documents\jpdf\Library folder is not removed.' + #13#10#13#10 + DataDir,
                 mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
         DelTree(DataDir, True, True, True);
     end;

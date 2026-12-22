@@ -428,9 +428,7 @@ pub fn segmented<T: Copy + PartialEq>(
         } else if response.hovered() {
             painter.rect_filled(seg, CornerRadius::same(3), pal.hover);
         }
-        let color = if active {
-            pal.ink
-        } else if response.hovered() {
+        let color = if active || response.hovered() {
             pal.ink
         } else {
             pal.muted

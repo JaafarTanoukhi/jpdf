@@ -165,8 +165,7 @@ pub fn show_in_explorer(path: &std::path::Path) {
     }
 }
 
-/// Open Windows Settings → Default apps for jpdf (opens the general Default
-/// apps page as a fallback if the jpdf entry isn't registered yet).
+/// Open Windows Settings → Default apps for jpdf.
 pub fn open_default_apps() {
     #[cfg(target_os = "windows")]
     open_uri(&format!(

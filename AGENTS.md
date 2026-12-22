@@ -23,7 +23,9 @@ landing or cleanup.
   branch before changing anything (`<slug>` = short kebab-case task name):
   `git worktree add ../jpdf-worktrees/<slug> -b feat/<slug> master`
   (create `../jpdf-worktrees` first if needed; the path is relative to the main
-  checkout).
+  checkout). Workspace layout: `jpdf/jpdf` is the main checkout and
+  `jpdf/jpdf-worktrees` holds linked worktrees, so `../jpdf-worktrees` from the
+  main checkout resolves to `jpdf/jpdf-worktrees`.
 - Move the session into that worktree when the harness supports it (OpenCode:
   worktree create + session move). Otherwise do every read, edit and shell command
   against the worktree path. If the session is already in a linked worktree, stay
@@ -52,8 +54,10 @@ When the task is done:
    conflicts here, and commit the merge. Resolve by preserving both features'
    intent; if two features conflict semantically, prefer the composition that
    satisfies every rule in this file.
-2. Run `cargo check --all-targets` (0 warnings) and `cargo test`. Only a green
-   branch may land; never loosen a budget, delete or skip a test, or bypass the
+2. Run `cargo check --all-targets` (0 warnings), `cargo test`,
+   `python -m unittest discover -s tests -p "test_*.py" -v` and
+   `cargo build --release --bin jpdf --bin jpdf-cli`. Only a green branch may
+   land; never loosen a budget, delete or skip a test, or bypass the
    design-system tests.
 
 ### 3. Land on `master` automatically, one session at a time
@@ -77,9 +81,12 @@ from `git rev-parse --path-format=absolute --git-common-dir`.
    lock, return to step 2 in your worktree (merge `master`, resolve, retest), and
    retry landing.
 4. Always remove the lock directory when done, including on failure.
-5. Clean up: move the session back to the main checkout if it was moved, then
-   `git worktree remove --force <worktree>` (only ignored `target/` artifacts are
-   discarded) and `git branch -d <your-branch>`.
+5. Clean up: confirm the worktree is clean (`git status --porcelain` empty;
+   remove only ignored build artifacts deliberately, never uncommitted work),
+   move the session back to the main checkout if it was moved, then
+   remove the worktree and `git branch -d <your-branch>`. If removal refuses
+   because of leftover ignored files you created, delete those explicitly rather
+   than using `--force`.
 6. Report to the user what landed: branch, one-line summary, checks and tests run.
 
 If a merge cannot be completed automatically while keeping all tests green, abort
@@ -92,16 +99,18 @@ checkout.
 
 ```sh
 cargo check --all-targets          # must finish with 0 warnings
-cargo test                         # 199 tests: 183 lib + 7 engine + 6 perf + 3 real books
-python -m unittest discover -s tests -p "test_*.py" -v   # 5 release-script tests
+cargo test                         # 198 tests: 182 lib + 7 engine + 6 perf + 3 real books
+python -m unittest discover -s tests -p "test_*.py" -v   # 7 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
 
 - The `test` profile is `opt-level = 3`; perf budgets in `tests/performance.rs`,
   `tests/real_books.rs`, `src/viewer.rs` tests and `src/theme.rs` tests are
   **regression gates**, not suggestions. Do not loosen a budget to make a test pass.
-- The real-books test reads the Analysis and Mechanics PDFs from `../Rawan Quizzes/`
-  when present and skips itself otherwise.
+- The real-books test reads the Analysis and Mechanics PDFs from the sibling
+  `Rawan Quizzes` folder in the workspace root (`../../Rawan Quizzes/` from the
+  main checkout, `../../../Rawan Quizzes/` from a worktree; the test searches
+  ancestors) when present and skips itself otherwise.
 - Visual changes must be checked in **both light and dark themes**, in the library,
   settings page, viewer, marks drawer, note popover and selection bar. GUI
   automation scripts live outside the repo; at minimum run the app
@@ -141,8 +150,7 @@ shortcuts/copies/recents/import prompt/quick open.
 real subfolders, PDF copies and Windows `.lnk` shortcuts (small shortcut badge;
 unsupported files ignored). External Explorer changes are picked up
 automatically (~800 ms while the Library page is visible) and via Refresh.
-Existing database books are migrated once into shortcuts in the root
-(`library_fs_v1` meta flag). Minimal header: title row with clickable `Library`
+Minimal header: title row with clickable `Library`
 title (returns to the root), then a 102 px header canvas row aligned to the grid's
 visual bounds: breadcrumbs start at the first card column, the quiet count sits
 right after the breadcrumb (or at the canvas start at the root / in All books),
@@ -426,14 +434,13 @@ in sync: `HistoryUpdated` updates all matching tabs, title/saved/completion
 paths loop every matching tab, and a second send in the same conversation is
 blocked with a toast while another tab is running. Multiple conversations per
 book live in SQLite
-(`ai_conversations` + `ai_conversation_state(history, overlays)`,
-`user_version = 5`): create, reopen, rename, delete, and search; each stores its
-own provider/model/effort/session id. The Clock/Conversations popover has an
+(`ai_conversations` + `ai_conversation_state(history, overlays)`):
+create, reopen, rename, delete, and search; each stores its own
+provider/model/effort/session id. The Clock/Conversations popover has an
 always-visible search field (`Search conversations`) matching titles and full
 message text case-insensitively via an SQLite `search_text` column on
-`ai_conversations` (`user_version = 5`, migration adds the `effort` and
-`search_text` columns and backfills search text from stored history JSON,
-skipping malformed rows).
+`ai_conversations` (schema created fresh on open; no migrations of older
+development databases). The search is cached per query while the popover is open.
 Index `search_text` is rebuilt by `save_ai_conversation_state` from
 user/assistant message text (including attached file blocks; no
 `input_image`/base64 data, tool calls/outputs, reasoning or JSON keys; capped at
@@ -454,8 +461,9 @@ section: while running it reads `Working for Ns` with a live ticking timer
 prose and tool call rows); after completion the final answer renders below a
 `Worked for Ns` header (expandable to the same work log). The wall-clock duration
 is persisted as a local-only `jpdf_turn_timing` history item stripped from
-provider requests by `responses::prepare_input`; legacy histories without it
-show `Worked`. Nested work rows keep the collapsible `Reasoning` and
+provider requests by `responses::prepare_input`; turns without a timing item
+(cancelled or failed partial turns) show `Worked`. Nested work rows keep the
+collapsible `Reasoning` and
 `Tool name · Done/Failed/Running…` shapes. Assistant prose is plain on the desk
 column (no card; user turns stay right-aligned bubbles); only fenced code and
 display-math blocks are `input_bg` wells. Math in `src/ai_ui.rs` is
@@ -496,14 +504,13 @@ with UI tool round-trips (max 8 tool rounds, then one answer-only request whose
 instructions explicitly disable tools and tool-call markup), cancelled/final-step
 tool calls get replayable synthetic outputs, and errors persist partial text.
 DeepSeek/OpenCode Go DSML tool-call markup emitted inside assistant text is
-stripped from visible/stored messages and converted into synthetic
-`function_call` items (legacy raw-DSML assistant messages are stripped when
-loading/sending); `responses::prepare_input` keeps only the newest two images
-inline, replaces older/user images with text placeholders, strips images for
-text-only models, counts file blocks as text, counts image parts as a small
-fixed size (not base64 chars) so large renders never evict earlier turns, and
-drops oldest whole user turns over the ~400k-char request budget while the local
-transcript stays complete. PDF tool
+stripped from assistant text and converted into synthetic `function_call` items
+before the response is stored; `responses::prepare_input` keeps only the newest
+two images inline, replaces older images with text placeholders without cloning
+their base64 payloads, strips images for text-only models, counts file blocks as
+text, counts image parts as a small fixed size (not base64 chars) so large
+renders never evict earlier turns, and drops oldest whole user turns over the
+~400k-char request budget while the local transcript stays complete. PDF tool
 work uses one background `PdfWorker` thread (text/search/render/highlight rects/
 attachment extraction); highlight outputs feed the same `ToolReply.overlays` path as
 direct overlay tools. Tool errors are persisted as `Error: ...` outputs so reloaded
@@ -617,7 +624,7 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/ai_ui.rs` | AI transcript parser (`parse_history`, splitting attached-file blocks into chips), hand-rolled Markdown + LaTeX math renderer, PNG thumbnail texture cache with clickable thumbnails, model picker row, tool-name formatting. |
 | `src/history.rs` | Unified app undo/redo timeline: `HistoryEntry` (shared mark edits, scoped `ViewChange`s with `ViewSnapshot`s, `SelectionSnapshot` for active pane/tab/pop-out + `zoom_focus`), lazy coalescing (`close_pending`), `UndoCategories` ("Undo/Redo applies on") and pruning. |
 | `src/viewer.rs` | One view: stage painting, layout/anchor math, scroll engine, preview lookup, selection, markup tools, note popover, selection bar, scrollbars, per-view requests. |
-| `src/document.rs` | Shared per-PDF `Document` (`Rc<RefCell<Document>>`): book info, normalized marks, shared mark history routed into the app timeline via `attach_history` (fallback document-local undo stacks for tests), shared page texture LRU, text-layer cache, failed-page sets, save state and dirty pages; unions desired render/text sets across views. |
+| `src/document.rs` | Shared per-PDF `Document` (`Rc<RefCell<Document>>`): book info, normalized marks, shared mark history routed into the app timeline via `attach_history`, shared page texture LRU, text-layer cache, failed-page sets, save state and dirty pages; unions desired render/text sets across views. |
 | `src/workspace.rs` | UI-independent workspace model: recursive split tree (`LayoutNode`), panes/tab strips, active pane/tab, drop-zone hit testing, divider layout and ratio clamping, pop-out descriptors, pane rect layout, serde round-trip and tests. |
 | `src/library.rs` | Folder-backed Library: `Documents\jpdf\Library` root (`JPDF_DATA_DIR\Library` when set), scan folders/PDFs/`.lnk` shortcuts (unsupported ignored; Recents always first; `.jpdf-order` custom folder order), Shell Link COM shortcut create/resolve (no extra crates), copy/group/move/delete helpers, Recents shortcut creation. |
 | `src/covers.rs` | One background worker that renders first-page cover bitmaps for the library (keyed by normalized PDF path). |
@@ -626,10 +633,10 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/update.rs` | Update rules: GitHub release parsing, strict `vMAJOR.MINOR.PATCH` comparison, bundled release notes, `updates.json` state, verified download + staging, PowerShell updater script + hidden launch. |
 | `src/http.rs` + `src/sha256.rs` | WinHTTP FFI client (TLS, system proxy, redirects, buffered GET/POST, 64 KiB streaming and cancellable SSE streams) and a dependency-free SHA-256 for asset digest checks and OAuth PKCE. Other OSes get a clear error. |
 | `src/engine/` | Worker pool, generation-aware multi-document job queue (`open_document`/`close_generation`/`request_render_for`/`request_text_for`/`retain_desired_multi`), hayro wrapper, compact text layer. |
-| `src/model.rs`, `src/storage.rs` | Marks, rotations, zoom/layout types, SQLite schema/API (books/progress, marks, settings incl. import preference + Recents + AI defaults, per-book layouts `book_layouts`, AI conversations/state `ai_conversations` incl. `effort` + `search_text` index + `ai_conversation_state`, `user_version = 5` migration/backfill, ranked local conversation search, migration meta). |
+| `src/model.rs`, `src/storage.rs` | Marks, rotations, zoom/layout types, SQLite schema/API (books/progress, marks, settings incl. import preference + Recents + AI defaults, per-book layouts `book_layouts`, AI conversations/state `ai_conversations` incl. `effort` + `search_text` index + `ai_conversation_state`, fresh schema creation with no migrations, ranked local conversation search). |
 | `build.rs` + `assets/jpdf.ico` + `examples/gen_icon.rs` | Build-time Windows resources (icon + version info via build-only `winresource`); `cargo run --release --example gen_icon` regenerates the multi-size `.ico` from `src/icon.rs`. |
 | `assets/fonts/` | Bundled Source Sans 3 Regular / SemiBold / Bold (OFL, licence in `OFL.txt`) embedded into `jpdf.exe` by `theme::install_fonts`. |
-| `installer/jpdf.iss` + `installer/build.ps1` | Inno Setup 6 per-user installer (PDF handler registration, uninstaller, default-app prompt) and one-command build to `dist/jpdf-setup-<version>.exe`. |
+| `installer/jpdf.iss` + `installer/build.ps1` | Inno Setup 6.3+ per-user installer (PDF handler registration, uninstaller, default-app prompt) and one-command build to `dist\jpdf.exe` + `dist\jpdf-setup-<version>.exe`. |
 | `RELEASE_NOTES.md` | Notes for the upcoming release; bundled into `jpdf.exe` (offline release notes) and published as the GitHub release body. |
 | `scripts/prepare_release.py` + `tests/test_release.py` | Release prep (patch auto-bump, Cargo.toml version, generated notes if unchanged) and its Python unit tests. |
 | `.github/workflows/release.yml` | Push to `release` (or manual dispatch): tests, prepares version/notes, builds `jpdf.exe` + installer, tags, syncs `master`, publishes GitHub release assets. |
@@ -938,8 +945,7 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   label, popover Auto + provider-reported effort union with check list and "No
   effort options reported by providers." when empty; caption "Used for new AI
   conversations when the model supports it."; stored as
-  `Settings.ai_default_effort`, empty = Auto; legacy Settings JSON without the
-  field loads as Auto)),
+  `Settings.ai_default_effort`, empty = Auto)),
   Reading (Reopen where I left off, Remember view for each book,
   Remember tabs and splits for each book, Reopen last session on launch
   default off / "Restore open tabs, splits and pop-outs at launch. Off starts in
@@ -1011,7 +1017,7 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   radius 4, 12 px padding, vertical ScrollArea); muted info line; footer buttons
   right-aligned (Primary "Download & restart" / "Continue" / "Done"; Ghost "Not now"
   beside Download & restart). Downloading shows the semibold title, ui_medium 13 px
-  progress text (`0.0 / 7.5 MB · 0.0 MB/s`, 1_000_000-byte MB), a 6 px hairline
+  progress text (`0.0 / 19.5 MB · 0.0 MB/s`, 1_000_000-byte MB), a 6 px hairline
   track with accent fill (radius 3, no animation), and "jpdf will restart when the
   download finishes.". Titles: "Update available", "Updating jpdf", "You're up to
   date", "Welcome to jpdf" / "jpdf updated" (first launch of a version),
@@ -1114,11 +1120,14 @@ The installer is part of the product; keep it in sync with the app.
 
 - **Shape:** `installer/jpdf.iss` (Inno Setup 6.3+) + `installer/build.ps1`.
   `.\installer\build.ps1` regenerates `assets/jpdf.ico`, builds `jpdf.exe`, reads
-  the version from `Cargo.toml` and compiles `dist\jpdf-setup-<version>.exe`
-  (`dist/` is git-ignored). ISCC compiles into a scratch folder outside the repo
-  and the result is copied into `dist\`: antivirus/workspace filters can lock a
+  the version from `Cargo.toml`, compiles `dist\jpdf-setup-<version>.exe` and
+  copies both `jpdf.exe` and the setup file into `dist\` (`dist/` is git-ignored).
+  It honors `CARGO_TARGET_DIR` (so worktree builds using the shared main target
+  work) and passes the absolute target release directory to ISCC as
+  `/DTargetReleaseDir=...`. ISCC compiles into a scratch folder outside the repo and the result is copied into `dist\`: antivirus/workspace filters can lock a
   freshly written setup exe inside the repo and make Inno's resource-update step
-  fail with `EndUpdateResource failed (110)`. The script retries briefly too.
+  fail with `EndUpdateResource failed (110)`. The script retries only that
+  resource-lock failure, and requires Inno Setup 6.3+.
 - **Per-user only by design:** `PrivilegesRequired=lowest`, `DefaultDirName={autopf}\jpdf`
   resolves to `%LOCALAPPDATA%\Programs\jpdf`; no HKLM, no admin/UAC; HKCU registry
   writes only. AppId `{B6F1D0E2-7A4C-4E39-9C58-3D2A6F8B1E47}` is permanent — changing
@@ -1144,8 +1153,10 @@ The installer is part of the product; keep it in sync with the app.
 - **Uninstall:** Inno removes files, unins000.*, shortcut, registry keys and the
   Apps & Features entry (`UninstallDisplayIcon={app}\jpdf.exe`). `[Code]
   CurUninstallStepChanged` shows a Yes/No prompt (default **No**) offering to also
-  delete `%APPDATA%\jpdf`; silent uninstalls (`UninstallSilent`) skip the prompt and
-  always keep reading data. Never make data deletion the default.
+  delete `%APPDATA%\jpdf` app data (settings, reading positions, highlights,
+  notes, AI credentials); `Documents\jpdf\Library` is never deleted by the
+  uninstaller. Silent uninstalls (`UninstallSilent`) skip the prompt and always
+  keep app data. Never make data deletion the default.
 - **Icon pipeline:** edit `src/icon.rs`, run `cargo run --release --example gen_icon`
   (writes `assets/jpdf.ico`: DIB entries 16–128 px + PNG 256 px), commit the `.ico`,
   rebuild release (build.rs embeds icon + version fields) and rebuild the installer
@@ -1168,7 +1179,8 @@ The installer is part of the product; keep it in sync with the app.
 
 ## Updates & releases
 
-Update checks and the in-place self-updater mirror EtherDrop (`../EtherDrop`).
+Update checks and the in-place self-updater mirror EtherDrop (`../../EtherDrop`
+from the main checkout, or the sibling EtherDrop project in the workspace root).
 Keep the behaviour contract intact:
 
 - **Repository & versioning:** releases come from public GitHub repo
@@ -1237,23 +1249,29 @@ Keep the behaviour contract intact:
   through it, and skip viewer shortcuts while it is open (Esc closes closable
   dialogs only). The Downloading state is not closable.
 - **Release pipeline:** `.github/workflows/release.yml` triggers on pushes to the
-  `release` branch and manual dispatch. It runs `cargo test` and the Python
-  release tests, runs `scripts/prepare_release.py` (auto patch bump relative to
-  the newest `vX.Y.Z` tag unless `Cargo.toml` was raised for a minor/major;
-  writes the version into `[package]`; regenerates `RELEASE_NOTES.md` from commit
-  titles only when the file is unchanged since the previous tag), verifies
-  `Cargo.toml` via `cargo metadata`, ensures Inno Setup 6, runs
-  `installer/build.ps1`, copies `target\release\jpdf.exe` to `dist\jpdf.exe`,
-  commits `Cargo.toml`/`Cargo.lock`/`RELEASE_NOTES.md` as `chore: release vX` when
-  needed, tags `vX`, merges `release` into `master`, pushes release + master + tag
-  atomically, and publishes the GitHub release (latest) with `jpdf.exe` and
-  `jpdf-setup-X.exe`. Keep `master` ahead of or equal to `release`; work on
-  `master`, push it first, then fast-forward `release`; never force-push or
-  rewrite a published tag. Edit `RELEASE_NOTES.md` for deliberate notes (keep its
-  "What's new in jpdf vX.Y.Z" heading consistent with the release version) or
-  leave it unchanged to let the workflow generate notes from commit titles.
-  `tests/test_release.py` must stay green. Local test updates use
-  `cargo test`, Python tests, `installer/build.ps1`, and mock update servers.
+  `release` branch and manual dispatch, and `.github/workflows/ci.yml` runs
+  `cargo check --all-targets`, `cargo test` and the Python release tests on
+  `master` pushes and pull requests. The release workflow checks out the event
+  commit, runs `cargo test` and the Python release tests, runs
+  `scripts/prepare_release.py` (refuses an already-tagged HEAD with no new
+  commits, auto patch bump relative to the newest `vX.Y.Z` tag unless
+  `Cargo.toml` was raised for a minor/major, writes the version into
+  `[package]`, regenerates NOTES from commit titles only when the file is
+  unchanged since the previous tag, otherwise validates/updates the
+  `What's new in jpdf vX.Y.Z` heading), verifies `Cargo.toml` via
+  `cargo metadata`, ensures Inno Setup 6, runs `installer/build.ps1` (which
+  writes `dist\jpdf.exe` and the setup file), verifies `assets/jpdf.ico` is not
+  stale, commits `Cargo.toml`/`Cargo.lock`/`RELEASE_NOTES.md` as
+  `chore: release vX` when needed, tags `vX`, merges `release` into `master`,
+  pushes release + master + tag atomically, and publishes the GitHub release
+  (latest) with `jpdf.exe` and `jpdf-setup-X.exe`. Keep `master` ahead of or
+  equal to `release`; work on `master`, push it first, then fast-forward
+  `release`; never force-push or rewrite a published tag. Edit
+  `RELEASE_NOTES.md` for deliberate notes (keep its "What's new in jpdf vX.Y.Z"
+  heading consistent with the release version) or leave it unchanged to let the
+  workflow generate notes from commit titles. `tests/test_release.py` must stay
+  green. Local test updates use `cargo test`, Python tests,
+  `installer/build.ps1`, and mock update servers.
 
 ### GitHub remote, pushing & publishing
 
@@ -1311,13 +1329,13 @@ Keep the behaviour contract intact:
   the published notes, and a temp-copy self-update downloads the published
   asset URL and verifies its digest. Never point test downloads at the real
   `%APPDATA%\jpdf` or installed app; clean up temp data/staging/installs.
-- **History:** v0.1.0 (2026-12-19) is the first published release — run
-  50455118367 succeeded; `master`, `release` and tag `v0.1.0` are at `5d80ce8`
-  with no release commit; assets `jpdf.exe` (17,211,392 bytes,
-  `sha256:08b8d8898f2eac54c1e85b44326df6a6aa0e39b1fd19fd4fad1a7da4b4d7f593`)
-  and `jpdf-setup-0.1.0.exe` (7.55 MB). Since `v0.1.0` is tagged, the next
-  `release` push publishes `v0.1.1` unless `Cargo.toml` is raised for a
-  minor/major bump. Pull the release commit before making the next change.
+- **History:** v0.1.0 (2026-12-19), v0.1.1 and v0.1.2 are published (tags
+  `v0.1.0`, `v0.1.1`, `v0.1.2` exist locally; `origin/master` and
+  `origin/release` were at the `chore: release v0.1.2` commit when this was
+  written). Check GitHub releases for the current published assets and notes.
+  Since `v0.1.2` is tagged, the next `release` push publishes `v0.1.3` unless
+  `Cargo.toml` is raised for a minor/major bump. Pull the release commit before
+  making the next change.
 
 ## How to add or change a feature (checklist)
 

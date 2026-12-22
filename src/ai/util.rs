@@ -62,18 +62,16 @@ fn decode_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn base64_decode_impl(text: &str, allow_padding: bool) -> Result<Vec<u8>, String> {
-    let mut values = Vec::with_capacity(text.len());
+fn base64_decode_impl(text: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let mut quad = [0u8; 4];
+    let mut count = 0usize;
     let mut padding = 0usize;
     for byte in text.bytes() {
         if byte.is_ascii_whitespace() {
             continue;
         }
         if byte == b'=' {
-            if !allow_padding && padding == 0 {
-                // URL-safe unpadded JWK values never need padding, but accepting
-                // padded input from providers is harmless.
-            }
             padding += 1;
             if padding > 2 {
                 return Err("Invalid base64 padding.".to_string());
@@ -84,27 +82,22 @@ fn base64_decode_impl(text: &str, allow_padding: bool) -> Result<Vec<u8>, String
             return Err("Invalid base64 text after padding.".to_string());
         }
         let value = decode_value(byte).ok_or_else(|| "Invalid base64 character.".to_string())?;
-        values.push(value);
-    }
-    if values.len() % 4 == 1 {
-        return Err("Invalid base64 length.".to_string());
-    }
-    let mut out = Vec::with_capacity(values.len() * 3 / 4);
-    let mut index = 0;
-    while index + 4 <= values.len() {
-        let chunk = &values[index..index + 4];
-        out.push((chunk[0] << 2) | (chunk[1] >> 4));
-        out.push((chunk[1] << 4) | (chunk[2] >> 2));
-        out.push((chunk[2] << 6) | chunk[3]);
-        index += 4;
-    }
-    match values.len() - index {
-        2 => {
-            out.push((values[index] << 2) | (values[index + 1] >> 4));
+        quad[count] = value;
+        count += 1;
+        if count == 4 {
+            out.push((quad[0] << 2) | (quad[1] >> 4));
+            out.push((quad[1] << 4) | (quad[2] >> 2));
+            out.push((quad[2] << 6) | quad[3]);
+            count = 0;
         }
+    }
+    match count {
+        0 => {}
+        1 => return Err("Invalid base64 length.".to_string()),
+        2 => out.push((quad[0] << 2) | (quad[1] >> 4)),
         3 => {
-            out.push((values[index] << 2) | (values[index + 1] >> 4));
-            out.push((values[index + 1] << 4) | (values[index + 2] >> 2));
+            out.push((quad[0] << 2) | (quad[1] >> 4));
+            out.push((quad[1] << 4) | (quad[2] >> 2));
         }
         _ => {}
     }
@@ -112,11 +105,11 @@ fn base64_decode_impl(text: &str, allow_padding: bool) -> Result<Vec<u8>, String
 }
 
 pub fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
-    base64_decode_impl(text, true)
+    base64_decode_impl(text)
 }
 
 pub fn base64url_decode(text: &str) -> Result<Vec<u8>, String> {
-    base64_decode_impl(text, true)
+    base64_decode_impl(text)
 }
 
 /// Percent-encode a URL query value (`%20` for spaces, RFC 3986 unreserved set).

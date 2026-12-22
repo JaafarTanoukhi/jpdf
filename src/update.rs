@@ -359,18 +359,41 @@ try {
 }
 "#;
 
+fn fill_template(template: &str, replacements: &[(&str, String)]) -> String {
+    let mut out = String::with_capacity(template.len() + 64);
+    let mut rest = template;
+    while let Some(position) = rest.find('@') {
+        out.push_str(&rest[..position]);
+        let candidate = &rest[position..];
+        if let Some((placeholder, value)) = replacements
+            .iter()
+            .find(|(placeholder, _)| candidate.starts_with(placeholder))
+        {
+            out.push_str(value);
+            rest = &candidate[placeholder.len()..];
+        } else {
+            out.push('@');
+            rest = &candidate[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Render the hidden updater script for `staging` replacing `current_exe`.
 /// `version` (e.g. `v0.2.0`) is written to the installer's uninstall entry.
 pub fn updater_script(staging: &Path, current_exe: &Path, version: &str, pid: u32) -> String {
     let download = staging.join(RELEASE_ASSET);
     let uninstall_key = format!(r"HKCU:\{UNINSTALL_KEY}");
-    UPDATER_SCRIPT
-        .replace("@TARGET@", &ps_literal(&current_exe.to_string_lossy()))
-        .replace("@STAGING@", &ps_literal(&staging.to_string_lossy()))
-        .replace("@DOWNLOAD@", &ps_literal(&download.to_string_lossy()))
-        .replace("@UNINSTALL_KEY@", &ps_literal(&uninstall_key))
-        .replace("@VERSION@", &ps_literal(version))
-        .replace("@PID@", &pid.to_string())
+    let replacements = [
+        ("@TARGET@", ps_literal(&current_exe.to_string_lossy())),
+        ("@STAGING@", ps_literal(&staging.to_string_lossy())),
+        ("@DOWNLOAD@", ps_literal(&download.to_string_lossy())),
+        ("@UNINSTALL_KEY@", ps_literal(&uninstall_key)),
+        ("@VERSION@", ps_literal(version)),
+        ("@PID@", pid.to_string()),
+    ];
+    fill_template(UPDATER_SCRIPT, &replacements)
 }
 
 /// Write the updater script into the staging folder and launch it hidden.
@@ -763,5 +786,12 @@ mod tests {
         assert!(script.contains(&format!(r"HKCU:\{UNINSTALL_KEY}")));
         assert!(script.contains("Remove-Item -LiteralPath $staging -Recurse -Force"));
         assert!(script.contains("Start-Process -FilePath $target"));
+
+        // Placeholder-like text inside a user path is not substituted again.
+        let tricky_target = Path::new(r"C:\Users\@VERSION@\@PID@\@TARGET@\jpdf.exe");
+        let script = updater_script(staging, tricky_target, "v0.3.0", 7);
+        assert!(script.contains(r"$target = 'C:\Users\@VERSION@\@PID@\@TARGET@\jpdf.exe'"));
+        assert!(script.contains("Wait-Process -Id 7 -ErrorAction SilentlyContinue"));
+        assert!(script.contains("-Value 'v0.3.0'"));
     }
 }

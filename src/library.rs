@@ -115,9 +115,33 @@ pub struct LibraryEntry {
     pub path: PathBuf,
     /// Resolved target (same as `path` for real folders/PDFs).
     pub target: PathBuf,
+    /// Normalized target path used for storage, settings and cover lookups.
+    pub key: String,
     pub is_dir: bool,
     pub shortcut: bool,
     pub missing: bool,
+}
+
+impl LibraryEntry {
+    fn new(
+        name: String,
+        path: PathBuf,
+        target: PathBuf,
+        is_dir: bool,
+        shortcut: bool,
+        missing: bool,
+    ) -> Self {
+        let key = crate::storage::normalize_path(&target);
+        LibraryEntry {
+            name,
+            path,
+            target,
+            key,
+            is_dir,
+            shortcut,
+            missing,
+        }
+    }
 }
 
 /// Root of the real Library folder. Uses Documents\jpdf\Library on Windows so
@@ -287,50 +311,50 @@ fn scan_dir_with_recents(dir: &Path, recents: &Path) -> Vec<LibraryEntry> {
                 let missing = !target.exists();
                 let is_dir = target.is_dir();
                 if is_dir || is_pdf(&target) {
-                    entries.push(LibraryEntry {
-                        name: display_stem(&path),
-                        path: path.clone(),
+                    entries.push(LibraryEntry::new(
+                        display_stem(&path),
+                        path.clone(),
                         target,
                         is_dir,
-                        shortcut: true,
+                        true,
                         missing,
-                    });
+                    ));
                 }
             }
             continue;
         };
         if meta.is_dir() {
-            entries.push(LibraryEntry {
-                name: file_name,
-                path: path.clone(),
-                target: path,
-                is_dir: true,
-                shortcut: false,
-                missing: false,
-            });
+            entries.push(LibraryEntry::new(
+                file_name,
+                path.clone(),
+                path,
+                true,
+                false,
+                false,
+            ));
         } else if is_pdf(&path) {
-            entries.push(LibraryEntry {
-                name: display_stem(&path),
-                path: path.clone(),
-                target: path,
-                is_dir: false,
-                shortcut: false,
-                missing: false,
-            });
+            entries.push(LibraryEntry::new(
+                display_stem(&path),
+                path.clone(),
+                path,
+                false,
+                false,
+                false,
+            ));
         } else if is_lnk(&path)
             && let Some(target) = resolve_shortcut(&path)
         {
             let is_dir = target.is_dir();
             let missing = !target.exists();
             if is_dir || is_pdf(&target) {
-                entries.push(LibraryEntry {
-                    name: display_stem(&path),
-                    path: path.clone(),
+                entries.push(LibraryEntry::new(
+                    display_stem(&path),
+                    path.clone(),
                     target,
                     is_dir,
-                    shortcut: true,
+                    true,
                     missing,
-                });
+                ));
             }
         }
     }

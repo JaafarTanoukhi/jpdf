@@ -5,12 +5,17 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use super::crypto;
 use super::util::{random_uuid_v4, now_unix_secs};
+
+fn process_lock() -> &'static Mutex<()> {
+    static PROCESS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    PROCESS_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 const FILE_MAGIC: &[u8; 7] = b"JPDFAI1";
 const LOCK_STALE_AFTER: Duration = Duration::from_secs(120);
@@ -235,9 +240,7 @@ impl CredentialStore {
         &self,
         operation: impl FnOnce(&mut AiSecrets) -> Result<T, String>,
     ) -> Result<T, String> {
-        static PROCESS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        let _process_guard = PROCESS_LOCK
-            .get_or_init(|| Mutex::new(()))
+        let _process_guard = process_lock()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         fs::create_dir_all(&self.dir)
@@ -251,20 +254,29 @@ impl CredentialStore {
 
     /// Stable per-installation host ID (`urn:uuid:...`), created on first use.
     pub fn host_id(&self) -> Result<String, String> {
+        let _process_guard = process_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         fs::create_dir_all(&self.dir)
             .map_err(|error| format!("Couldn't create the AI data folder ({error})."))?;
         let path = self.host_path();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            let value: serde_json::Value = serde_json::from_str(&raw)
-                .map_err(|_| "The saved AI host identity is damaged.".to_string())?;
-            let id = value
-                .get("id")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| "The saved AI host identity is damaged.".to_string())?;
-            if !is_valid_host_id(id) {
-                return Err("The saved AI host identity is invalid.".to_string());
+        match fs::read_to_string(&path) {
+            Ok(raw) => {
+                let value: serde_json::Value = serde_json::from_str(&raw)
+                    .map_err(|_| "The saved AI host identity is damaged.".to_string())?;
+                let id = value
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| "The saved AI host identity is damaged.".to_string())?;
+                if !is_valid_host_id(id) {
+                    return Err("The saved AI host identity is invalid.".to_string());
+                }
+                return Ok(id.to_string());
             }
-            return Ok(id.to_string());
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!("Couldn't read the saved AI host identity ({error})."));
+            }
         }
         let id = format!("urn:uuid:{}", random_uuid_v4()?);
         let json = serde_json::json!({ "version": 1, "id": id });
@@ -299,10 +311,13 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("ai");
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
     let temp = parent.join(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        now_unix_secs()
+        ".{name}.{}.{unique}.tmp",
+        std::process::id()
     ));
     let write_result = (|| -> Result<(), String> {
         let mut file = OpenOptions::new()
@@ -315,18 +330,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         file.sync_all()
             .map_err(|error| format!("Couldn't flush the AI credential file ({error})."))?;
         drop(file);
-        if fs::rename(&temp, path).is_err() {
-            // Windows rename can fail when the destination already exists.
-            match fs::remove_file(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(format!("Couldn't replace the AI credential file ({error})."));
-                }
-            }
-            fs::rename(&temp, path)
-                .map_err(|error| format!("Couldn't replace the AI credential file ({error})."))?;
-        }
+        fs::rename(&temp, path)
+            .map_err(|error| format!("Couldn't replace the AI credential file ({error})."))?;
         Ok(())
     })();
     if write_result.is_err() {

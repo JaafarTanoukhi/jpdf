@@ -1,8 +1,7 @@
 //! Chat/UI helpers for the AI tab: history parsing into renderable entries,
 //! lightweight Markdown rendering and PNG thumbnail caching.
 
-use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
 use eframe::egui::{
@@ -231,7 +230,6 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
                 continue;
             }
             let (text, _) = text_from_content(item.get("content").unwrap_or(&Value::Null));
-            let text = crate::ai::responses::strip_dsml_tool_markup(&text);
             if text.trim().is_empty() {
                 continue;
             }
@@ -315,7 +313,6 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
             }
             Some("assistant") => {
                 let (text, _) = text_from_content(item.get("content").unwrap_or(&Value::Null));
-                let text = crate::ai::responses::strip_dsml_tool_markup(&text);
                 if !text.trim().is_empty() {
                     if let Some((_, existing_text)) = assistant_run.as_mut() {
                         if !existing_text.is_empty() {
@@ -335,10 +332,43 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
 }
 
 pub fn image_hash(image: &ImageAttachment) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    image.media_type.hash(&mut hasher);
-    image.base64.hash(&mut hasher);
-    hasher.finish()
+    image.hash
+}
+
+/// Bounded LRU cache of decoded AI image textures so long conversations do
+/// not keep every attachment in GPU memory for the app's lifetime.
+#[derive(Default)]
+pub struct ImageTextureCache {
+    entries: HashMap<u64, Option<TextureHandle>>,
+    order: VecDeque<u64>,
+}
+
+const MAX_CACHED_AI_IMAGES: usize = 24;
+
+impl ImageTextureCache {
+    fn touch(&mut self, key: u64) {
+        if let Some(index) = self.order.iter().position(|entry| *entry == key) {
+            self.order.remove(index);
+        }
+        self.order.push_back(key);
+    }
+
+    fn get(&mut self, key: u64) -> Option<Option<TextureHandle>> {
+        let entry = self.entries.get(&key).cloned()?;
+        self.touch(key);
+        Some(entry)
+    }
+
+    fn insert(&mut self, key: u64, handle: Option<TextureHandle>) {
+        self.entries.insert(key, handle);
+        self.touch(key);
+        while self.entries.len() > MAX_CACHED_AI_IMAGES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
 }
 
 fn decode_png_to_texture(ctx: &egui::Context, image: &ImageAttachment) -> Option<TextureHandle> {
@@ -349,6 +379,10 @@ fn decode_png_to_texture(ctx: &egui::Context, image: &ImageAttachment) -> Option
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().ok()?;
+    let dimensions = reader.info();
+    if dimensions.width as u64 * dimensions.height as u64 > 32_000_000 {
+        return None;
+    }
     let mut buffer = vec![0u8; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut buffer).ok()?;
     let data = &buffer[..info.buffer_size()];
@@ -388,12 +422,12 @@ fn decode_png_to_texture(ctx: &egui::Context, image: &ImageAttachment) -> Option
 
 pub fn image_texture(
     ctx: &egui::Context,
-    cache: &mut HashMap<u64, Option<TextureHandle>>,
+    cache: &mut ImageTextureCache,
     image: &ImageAttachment,
 ) -> Option<TextureHandle> {
-    let key = image_hash(image);
-    if let Some(entry) = cache.get(&key) {
-        return entry.clone();
+    let key = image.hash;
+    if let Some(entry) = cache.get(key) {
+        return entry;
     }
     let handle = decode_png_to_texture(ctx, image);
     cache.insert(key, handle.clone());
@@ -403,7 +437,7 @@ pub fn image_texture(
 pub fn paint_image_thumbnail(
     ui: &mut Ui,
     ctx: &egui::Context,
-    cache: &mut HashMap<u64, Option<TextureHandle>>,
+    cache: &mut ImageTextureCache,
     image: &ImageAttachment,
     max_width: f32,
     max_height: f32,
@@ -1481,18 +1515,22 @@ fn push_plain_char(b: &mut MathBuilder, ch: char) {
     }
 }
 
+const MAX_MATH_DEPTH: usize = 48;
+
 struct MathParser {
     chars: Vec<char>,
     pos: usize,
     display: bool,
+    depth: usize,
 }
 
 impl MathParser {
-    fn new(input: &str, display: bool) -> Self {
+    fn new(input: &str, display: bool, depth: usize) -> Self {
         Self {
             chars: input.chars().collect(),
             pos: 0,
             display,
+            depth,
         }
     }
 
@@ -1506,7 +1544,31 @@ impl MathParser {
         }
     }
 
+    /// Consume the remaining group iteratively when the nesting limit is hit,
+    /// emitting plain characters so malformed input cannot overflow the stack.
+    fn consume_flat(&mut self, b: &mut MathBuilder, stop: Option<char>) {
+        while let Some(ch) = self.peek() {
+            self.pos += 1;
+            if Some(ch) == stop {
+                break;
+            }
+            if !ch.is_whitespace() {
+                push_plain_char(b, ch);
+            }
+        }
+    }
+
     fn parse_into(&mut self, b: &mut MathBuilder, stop: Option<char>) {
+        if self.depth >= MAX_MATH_DEPTH {
+            self.consume_flat(b, stop);
+            return;
+        }
+        self.depth += 1;
+        self.parse_into_inner(b, stop);
+        self.depth -= 1;
+    }
+
+    fn parse_into_inner(&mut self, b: &mut MathBuilder, stop: Option<char>) {
         while let Some(ch) = self.peek() {
             if Some(ch) == stop {
                 self.pos += 1;
@@ -1555,6 +1617,21 @@ impl MathParser {
     }
 
     fn parse_argument(&mut self) -> Vec<MathRun> {
+        if self.depth >= MAX_MATH_DEPTH {
+            let mut builder = MathBuilder::new();
+            if let Some(ch) = self.peek() {
+                self.pos += 1;
+                push_plain_char(&mut builder, ch);
+            }
+            return builder.finish();
+        }
+        self.depth += 1;
+        let runs = self.parse_argument_inner();
+        self.depth -= 1;
+        runs
+    }
+
+    fn parse_argument_inner(&mut self) -> Vec<MathRun> {
         self.skip_spaces();
         let mut builder = MathBuilder::new();
         match self.peek() {
@@ -1576,6 +1653,9 @@ impl MathParser {
     }
 
     fn parse_optional_bracket_math(&mut self) -> Option<Vec<MathRun>> {
+        if self.depth >= MAX_MATH_DEPTH {
+            return None;
+        }
         let saved = self.pos;
         self.skip_spaces();
         if self.peek() != Some('[') {
@@ -1606,7 +1686,7 @@ impl MathParser {
             self.pos += 1;
         }
         let raw: String = self.chars[start..end].iter().collect();
-        Some(parse_math(&raw, self.display))
+        Some(parse_math_depth(&raw, self.display, self.depth + 1))
     }
 
     fn parse_raw_group(&mut self) -> Option<String> {
@@ -1914,7 +1994,14 @@ impl MathParser {
 }
 
 fn parse_math(input: &str, display: bool) -> Vec<MathRun> {
-    let mut parser = MathParser::new(input, display);
+    parse_math_depth(input, display, 0)
+}
+
+fn parse_math_depth(input: &str, display: bool, depth: usize) -> Vec<MathRun> {
+    if depth > MAX_MATH_DEPTH {
+        return vec![MathRun::plain(input)];
+    }
+    let mut parser = MathParser::new(input, display, depth);
     let mut builder = MathBuilder::new();
     parser.parse_into(&mut builder, None);
     builder.finish()
@@ -3083,7 +3170,7 @@ mod tests {
                 "role": "assistant",
                 "content": [{"type": "output_text", "text": "First answer."}]
             }),
-            serde_json::json!({"role": "user", "content": "Plain legacy question"}),
+            serde_json::json!({"role": "user", "content": "Plain question"}),
             serde_json::json!({
                 "role": "user",
                 "content": [
@@ -3111,11 +3198,11 @@ mod tests {
         assert!(matches!(&entries[1], ChatEntry::Assistant { text, .. } if text == "First answer."));
         match &entries[2] {
             ChatEntry::User { text, images, files } => {
-                assert_eq!(text, "Plain legacy question");
+                assert_eq!(text, "Plain question");
                 assert!(images.is_empty());
                 assert!(files.is_empty());
             }
-            other => panic!("unexpected legacy entry: {other:?}"),
+            other => panic!("unexpected plain entry: {other:?}"),
         }
         match &entries[3] {
             ChatEntry::User { text, images, files } => {
@@ -3126,6 +3213,13 @@ mod tests {
             }
             other => panic!("unexpected file-only entry: {other:?}"),
         }
+    }
+
+    #[test]
+    fn math_parser_handles_deep_nesting_without_overflow() {
+        let input = format!("{}x{}", "\\frac{1}{".repeat(200), "}".repeat(200));
+        let runs = parse_math(&input, false);
+        assert!(runs.iter().any(|run| run.text.contains('x')));
     }
 
     #[test]
@@ -3206,25 +3300,6 @@ mod tests {
         assert_eq!(format_elapsed_ms(7_400), "7s");
         assert_eq!(format_elapsed_ms(65_000), "1m 5s");
         assert_eq!(format_elapsed_ms(3_600_000), "1h 0m");
-    }
-
-    #[test]
-    fn parse_history_strips_legacy_dsml_tool_markup() {
-        let p = "<\u{ff5c}\u{ff5c}DSML\u{ff5c}\u{ff5c}";
-        let c = "</\u{ff5c}\u{ff5c}DSML\u{ff5c}\u{ff5c}";
-        let markup = format!(
-            "{p} calls>\n{p} invoke name=\"get_page_text\">\n{p} parameter name=\"page\" string=\"false\">11{c} parameter>\n{c} invoke>\n{c} calls>"
-        );
-        let history = vec![
-            serde_json::json!({"role": "user", "content": "question"}),
-            serde_json::json!({
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": markup}]
-            }),
-        ];
-        let entries = parse_history(&history);
-        assert_eq!(entries.len(), 1);
-        assert!(matches!(&entries[0], ChatEntry::User { .. }));
     }
 
     #[test]

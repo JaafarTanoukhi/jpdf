@@ -134,6 +134,14 @@ struct InlineRename {
     shortcut: bool,
 }
 
+/// One PDF preview target under a folder, with its normalized lookup key
+/// computed once when the folder is scanned.
+#[derive(Clone, Debug)]
+struct FolderPreview {
+    key: String,
+    path: PathBuf,
+}
+
 /// Shared folder-browser state used by both the Library page and the tab
 /// open-panel popup.
 #[derive(Default)]
@@ -142,7 +150,11 @@ struct LibraryBrowserState {
     entries: Vec<LibraryEntry>,
     view: LibraryView,
     all_books: Vec<LibraryBookItem>,
-    folder_previews: HashMap<PathBuf, Vec<PathBuf>>,
+    folder_previews: HashMap<PathBuf, Vec<FolderPreview>>,
+    /// Cached reading progress/records keyed by normalized path, loaded once
+    /// per scan instead of querying SQLite for every visible card.
+    records: HashMap<String, BookRecord>,
+    records_loaded: bool,
     drag: Option<LibraryDrag>,
     /// Set after drag-hovering a breadcrumb; cleared only once the pointer
     /// leaves the breadcrumb row (or the drag ends), preventing reflow cascades.
@@ -359,6 +371,7 @@ struct AiUiState {
     models: Vec<ModelInfo>,
     models_loading: bool,
     models_loaded: bool,
+    models_generation: u64,
     models_error: Option<String>,
     chatgpt_models_error: Option<String>,
     go_models_error: Option<String>,
@@ -409,6 +422,9 @@ struct ConversationsPopoverState {
     query: String,
     highlighted: Option<String>,
     focus_search: bool,
+    cached_book: String,
+    cached_query: String,
+    results: Option<Rc<Vec<AiConversationSearchResult>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -781,10 +797,6 @@ fn ai_live_turn_ui(
     ui.add_space(8.0);
 }
 
-fn default_ai_zoom() -> f32 {
-    1.0
-}
-
 struct AiTab {
     conversation_id: String,
     created_at: i64,
@@ -912,6 +924,7 @@ struct AiImageLightbox {
 }
 
 struct PendingCrop {
+    tab_id: TabId,
     conversation_id: String,
     page: usize,
     rect: NormRect,
@@ -927,6 +940,7 @@ struct PendingAttachment {
 
 enum AiUiEvent {
     ModelsLoaded {
+        generation: u64,
         chatgpt: Result<Vec<ModelInfo>, String>,
         go: Result<Vec<ModelInfo>, String>,
         chatgpt_connected: bool,
@@ -1057,19 +1071,15 @@ struct SavedTab {
     zoom: ZoomMode,
     layout: LayoutMode,
     rotation: Rotation,
-    #[serde(default)]
     scroll_direction: ScrollDirection,
 }
 
 /// One PDF's remembered workspace: every tab showing that PDF (with its own
 /// page/view) plus the splits and pop-out windows those tabs lived in.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct SavedBookLayout {
-    #[serde(default)]
     tabs: Vec<SavedTab>,
-    #[serde(default)]
     workspace: Workspace,
-    #[serde(default)]
     main_tab: Option<TabId>,
 }
 
@@ -1077,29 +1087,19 @@ struct SavedBookLayout {
 struct SavedAiTab {
     id: TabId,
     conversation_id: String,
-    #[serde(default = "default_ai_zoom")]
     zoom: f32,
 }
 
 #[derive(Serialize, Deserialize)]
 struct SavedWorkspace {
-    #[serde(default)]
     version: u32,
-    #[serde(default)]
     workspace: Workspace,
-    #[serde(default)]
     tabs: Vec<SavedTab>,
-    #[serde(default)]
     main_tab: Option<TabId>,
-    #[serde(default)]
     ai_tabs: Vec<SavedAiTab>,
-    #[serde(default)]
     next_tab_id: TabId,
-    #[serde(default)]
     next_pane_id: PaneId,
-    #[serde(default)]
     next_popout_id: PopoutId,
-    #[serde(default)]
     show_library: bool,
 }
 
@@ -1180,7 +1180,7 @@ pub struct JpdfApp {
     ai_overlays: HashMap<String, Vec<OverlayMark>>,
     /// Conversation whose temporary overlays are shown on each book's pages.
     ai_active_conversation: HashMap<String, String>,
-    ai_image_textures: HashMap<u64, Option<TextureHandle>>,
+    ai_image_textures: ai_ui::ImageTextureCache,
     ai_image_lightbox: Option<AiImageLightbox>,
     ai_pending_crops: Vec<PendingCrop>,
     ai_pending_attachments: Vec<PendingAttachment>,
@@ -1330,7 +1330,7 @@ impl JpdfApp {
             ai_state: AiUiState::default(),
             ai_overlays: HashMap::new(),
             ai_active_conversation: HashMap::new(),
-            ai_image_textures: HashMap::new(),
+            ai_image_textures: ai_ui::ImageTextureCache::default(),
             ai_image_lightbox: None,
             ai_pending_crops: Vec::new(),
             ai_pending_attachments: Vec::new(),
@@ -1415,8 +1415,7 @@ impl JpdfApp {
         if dark { &self.logo_dark } else { &self.logo_light }
     }
 
-    /// Prepare the real Library folder: create it, migrate the old database
-    /// library into shortcuts once, and scan the root folder.
+    /// Prepare the real Library folder: create it and scan the root folder.
     fn init_library(&mut self) {
         let root = match library::ensure_root() {
             Ok(root) => root,
@@ -1429,15 +1428,6 @@ impl JpdfApp {
             let _ = library::ensure_recents();
         }
         self.library.nav = vec![library_root_segment(root.clone())];
-        if self.storage.meta("library_fs_v1").is_none() {
-            for book in self.storage.books() {
-                let path = PathBuf::from(&book.path);
-                if path.is_file() && library::is_pdf(&path) {
-                    let _ = library::create_pdf_shortcut_into(&path, &root);
-                }
-            }
-            let _ = self.storage.set_meta("library_fs_v1", "1");
-        }
         self.refresh_library();
     }
 
@@ -1689,9 +1679,31 @@ impl JpdfApp {
             .ok_or_else(|| "The folder has no parent.".to_string())?;
         let dest = parent.join(&file_name);
         if dest.exists() {
-            return Err("A file or folder with that name already exists.".to_string());
+            let same_entry = std::fs::canonicalize(path)
+                .ok()
+                .zip(std::fs::canonicalize(&dest).ok())
+                .is_some_and(|(old, new)| {
+                    old.to_string_lossy()
+                        .eq_ignore_ascii_case(&new.to_string_lossy())
+                });
+            if !same_entry {
+                return Err("A file or folder with that name already exists.".to_string());
+            }
+            let temp = parent.join(format!(
+                ".jpdf-rename-{}-{}",
+                std::process::id(),
+                util::now_unix_millis()
+            ));
+            std::fs::rename(path, &temp)
+                .map_err(|error| format!("Couldn't rename folder: {error}"))?;
+            if let Err(error) = std::fs::rename(&temp, &dest) {
+                let _ = std::fs::rename(&temp, path);
+                return Err(format!("Couldn't rename folder: {error}"));
+            }
+        } else {
+            std::fs::rename(path, &dest)
+                .map_err(|error| format!("Couldn't rename folder: {error}"))?;
         }
-        std::fs::rename(path, &dest).map_err(|error| format!("Couldn't rename folder: {error}"))?;
         if let Some(old_file_name) = old_file_name {
             library::rename_in_folder_order(parent, &old_file_name, &file_name);
         }
@@ -1963,9 +1975,7 @@ impl JpdfApp {
                     if let Some(found) = search(&children, &next, target, depth + 1) {
                         return Some(found);
                     }
-                } else if !entry.missing
-                    && crate::storage::normalize_path(&entry.target) == target
-                {
+                } else if !entry.missing && entry.key == target {
                     return Some(current.to_vec());
                 }
             }
@@ -2000,7 +2010,7 @@ impl JpdfApp {
 
     /// Opening a book from the library switches the workspace to that book's
     /// remembered tabs/splits/pop-outs (or one fresh main tab when none are
-    /// remembered). The setting off keeps the old single-tab behavior.
+    /// remembered). The setting off opens a single fresh tab.
     fn open_book_from_library(&mut self, ctx: &egui::Context, path: &Path) {
         if !self.settings.remember_tabs {
             self.open_path_inner(ctx, path, false);
@@ -2164,8 +2174,8 @@ impl JpdfApp {
             &mut self.next_pane_id,
             &mut self.next_popout_id,
         );
-        // Corrupt or older snapshots may not place every tab; append any
-        // orphaned tabs to the active pane so nothing is lost.
+        // Corrupt snapshots may not place every tab; append any orphaned tabs
+        // to the active pane so nothing is lost.
         let mut referenced: HashSet<TabId> = HashSet::new();
         for pane in workspace.panes.values() {
             referenced.extend(pane.tabs.iter().copied());
@@ -2394,8 +2404,15 @@ impl JpdfApp {
             if let Some(cancel) = &tab.cancel {
                 cancel.cancel();
             }
-            self.ai_active_conversation
-                .retain(|_, conversation| conversation != &tab.conversation_id);
+            self.ai_pending_crops.retain(|crop| crop.tab_id != tab_id);
+            if !self
+                .ai_tabs
+                .values()
+                .any(|other| other.conversation_id == tab.conversation_id)
+            {
+                self.ai_active_conversation
+                    .retain(|_, conversation| conversation != &tab.conversation_id);
+            }
             self.workspace.remove_tab(tab_id);
             self.workspace_dirty = true;
             self.open_menu = None;
@@ -2896,7 +2913,7 @@ impl JpdfApp {
         let Ok(saved) = serde_json::from_str::<SavedWorkspace>(&raw) else {
             return;
         };
-        if saved.version > WORKSPACE_VERSION {
+        if saved.version != WORKSPACE_VERSION {
             return;
         }
         let saved_main_tab = saved.main_tab;
@@ -3107,6 +3124,7 @@ impl JpdfApp {
                 &self.library.entries,
                 &self.library.folder_previews,
                 &self.library.all_books,
+                &self.covers_requested,
                 &mut requests,
             );
             if let Some(picker) = &self.tab_picker {
@@ -3114,6 +3132,7 @@ impl JpdfApp {
                     &picker.browser.entries,
                     &picker.browser.folder_previews,
                     &picker.browser.all_books,
+                    &self.covers_requested,
                     &mut requests,
                 );
             }
@@ -8236,9 +8255,8 @@ impl JpdfApp {
     }
 
     fn ai_refresh_models(&mut self, ctx: &egui::Context) {
-        if self.ai_state.models_loading {
-            return;
-        }
+        self.ai_state.models_generation = self.ai_state.models_generation.wrapping_add(1);
+        let generation = self.ai_state.models_generation;
         self.ai_state.models_loading = true;
         self.ai_state.models_loaded = false;
         self.ai_state.models_error = None;
@@ -8256,6 +8274,7 @@ impl JpdfApp {
                     Ok(secrets) => secrets,
                     Err(error) => {
                         let _ = tx.send(AiUiEvent::ModelsLoaded {
+                            generation,
                             chatgpt: Err(error.clone()),
                             go: Err(error),
                             chatgpt_connected: false,
@@ -8291,6 +8310,7 @@ impl JpdfApp {
                     go_usage = Some(go_provider::usage(key));
                 }
                 let _ = tx.send(AiUiEvent::ModelsLoaded {
+                    generation,
                     chatgpt,
                     go,
                     chatgpt_connected,
@@ -8426,12 +8446,16 @@ impl JpdfApp {
     fn ai_handle_ui_event(&mut self, ctx: &egui::Context, event: AiUiEvent) {
         match event {
             AiUiEvent::ModelsLoaded {
+                generation,
                 chatgpt,
                 go,
                 chatgpt_connected,
                 go_connected,
                 go_usage,
             } => {
+                if generation != self.ai_state.models_generation {
+                    return;
+                }
                 self.ai_state.models_loading = false;
                 self.ai_state.models_loaded = true;
                 let mut models = Vec::new();
@@ -8957,6 +8981,7 @@ impl JpdfApp {
             if tab.conversation_id == id {
                 tab.title = title.clone();
             }
+            tab.conv_popover.results = None;
         }
         self.workspace_dirty = true;
     }
@@ -8976,6 +9001,9 @@ impl JpdfApp {
             .collect();
         for tab_id in tab_ids {
             self.close_tab(tab_id);
+        }
+        for tab in self.ai_tabs.values_mut() {
+            tab.conv_popover.results = None;
         }
         if self
             .ai_rename_dialog
@@ -9003,6 +9031,13 @@ impl JpdfApp {
         }
         let conversation_id = tab.conversation_id.clone();
         let saved = tab.saved;
+        if self
+            .ai_tabs
+            .values()
+            .any(|tab| tab.conversation_id == conversation_id && tab.running())
+        {
+            return;
+        }
         let effort = ai_resolve_effort_for_model(
             &self.settings,
             &self.ai_state.models,
@@ -9015,9 +9050,6 @@ impl JpdfApp {
             .values_mut()
             .filter(|tab| tab.conversation_id == conversation_id)
         {
-            if tab.running() {
-                continue;
-            }
             tab.provider = selection.provider;
             tab.model = selection.model.clone();
             tab.effort = effort.clone();
@@ -9055,14 +9087,18 @@ impl JpdfApp {
         }
         let conversation_id = tab.conversation_id.clone();
         let saved = tab.saved;
+        if self
+            .ai_tabs
+            .values()
+            .any(|tab| tab.conversation_id == conversation_id && tab.running())
+        {
+            return;
+        }
         for tab in self
             .ai_tabs
             .values_mut()
             .filter(|tab| tab.conversation_id == conversation_id)
         {
-            if tab.running() {
-                continue;
-            }
             tab.effort = effort.clone();
         }
         if saved || self.storage.ai_conversation(&conversation_id).is_some() {
@@ -9386,17 +9422,25 @@ impl JpdfApp {
                 _ => None,
             };
             if let Some(media_type) = media_type {
-                match std::fs::read(path) {
-                    Ok(bytes) if bytes.len() <= MAX_ATTACHMENT_IMAGE_BYTES => {
-                        new_images.push(ImageAttachment {
-                            name,
-                            media_type: media_type.to_string(),
-                            base64: util::base64_encode(&bytes),
-                        });
+                match std::fs::metadata(path) {
+                    Ok(metadata) if metadata.len() > MAX_ATTACHMENT_IMAGE_BYTES as u64 => {
+                        errors.push(format!(
+                            "\"{name}\" is larger than 20 MB and couldn't be attached."
+                        ));
                     }
-                    Ok(_) => errors.push(format!(
-                        "\"{name}\" is larger than 20 MB and couldn't be attached."
-                    )),
+                    Ok(_) => match std::fs::read(path) {
+                        Ok(bytes) if bytes.len() <= MAX_ATTACHMENT_IMAGE_BYTES => {
+                            new_images.push(ImageAttachment::new(
+                                name,
+                                media_type,
+                                util::base64_encode(&bytes),
+                            ));
+                        }
+                        Ok(_) => errors.push(format!(
+                            "\"{name}\" is larger than 20 MB and couldn't be attached."
+                        )),
+                        Err(_) => errors.push(format!("\"{name}\" couldn't be read.")),
+                    },
                     Err(_) => errors.push(format!("\"{name}\" couldn't be read.")),
                 }
                 continue;
@@ -9619,15 +9663,14 @@ impl JpdfApp {
                 turn_id,
                 delta,
             } => {
-                if let Some(tab) = self
-                    .ai_tabs
-                    .values_mut()
-                    .find(|tab| tab.conversation_id == conversation_id)
-                    && tab.active_turn_id == Some(turn_id)
-                    && let Some(live) = tab.live.as_mut()
-                {
-                    live.text.push_str(&delta);
-                    tab.scroll_to_bottom = true;
+                for tab in self.ai_tabs.values_mut().filter(|tab| {
+                    tab.conversation_id == conversation_id
+                        && tab.active_turn_id == Some(turn_id)
+                }) {
+                    if let Some(live) = tab.live.as_mut() {
+                        live.text.push_str(&delta);
+                        tab.scroll_to_bottom = true;
+                    }
                 }
             }
             AgentEvent::ReasoningDelta {
@@ -9635,14 +9678,13 @@ impl JpdfApp {
                 turn_id,
                 delta,
             } => {
-                if let Some(tab) = self
-                    .ai_tabs
-                    .values_mut()
-                    .find(|tab| tab.conversation_id == conversation_id)
-                    && tab.active_turn_id == Some(turn_id)
-                    && let Some(live) = tab.live.as_mut()
-                {
-                    live.reasoning.push_str(&delta);
+                for tab in self.ai_tabs.values_mut().filter(|tab| {
+                    tab.conversation_id == conversation_id
+                        && tab.active_turn_id == Some(turn_id)
+                }) {
+                    if let Some(live) = tab.live.as_mut() {
+                        live.reasoning.push_str(&delta);
+                    }
                 }
             }
             AgentEvent::ToolStarted {
@@ -9651,19 +9693,19 @@ impl JpdfApp {
                 call_id,
                 name,
             } => {
-                if let Some(tab) = self
-                    .ai_tabs
-                    .values_mut()
-                    .find(|tab| tab.conversation_id == conversation_id)
-                    && tab.active_turn_id == Some(turn_id)
-                    && let Some(live) = tab.live.as_mut()
-                    && !live.tools.iter().any(|tool| tool.call_id == call_id)
-                {
-                    live.tools.push(ai_ui::LiveTool {
-                        call_id,
-                        name,
-                        arguments: String::new(),
-                    });
+                for tab in self.ai_tabs.values_mut().filter(|tab| {
+                    tab.conversation_id == conversation_id
+                        && tab.active_turn_id == Some(turn_id)
+                }) {
+                    if let Some(live) = tab.live.as_mut()
+                        && !live.tools.iter().any(|tool| tool.call_id == call_id)
+                    {
+                        live.tools.push(ai_ui::LiveTool {
+                            call_id: call_id.clone(),
+                            name: name.clone(),
+                            arguments: String::new(),
+                        });
+                    }
                 }
             }
             AgentEvent::ToolArgsDelta {
@@ -9672,21 +9714,22 @@ impl JpdfApp {
                 call_id,
                 delta,
             } => {
-                if let Some(tab) = self
-                    .ai_tabs
-                    .values_mut()
-                    .find(|tab| tab.conversation_id == conversation_id)
-                    && tab.active_turn_id == Some(turn_id)
-                    && let Some(live) = tab.live.as_mut()
-                {
-                    if let Some(tool) = live.tools.iter_mut().find(|tool| tool.call_id == call_id) {
-                        tool.arguments.push_str(&delta);
-                    } else {
-                        live.tools.push(ai_ui::LiveTool {
-                            call_id,
-                            name: String::new(),
-                            arguments: delta,
-                        });
+                for tab in self.ai_tabs.values_mut().filter(|tab| {
+                    tab.conversation_id == conversation_id
+                        && tab.active_turn_id == Some(turn_id)
+                }) {
+                    if let Some(live) = tab.live.as_mut() {
+                        if let Some(tool) =
+                            live.tools.iter_mut().find(|tool| tool.call_id == call_id)
+                        {
+                            tool.arguments.push_str(&delta);
+                        } else {
+                            live.tools.push(ai_ui::LiveTool {
+                                call_id: call_id.clone(),
+                                name: String::new(),
+                                arguments: delta.clone(),
+                            });
+                        }
                     }
                 }
             }
@@ -9834,16 +9877,14 @@ impl JpdfApp {
                 ..
             } => {
                 let _ = ctx;
-                if let Some(tab) = self
-                    .ai_tabs
-                    .values_mut()
-                    .find(|tab| tab.conversation_id == conversation_id)
-                    && tab.active_turn_id == Some(turn_id)
-                {
+                for tab in self.ai_tabs.values_mut().filter(|tab| {
+                    tab.conversation_id == conversation_id
+                        && tab.active_turn_id == Some(turn_id)
+                }) {
                     tab.cancel = None;
                     tab.active_turn_id = None;
                     tab.live = None;
-                    tab.error = Some(message);
+                    tab.error = Some(message.clone());
                     tab.error_usage_limit = kind == responses::ProviderErrorKind::UsageLimit;
                     tab.scroll_to_bottom = true;
                     tab.focus_composer_frames = 1;
@@ -9853,12 +9894,10 @@ impl JpdfApp {
                 conversation_id,
                 turn_id,
             } => {
-                if let Some(tab) = self
-                    .ai_tabs
-                    .values_mut()
-                    .find(|tab| tab.conversation_id == conversation_id)
-                    && tab.active_turn_id == Some(turn_id)
-                {
+                for tab in self.ai_tabs.values_mut().filter(|tab| {
+                    tab.conversation_id == conversation_id
+                        && tab.active_turn_id == Some(turn_id)
+                }) {
                     tab.cancel = None;
                     tab.active_turn_id = None;
                     tab.live = None;
@@ -10347,6 +10386,7 @@ impl JpdfApp {
         }
         let (tx, rx) = mpsc::channel();
         self.ai_pending_crops.push(PendingCrop {
+            tab_id,
             conversation_id,
             page,
             rect,
@@ -10416,13 +10456,12 @@ impl JpdfApp {
             }
         }
         for (crop, reply) in finished {
-            let Some(tab) = self
-                .ai_tabs
-                .values_mut()
-                .find(|tab| tab.conversation_id == crop.conversation_id)
-            else {
+            let Some(tab) = self.ai_tabs.get_mut(&crop.tab_id) else {
                 continue;
             };
+            if tab.conversation_id != crop.conversation_id {
+                continue;
+            }
             tab.pending_region = None;
             if reply.result.is_error || reply.result.images.is_empty() {
                 tab.error = Some(if reply.result.text.trim().is_empty() {
@@ -10606,24 +10645,22 @@ impl JpdfApp {
                 } else {
                     (None, false)
                 };
+                let raw_paste = was_focused
+                    && ui.input(|input| input.key_pressed(Key::V) && input.modifiers.command);
                 let pasted_png = if let Some(image) = paste_image {
                     let [width, height] = image.resolution();
                     crate::ai::clipboard::encode_color_image(width, height, image.pixels())
-                } else if paste_text
-                    || ui.input(|input| {
-                        input.key_pressed(Key::V) && input.modifiers.command
-                    })
-                {
+                } else if raw_paste && !paste_text {
                     crate::ai::clipboard::read_image().map(|image| image.bytes)
                 } else {
                     None
                 };
                 if let Some(png) = pasted_png {
-                    let attachment = ImageAttachment {
-                        name: "Pasted image.png".to_string(),
-                        media_type: "image/png".to_string(),
-                        base64: util::base64_encode(&png),
-                    };
+                    let attachment = ImageAttachment::new(
+                        "Pasted image.png",
+                        "image/png",
+                        util::base64_encode(&png),
+                    );
                     if attachment.approx_bytes() > 20 * 1024 * 1024 {
                         tab.error = Some("That pasted image is larger than 20 MB.".to_string());
                         tab.error_usage_limit = false;
@@ -14081,29 +14118,30 @@ fn viewer_shortcuts(ctx: &egui::Context, viewer: &mut Viewer) -> ViewerShortcutR
 
 fn collect_cover_requests(
     entries: &[LibraryEntry],
-    previews: &HashMap<PathBuf, Vec<PathBuf>>,
+    previews: &HashMap<PathBuf, Vec<FolderPreview>>,
     all_books: &[LibraryBookItem],
+    requested: &HashSet<String>,
     out: &mut Vec<(String, String)>,
 ) {
-    let mut push_target = |target: &Path| {
-        out.push((
-            crate::storage::normalize_path(target),
-            target.to_string_lossy().to_string(),
-        ));
+    let mut push_target = |key: &str, target: &Path| {
+        if requested.contains(key) || out.iter().any(|(existing, _)| existing == key) {
+            return;
+        }
+        out.push((key.to_string(), target.to_string_lossy().to_string()));
     };
     for entry in entries {
         if !entry.is_dir && !entry.missing {
-            push_target(&entry.target);
+            push_target(&entry.key, &entry.target);
         }
     }
     for preview_list in previews.values() {
-        for target in preview_list {
-            push_target(target);
+        for preview in preview_list {
+            push_target(&preview.key, &preview.path);
         }
     }
     for book in all_books {
         if !book.entry.is_dir && !book.entry.missing {
-            push_target(&book.entry.target);
+            push_target(&book.key, &book.entry.target);
         }
     }
 }
@@ -14144,7 +14182,13 @@ fn refresh_library_browser(browser: &mut LibraryBrowserState, recents_enabled: b
         .collect();
     for entry in &entries {
         if entry.is_dir && !entry.missing && !browser.folder_previews.contains_key(&entry.path) {
-            let previews = library::preview_pdfs(&entry.target, 3);
+            let previews = library::preview_pdfs(&entry.target, 3)
+                .into_iter()
+                .map(|path| FolderPreview {
+                    key: crate::storage::normalize_path(&path),
+                    path,
+                })
+                .collect();
             browser.folder_previews.insert(entry.path.clone(), previews);
         }
     }
@@ -14152,6 +14196,8 @@ fn refresh_library_browser(browser: &mut LibraryBrowserState, recents_enabled: b
         .folder_previews
         .retain(|path, _| folder_paths.contains(path));
     browser.entries = entries;
+    browser.records.clear();
+    browser.records_loaded = false;
     if browser.view == LibraryView::AllBooks {
         browser.all_books = build_all_books_list(recents_enabled);
     }
@@ -14427,7 +14473,7 @@ fn build_all_books_list(recents_enabled: bool) -> Vec<LibraryBookItem> {
     let nested = library::walk_books(&root, recents_enabled);
     let mut dedup: HashMap<String, LibraryBookItem> = HashMap::new();
     for nested_book in nested {
-        let key = crate::storage::normalize_path(&nested_book.entry.target);
+        let key = nested_book.entry.key.clone();
         let mut nav = Vec::with_capacity(1 + nested_book.folders.len());
         nav.push(root_segment.clone());
         for (name, path) in nested_book.folders {
@@ -14522,7 +14568,7 @@ fn selected_library_items(
                     book_key: if entry.is_dir {
                         String::new()
                     } else {
-                        crate::storage::normalize_path(&entry.target)
+                        entry.key.clone()
                     },
                     nav: None,
                 }
@@ -14864,14 +14910,38 @@ fn library_browser_ui(
         Sense::click(),
     );
     let max_scroll_h = ui.available_height().max(120.0);
-    let entries = browser.entries.clone();
-    let nav = browser.nav.clone();
-    let view = browser.view;
-    let all_books = browser.all_books.clone();
-    let folder_previews = browser.folder_previews.clone();
     let mut selected = std::mem::take(&mut browser.selected);
     let mut selection_anchor = browser.selection_anchor.take();
     let mut marquee = browser.marquee.take();
+    let mut drag_previous = browser.drag.clone();
+    let mut inline_edit = browser.inline_edit.take();
+    let had_inline_edit = inline_edit.is_some();
+    if !browser.records_loaded {
+        browser.records.clear();
+        for entry in browser
+            .entries
+            .iter()
+            .filter(|entry| !entry.is_dir && !entry.missing)
+        {
+            if let Some(record) = storage.book_by_path(&entry.key) {
+                browser.records.insert(entry.key.clone(), record);
+            }
+        }
+        for book in &browser.all_books {
+            if !browser.records.contains_key(&book.key)
+                && let Some(record) = storage.book_by_path(&book.key)
+            {
+                browser.records.insert(book.key.clone(), record);
+            }
+        }
+        browser.records_loaded = true;
+    }
+    let entries = browser.entries.as_slice();
+    let nav = browser.nav.as_slice();
+    let view = browser.view;
+    let all_books = browser.all_books.as_slice();
+    let folder_previews = &browser.folder_previews;
+    let records = &browser.records;
     let (modifier_ctrl, modifier_shift) = ctx.input(|input| {
         let mut ctrl = input.modifiers.ctrl || input.modifiers.command;
         let mut shift = input.modifiers.shift;
@@ -14902,7 +14972,6 @@ fn library_browser_ui(
     let in_recents = nav
         .last()
         .is_some_and(|segment| library::is_recents_dir(&segment.path));
-    let mut drag_previous = browser.drag.clone();
     if let Some(drag) = drag_previous.as_mut()
         && let Some(pointer) = ctx.pointer_latest_pos()
     {
@@ -14921,8 +14990,6 @@ fn library_browser_ui(
         && view == LibraryView::Folders
         && nav.len() > 1;
     let mut drag_start: Option<LibraryDrag> = None;
-    let mut inline_edit = browser.inline_edit.take();
-    let had_inline_edit = inline_edit.is_some();
     let mut pending_edit: Option<InlineFolderEdit> = None;
     let mut inline_commit = false;
     let mut inline_cancel = false;
@@ -14930,20 +14997,6 @@ fn library_browser_ui(
     let mut body_rect: Option<Rect> = None;
     let mut folder_geoms: Vec<FolderGeom> = Vec::new();
     let mut folder_grid_rect: Option<Rect> = None;
-    let mut records: HashMap<String, BookRecord> = HashMap::new();
-    for entry in entries.iter().filter(|entry| !entry.is_dir && !entry.missing) {
-        let key = crate::storage::normalize_path(&entry.target);
-        if let Some(record) = storage.book_by_path(&key) {
-            records.insert(key, record);
-        }
-    }
-    for book in &all_books {
-        if !records.contains_key(&book.key) {
-            if let Some(record) = storage.book_by_path(&book.key) {
-                records.insert(book.key.clone(), record);
-            }
-        }
-    }
 
     ScrollArea::vertical()
         .max_height(max_scroll_h)
@@ -15237,8 +15290,8 @@ fn library_browser_ui(
                         continue;
                     }
                     let can_drag = library_entry_can_drag(entry, in_recents);
-                    let key = crate::storage::normalize_path(&entry.target);
-                    let record = if is_folder { None } else { records.get(&key) };
+                    let key = entry.key.as_str();
+                    let record = if is_folder { None } else { records.get(key) };
                     let sense = if can_drag {
                         Sense::click_and_drag()
                     } else {
@@ -15324,17 +15377,15 @@ fn library_browser_ui(
                         paint_library_card_tile(&painter, pal, tile, is_selected);
                     }
                     if is_folder {
-                        let previews = folder_previews
+                        let slots: Vec<Option<&(TextureHandle, f32)>> = folder_previews
                             .get(&entry.path)
-                            .cloned()
-                            .unwrap_or_default();
-                        let slots: Vec<Option<&(TextureHandle, f32)>> = previews
-                            .iter()
-                            .map(|target| {
-                                let preview_key = crate::storage::normalize_path(target);
-                                cover_textures.get(&preview_key)
+                            .map(|previews| {
+                                previews
+                                    .iter()
+                                    .map(|preview| cover_textures.get(&preview.key))
+                                    .collect()
                             })
-                            .collect();
+                            .unwrap_or_default();
                         paint_library_folder(&painter, pal, visual, &slots, hovered, shortcut);
                         if missing {
                             painter.text(
@@ -15351,7 +15402,7 @@ fn library_browser_ui(
                             pal,
                             visual,
                             &entry.name,
-                            cover_textures.get(&key),
+                            cover_textures.get(key),
                             missing,
                             shortcut,
                             hovered,
@@ -16124,10 +16175,20 @@ fn valid_folder_name(name: &str) -> Result<&str, String> {
     if name.is_empty() {
         return Err("Enter a folder name.".to_string());
     }
+    let base = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let upper = base.to_ascii_uppercase();
+    let reserved_device = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|prefix| {
+            upper
+                .strip_prefix(prefix)
+                .and_then(|suffix| suffix.parse::<u32>().ok())
+                .is_some_and(|number| (1..=9).contains(&number))
+        });
     if name == "."
         || name == ".."
         || name.ends_with('.')
         || name.ends_with(' ')
+        || reserved_device
         || name.chars().any(|c| {
             c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
         })
@@ -17884,7 +17945,17 @@ fn conversations_popover_ui(
     let mut actions: Vec<ConversationPopoverAction> = Vec::new();
     ui.set_width(360.0);
     ui.spacing_mut().item_spacing.y = 6.0;
-    let mut results = storage.ai_search_conversations(book_path, &state.query);
+    let cache_valid = state.results.is_some()
+        && state.cached_book == book_path
+        && state.cached_query == state.query;
+    if !cache_valid {
+        state.results = Some(Rc::new(
+            storage.ai_search_conversations(book_path, &state.query),
+        ));
+        state.cached_book = book_path.to_string();
+        state.cached_query = state.query.clone();
+    }
+    let mut results = state.results.clone().unwrap_or_default();
     ensure_conversation_highlight(
         &mut state.highlighted,
         &results,
@@ -17977,7 +18048,12 @@ fn conversations_popover_ui(
         });
     if search_changed {
         state.highlighted = None;
-        results = storage.ai_search_conversations(book_path, &state.query);
+        state.results = Some(Rc::new(
+            storage.ai_search_conversations(book_path, &state.query),
+        ));
+        state.cached_book = book_path.to_string();
+        state.cached_query = state.query.clone();
+        results = state.results.clone().unwrap_or_default();
         ensure_conversation_highlight(
             &mut state.highlighted,
             &results,
@@ -18012,7 +18088,7 @@ fn conversations_popover_ui(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 2.0;
-            for result in &results {
+            for result in results.iter() {
                 let id = &result.record.id;
                 let current = id == current_id;
                 let is_highlighted = highlighted.as_deref() == Some(id.as_str());
@@ -19066,6 +19142,7 @@ mod tests {
             name: name.to_string(),
             path: PathBuf::from(name),
             target: PathBuf::from(name),
+            key: crate::storage::normalize_path(Path::new(name)),
             is_dir,
             shortcut: false,
             missing,
@@ -19077,12 +19154,22 @@ mod tests {
         let recents_entry = LibraryEntry {
             name: "Recents".to_string(),
             path: recents_path.clone(),
-            target: recents_path,
+            target: recents_path.clone(),
+            key: crate::storage::normalize_path(&recents_path),
             is_dir: true,
             shortcut: false,
             missing: false,
         };
         assert!(!library_entry_can_drag(&recents_entry, false));
+    }
+
+    #[test]
+    fn folder_names_reject_windows_reserved_devices() {
+        for name in ["CON", "con.txt", "PRN", "AUX.log", "NUL", "COM1", "lpt9.pdf"] {
+            assert!(valid_folder_name(name).is_err(), "{name} should be rejected");
+        }
+        assert_eq!(valid_folder_name("Studio Notes").unwrap(), "Studio Notes");
+        assert_eq!(valid_folder_name("COM10").unwrap(), "COM10");
     }
 
     fn make_ai_tab(id: &str, book_path: &str, title: &str) -> AiTab {
@@ -19371,7 +19458,7 @@ mod tests {
     }
 
     #[test]
-    fn saved_workspace_round_trips_ai_tabs_and_accepts_legacy_files() {
+    fn saved_workspace_round_trips_ai_tabs() {
         let mut workspace = Workspace::new();
         workspace.set_root_pane(5, 3);
         let saved = SavedWorkspace {
@@ -19391,23 +19478,13 @@ mod tests {
         };
         let json = serde_json::to_string(&saved).unwrap();
         let decoded: SavedWorkspace = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.version, WORKSPACE_VERSION);
         assert_eq!(decoded.main_tab, Some(3));
         assert_eq!(decoded.ai_tabs.len(), 1);
         assert_eq!(decoded.ai_tabs[0].id, 3);
         assert_eq!(decoded.ai_tabs[0].conversation_id, "conv_abc");
         assert_eq!(decoded.ai_tabs[0].zoom, 1.0);
-        // Older AI tab entries without zoom default to 100%.
-        let legacy_ai: SavedAiTab =
-            serde_json::from_str(r#"{"id":3,"conversation_id":"conv_abc"}"#).unwrap();
-        assert_eq!(legacy_ai.zoom, 1.0);
         assert_eq!(decoded.workspace.active_tab(), Some(3));
-
-        // Version 1 workspace files written before AI tabs still load.
-        let legacy: SavedWorkspace = serde_json::from_str(r#"{"version":1}"#).unwrap();
-        assert_eq!(legacy.version, 1);
-        assert_eq!(legacy.main_tab, None);
-        assert!(legacy.ai_tabs.is_empty());
-        assert_eq!(WORKSPACE_VERSION, 2);
     }
 
     fn ai_profile_summary(id: &str, status: ProfileStatus, sharing: bool) -> AiProfileSummary {

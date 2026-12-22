@@ -1,5 +1,5 @@
 //! Performance regression checks on the real university books (Analysis and
-//! Mechanics) that live next to this repository in `Rawan Quizzes`.
+//! Mechanics) that live in the `Rawan Quizzes` folder in the workspace root.
 //!
 //! The checks are skipped (and pass) when the books are not present, so the
 //! suite still runs on machines without them. Run with `--nocapture` to see the
@@ -33,10 +33,11 @@ const MECHANICS_MEDIAN_BUDGET_MS: f64 = 32.0;
 const MECHANICS_TEXT_TOTAL_BUDGET_MS: f64 = 80.0;
 
 fn book_path(relative: &str) -> Option<PathBuf> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../Rawan Quizzes/Schools/Concour/Semester 1/courses")
-        .join(relative);
-    path.is_file().then_some(path)
+    let relative = Path::new("Rawan Quizzes/Schools/Concour/Semester 1/courses").join(relative);
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .map(|dir| dir.join(&relative))
+        .find(|path| path.is_file())
 }
 
 /// Render `pages` consecutive pages starting at `first_page` (1-based) at

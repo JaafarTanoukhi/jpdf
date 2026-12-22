@@ -292,6 +292,9 @@ impl NormRect {
 /// Clamp and round a normalized rectangle to the page, returning `None` when
 /// nothing visible remains (mirrors the site's highlight rectangle validation).
 pub fn clamp_to_page(rect: NormRect) -> Option<NormRect> {
+    if !rect.x.is_finite() || !rect.y.is_finite() || !rect.w.is_finite() || !rect.h.is_finite() {
+        return None;
+    }
     let round = |value: f32| ((value.clamp(0.0, 1.0)) * 100_000.0).round() / 100_000.0;
     let x = round(rect.x);
     let y = round(rect.y);
@@ -345,7 +348,7 @@ pub fn unrotate_rect(rect: NormRect, rotation: Rotation) -> NormRect {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum AnnotationKind {
     Highlight {
@@ -365,7 +368,7 @@ pub enum AnnotationKind {
 }
 
 /// A highlight, sticky note, ink stroke or bookmark on a page.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Annotation {
     pub id: String,
     pub page: usize,
@@ -510,5 +513,13 @@ mod tests {
         let a = new_mark_id();
         let b = new_mark_id();
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn clamp_to_page_rejects_non_finite_rects() {
+        assert!(clamp_to_page(NormRect::new(f32::NAN, 0.1, 0.2, 0.2)).is_none());
+        assert!(clamp_to_page(NormRect::new(0.1, f32::INFINITY, 0.2, 0.2)).is_none());
+        assert!(clamp_to_page(NormRect::new(0.1, 0.2, f32::NAN, 0.2)).is_none());
+        assert!(clamp_to_page(NormRect::new(0.1, 0.2, 0.2, f32::NEG_INFINITY)).is_none());
     }
 }

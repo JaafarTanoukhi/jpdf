@@ -48,7 +48,6 @@ impl UndoCategory {
 /// default. Tab selection/focus stays in history regardless so scoped
 /// all-tabs sequences always undo and redo in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct UndoCategories {
     pub marks: bool,
     pub zoom: bool,

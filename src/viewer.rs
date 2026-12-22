@@ -392,44 +392,49 @@ impl Viewer {
 
     /// Clear per-view references to marks removed by another view or undo.
     pub fn prune_stale_refs(&mut self) {
+        let has_refs = self.selected_mark.is_some()
+            || self.note_pinned.is_some()
+            || self.note_hover_suppressed.is_some()
+            || self.note_drag.is_some()
+            || self.note_draft.as_ref().and_then(|d| d.id.as_deref()).is_some()
+            || self.focus.is_some()
+            || !self.note_scroll.is_empty();
+        if !has_refs {
+            return;
+        }
         let doc = self.doc.borrow();
-        let ids: HashSet<&str> = doc.annotations.iter().map(|a| a.id.as_str()).collect();
-        if self
-            .selected_mark
-            .as_deref()
-            .is_some_and(|id| !ids.contains(id))
-        {
+        let exists = |id: &str| doc.annotations.iter().any(|annotation| annotation.id == id);
+        if self.selected_mark.as_deref().is_some_and(|id| !exists(id)) {
             self.selected_mark = None;
             self.mark_edit_mode = false;
             self.mark_bar_rect = None;
         }
-        if self.note_pinned.as_deref().is_some_and(|id| !ids.contains(id)) {
+        if self.note_pinned.as_deref().is_some_and(|id| !exists(id)) {
             self.note_pinned = None;
         }
         if self
             .note_hover_suppressed
             .as_deref()
-            .is_some_and(|id| !ids.contains(id))
+            .is_some_and(|id| !exists(id))
         {
             self.note_hover_suppressed = None;
         }
-        if self.note_drag.as_ref().is_some_and(|d| !ids.contains(d.id.as_str())) {
+        if self.note_drag.as_ref().is_some_and(|drag| !exists(&drag.id)) {
             self.note_drag = None;
         }
         if self
             .note_draft
             .as_ref()
-            .and_then(|d| d.id.as_deref())
-            .is_some_and(|id| !ids.contains(id))
+            .and_then(|draft| draft.id.as_deref())
+            .is_some_and(|id| !exists(id))
         {
             self.note_draft = None;
             self.popover_rect = None;
         }
-        if self.focus.as_ref().is_some_and(|f| !ids.contains(f.id.as_str())) {
+        if self.focus.as_ref().is_some_and(|focus| !exists(&focus.id)) {
             self.focus = None;
         }
-        let ids_owned: HashSet<String> = ids.into_iter().map(str::to_owned).collect();
-        self.note_scroll.retain(|id, _| ids_owned.contains(id));
+        self.note_scroll.retain(|id, _| exists(id));
     }
 
     pub fn viewport_height(&self) -> f32 {
@@ -594,30 +599,6 @@ impl Viewer {
         });
         self.progress_dirty = true;
         self.view_dirty = true;
-    }
-
-    // ---------------------------------------------------------------------
-    // Undo / redo (marks only, shared per document)
-    // ---------------------------------------------------------------------
-
-    pub fn can_undo(&self) -> bool {
-        self.doc.borrow().can_undo()
-    }
-
-    pub fn can_redo(&self) -> bool {
-        self.doc.borrow().can_redo()
-    }
-
-    pub fn undo(&mut self) {
-        self.doc.borrow_mut().undo();
-        self.erase_history_pending = None;
-        self.prune_stale_refs();
-    }
-
-    pub fn redo(&mut self) {
-        self.doc.borrow_mut().redo();
-        self.erase_history_pending = None;
-        self.prune_stale_refs();
     }
 
     // ---------------------------------------------------------------------
@@ -2545,7 +2526,9 @@ impl Viewer {
             .geom(draft.page.saturating_sub(1))
             .map(|geom| natural_to_screen(geom, NormPoint { x: draft.x, y: draft.y }));
         let Some(pin) = pin else {
-            // The page is no longer laid out (e.g. switched page in paged mode).
+            // The page is no longer laid out (e.g. switched page in paged mode):
+            // keep the draft until the page is visible again.
+            self.note_draft = Some(draft);
             self.popover_rect = None;
             return;
         };
@@ -3561,6 +3544,7 @@ mod tests {
     use crate::document::MAX_CACHED_TEXT_PAGES;
     use crate::engine::RenderedPage;
     use crate::engine::text::TextPage;
+    use crate::history::{History, HistoryEntry, UndoCategories};
     use crate::storage::BookRecord;
 
     fn geom(rot: Rotation) -> PageGeom {
@@ -3664,26 +3648,73 @@ mod tests {
         )
     }
 
+    fn attach_history(doc: &Rc<RefCell<Document>>) -> Rc<RefCell<History>> {
+        let history = Rc::new(RefCell::new(History::new(UndoCategories::default())));
+        doc.borrow_mut()
+            .attach_history(history.clone(), Rc::downgrade(doc));
+        history
+    }
+
+    fn undo_marks(history: &Rc<RefCell<History>>) {
+        let mut history = history.borrow_mut();
+        let Some(HistoryEntry::Marks { doc, before, .. }) = history.pop_undo() else {
+            return;
+        };
+        let Some(doc) = doc.upgrade() else {
+            return;
+        };
+        let current = doc
+            .borrow_mut()
+            .replace_annotations_for_history(before.clone());
+        history.push_redo(HistoryEntry::Marks {
+            doc: Rc::downgrade(&doc),
+            before,
+            after: Some(current),
+        });
+    }
+
+    fn redo_marks(history: &Rc<RefCell<History>>) {
+        let mut history = history.borrow_mut();
+        let Some(HistoryEntry::Marks {
+            doc,
+            after: Some(after),
+            ..
+        }) = history.pop_redo()
+        else {
+            return;
+        };
+        let Some(doc) = doc.upgrade() else {
+            return;
+        };
+        let current = doc.borrow_mut().replace_annotations_for_history(after);
+        history.push_undo_from_redo(HistoryEntry::Marks {
+            doc: Rc::downgrade(&doc),
+            before: current,
+            after: None,
+        });
+    }
+
     #[test]
     fn undo_and_redo_cover_marks_and_bookmarks() {
         let mut viewer = test_viewer(4);
-        assert!(!viewer.can_undo());
-        assert!(!viewer.can_redo());
+        let history = attach_history(&viewer.doc);
+        assert!(!history.borrow().can_undo());
+        assert!(!history.borrow().can_redo());
 
         viewer.bookmark_page(2, false, true);
         assert_eq!(viewer.bookmarks(), vec![2]);
         viewer.bookmark_page(4, false, true);
         assert_eq!(viewer.bookmarks(), vec![4]);
 
-        viewer.undo();
+        undo_marks(&history);
         assert_eq!(viewer.bookmarks(), vec![2]);
-        assert!(viewer.can_redo());
-        viewer.redo();
+        assert!(history.borrow().can_redo());
+        redo_marks(&history);
         assert_eq!(viewer.bookmarks(), vec![4]);
 
         viewer.bookmark_page(4, false, true);
         assert!(viewer.bookmarks().is_empty());
-        viewer.undo();
+        undo_marks(&history);
         assert_eq!(viewer.bookmarks(), vec![4]);
 
         viewer.bookmark_page(1, true, true);
@@ -3702,17 +3733,18 @@ mod tests {
         });
         assert!(added);
         assert!(viewer.doc.borrow().annotations.iter().any(|a| a.id == "n1"));
-        viewer.undo();
+        undo_marks(&history);
         assert!(!viewer.doc.borrow().annotations.iter().any(|a| a.id == "n1"));
-        viewer.redo();
+        redo_marks(&history);
         assert!(viewer.doc.borrow().annotations.iter().any(|a| a.id == "n1"));
     }
 
     #[test]
     fn tabs_over_the_same_document_share_marks_undo_and_text() {
         let mut a = test_viewer(3);
+        let history = attach_history(&a.doc);
         let doc = a.doc.clone();
-        let mut b = Viewer::new(
+        let b = Viewer::new(
             doc.clone(),
             ViewerConfig {
                 zoom: ZoomMode::Height,
@@ -3741,9 +3773,9 @@ mod tests {
             .any(|ann| ann.id == "shared"));
         // Undo from the other tab removes the mark in both views and can be
         // redone from the first.
-        b.undo();
+        undo_marks(&history);
         assert!(!a.doc.borrow().annotations.iter().any(|ann| ann.id == "shared"));
-        a.redo();
+        redo_marks(&history);
         assert!(b.doc.borrow().annotations.iter().any(|ann| ann.id == "shared"));
         // Text layers are cached once in the document and visible to both.
         doc.borrow_mut().on_text_extracted(0, Ok(TextPage::default()));

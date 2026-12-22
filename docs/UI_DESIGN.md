@@ -163,7 +163,7 @@ tight shadows. It is a study instrument, not a marketing page.
 | Surface model | **Neutral gray planes on a darker neutral desk**; white paper pages | `chrome_stays_neutral_gray` enforces R≈G≈B on every chrome token; `chrome_planes_separate_from_the_desk` enforces tone separation. No cream, no tinted glass, no glows. |
 | Shape | Small radii: `2` bars/marks, `4` controls/cards/panels, `6` popovers/modals | Tools, not pills or `rounded-2xl` blobs. |
 | Density | 24 px semibold screen titles (Library / Settings), compact controls, flat hairline panels | Desktop-application rhythm; the document stays the loud element in the viewer. |
-| Chrome layout | Window-level top bar + left sidebar or tool rail + right dock (Marks today, Assistant tab later) | Pane-based layout so opening the same PDF in another window and adding a right-hand AI assistant pane later fit naturally. |
+| Chrome layout | Window-level top bar + left sidebar or tool rail + right dock (Marks and the AI assistant tab) | Pane-based layout so opening the same PDF in another window and adding a right-hand AI assistant pane fit naturally. |
 | Logo | Near-black rounded tile, red geometric **J**, white baseline; lowercase `jpdf` wordmark in Source Sans 3 Bold | An app identity, not a generic book pictogram. |
 | Copy | Terse, concrete, sentence case, no exclamation marks | "Quick open", "Import PDF…", "Add shortcut", "Marks saved". No "effortlessly", no title-case-everything. |
 
@@ -278,7 +278,7 @@ all-caps); concrete numerals for page counts.
 - Radii: `2` marks and thin progress bars, `4` buttons, inputs, menu items, rail /
   toolbar buttons, segmented controls, cards, panels and toasts, `6` popovers, note
   editor and update modal. Nothing larger.
-- Spacing scale: 2, 4, 6, 8, 12, 16, 20, 24, 32, 40. No arbitrary values.
+- Spacing scale: 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40. No arbitrary values.
 - Elevation: only popovers/menus/modals (shadow offset 4, blur 12), the page sheet
   on the desk (6-step soft shadow), book covers (3-step tight shadow) and the
   floating selection bar. Bars, rail, drawer, sidebar, settings panels are **flat**
@@ -547,8 +547,7 @@ all-caps); concrete numerals for page counts.
 - **Real folder source of truth:** the page mirrors `Documents\jpdf\Library`
   (`$JPDF_DATA_DIR\Library` when set): real subfolders, PDF copies and Windows
   `.lnk` shortcuts (created/read through Shell Link COM, no extra crates);
-  unsupported files are ignored. Existing database books are migrated once into
-  shortcuts in the root. Manual Explorer edits appear automatically (rescanned
+  unsupported files are ignored. Manual Explorer edits appear automatically (rescanned
   about every 800 ms while the Library is visible) and via Refresh in the
   right-click menu.
 - **Minimal header:** constant 102 px height across Folders / All books (no grid
@@ -784,7 +783,7 @@ all-caps); concrete numerals for page counts.
     `ArrowUpRight` icon. Clicking calls `shell::open_default_apps()` — Windows does
     not let apps set a default handler silently, so this opens Settings → Apps →
     Default apps → jpdf for the user to confirm.
-  - Updates: "Check for updates" / "Version 0.1.0 · checks GitHub at launch and
+  - Updates: "Check for updates" / "Version {APP_VERSION} · checks GitHub at launch and
     from here." / secondary button "Check for updates" (disabled "Checking" while
     a check runs). This is the only manual update control; there is no button on
     the library or sidebar. The automatic check runs 500 ms after launch, quietly.
@@ -847,8 +846,8 @@ all-caps); concrete numerals for page counts.
   turn's `Reasoning` blocks, intermediate prose and tool call rows); after
   completion the final Markdown answer renders below `Worked for Ns`
   (expandable to the same work log; duration persisted as a local-only
-  `jpdf_turn_timing` history item stripped from provider requests; legacy
-  histories show `Worked`). Inside work, reasoning sections are collapsible
+  `jpdf_turn_timing` history item stripped from provider requests; turns without
+  a timing item show `Worked`). Inside work, reasoning sections are collapsible
   (`Reasoning`, muted 12 px, closed by default) and tool calls
   are collapsible rows (`Tool name · Done/Failed/Running…`, danger header on
   errors) whose body shows pretty JSON `mono` arguments and the result summary
@@ -966,7 +965,7 @@ all-caps); concrete numerals for page counts.
     body (from GitHub; fallback "No update notes were provided.") — "jpdf will
     close briefly, install the update, and reopen." — **Download & restart**,
     Not now.
-  - "Updating jpdf" — progress line in ui_medium 13 px (`0.0 / 7.5 MB · 0.0 MB/s`,
+  - "Updating jpdf" — progress line in ui_medium 13 px (`0.0 / 19.5 MB · 0.0 MB/s`,
     1,000,000-byte MB, one decimal) — 6 px progress bar (hairline track, accent
     fill, radius 3, no animation) — "jpdf will restart when the download
     finishes.".

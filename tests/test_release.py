@@ -42,6 +42,8 @@ class ReleaseTests(unittest.TestCase):
                 "scripts.prepare_release.git",
                 side_effect=[
                     "v0.1.2\nv0.1.9",
+                    "head-sha",
+                    "tag-sha",
                     "Previous notes",
                     "Fix reading ribbon\nchore: release v0.1.9\nAdd update checks",
                 ],
@@ -56,19 +58,51 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn("- Add update checks", notes)
             self.assertNotIn("chore: release", notes)
 
-    def test_custom_release_notes_are_preserved(self):
+    def test_custom_release_notes_are_preserved_and_heading_updated(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            cargo = CARGO.replace('version = "0.1.9"', 'version = "0.2.0"')
+            (root / "Cargo.toml").write_text(cargo, encoding="utf-8")
+            (root / "RELEASE_NOTES.md").write_text(
+                "What's new in jpdf v0.1.0\n\nNew features for friends\n",
+                encoding="utf-8",
+            )
+            with patch(
+                "scripts.prepare_release.git",
+                side_effect=["v0.1.0", "head-sha", "tag-sha", "Previous notes"],
+            ):
+                self.assertEqual(prepare_release(root), "0.2.0")
+            self.assertEqual(
+                (root / "RELEASE_NOTES.md").read_text(encoding="utf-8"),
+                "What's new in jpdf v0.2.0\n\nNew features for friends\n",
+            )
+            self.assertIn('version = "0.2.0"', (root / "Cargo.toml").read_text(encoding="utf-8"))
+
+    def test_custom_notes_without_heading_are_rejected(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             cargo = CARGO.replace('version = "0.1.9"', 'version = "0.2.0"')
             (root / "Cargo.toml").write_text(cargo, encoding="utf-8")
             (root / "RELEASE_NOTES.md").write_text("New features for friends\n", encoding="utf-8")
-            with patch("scripts.prepare_release.git", side_effect=["v0.1.0", "Previous notes"]):
-                self.assertEqual(prepare_release(root), "0.2.0")
-            self.assertEqual(
-                (root / "RELEASE_NOTES.md").read_text(encoding="utf-8"),
-                "New features for friends\n",
-            )
-            self.assertIn('version = "0.2.0"', (root / "Cargo.toml").read_text(encoding="utf-8"))
+            with patch(
+                "scripts.prepare_release.git",
+                side_effect=["v0.1.0", "head-sha", "tag-sha", "Previous notes"],
+            ):
+                with self.assertRaises(ValueError):
+                    prepare_release(root)
+
+    def test_empty_release_is_rejected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            cargo = CARGO.replace('version = "0.1.9"', 'version = "0.1.9"')
+            (root / "Cargo.toml").write_text(cargo, encoding="utf-8")
+            (root / "RELEASE_NOTES.md").write_text("Previous notes\n", encoding="utf-8")
+            with patch(
+                "scripts.prepare_release.git",
+                side_effect=["v0.1.9", "same-sha", "same-sha"],
+            ):
+                with self.assertRaises(RuntimeError):
+                    prepare_release(root)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 use super::chatgpt::ChatGptEndpoints;
 use super::go_provider;
@@ -18,20 +20,42 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 const USER_AGENT: &str = concat!("jpdf/", env!("CARGO_PKG_VERSION"));
 const STREAM_STOP: &str = "__jpdf_stream_stop__";
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ImageAttachment {
     pub name: String,
     pub media_type: String,
     pub base64: String,
+    /// Stable content hash computed once so texture lookup never hashes the
+    /// base64 payload again.
+    pub hash: u64,
+}
+
+fn image_content_hash(media_type: &str, base64: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    media_type.hash(&mut hasher);
+    base64.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl ImageAttachment {
-    pub fn from_png_bytes(name: impl Into<String>, bytes: &[u8]) -> Self {
+    pub fn new(
+        name: impl Into<String>,
+        media_type: impl Into<String>,
+        base64: impl Into<String>,
+    ) -> Self {
+        let media_type = media_type.into();
+        let base64 = base64.into();
+        let hash = image_content_hash(&media_type, &base64);
         Self {
             name: name.into(),
-            media_type: "image/png".to_string(),
-            base64: util::base64_encode(bytes),
+            media_type,
+            base64,
+            hash,
         }
+    }
+
+    pub fn from_png_bytes(name: impl Into<String>, bytes: &[u8]) -> Self {
+        Self::new(name, "image/png", util::base64_encode(bytes))
     }
 
     pub fn data_url(&self) -> String {
@@ -45,11 +69,7 @@ impl ImageAttachment {
         if !media_type.starts_with("image/") || data.is_empty() {
             return None;
         }
-        Some(Self {
-            name: name.into(),
-            media_type: media_type.to_string(),
-            base64: data.to_string(),
-        })
+        Some(Self::new(name, media_type, data))
     }
 
     pub fn approx_bytes(&self) -> usize {
@@ -246,7 +266,7 @@ fn parse_dsml_tag(text: &str, start: usize) -> Option<(usize, bool, String)> {
     Some((body_start + rel_end + 1, closing, body))
 }
 
-fn parse_dsml_invokes(block: &str) -> Vec<ToolCallRequest> {
+fn parse_dsml_invokes(block: &str, next_id: &mut usize) -> Vec<ToolCallRequest> {
     let mut calls = Vec::new();
     let mut cursor = 0usize;
     while let Some(rel) = block[cursor..].find('<') {
@@ -311,8 +331,10 @@ fn parse_dsml_invokes(block: &str) -> Vec<ToolCallRequest> {
             }
             scan = end2;
         }
+        let call_id = format!("dsml_{}", *next_id);
+        *next_id += 1;
         calls.push(ToolCallRequest {
-            call_id: format!("dsml_{}", calls.len()),
+            call_id,
             name,
             arguments: Value::Object(params).to_string(),
         });
@@ -328,6 +350,7 @@ fn parse_dsml_invokes(block: &str) -> Vec<ToolCallRequest> {
 pub fn extract_dsml_tool_calls(text: &str) -> (String, Vec<ToolCallRequest>) {
     let mut cleaned = String::with_capacity(text.len());
     let mut calls = Vec::new();
+    let mut next_id = 0usize;
     let mut cursor = 0usize;
     while let Some(rel) = text[cursor..].find('<') {
         let start = cursor + rel;
@@ -347,10 +370,10 @@ pub fn extract_dsml_tool_calls(text: &str) -> (String, Vec<ToolCallRequest>) {
                 }
                 cleaned.push_str(&text[cursor..start]);
                 if let Some((block_end, after_close)) = close {
-                    calls.extend(parse_dsml_invokes(&text[tag_end..block_end]));
+                    calls.extend(parse_dsml_invokes(&text[tag_end..block_end], &mut next_id));
                     cursor = after_close;
                 } else {
-                    calls.extend(parse_dsml_invokes(&text[tag_end..]));
+                    calls.extend(parse_dsml_invokes(&text[tag_end..], &mut next_id));
                     cursor = text.len();
                 }
                 continue;
@@ -368,10 +391,6 @@ pub fn extract_dsml_tool_calls(text: &str) -> (String, Vec<ToolCallRequest>) {
         cleaned.trim().to_string()
     };
     (cleaned, calls)
-}
-
-pub fn strip_dsml_tool_markup(text: &str) -> String {
-    extract_dsml_tool_calls(text).0
 }
 
 fn clean_dsml_from_message_item(item: &mut Value) -> (Vec<ToolCallRequest>, bool) {
@@ -482,22 +501,6 @@ pub fn extract_dsml_output_tool_calls(output_items: &mut Vec<Value>) -> Vec<Tool
     calls
 }
 
-fn strip_legacy_dsml_from_items(items: &mut Vec<Value>) {
-    let mut index = 0usize;
-    while index < items.len() {
-        if items[index].get("role").and_then(Value::as_str) != Some("assistant") {
-            index += 1;
-            continue;
-        }
-        let (_, remove) = clean_dsml_from_message_item(&mut items[index]);
-        if remove {
-            items.remove(index);
-        } else {
-            index += 1;
-        }
-    }
-}
-
 /// Approximate character budget for one request's input history (roughly
 /// 100k tokens). Older user turns are omitted before sending once the input
 /// exceeds this; the full transcript stays in the local database for display.
@@ -507,31 +510,57 @@ pub const MAX_INPUT_CHARS: usize = 400_000;
 /// context window or upload budget on every turn.
 const RECENT_IMAGE_LIMIT: usize = 2;
 
-fn sanitize_images(item: &mut Value, supports_images: bool, keep: &mut usize) {
-    let containers = match item.get("type").and_then(Value::as_str) {
-        Some("function_call_output") => ["output"],
-        _ => ["content"],
+fn prepare_item(item: &Value, supports_images: bool, keep: &mut usize) -> Option<Value> {
+    if item.get("type").and_then(Value::as_str) == Some(TURN_TIMING_ITEM_TYPE) {
+        return None;
+    }
+    let Value::Object(map) = item else {
+        return Some(item.clone());
     };
-    for container in containers {
-        let Some(parts) = item.get_mut(container).and_then(Value::as_array_mut) else {
-            continue;
-        };
-        // Walk backwards so the newest images are the ones kept.
-        for part in parts.iter_mut().rev() {
-            if part.get("type").and_then(Value::as_str) != Some("input_image") {
-                continue;
-            }
+    let container = match map.get("type").and_then(Value::as_str) {
+        Some("function_call_output") => "output",
+        _ => "content",
+    };
+    let Some(Value::Array(parts)) = map.get(container) else {
+        return Some(item.clone());
+    };
+    if !parts
+        .iter()
+        .any(|part| part.get("type").and_then(Value::as_str) == Some("input_image"))
+    {
+        return Some(item.clone());
+    }
+    // Walk backwards so the newest images are the ones kept, cloning only the
+    // images that actually stay inline instead of the whole base64 history.
+    let mut prepared = Vec::with_capacity(parts.len());
+    for part in parts.iter().rev() {
+        if part.get("type").and_then(Value::as_str) == Some("input_image") {
             let replacement = if !supports_images {
-                "[Image omitted: the selected model accepts text only]"
+                Some("[Image omitted: the selected model accepts text only]")
             } else if *keep > 0 {
                 *keep -= 1;
-                continue;
+                None
             } else {
-                "[Earlier image omitted from context]"
+                Some("[Earlier image omitted from context]")
             };
-            *part = json!({ "type": "input_text", "text": replacement });
+            match replacement {
+                Some(text) => prepared.push(json!({ "type": "input_text", "text": text })),
+                None => prepared.push(part.clone()),
+            }
+        } else {
+            prepared.push(part.clone());
         }
     }
+    prepared.reverse();
+    let mut cloned = serde_json::Map::with_capacity(map.len());
+    for (key, value) in map {
+        if key == container {
+            cloned.insert(key.clone(), Value::Array(std::mem::take(&mut prepared)));
+        } else {
+            cloned.insert(key.clone(), value.clone());
+        }
+    }
+    Some(Value::Object(cloned))
 }
 
 fn json_size(value: &Value) -> usize {
@@ -568,18 +597,14 @@ fn prepare_input_with_budget(
     supports_images: bool,
     budget: usize,
 ) -> Vec<Value> {
-    let mut items: Vec<Value> = history
-        .iter()
-        .filter(|item| {
-            item.get("type").and_then(Value::as_str) != Some(TURN_TIMING_ITEM_TYPE)
-        })
-        .cloned()
-        .collect();
-    strip_legacy_dsml_from_items(&mut items);
     let mut keep = RECENT_IMAGE_LIMIT;
-    for item in items.iter_mut().rev() {
-        sanitize_images(item, supports_images, &mut keep);
+    let mut items = Vec::with_capacity(history.len());
+    for item in history.iter().rev() {
+        if let Some(prepared) = prepare_item(item, supports_images, &mut keep) {
+            items.push(prepared);
+        }
     }
+    items.reverse();
     let mut starts: Vec<usize> = items
         .iter()
         .enumerate()
@@ -630,7 +655,7 @@ pub fn build_request_body(
     provider: ProviderId,
     model: &str,
     instructions: &str,
-    input: &[Value],
+    input: Vec<Value>,
     tools: &[ToolSpec],
     reasoning_effort: Option<&str>,
 ) -> Value {
@@ -646,25 +671,28 @@ pub fn build_request_body(
                     "tools": functions
                 }));
             }
-            full_input.extend(input.iter().cloned());
-            json!({
+            full_input.extend(input);
+            let mut body = json!({
                 "model": model,
                 "instructions": instructions,
-                "input": full_input,
+                "input": [],
                 "store": false,
                 "stream": true,
                 "include": ["reasoning.encrypted_content"]
-            })
+            });
+            body["input"] = Value::Array(full_input);
+            body
         }
         ProviderId::OpenCodeGo => {
             let mut body = json!({
                 "model": model,
                 "instructions": instructions,
-                "input": input,
+                "input": [],
                 "store": false,
                 "stream": true,
                 "include": ["reasoning.encrypted_content"]
             });
+            body["input"] = Value::Array(input);
             if !functions.is_empty() {
                 body["tools"] = Value::Array(functions);
             }
@@ -799,13 +827,7 @@ pub fn parse_provider_error(
     let mut message = None;
     let mut param = None;
     if let Some(json) = parsed.as_ref() {
-        let detail = if let Some(error) = json.get("error") {
-            error
-        } else if json.get("detail").is_some() || json.get("message").is_some() || json.get("code").is_some() || json.get("type").is_some() {
-            json
-        } else {
-            json
-        };
+        let detail = json.get("error").unwrap_or(json);
         let (c, m, p) = error_object_fields(detail);
         code = c;
         message = m;
@@ -955,13 +977,18 @@ impl SseDecoder {
 
     fn feed(&mut self, chunk: &[u8], provider: ProviderId, emit: &mut dyn FnMut(StreamEvent)) -> Result<(), ProviderError> {
         self.bytes.extend_from_slice(chunk);
-        while let Some(index) = self.bytes.iter().position(|byte| *byte == b'\n') {
-            let mut line: Vec<u8> = self.bytes.drain(..=index).collect();
-            line.pop();
+        let mut cursor = 0usize;
+        while let Some(rel) = self.bytes[cursor..].iter().position(|byte| *byte == b'\n') {
+            let end = cursor + rel;
+            let mut line = self.bytes[cursor..end].to_vec();
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
             self.process_line(&line, provider, emit)?;
+            cursor = end + 1;
+        }
+        if cursor > 0 {
+            self.bytes.drain(..cursor);
         }
         Ok(())
     }
@@ -1268,16 +1295,6 @@ pub fn stream_response(
     }
 }
 
-/// Parse a failure (`response.failed` / `error`) event payload if present.
-pub fn error_from_event(provider: ProviderId, status: u16, json: &Value) -> ProviderError {
-    let detail = json
-        .get("response")
-        .and_then(|response| response.get("error"))
-        .or_else(|| json.get("error"))
-        .unwrap_or(json);
-    parse_provider_error(provider, status, b"", Some(detail))
-}
-
 pub fn response_output_items(response: &Value) -> Vec<Value> {
     response
         .get("output")
@@ -1313,27 +1330,6 @@ pub fn response_text(response: &Value) -> String {
     text
 }
 
-pub fn response_reasoning(response: &Value) -> String {
-    let mut chunks = Vec::new();
-    for item in response_output_items(response) {
-        if item.get("type").and_then(Value::as_str) != Some("reasoning") {
-            continue;
-        }
-        for field in ["summary", "content"] {
-            if let Some(parts) = item.get(field).and_then(Value::as_array) {
-                for part in parts {
-                    if let Some(text) = part.get("text").and_then(Value::as_str)
-                        && !text.is_empty()
-                    {
-                        chunks.push(text.to_string());
-                    }
-                }
-            }
-        }
-    }
-    chunks.join("\n")
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolCallRequest {
     pub call_id: String,
@@ -1361,13 +1357,6 @@ pub fn response_tool_calls(response: &Value) -> Vec<ToolCallRequest> {
         });
     }
     calls
-}
-
-pub fn response_usage_total_tokens(response: &Value) -> Option<u64> {
-    response
-        .get("usage")
-        .and_then(|usage| usage.get("total_tokens"))
-        .and_then(Value::as_u64)
 }
 
 #[cfg(test)]
@@ -1421,13 +1410,16 @@ mod tests {
             })
             .expect("completed event");
         assert_eq!(response_text(response), "");
-        assert_eq!(response_reasoning(response), "Let me check page 4.");
+        assert_eq!(
+            response["output"][0]["summary"][0]["text"],
+            "Let me check page 4."
+        );
         let calls = response_tool_calls(response);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].call_id, "call_1");
         assert_eq!(calls[0].name, "get_page_text");
         assert_eq!(calls[0].arguments, "{\"page\":4}");
-        assert_eq!(response_usage_total_tokens(response), Some(42));
+        assert_eq!(response["usage"]["total_tokens"], 42);
     }
 
     #[test]
@@ -1469,7 +1461,7 @@ mod tests {
         let tools = tool_specs(true);
         let input = vec![user_input_item("Explain this", &[], &[])];
         let chatgpt =
-            build_request_body(ProviderId::ChatGpt, "gpt-6.2-sol", "sys", &input, &tools, None);
+            build_request_body(ProviderId::ChatGpt, "gpt-6.2-sol", "sys", input.clone(), &tools, None);
         assert!(chatgpt.get("tools").is_none());
         assert!(chatgpt.get("reasoning").is_none());
         assert_eq!(chatgpt["store"], false);
@@ -1479,7 +1471,7 @@ mod tests {
         assert_eq!(first["role"], "developer");
         assert_eq!(first["tools"].as_array().unwrap().len(), tools.len());
         assert_eq!(chatgpt["input"][1]["role"], "user");
-        let go = build_request_body(ProviderId::OpenCodeGo, "gpt-6.2-sol", "sys", &input, &tools, None);
+        let go = build_request_body(ProviderId::OpenCodeGo, "gpt-6.2-sol", "sys", input.clone(), &tools, None);
         assert_eq!(go["tools"].as_array().unwrap().len(), tools.len());
         assert_eq!(go["input"].as_array().unwrap().len(), 1);
         assert_eq!(go["store"], false);
@@ -1490,7 +1482,7 @@ mod tests {
             ProviderId::ChatGpt,
             "gpt-6.2-sol",
             "sys",
-            &input,
+            input.clone(),
             &tools,
             Some("high"),
         );
@@ -1499,7 +1491,7 @@ mod tests {
             ProviderId::OpenCodeGo,
             "deepseek-v4.1-flash",
             "sys",
-            &input,
+            input.clone(),
             &tools,
             Some("max"),
         );
@@ -1508,7 +1500,7 @@ mod tests {
             ProviderId::OpenCodeGo,
             "deepseek-v4.1-flash",
             "sys",
-            &input,
+            input,
             &tools,
             Some(" "),
         );
@@ -1522,11 +1514,7 @@ mod tests {
 
     #[test]
     fn user_and_tool_output_items_encode_images() {
-        let image = ImageAttachment {
-            name: "crop.png".to_string(),
-            media_type: "image/png".to_string(),
-            base64: "iVBORw0KGgo=".to_string(),
-        };
+        let image = ImageAttachment::new("crop.png", "image/png", "iVBORw0KGgo=");
         let item = user_input_item("What is this?", std::slice::from_ref(&image), &[]);
         assert_eq!(item["content"][0]["type"], "input_text");
         assert_eq!(item["content"][1]["type"], "input_image");
@@ -1553,11 +1541,7 @@ mod tests {
 
     #[test]
     fn user_input_items_encode_text_files_images_and_headers() {
-        let image = ImageAttachment {
-            name: "crop.png".to_string(),
-            media_type: "image/png".to_string(),
-            base64: "iVBORw0KGgo=".to_string(),
-        };
+        let image = ImageAttachment::new("crop.png", "image/png", "iVBORw0KGgo=");
         let file = FileAttachment {
             name: "notes.md".to_string(),
             kind: "Text".to_string(),
@@ -1653,11 +1637,7 @@ mod tests {
 
     #[test]
     fn prepare_input_keeps_history_when_latest_images_are_large() {
-        let big = ImageAttachment {
-            name: "page.png".to_string(),
-            media_type: "image/png".to_string(),
-            base64: "A".repeat(600_000),
-        };
+        let big = ImageAttachment::new("page.png", "image/png", "A".repeat(600_000));
         let history = vec![
             user_input_item("first question", &[], &[]),
             json!({"role": "assistant", "content": "first answer"}),
@@ -1728,15 +1708,6 @@ mod tests {
         assert_eq!(output_items[1]["name"], "get_page_text");
         assert_eq!(output_items[2]["type"], "function_call");
         assert_ne!(output_items[1]["call_id"], output_items[2]["call_id"]);
-
-        // Legacy raw-DSML assistant messages are stripped from requests (and
-        // empty ones are dropped) so old conversations stay usable.
-        let legacy = vec![
-            user_input_item("question", &[], &[]),
-            json!({"role": "assistant", "content": markup}),
-        ];
-        let prepared = prepare_input(&legacy, true);
-        assert_eq!(prepared.len(), 1);
     }
 
     #[test]
@@ -1786,11 +1757,7 @@ mod tests {
 
     #[test]
     fn prepare_input_keeps_newest_images_and_replaces_older_ones() {
-        let image = ImageAttachment {
-            name: "crop.png".to_string(),
-            media_type: "image/png".to_string(),
-            base64: "AAAA".to_string(),
-        };
+        let image = ImageAttachment::new("crop.png", "image/png", "AAAA");
         let mut history = Vec::new();
         for turn in 0..4 {
             history.push(user_input_item(

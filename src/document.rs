@@ -16,7 +16,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub const MAX_CACHED_TEXT_PAGES: usize = 64;
-pub const MAX_UNDO_STEPS: usize = 100;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SaveStatus {
@@ -49,12 +48,8 @@ pub struct Document {
     pub info: Arc<DocumentInfo>,
     pub page_count: usize,
 
-    // Shared marks and undo/redo.
+    /// Shared marks and undo/redo through the app's unified history.
     pub annotations: Vec<Annotation>,
-    undo_stack: Vec<Vec<Annotation>>,
-    redo_stack: Vec<Vec<Annotation>>,
-    /// When attached to the app's unified history, mark edits are recorded
-    /// there instead of in the document-local fallback stacks above.
     shared_history: Option<(Rc<RefCell<History>>, Weak<RefCell<Document>>)>,
 
     // Shared render and text caches.
@@ -96,8 +91,6 @@ impl Document {
             info: Arc::new(info),
             page_count,
             annotations,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
             shared_history: None,
             textures: HashMap::new(),
             texture_clock: 0,
@@ -159,14 +152,6 @@ impl Document {
     // Marks and undo/redo
     // ---------------------------------------------------------------------
 
-    pub fn can_undo(&self) -> bool {
-        !self.undo_stack.is_empty()
-    }
-
-    pub fn can_redo(&self) -> bool {
-        !self.redo_stack.is_empty()
-    }
-
     /// Route mark history into the app-wide unified undo/redo timeline.
     pub fn attach_history(&mut self, history: Rc<RefCell<History>>, weak: Weak<RefCell<Document>>) {
         self.shared_history = Some((history, weak));
@@ -179,13 +164,7 @@ impl Document {
     pub fn push_undo(&mut self, previous: Vec<Annotation>) {
         if let Some((history, weak)) = &self.shared_history {
             history.borrow_mut().record_marks(weak.clone(), previous);
-            return;
         }
-        self.undo_stack.push(previous);
-        if self.undo_stack.len() > MAX_UNDO_STEPS {
-            self.undo_stack.remove(0);
-        }
-        self.redo_stack.clear();
     }
 
     pub fn record_history(&mut self) {
@@ -208,28 +187,11 @@ impl Document {
         let mut pages: HashSet<usize> = self.annotations.iter().map(|a| a.page).collect();
         pages.extend(other.iter().map(|a| a.page));
         for page in pages {
-            self.mark_page_dirty(page);
-        }
-    }
-
-    pub fn undo(&mut self) {
-        let Some(previous) = self.undo_stack.pop() else {
-            return;
-        };
-        let current = std::mem::replace(&mut self.annotations, previous);
-        self.after_history_change(&current);
-        self.redo_stack.push(current);
-    }
-
-    pub fn redo(&mut self) {
-        let Some(next) = self.redo_stack.pop() else {
-            return;
-        };
-        let current = std::mem::replace(&mut self.annotations, next);
-        self.after_history_change(&current);
-        self.undo_stack.push(current);
-        if self.undo_stack.len() > MAX_UNDO_STEPS {
-            self.undo_stack.remove(0);
+            let old: Vec<&Annotation> = other.iter().filter(|a| a.page == page).collect();
+            let new: Vec<&Annotation> = self.annotations.iter().filter(|a| a.page == page).collect();
+            if old != new {
+                self.mark_page_dirty(page);
+            }
         }
     }
 

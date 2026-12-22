@@ -646,7 +646,7 @@ fn worker_pool_renders_mixed_pages_faster_than_sequentially() {
 
     // Parallel: queue all pages on the render manager.
     let mut engine = RenderManager::new(|| {});
-    engine.open_document(bytes);
+    let generation = engine.open_document(bytes);
     let started = Instant::now();
     for index in 0..12 {
         let page_info = info.pages[index];
@@ -657,8 +657,8 @@ fn worker_pool_renders_mixed_pages_faster_than_sequentially() {
             px_h,
         };
         // Urgent pages first, duplicate requests are ignored.
-        assert!(engine.request_render(key, scale, index as i64));
-        assert!(!engine.request_render(key, scale, -100));
+        assert!(engine.request_render_for(generation, key, scale, index as i64));
+        assert!(!engine.request_render_for(generation, key, scale, -100));
     }
     let results = wait_for_pages(&mut engine, 12, Duration::from_secs(30));
     let parallel_wall = started.elapsed().as_secs_f64() * 1000.0;
@@ -701,7 +701,7 @@ fn worker_pool_prioritises_the_page_the_reader_is_looking_at() {
     let info = probe(&bytes).expect("probe");
     let mut engine = RenderManager::new(|| {});
     let workers = engine.worker_count();
-    engine.open_document(bytes);
+    let generation = engine.open_document(bytes);
 
     let mut keys = Vec::new();
     for index in 0..14 {
@@ -710,10 +710,10 @@ fn worker_pool_prioritises_the_page_the_reader_is_looking_at() {
         keys.push((RenderKey { page: index, px_w, px_h }, scale));
     }
     for (index, (key, scale)) in keys.iter().enumerate().skip(1) {
-        assert!(engine.request_render(*key, *scale, 100 + index as i64));
+        assert!(engine.request_render_for(generation, *key, *scale, 100 + index as i64));
     }
     let started = Instant::now();
-    assert!(engine.request_render(keys[0].0, keys[0].1, 0));
+    assert!(engine.request_render_for(generation, keys[0].0, keys[0].1, 0));
 
     let results = wait_for_pages(&mut engine, 14, Duration::from_secs(30));
     let elapsed = started.elapsed().as_secs_f64() * 1000.0;

@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! jpdf-cli info  <pdf>
+//! jpdf-cli text  <pdf> <page> [chars]
 //! jpdf-cli render <pdf> <page> <width_px> <out.png>
 //! jpdf-cli bench <pdf> [pages] [width_px]
 //! ```

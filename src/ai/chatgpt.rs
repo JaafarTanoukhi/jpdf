@@ -69,12 +69,19 @@ fn parse_discovery(data: &Value, models: &str, responses: &str) -> Result<ChatGp
     if issuer != ISSUER {
         return Err("ChatGPT sign-in configuration couldn't be verified.".to_string());
     }
+    let same_origin = |value: &str| -> bool {
+        let Some(rest) = value.strip_prefix("https://") else {
+            return false;
+        };
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        host.eq_ignore_ascii_case("auth.openai.com")
+    };
     let field = |name: &str| -> Result<String, String> {
         let value = data
             .get(name)
             .and_then(Value::as_str)
             .ok_or_else(|| "ChatGPT sign-in configuration is incomplete.".to_string())?;
-        if !value.starts_with(ISSUER) {
+        if !same_origin(value) {
             return Err("ChatGPT sign-in configuration points to an unexpected server.".to_string());
         }
         Ok(value.to_string())
@@ -86,7 +93,7 @@ fn parse_discovery(data: &Value, models: &str, responses: &str) -> Result<ChatGp
         .get("revocation_endpoint")
         .and_then(Value::as_str)
         .map(|value| {
-            if value.starts_with(ISSUER) {
+            if same_origin(value) {
                 Ok(value.to_string())
             } else {
                 Err("ChatGPT sign-in configuration points to an unexpected server.".to_string())

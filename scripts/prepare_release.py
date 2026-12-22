@@ -59,12 +59,28 @@ def replace_package_version(cargo: str, version: str) -> str:
     return cargo[: package.start("body")] + body + cargo[package.end("body") :]
 
 
+def ensure_notes_heading(notes: str, version: str) -> str:
+    lines = notes.splitlines()
+    if not lines or not re.fullmatch(r"What's new in jpdf v\d+\.\d+\.\d+", lines[0]):
+        raise ValueError(
+            'RELEASE_NOTES.md must start with a "What\'s new in jpdf vX.Y.Z" heading.'
+        )
+    lines[0] = f"What's new in jpdf v{version}"
+    return "\n".join(lines) + "\n"
+
+
 def prepare_release(root: Path) -> str:
     cargo_path = root / "Cargo.toml"
     cargo = cargo_path.read_text(encoding="utf-8")
     current = current_version(cargo)
     tags = [tag for tag in git("tag", "--list").splitlines() if re.fullmatch(r"v\d+\.\d+\.\d+", tag)]
     previous_tag = max(tags, key=parse_version) if tags else None
+    if previous_tag is not None:
+        head = git("rev-parse", "HEAD")
+        if head == git("rev-parse", previous_tag) and parse_version(current) <= parse_version(previous_tag):
+            raise RuntimeError(
+                f"Nothing new to release: HEAD is already tagged {previous_tag}."
+            )
     version = next_version(current, previous_tag)
     cargo_path.write_text(replace_package_version(cargo, version), encoding="utf-8")
 
@@ -76,6 +92,8 @@ def prepare_release(root: Path) -> str:
         lines = [f"What's new in jpdf v{version}", ""]
         lines.extend(f"- {subject}" for subject in subjects)
         notes_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    else:
+        notes_path.write_text(ensure_notes_heading(notes, version), encoding="utf-8")
 
     return version
 

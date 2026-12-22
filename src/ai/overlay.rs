@@ -10,7 +10,7 @@ use crate::model::{NormPoint, NormRect};
 pub enum OverlayKind {
     Rectangle {
         rect: NormRect,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
     Highlight {

@@ -172,7 +172,7 @@ impl EventSink<'_> {
     }
 }
 
-fn auth_failure(provider: ProviderId, message: String) -> ProviderError {
+fn auth_failure(message: String) -> ProviderError {
     let lower = message.to_ascii_lowercase();
     let retryable = lower.contains("couldn't reach")
         || lower.contains("temporarily unavailable")
@@ -180,14 +180,6 @@ fn auth_failure(provider: ProviderId, message: String) -> ProviderError {
         || lower.contains("can't refresh yet");
     let kind = if retryable {
         ProviderErrorKind::Server
-    } else if lower.contains("settings → ai")
-        || lower.contains("sign in")
-        || lower.contains("api key")
-        || lower.contains("open code go")
-    {
-        ProviderErrorKind::Auth
-    } else if provider == ProviderId::ChatGpt {
-        ProviderErrorKind::Auth
     } else {
         ProviderErrorKind::Auth
     };
@@ -208,10 +200,10 @@ fn resolve_request(
             let endpoints = match backend.chatgpt_endpoints.clone() {
                 Some(endpoints) => endpoints,
                 None => ChatGptEndpoints::production()
-                    .map_err(|message| auth_failure(ProviderId::ChatGpt, message))?,
+                    .map_err(auth_failure)?,
             };
             let token = chatgpt::access_token_with(&backend.store, &endpoints, None)
-                .map_err(|message| auth_failure(ProviderId::ChatGpt, message))?;
+                .map_err(auth_failure)?;
             Ok(responses::request_config(
                 ProviderId::ChatGpt,
                 &token,
@@ -223,13 +215,12 @@ fn resolve_request(
             let secrets = backend
                 .store
                 .load()
-                .map_err(|message| auth_failure(ProviderId::OpenCodeGo, message))?;
+                .map_err(auth_failure)?;
             let key = secrets
                 .go_api_key
                 .filter(|key| !key.trim().is_empty())
                 .ok_or_else(|| {
                     auth_failure(
-                        ProviderId::OpenCodeGo,
                         "OpenCode Go isn't connected. Add a personal API key in Settings → AI.".to_string(),
                     )
                 })?;
@@ -418,7 +409,7 @@ pub fn run(job: AgentJob) {
             backend.provider,
             &backend.model,
             final_instructions.as_deref().unwrap_or(&instructions),
-            &input_for_request,
+            input_for_request,
             offered,
             (!backend.reasoning_effort.is_empty()).then_some(backend.reasoning_effort.as_str()),
         );

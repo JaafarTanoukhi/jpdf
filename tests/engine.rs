@@ -98,11 +98,11 @@ fn worker_pool_renders_pages_and_text() {
         px_w,
         px_h,
     };
-    assert!(engine.request_render(key, scale, 0));
+    assert!(engine.request_render_for(generation, key, scale, 0));
     // The same bitmap is never queued twice.
-    assert!(!engine.request_render(key, scale, 0));
-    assert!(engine.request_text(0, 0));
-    assert!(!engine.request_text(0, 0));
+    assert!(!engine.request_render_for(generation, key, scale, 0));
+    assert!(engine.request_text_for(generation, 0, 0));
+    assert!(!engine.request_text_for(generation, 0, 0));
 
     let mut page: Option<Result<jpdf::engine::RenderedPage, String>> = None;
     let mut text = None;
@@ -196,12 +196,12 @@ fn closing_a_document_drops_old_results() {
     assert_eq!(generation, 1);
     let (scale, px_w, px_h) = render_target(&info.pages[0], 1.0);
     let key = RenderKey { page: 0, px_w, px_h };
-    assert!(engine.request_render(key, scale, 0));
-    assert!(engine.request_text(0, 0));
+    assert!(engine.request_render_for(generation, key, scale, 0));
+    assert!(engine.request_text_for(generation, 0, 0));
     engine.close_generation(generation);
     assert!(!engine.is_generation_open(generation));
-    assert!(!engine.request_render(key, scale, 0));
-    assert!(!engine.request_text(0, 0));
+    assert!(!engine.request_render_for(generation, key, scale, 0));
+    assert!(!engine.request_text_for(generation, 0, 0));
     // Results from the closed generation are never delivered.
     let deadline = Instant::now() + Duration::from_millis(600);
     while Instant::now() < deadline {
@@ -298,21 +298,19 @@ fn multiple_documents_render_independently() {
     assert_eq!((pages, texts), (2, 2));
     assert!(!engine.has_pending());
 
-    // Closing one document leaves the other open and working, while the
-    // compatibility wrappers keep targeting the most recent document.
+    // Closing one document leaves the other open and working.
     let (scale, px_w, px_h) = render_target(&info.pages[0], 1.0);
     let key = RenderKey { page: 0, px_w, px_h };
     assert!(engine.request_render_for(first, key, scale, -100));
     assert!(engine.request_text_for(first, 0, -100));
-    assert!(engine.request_render(key, scale, 0));
-    assert!(engine.request_text(0, 0));
+    assert!(engine.request_render_for(second, key, scale, 0));
+    assert!(engine.request_text_for(second, 0, 0));
     engine.close_generation(first);
     assert!(!engine.is_generation_open(first));
     assert!(engine.is_generation_open(second));
     assert!(!engine.request_render_for(first, key, scale, 0));
     assert!(!engine.request_text_for(first, 0, 0));
-    assert!(engine.is_page_pending(&key));
-    assert!(engine.is_text_pending(0));
+    assert!(engine.has_pending());
 
     let mut got_page = false;
     let mut got_text = false;
@@ -346,9 +344,8 @@ fn multiple_documents_render_independently() {
     std::thread::sleep(Duration::from_millis(250));
     assert!(engine.drain().is_empty(), "no late results from the closed generation");
 
-    // Compatibility close closes every remaining document.
-    engine.close_document();
+    engine.close_generation(second);
     assert!(!engine.is_generation_open(second));
-    assert!(!engine.request_render(key, scale, 0));
+    assert!(!engine.request_render_for(second, key, scale, 0));
     assert!(!engine.has_pending());
 }
