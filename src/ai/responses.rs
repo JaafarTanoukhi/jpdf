@@ -20,7 +20,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 const USER_AGENT: &str = concat!("jpdf/", env!("CARGO_PKG_VERSION"));
 const STREAM_STOP: &str = "__jpdf_stream_stop__";
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImageAttachment {
     pub name: String,
     pub media_type: String,
@@ -504,7 +504,20 @@ pub const MAX_INPUT_CHARS: usize = 400_000;
 const RECENT_IMAGE_LIMIT: usize = 2;
 
 fn prepare_item(item: &Value, supports_images: bool, keep: &mut usize) -> Option<Value> {
-    if item.get("type").and_then(Value::as_str) == Some(TURN_TIMING_ITEM_TYPE) {
+    let item_type = item.get("type").and_then(Value::as_str);
+    if item_type == Some(TURN_TIMING_ITEM_TYPE) {
+        return None;
+    }
+    if let Some(kind) = item_type
+        && super::workflow::is_local_workflow_item_type(Some(kind))
+    {
+        if kind == super::workflow::HIDDEN_USER_ITEM_TYPE {
+            let content = item.get("content").and_then(Value::as_str).unwrap_or("");
+            if content.trim().is_empty() {
+                return None;
+            }
+            return Some(json!({ "role": "user", "content": content }));
+        }
         return None;
     }
     let Value::Object(map) = item else {
@@ -1754,6 +1767,74 @@ mod tests {
         assert_eq!(prepared[0]["role"], "user");
         assert_eq!(prepared[1]["content"], "Answer");
         assert_eq!(prepared[2]["role"], "user");
+    }
+
+    #[test]
+    fn prepare_input_strips_workflow_markers_and_converts_hidden_prompts() {
+        let history = vec![
+            user_input_item("Explain page 2", &[], &[]),
+            crate::ai::workflow::presentation_history_item(
+                &crate::ai::workflow::PresentationDeck {
+                    id: "deck-1".to_string(),
+                    title: "Deck".to_string(),
+                    document_path: "C:\\Books\\Bio.pdf".to_string(),
+                    document_title: "Bio".to_string(),
+                    slides: Vec::new(),
+                    created_at: 1,
+                },
+            ),
+            crate::ai::workflow::quiz_setup_history_item("quiz-1"),
+            crate::ai::workflow::hidden_turn_history_item(),
+            crate::ai::workflow::hidden_user_history_item("Generate the next question."),
+            json!({
+                "type": "function_call",
+                "call_id": "call_q",
+                "name": "quiz_ask_question",
+                "arguments": "{}"
+            }),
+            json!({
+                "type": "function_call_output",
+                "call_id": "call_q",
+                "output": "Question 1 is shown."
+            }),
+            json!({"role": "assistant", "content": "internal note"}),
+            crate::ai::workflow::quiz_attempt_history_item("quiz-1", "attempt-1"),
+            crate::ai::workflow::hidden_user_history_item("Grade the answer."),
+            user_input_item("Next visible question", &[], &[]),
+        ];
+        let prepared = prepare_input(&history, true);
+        assert!(
+            prepared.iter().all(|item| {
+                item.get("type")
+                    .and_then(Value::as_str)
+                    .is_none_or(|kind| !kind.starts_with("jpdf_"))
+            }),
+            "{prepared:?}"
+        );
+        let user_texts: Vec<&str> = prepared
+            .iter()
+            .filter(|item| item.get("role").and_then(Value::as_str) == Some("user"))
+            .filter_map(|item| item.get("content").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            user_texts,
+            vec![
+                "Explain page 2",
+                "Generate the next question.",
+                "Grade the answer.",
+                "Next visible question"
+            ]
+        );
+        assert!(
+            prepared
+                .iter()
+                .any(|item| item["output"] == "Question 1 is shown.")
+        );
+        assert!(
+            prepared
+                .iter()
+                .any(|item| item["content"] == "internal note")
+        );
     }
 
     #[test]

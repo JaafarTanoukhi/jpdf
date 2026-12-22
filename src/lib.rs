@@ -6,6 +6,7 @@
 
 pub mod ai;
 pub mod ai_ui;
+pub mod ai_workflow_ui;
 pub mod app;
 pub mod covers;
 pub mod document;

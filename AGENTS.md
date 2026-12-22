@@ -102,7 +102,7 @@ checkout.
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo check --all-targets          # must finish with 0 warnings
-cargo test -- --test-threads=1     # 205 tests: 189 lib + 7 engine + 6 perf + 3 real books
+cargo test -- --test-threads=1     # 217 tests: 201 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 8 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -573,6 +573,99 @@ direct overlay tools. Tool errors are persisted as `Error: ...` outputs so reloa
 transcripts show Failed. Go is designed for coding agents and monitors abuse: keep
 jpdf's UA + stable session header intact.
 
+**AI workflows (`@presentation`, `@quiz`) and custom instructions:** the AI
+composer has an `@` workflow picker (at a word boundary, typing `@` and
+optional letters opens a 304 px `popover_frame` listing matching
+`@presentation` / `@quiz` rows; Up/Down changes the highlight, Tab/Enter or a
+click selects, Esc/click-outside suppresses it until the next edit; Space just
+leaves plain text). Only a selected mention is a workflow: it inserts the exact
+token + space as a highlighted `accent_soft` / `accent_text` `ui_medium` run in
+the composer via the custom layouter, tracked by byte range so edits elsewhere
+shift it, edits touching it clear the highlight, and only one mention is
+active; plain typed `@presentation` / `@quiz` text stays ordinary text and is
+sent normally. On send the mention is cleared and the turn runs in that
+workflow mode; if the model asks for missing information without producing the
+workflow output, the mode is stored as a `pending` workflow state row so the
+next user reply continues it (until output is produced, an explicit mention
+overrides it, or the conversation is deleted). Chat tabs, workspace tabs,
+splits, pop-outs, deferred drafts and the title tool are unchanged.
+
+**`@presentation`:** the model builds a deck incrementally through hidden
+tools `presentation_start` (title + optional open-workspace PDF; never a
+library-only book), `presentation_add_slides` (1–4 slides per call, 20 tool
+rounds max; each slide has a Markdown/LaTeX chat explanation, a 1-based page,
+optional focus/rectangles, highlights by exact text phrase or normalized rect
+and notes; text highlights are resolved/validated on the background
+`PdfWorker` via `PdfJob::ResolveSlides`, which also clamps geometry and places
+default note positions and the focus point; invalid text/geometry returns a
+clear tool error so the model retries) and `presentation_finish`. Completed
+decks are stored in history as local-only `jpdf_presentation` items (stripped
+from provider requests by `prepare_item`, rendered by `parse_history` as a
+presentation card) containing ordered slides with resolved overlays and focus.
+On completion the deck opens slide 1 in a dedicated **AI presentation tab**:
+a temporary PDF tab in the active PDF pane with `RobotTab` metadata, no crown
+and no close X — the close slot paints `Icon::Robot` instead with tooltip "AI
+presentation tab" and the tab cannot be dragged, closed or popped out. It
+never becomes the document's main/progress-writing tab, never overwrites saved
+reading progress, views or `workspace.json` / `book_layouts`, and renders only
+the current slide's overlays through `ai_active_presentation_overlays()` (the
+other tabs of the same PDF keep their normal conversation overlays). The slide
+target calls `Viewer::go_to_presentation_target(page, focus)`, which
+deterministically re-centers the page/focus on every slide change; navigating
+from the chat card while another tab is active updates the presentation tab's
+pending target without stealing focus back. The transcript card shows the
+deck title, slide/page counter and the current slide's scoped explanation plus
+Previous / Next / Done (Replay after finishing); per-deck progress (`slide`,
+`done`) lives in `ai_workflow_state` and survives restarts. Done closes the
+robot tab and restores the pane/tab/zoom focus that was active before the deck
+opened; controls stay in the transcript and reopening/navigating reopens the
+robot tab at that slide. The presentation tab supports normal viewer
+scroll/zoom/rotation/selection.
+
+**`@quiz`:** the model must call `quiz_create` only after it knows at least
+what pages or concepts to quiz on; otherwise it asks first (the pending
+workflow state continues the mode on the user's reply). `quiz_create` creates
+a `QuizSetup` (`ai_workflow_state` kind `quiz_setup`) rendered as a setup card
+whose `Start quiz` button is always present, so the user can start another
+attempt with the same title/scope/instructions at any time. Each click creates
+a new `QuizAttempt` (kind `quiz_attempt`) with a local history marker
+`jpdf_quiz_attempt` and runs hidden AI turns that never show a Working
+bubble, focus change, scroll jump, chat bubbles or tool rows: local
+`jpdf_hidden_turn` markers and `jpdf_hidden_user` prompt items are converted to
+user messages and stripped from provider requests by `prepare_item`, skipped
+by `parse_history` until the next visible user message or workflow marker, and
+excluded from the search index. Live tools are `quiz_ask_question`
+(`prompt`, canonical `answer`, optional `explanation`, `options` + `multiple`,
+and up to 2 page/region `images` rendered on the background worker via
+`PdfJob::RenderQuizImage` and stored in the attempt) and `quiz_record_grade`
+(`correct` then the same turn must ask a fresh next question; `wrong` records
+an optional hint and stops, offering UI `Try again` / `Show answer`).
+Questions are endless, grounded in the conversation book's concepts, and
+prompts can use Markdown/LaTeX. The attempt card supports free-text or
+multiple-choice answers, Submit, tick-only correct feedback, wrong hint with
+Try again / Show answer, and footer Previous / Next / Finish quiz; Next is
+disabled until a question is resolved (or with zero questions to retry),
+Finish cancels any running hidden turn, and finished attempts remain in the
+transcript as reviewable saved cards with Previous/Next over every answer,
+verdict, canonical answer and explanation. Loading clears stale pending flags
+and returns an active ungraded submission to editable state; failed/cancelled
+grading reverts the submission and shows an inline error. Hidden turns use
+`tools::quiz_question_prompt` / `tools::quiz_grade_prompt` (+ general and
+quiz custom instructions) and the base PDF tools so the model can inspect the
+book.
+
+**Custom instructions:** Settings → AI adds a fourth row `Custom instructions`
+(caption mentions chat, presentations and quizzes; secondary `Edit` button)
+opening an in-page subpage (`AiUiState.instructions_open`, like the AI
+providers subpage) with three autosaved multiline fields —
+`Settings.ai_custom_instructions` (General, added to every AI conversation
+and workflow turn), `ai_presentation_instructions` (added to `@presentation`
+prompts) and `ai_quiz_instructions` (added to `@quiz` setup/question/grading
+prompts). They are appended as user custom-instruction sections via
+`tools::general_custom_instructions_prompt` / workflow prompt helpers and
+cannot override built-in tools or safety. Subpage state resets when leaving
+Settings/Settings nav.
+
 Marks are stored in normalized natural-page coordinates; rendering rotation is applied
 at paint time only. The Analysis Book's text layer is garbled because of the PDF's own
 Type 3 fonts — treat that as expected, not a bug in jpdf.
@@ -674,10 +767,11 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | --- | --- |
 | `src/theme.rs` | `Palette` tokens, `metrics::*`, `fonts::*` (bundled Source Sans 3 + Consolas hints/code), `install_fonts`, egui `Visuals` + style, WCAG helpers and design-system tests. |
 | `src/widgets.rs` | Standard components: `button`, `icon_button`, `rail_button`, `toolbar_button`, `segmented`, `scroll_layout_switch` (split Scroll button + direction dropdown), `switch`, `swatch_dot`, `menu_item`, `check_item`, `popover_frame`, `paint_truncated`, `paint_clamped`, width helpers. |
-| `src/icons.rs` | 24-unit vector icons painted with egui shapes (includes `Crown` for main tabs). Add new icons here (update `Icon::COUNT`). |
+| `src/icons.rs` | 24-unit vector icons painted with egui shapes (includes `Crown` for main tabs and `Robot` for the AI presentation tab). Add new icons here (update `Icon::COUNT`). |
 | `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates, AI, and the AI providers subpage); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing; `+` starts a fresh unsaved AI chat tab on AI panes or opens the PDF picker on PDF tabs), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon for PDF panes; conversation-title top bar with AI transcript zoom and a quiet AI status bar on AI panes), AI chat UI/compact composer, click-to-view image lightbox modal, searchable conversations popover, deferred draft conversations + AI title tool, duplicate-tab sync, multi-kind attachment pipeline and chips, conversation lifecycle, agent-event and PDF-tool dispatch, modals; open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
-| `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction, attached-file block headers + persistence markers), `agent.rs` (background turn loop + tool round-trips, hidden first-turn title tool/event), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/render/highlight worker + attachment text extraction), `tools.rs` (PDF tool schemas/prompt, title tool + sanitizer), `overlay.rs` (temporary overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
-| `src/ai_ui.rs` | AI transcript parser (`parse_history`, splitting attached-file blocks into chips), hand-rolled Markdown + LaTeX math renderer, background PNG decode + bounded LRU thumbnail texture cache with clickable thumbnails, model picker row, tool-name formatting. |
+| `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction, attached-file block headers + persistence markers, local workflow item stripping/hidden prompt conversion), `agent.rs` (background turn loop + tool round-trips, hidden first-turn title tool/event, extra workflow tools + configurable tool-round limit), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/render/highlight worker, presentation slide resolver and quiz image renderer + attachment text extraction), `tools.rs` (PDF tool schemas/prompt, title tool + sanitizer, presentation/quiz workflow tool schemas and prompts, custom instruction prompt helpers), `workflow.rs` (presentation/quiz state structs, history marker types, workflow argument parsers and tests), `overlay.rs` (temporary overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
+| `src/ai_workflow_ui.rs` | `@presentation` and `@quiz` transcript cards (presentation Previous/Next/Done/Replay card, permanent Start quiz setup card, interactive quiz attempt card with inputs, options, images, tick/wrong feedback, Try again / Show answer, Previous/Next/Finish quiz and finished review) plus `QuizInputDraft`. |
+| `src/ai_ui.rs` | AI transcript parser (`parse_history`, splitting attached-file blocks into chips, workflow cards and hidden turns), hand-rolled Markdown + LaTeX math renderer, background PNG decode + bounded LRU thumbnail texture cache with clickable thumbnails, model picker row, tool-name formatting. |
 | `src/history.rs` | Unified app undo/redo timeline: `HistoryEntry` (shared mark edits, scoped `ViewChange`s with `ViewSnapshot`s, `SelectionSnapshot` for active pane/tab/pop-out + `zoom_focus`), lazy coalescing (`close_pending`), `UndoCategories` ("Undo/Redo applies on") and pruning. |
 | `src/viewer.rs` | One view: stage painting, layout/anchor math, scroll engine, preview lookup, selection, markup tools, note popover, selection bar, scrollbars, per-view requests. |
 | `src/document.rs` | Shared per-PDF `Document` (`Rc<RefCell<Document>>`): book info, normalized marks, shared mark history routed into the app timeline via `attach_history`, shared page texture LRU, text-layer cache, failed-page sets, save state and dirty pages; unions desired render/text sets across views. |
@@ -689,7 +783,7 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/update.rs` | Update rules: GitHub release parsing, strict `vMAJOR.MINOR.PATCH` comparison, bundled release notes, `updates.json` state, verified download + staging, PowerShell updater script + hidden launch. |
 | `src/http.rs` + `src/sha256.rs` | WinHTTP FFI client (TLS, system proxy, redirects, buffered GET/POST, 64 KiB streaming and cancellable SSE streams) and a dependency-free SHA-256 for asset digest checks and OAuth PKCE. Windows-only (no cfg stubs). |
 | `src/engine/` | Worker pool, generation-aware multi-document job queue (`open_document`/`close_generation`/`request_render_for`/`request_text_for`/`retain_desired_multi`/`drain_limited`), hayro wrapper, compact text layer. |
-| `src/model.rs`, `src/storage.rs` | Marks, rotations, zoom/layout types, SQLite schema/API (books/progress, marks, settings incl. import preference + Recents + shortcut-change safety + custom Library folder + AI defaults, per-book layouts `book_layouts`, AI conversations/state `ai_conversations` incl. `effort` + `search_text` index + `ai_conversation_state`, fresh schema creation with no migrations, ranked local conversation search, `rekey_book` and `move_library_paths`). |
+| `src/model.rs`, `src/storage.rs` | Marks, rotations, zoom/layout types, SQLite schema/API (books/progress, marks, settings incl. import preference + Recents + shortcut-change safety + custom Library folder + AI defaults/custom instructions, per-book layouts `book_layouts`, AI conversations/state `ai_conversations` incl. `effort` + `search_text` index + `ai_conversation_state`, workflow persistence `ai_workflow_state`, fresh schema creation with no migrations, ranked local conversation search, `rekey_book` and `move_library_paths`). |
 | `build.rs` + `assets/jpdf.ico` + `examples/gen_icon.rs` | Build-time Windows resources (icon + version info via build-only `winresource`); `cargo run --release --example gen_icon` regenerates the multi-size `.ico` from `src/icon.rs`. |
 | `assets/fonts/` | Bundled Source Sans 3 Regular / SemiBold / Bold (OFL, licence in `OFL.txt`) embedded into `jpdf.exe` by `theme::install_fonts`. |
 | `installer/jpdf.iss` + `installer/build.ps1` | Inno Setup 6.3+ per-user installer (PDF handler registration, uninstaller, default-app prompt) and one-command build to `dist\jpdf.exe` + `dist\jpdf-setup-<version>.exe`. |
@@ -994,7 +1088,7 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   with title + caption and a right-aligned control (`switch`, `segmented`,
   `cache_slider`, `undo_categories_picker`). Group labels are sentence-case
   muted ui_medium, not all-caps.
-  Groups: AI (three rows only: `Providers` with a quiet summary caption ("No
+  Groups: AI (four rows: `Providers` with a quiet summary caption ("No
   providers connected." / "ChatGPT plan connected." / "OpenCode Go connected." /
   "ChatGPT plan and OpenCode Go connected." / "ChatGPT plan needs sign-in.";
   only the active ChatGPT profile counts as connected when `status == Connected`
@@ -1006,7 +1100,10 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   disabled/greyed with hover tooltip "Choose a default model first." when no
   default model is selected; caption "Used for new AI conversations when the
   model supports it."; stored as `Settings.ai_default_effort`, empty = Auto;
-  changing Default model clears an effort the new model does not report)),
+  changing Default model clears an effort the new model does not report), and
+  `Custom instructions` (quiet summary caption, Secondary `Edit` button opening
+  the autosaved General / Presentation / Quiz instruction subpage described in
+  the AI workflow section)),
   Reading (Reopen where I left off, Remember view for each book,
   Remember tabs and splits for each book, Reopen last session on launch
   default off / "Restore open tabs, splits and pop-outs at launch. Off starts in

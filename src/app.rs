@@ -15,7 +15,12 @@ use crate::ai::responses::{self, FileAttachment, ImageAttachment};
 use crate::ai::store::{CredentialStore, ProfileStatus};
 use crate::ai::tools::{self, ToolReply};
 use crate::ai::util;
+use crate::ai::workflow::{
+    self, PendingWorkflow, PresentationDeck, PresentationProgress, PresentationSlide, QuizAttempt,
+    QuizAttemptStatus, QuizQuestion, QuizSetup, QuizVerdict, WorkflowKind,
+};
 use crate::ai_ui::{self, ChatEntry, LiveTurn};
+use crate::ai_workflow_ui::{self, PresentationCardAction, QuizCardAction, QuizInputDraft};
 use crate::covers::CoverLoader;
 use crate::document::Document;
 use crate::engine::{self, RenderManager, RenderResult};
@@ -316,11 +321,20 @@ enum LibraryDialog {
     },
 }
 
+/// Marker for the temporary, non-closable AI presentation tab.
+#[derive(Clone, Debug)]
+struct RobotTab {
+    deck_id: String,
+    conversation_id: String,
+}
+
 /// One open editor view: a shared document plus this tab's own camera/tool
 /// state. All tabs over the same PDF hold clones of the same `Document`.
 struct Tab {
     doc: Rc<RefCell<Document>>,
     viewer: Viewer,
+    /// Present only for the AI-owned presentation tab (robot face, no X).
+    robot: Option<RobotTab>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -414,6 +428,8 @@ struct AiUiState {
     go_models_open: bool,
     /// Settings is showing the dedicated AI providers subpage.
     providers_open: bool,
+    /// Settings is showing the AI custom instructions subpage.
+    instructions_open: bool,
 }
 
 impl AiUiState {
@@ -676,7 +692,10 @@ fn ai_work_entry_ui(
                 failed,
             );
         }
-        ChatEntry::User { .. } => {}
+        ChatEntry::User { .. }
+        | ChatEntry::Presentation(_)
+        | ChatEntry::QuizSetup { .. }
+        | ChatEntry::QuizAttempt { .. } => {}
     }
 }
 
@@ -719,7 +738,10 @@ fn ai_assistant_turn_ui(
                         || (Some(index) != final_index && !text.trim().is_empty())
                 }
                 ChatEntry::ToolCall { .. } => true,
-                ChatEntry::User { .. } => false,
+                ChatEntry::User { .. }
+                | ChatEntry::Presentation(_)
+                | ChatEntry::QuizSetup { .. }
+                | ChatEntry::QuizAttempt { .. } => false,
             }
         });
     if duration_ms.is_some() || has_work {
@@ -822,6 +844,269 @@ fn ai_live_turn_ui(
     ui.add_space(8.0);
 }
 
+/// A selected `@presentation` / `@quiz` token in the AI composer. Byte range
+/// inside `AiTab.composer_text`; tracking survives edits outside the range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ComposerMention {
+    kind: WorkflowKind,
+    start: usize,
+    end: usize,
+}
+
+#[derive(Clone, Debug)]
+struct MentionQuery {
+    /// Byte offset of the `@` starting the query.
+    start: usize,
+    /// Byte offset of the caret ending the query.
+    end: usize,
+    query: String,
+}
+
+fn char_to_byte(text: &str, char_index: usize) -> Option<usize> {
+    if char_index == 0 {
+        return Some(0);
+    }
+    text.char_indices()
+        .nth(char_index)
+        .map(|(byte, _)| byte)
+        .or_else(|| (text.chars().count() == char_index).then_some(text.len()))
+}
+
+fn mention_boundary_ok(text: &str, mention: ComposerMention) -> bool {
+    text.get(mention.start..mention.end) == Some(mention.kind.token())
+        && (mention.start == 0
+            || text[..mention.start]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace))
+        && (mention.end == text.len()
+            || text[mention.end..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace))
+}
+
+fn mention_query_at(
+    text: &str,
+    caret_char: usize,
+    mention: Option<ComposerMention>,
+) -> Option<MentionQuery> {
+    let caret_byte = char_to_byte(text, caret_char)?;
+    if let Some(mention) = mention
+        && caret_byte > mention.start
+        && caret_byte <= mention.end
+    {
+        return None;
+    }
+    let prefix = &text[..caret_byte];
+    let at = prefix.rfind('@')?;
+    if let Some(mention) = mention
+        && at >= mention.start
+        && at < mention.end
+    {
+        return None;
+    }
+    if at > 0
+        && !text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace)
+    {
+        return None;
+    }
+    let query = &text[at + 1..caret_byte];
+    if query.len() > 24 || !query.chars().all(|ch| ch.is_ascii_alphabetic()) {
+        return None;
+    }
+    Some(MentionQuery {
+        start: at,
+        end: caret_byte,
+        query: query.to_ascii_lowercase(),
+    })
+}
+
+fn mention_candidates(query: &str) -> Vec<WorkflowKind> {
+    [WorkflowKind::Presentation, WorkflowKind::Quiz]
+        .into_iter()
+        .filter(|kind| kind.token()[1..].starts_with(query))
+        .collect()
+}
+
+fn sync_composer_mention(tab: &mut AiTab, old_text: &str) {
+    let new_text = &tab.composer_text;
+    let Some(mention) = tab.mention else {
+        return;
+    };
+    if old_text == new_text {
+        if !mention_boundary_ok(new_text, mention) {
+            tab.mention = None;
+        }
+        return;
+    }
+    let token = mention.kind.token();
+    if old_text.get(mention.start..mention.end) != Some(token) {
+        tab.mention = None;
+        return;
+    }
+    let old_bytes = old_text.as_bytes();
+    let new_bytes = new_text.as_bytes();
+    let max_prefix = old_bytes.len().min(new_bytes.len());
+    let mut prefix = 0;
+    while prefix < max_prefix && old_bytes[prefix] == new_bytes[prefix] {
+        prefix += 1;
+    }
+    while prefix > 0 && (!old_text.is_char_boundary(prefix) || !new_text.is_char_boundary(prefix)) {
+        prefix -= 1;
+    }
+    let old_rest = &old_bytes[prefix..];
+    let new_rest = &new_bytes[prefix..];
+    let max_suffix = old_rest.len().min(new_rest.len());
+    let mut suffix = 0;
+    while suffix < max_suffix
+        && old_rest[old_rest.len() - 1 - suffix] == new_rest[new_rest.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    while suffix > 0
+        && (!old_text.is_char_boundary(old_text.len() - suffix)
+            || !new_text.is_char_boundary(new_text.len() - suffix))
+    {
+        suffix -= 1;
+    }
+    let old_edit_start = prefix;
+    let old_edit_end = old_text.len() - suffix;
+    let delta = new_text.len() as isize - old_text.len() as isize;
+    let moved = if old_edit_end <= mention.start {
+        Some((
+            (mention.start as isize + delta) as usize,
+            (mention.end as isize + delta) as usize,
+        ))
+    } else if old_edit_start >= mention.end {
+        Some((mention.start, mention.end))
+    } else {
+        None
+    };
+    let Some((start, end)) = moved else {
+        tab.mention = None;
+        return;
+    };
+    let next = ComposerMention {
+        kind: mention.kind,
+        start,
+        end,
+    };
+    if mention_boundary_ok(new_text, next) {
+        tab.mention = Some(next);
+    } else {
+        tab.mention = None;
+    }
+}
+
+/// Replace `start..end` in the composer with a selected workflow token and
+/// place the caret after it.
+fn apply_composer_mention(
+    ctx: &egui::Context,
+    tab_id: TabId,
+    tab: &mut AiTab,
+    kind: WorkflowKind,
+    start: usize,
+    end: usize,
+) -> bool {
+    if start > end
+        || end > tab.composer_text.len()
+        || !tab.composer_text.is_char_boundary(start)
+        || !tab.composer_text.is_char_boundary(end)
+    {
+        return false;
+    }
+    let replacement = format!("{} ", kind.token());
+    let caret_chars = tab.composer_text[..start].chars().count() + replacement.chars().count();
+    tab.composer_text.replace_range(start..end, &replacement);
+    let mention_end = start + kind.token().len();
+    tab.mention = Some(ComposerMention {
+        kind,
+        start,
+        end: mention_end,
+    });
+    tab.mention_index = 0;
+    tab.mention_suppressed = false;
+    let composer_id = Id::unique(("jpdf-ai-composer", tab_id));
+    let mut state = egui::text_edit::TextEditState::load(ctx, composer_id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::one(
+            egui::text::CCursor::new(caret_chars),
+        )));
+    state.store(ctx, composer_id);
+    true
+}
+
+#[derive(Clone, Debug)]
+struct PresentationDraft {
+    id: String,
+    title: String,
+    document_path: String,
+    document_title: String,
+    slides: Vec<PresentationSlide>,
+}
+
+/// Per-turn workflow state for the turn currently running in an AI tab.
+#[derive(Clone, Debug)]
+enum WorkflowTurnCtx {
+    Presentation {
+        draft: Option<PresentationDraft>,
+    },
+    QuizAuthor {
+        created_quiz_id: Option<String>,
+    },
+    QuizNext {
+        attempt_id: String,
+        previous_question_count: usize,
+    },
+    QuizGrade {
+        attempt_id: String,
+        question_id: String,
+        graded: bool,
+    },
+}
+
+enum HiddenTurnOutcome {
+    Completed,
+    Failed(String),
+    Cancelled,
+}
+
+struct ActivePresentation {
+    deck: Arc<PresentationDeck>,
+    conversation_id: String,
+    tab_id: TabId,
+    previous_focus: PreviousFocus,
+}
+
+#[derive(Clone, Debug)]
+struct PreviousFocus {
+    pane: Option<PaneId>,
+    tab: Option<TabId>,
+    zoom_focus: Option<TabId>,
+}
+
+struct PendingPresentationBatch {
+    tab_id: TabId,
+    reply: Sender<ToolReply>,
+    receiver: Receiver<Vec<Result<PresentationSlide, String>>>,
+}
+
+struct PendingQuizQuestion {
+    tab_id: TabId,
+    attempt_id: String,
+    question_id: String,
+    draft: workflow::QuizQuestionDraft,
+    reply: Sender<ToolReply>,
+    receivers: Vec<Receiver<Result<ImageAttachment, String>>>,
+    images: Vec<ImageAttachment>,
+    error: Option<String>,
+}
+
 struct AiTab {
     conversation_id: String,
     created_at: i64,
@@ -858,6 +1143,14 @@ struct AiTab {
     history_menu_open: bool,
     conv_popover: ConversationsPopoverState,
     scroll_to_bottom: bool,
+    /// Selected workflow mention in the composer (highlighted token).
+    mention: Option<ComposerMention>,
+    mention_index: usize,
+    mention_suppressed: bool,
+    /// Workflow context for the turn currently running in this tab.
+    workflow_turn: Option<WorkflowTurnCtx>,
+    /// True while a hidden workflow turn (quiz grading/question) runs.
+    active_turn_hidden: bool,
 }
 
 impl AiTab {
@@ -897,6 +1190,11 @@ impl AiTab {
             history_menu_open: false,
             conv_popover: ConversationsPopoverState::default(),
             scroll_to_bottom: true,
+            mention: None,
+            mention_index: 0,
+            mention_suppressed: false,
+            workflow_turn: None,
+            active_turn_hidden: false,
         }
     }
 
@@ -939,6 +1237,11 @@ impl AiTab {
             history_menu_open: false,
             conv_popover: ConversationsPopoverState::default(),
             scroll_to_bottom: true,
+            mention: None,
+            mention_index: 0,
+            mention_suppressed: false,
+            workflow_turn: None,
+            active_turn_hidden: false,
         }
     }
 }
@@ -1208,6 +1511,15 @@ pub struct JpdfApp {
     ai_pending_attachments: Vec<PendingAttachment>,
     ai_next_attachment_id: u64,
     ai_next_turn_id: u64,
+    ai_presentation_progress: HashMap<String, PresentationProgress>,
+    ai_quiz_setups: HashMap<String, QuizSetup>,
+    ai_quiz_attempts: HashMap<String, QuizAttempt>,
+    ai_quiz_inputs: HashMap<String, QuizInputDraft>,
+    ai_pending_workflows: HashMap<String, WorkflowKind>,
+    ai_workflows_loaded: HashSet<String>,
+    ai_active_presentation: Option<ActivePresentation>,
+    ai_pending_slide_batches: Vec<PendingPresentationBatch>,
+    ai_pending_quiz_questions: Vec<PendingQuizQuestion>,
     ai_tx: Sender<AgentEvent>,
     ai_rx: Receiver<AgentEvent>,
     ai_bg_tx: Sender<AiUiEvent>,
@@ -1362,6 +1674,15 @@ impl JpdfApp {
             ai_pending_attachments: Vec::new(),
             ai_next_attachment_id: 1,
             ai_next_turn_id: 1,
+            ai_presentation_progress: HashMap::new(),
+            ai_quiz_setups: HashMap::new(),
+            ai_quiz_attempts: HashMap::new(),
+            ai_quiz_inputs: HashMap::new(),
+            ai_pending_workflows: HashMap::new(),
+            ai_workflows_loaded: HashSet::new(),
+            ai_active_presentation: None,
+            ai_pending_slide_batches: Vec::new(),
+            ai_pending_quiz_questions: Vec::new(),
             ai_tx,
             ai_rx,
             ai_bg_tx,
@@ -2589,7 +2910,11 @@ impl JpdfApp {
                 .map_err(|error| format!("Couldn't update the library database: {error}"))?;
             let config = restore_view.unwrap_or_else(|| self.view_config_for(&record, had_book));
             let viewer = Viewer::new(doc.clone(), config);
-            return Ok(Tab { doc, viewer });
+            return Ok(Tab {
+                doc,
+                viewer,
+                robot: None,
+            });
         }
 
         let raw = std::fs::read(path)
@@ -2620,7 +2945,11 @@ impl JpdfApp {
             .attach_history(self.history.clone(), Rc::downgrade(&doc));
         self.documents.insert(normalized, doc.clone());
         let viewer = Viewer::new(doc.clone(), config);
-        Ok(Tab { doc, viewer })
+        Ok(Tab {
+            doc,
+            viewer,
+            robot: None,
+        })
     }
 
     /// Insert a newly created tab into the active main pane (creating the root
@@ -2674,6 +3003,14 @@ impl JpdfApp {
             if let Some(cancel) = &tab.cancel {
                 cancel.cancel();
             }
+            if let Some(ctx) = tab.workflow_turn.clone()
+                && matches!(
+                    ctx,
+                    WorkflowTurnCtx::QuizNext { .. } | WorkflowTurnCtx::QuizGrade { .. }
+                )
+            {
+                self.ai_finish_hidden_turn(ctx, HiddenTurnOutcome::Cancelled);
+            }
             self.ai_pending_crops.retain(|crop| crop.tab_id != tab_id);
             if !self
                 .ai_tabs
@@ -2700,19 +3037,28 @@ impl JpdfApp {
         let Some(tab) = self.tabs.remove(&tab_id) else {
             return;
         };
+        let robot = tab.robot.is_some();
         if self.zoom_focus == Some(tab_id) {
             self.zoom_focus = None;
+        }
+        if robot
+            && self
+                .ai_active_presentation
+                .as_ref()
+                .is_some_and(|active| active.tab_id == tab_id)
+        {
+            self.ai_active_presentation = None;
         }
         self.workspace.remove_tab(tab_id);
         let doc = tab.doc.clone();
         drop(tab);
         // If this tab wrote the PDF's saved progress/view, hand that role to
         // another live tab of the same PDF when one remains.
-        if doc.borrow().main_tab == Some(tab_id) {
+        if !robot && doc.borrow().main_tab == Some(tab_id) {
             let mut remaining: Vec<TabId> = self
                 .tabs
                 .iter()
-                .filter(|(_, other)| Rc::ptr_eq(&other.doc, &doc))
+                .filter(|(_, other)| Rc::ptr_eq(&other.doc, &doc) && other.robot.is_none())
                 .map(|(id, _)| *id)
                 .collect();
             remaining.sort_unstable();
@@ -2744,39 +3090,53 @@ impl JpdfApp {
     /// The workspace's single crowned main tab: never closable, and closing a
     /// pop-out that holds it docks it back. At most one across all windows.
     fn is_main_tab_id(&self, tab_id: TabId) -> bool {
-        self.main_tab == Some(tab_id) && self.tabs.contains_key(&tab_id)
+        self.main_tab == Some(tab_id)
+            && self
+                .tabs
+                .get(&tab_id)
+                .is_some_and(|tab| tab.robot.is_none())
+    }
+
+    fn is_robot_tab(&self, tab_id: TabId) -> bool {
+        self.tabs
+            .get(&tab_id)
+            .is_some_and(|tab| tab.robot.is_some())
     }
 
     /// The tab that owns the saved reading position/view for its PDF.
     fn is_doc_main_tab_id(&self, tab_id: TabId) -> bool {
         self.tabs
             .get(&tab_id)
-            .is_some_and(|tab| tab.doc.borrow().main_tab == Some(tab_id))
+            .is_some_and(|tab| tab.robot.is_none() && tab.doc.borrow().main_tab == Some(tab_id))
     }
 
     fn ensure_main_tab(&mut self) {
-        if self.main_tab.is_some_and(|id| self.tabs.contains_key(&id)) {
+        if self
+            .main_tab
+            .is_some_and(|id| self.tabs.get(&id).is_some_and(|tab| tab.robot.is_none()))
+        {
             return;
         }
+        let eligible = |id: &TabId| self.tabs.get(id).is_some_and(|tab| tab.robot.is_none());
         self.main_tab = self
             .workspace
             .active_tab()
-            .filter(|id| self.tabs.contains_key(id))
-            .or_else(|| {
-                self.workspace
-                    .all_tabs()
-                    .into_iter()
-                    .find(|id| self.tabs.contains_key(id))
-            })
+            .filter(eligible)
+            .or_else(|| self.workspace.all_tabs().into_iter().find(eligible))
             .or_else(|| {
                 self.workspace
                     .popouts
                     .iter()
                     .flat_map(|popout| popout.tabs.iter().copied())
-                    .find(|id| self.tabs.contains_key(id))
+                    .find(eligible)
             })
             .or_else(|| {
-                let mut ids: Vec<TabId> = self.tabs.keys().copied().collect();
+                let mut ids: Vec<TabId> = self
+                    .tabs
+                    .iter()
+                    .filter(|(_, tab)| tab.robot.is_none())
+                    .map(|(id, _)| *id)
+                    .collect();
                 ids.sort_unstable();
                 ids.first().copied()
             });
@@ -2788,6 +3148,9 @@ impl JpdfApp {
         let mut crown = None;
         let mut fallback = None;
         for (id, tab) in &self.tabs {
+            if tab.robot.is_some() {
+                continue;
+            }
             let doc = tab.doc.borrow();
             if doc.path == normalized_path {
                 if doc.main_tab == Some(*id) {
@@ -2965,6 +3328,11 @@ impl JpdfApp {
             let Some(tab) = self.tabs.get_mut(&id) else {
                 continue;
             };
+            if tab.robot.is_some() {
+                let _ = tab.viewer.take_progress_dirty();
+                let _ = tab.viewer.take_view_dirty();
+                continue;
+            }
             let book_id = tab.doc.borrow().book_id;
             let progress_dirty = tab.viewer.take_progress_dirty();
             let view_dirty = tab.viewer.take_view_dirty();
@@ -3126,6 +3494,9 @@ impl JpdfApp {
         let mut tabs: Vec<SavedTab> = Vec::new();
         let mut main_tab = None;
         for (id, tab) in &self.tabs {
+            if tab.robot.is_some() {
+                continue;
+            }
             let doc = tab.doc.borrow();
             if doc.path != path {
                 continue;
@@ -3238,6 +3609,7 @@ impl JpdfApp {
                 continue;
             }
             let (history, overlays) = self.storage.load_ai_conversation_state(&record.id);
+            self.ai_load_workflow_states(&record.id);
             self.ai_overlays.insert(record.id.clone(), overlays);
             let mut tab = AiTab::from_record(&record, history);
             tab.zoom = ai_zoom_clamp(saved_ai.zoom);
@@ -3338,6 +3710,7 @@ impl JpdfApp {
         let mut tabs: Vec<SavedTab> = self
             .tabs
             .iter()
+            .filter(|(_, tab)| tab.robot.is_none())
             .map(|(id, tab)| {
                 let doc = tab.doc.borrow();
                 SavedTab {
@@ -3352,11 +3725,20 @@ impl JpdfApp {
             })
             .collect();
         tabs.sort_by_key(|tab| tab.id);
+        let mut workspace = self.workspace.clone();
+        let saved_ids: HashSet<TabId> = tabs
+            .iter()
+            .map(|tab| tab.id)
+            .chain(self.ai_tabs.keys().copied())
+            .collect();
+        workspace.retain_tabs(&saved_ids);
         let saved = SavedWorkspace {
             version: WORKSPACE_VERSION,
-            workspace: self.workspace.clone(),
+            workspace,
             tabs,
-            main_tab: self.main_tab.filter(|id| self.tabs.contains_key(id)),
+            main_tab: self
+                .main_tab
+                .filter(|id| self.tabs.get(id).is_some_and(|tab| tab.robot.is_none())),
             ai_tabs: self
                 .ai_tabs
                 .iter()
@@ -3479,6 +3861,7 @@ impl JpdfApp {
         }
         self.ai_poll_pending_crops();
         self.ai_poll_pending_attachments();
+        self.ai_poll_workflow_jobs();
         self.ai_image_textures.poll(ctx);
         if self.update_closing {
             return;
@@ -6501,6 +6884,10 @@ impl JpdfApp {
             self.ai_providers_settings_ui(ctx, ui, pal);
             return;
         }
+        if self.ai_state.instructions_open {
+            self.ai_settings_instructions_ui(ctx, ui, pal);
+            return;
+        }
         let before = self.settings.clone();
         let history = self.history.clone();
         let db_display = self.storage.path().display().to_string();
@@ -7440,7 +7827,7 @@ impl JpdfApp {
         None
     }
 
-    fn tab_entries(&self, ids: &[TabId]) -> Vec<(TabId, String, bool)> {
+    fn tab_entries(&self, ids: &[TabId]) -> Vec<TabEntry> {
         tab_entries_for(&self.tabs, &self.ai_tabs, ids, self.main_tab)
     }
 
@@ -7468,7 +7855,13 @@ impl JpdfApp {
         };
         match target {
             DragTarget::Outside => {
-                if self.workspace.all_tabs().len() <= 1 {
+                let remaining_user_tabs = self
+                    .workspace
+                    .all_tabs()
+                    .into_iter()
+                    .filter(|tab| !self.is_robot_tab(*tab))
+                    .count();
+                if remaining_user_tabs <= 1 {
                     self.set_toast("Keep at least one tab in the main window.".to_string());
                     return;
                 }
@@ -7549,6 +7942,7 @@ impl JpdfApp {
             ui.input(|i| i.zoom_delta())
         };
         let overlays_by_book = self.ai_current_overlays_by_book();
+        let robot_overlays = self.ai_active_presentation_overlays();
         let history = self.history.clone();
         let selection_before = SelectionSnapshot::capture(&self.workspace, self.zoom_focus, None);
         let mut selection_interaction = false;
@@ -7726,10 +8120,14 @@ impl JpdfApp {
                     );
                     child.set_clip_rect(stage_rect);
                     let path = tab.doc.borrow().path.clone();
-                    let overlays = overlays_by_book
-                        .get(&path)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
+                    let overlays: &[OverlayMark] = if tab.robot.is_some() {
+                        robot_overlays.as_slice()
+                    } else {
+                        overlays_by_book
+                            .get(&path)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[])
+                    };
                     zoom_handled =
                         tab.viewer
                             .stage_ui(&mut child, pal, blocked, allow_local_zoom, overlays);
@@ -9389,6 +9787,7 @@ impl JpdfApp {
             self.set_toast("That conversation could not be found.".to_string());
             return;
         };
+        self.ai_load_workflow_states(conversation_id);
         let (history, overlays) = self.storage.load_ai_conversation_state(conversation_id);
         let tab = AiTab::from_record(&record, history);
         if let Some(tab_id) = target_tab {
@@ -9508,6 +9907,7 @@ impl JpdfApp {
             self.set_toast(format!("Couldn't delete the conversation: {error}"));
             return;
         }
+        self.ai_drop_conversation_workflows(id);
         self.ai_overlays.remove(id);
         self.ai_active_conversation
             .retain(|_, conversation| conversation != id);
@@ -9708,6 +10108,9 @@ impl JpdfApp {
     fn ai_current_page_for_path(&self, path: &str) -> Option<usize> {
         let mut fallback = None;
         for (id, tab) in &self.tabs {
+            if tab.robot.is_some() {
+                continue;
+            }
             let doc = tab.doc.borrow();
             if doc.path == path {
                 if doc.main_tab == Some(*id) {
@@ -9782,6 +10185,7 @@ impl JpdfApp {
             .map(|info| info.supports_images)
             .unwrap_or(true);
         let provider_ready = self.ai_provider_ready(provider);
+        let pending_mode = self.ai_pending_workflows.get(&conversation_id).copied();
         let turn_id = self.ai_next_turn_id;
         let job_info = {
             let Some(tab) = self.ai_tabs.get_mut(&tab_id) else {
@@ -9825,7 +10229,15 @@ impl JpdfApp {
                     ComposerFileState::Reading => None,
                 })
                 .collect();
+            let explicit_mode = tab
+                .mention
+                .filter(|mention| mention_boundary_ok(&tab.composer_text, *mention))
+                .map(|mention| mention.kind);
+            let workflow_mode = explicit_mode.or(pending_mode);
             tab.composer_text.clear();
+            tab.mention = None;
+            tab.mention_index = 0;
+            tab.mention_suppressed = false;
             tab.error = None;
             tab.error_usage_limit = false;
             tab.tool_feedback.clear();
@@ -9833,6 +10245,13 @@ impl JpdfApp {
             tab.active_turn_id = Some(turn_id);
             tab.cancel = Some(cancel.clone());
             tab.live = Some(LiveTurn::new(turn_id));
+            tab.active_turn_hidden = false;
+            tab.workflow_turn = workflow_mode.map(|mode| match mode {
+                WorkflowKind::Presentation => WorkflowTurnCtx::Presentation { draft: None },
+                WorkflowKind::Quiz => WorkflowTurnCtx::QuizAuthor {
+                    created_quiz_id: None,
+                },
+            });
             tab.scroll_to_bottom = true;
             let suggest_title = !tab.saved;
             (
@@ -9846,6 +10265,8 @@ impl JpdfApp {
                 text,
                 images,
                 files,
+                explicit_mode,
+                workflow_mode,
             )
         };
         self.ai_next_turn_id += 1;
@@ -9860,10 +10281,38 @@ impl JpdfApp {
             text,
             images,
             files,
+            explicit_mode,
+            workflow_mode,
         ) = job_info;
+        if explicit_mode.is_some() {
+            self.ai_set_pending_workflow(&conversation_id, None);
+        }
         self.ai_active_conversation
             .insert(book_path, conversation_id.clone());
         let mut instructions = tools::system_prompt(&book_title, supports_images);
+        instructions.push_str(&tools::general_custom_instructions_prompt(
+            &self.settings.ai_custom_instructions,
+        ));
+        let mut extra_tools: Vec<tools::ToolSpec> = Vec::new();
+        let mut max_tool_rounds = tools::MAX_TOOL_STEPS;
+        match workflow_mode {
+            Some(WorkflowKind::Presentation) => {
+                instructions.push_str(tools::presentation_mode_prompt());
+                instructions.push_str(&tools::presentation_custom_instructions_prompt(
+                    &self.settings.ai_presentation_instructions,
+                ));
+                extra_tools = tools::presentation_tool_specs();
+                max_tool_rounds = tools::MAX_PRESENTATION_TOOL_STEPS;
+            }
+            Some(WorkflowKind::Quiz) => {
+                instructions.push_str(tools::quiz_author_prompt());
+                instructions.push_str(&tools::quiz_custom_instructions_prompt(
+                    &self.settings.ai_quiz_instructions,
+                ));
+                extra_tools = tools::quiz_author_tool_specs();
+            }
+            None => {}
+        }
         if suggest_title {
             instructions.push_str("\n\n");
             instructions.push_str(tools::title_instruction());
@@ -9884,6 +10333,9 @@ impl JpdfApp {
             instructions,
             supports_images,
             suggest_title,
+            extra_tools,
+            max_tool_rounds,
+            read_only_pdf_tools: workflow_mode.is_some(),
             history,
             user_input: Some(UserInput {
                 text,
@@ -10147,6 +10599,11 @@ impl JpdfApp {
                 turn_id,
                 history,
             } => {
+                let hidden_turn = self.ai_tabs.values().any(|tab| {
+                    tab.conversation_id == conversation_id
+                        && tab.active_turn_id == Some(turn_id)
+                        && tab.active_turn_hidden
+                });
                 let mut updated = false;
                 let history = Arc::new(history);
                 let entries = Arc::new(ai_ui::parse_history(&history));
@@ -10167,7 +10624,9 @@ impl JpdfApp {
                         live.reasoning.clear();
                         live.tools.clear();
                     }
-                    tab.scroll_to_bottom = true;
+                    if !hidden_turn {
+                        tab.scroll_to_bottom = true;
+                    }
                     updated = true;
                 }
                 if !updated {
@@ -10339,15 +10798,25 @@ impl JpdfApp {
                 conversation_id,
                 turn_id,
             } => {
-                let duration_ms = self
+                let sending = self
                     .ai_tabs
                     .values()
                     .find(|tab| {
                         tab.conversation_id == conversation_id
                             && tab.active_turn_id == Some(turn_id)
                     })
-                    .and_then(|tab| tab.live.as_ref())
-                    .map(|live| live.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64);
+                    .map(|tab| {
+                        (
+                            tab.active_turn_hidden,
+                            tab.live.as_ref().map(|live| {
+                                live.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64
+                            }),
+                        )
+                    });
+                let hidden_turn = sending.as_ref().is_some_and(|(hidden, _)| *hidden);
+                let duration_ms = sending
+                    .as_ref()
+                    .and_then(|(hidden, duration)| (!hidden).then_some(*duration).flatten());
                 let updated_history = if let Some(duration_ms) = duration_ms {
                     self.ai_tabs
                         .values()
@@ -10371,6 +10840,7 @@ impl JpdfApp {
                     .as_ref()
                     .map(|history| Arc::new(ai_ui::parse_history(history)));
                 let mut any_tab = false;
+                let mut workflow_ctx = None;
                 for tab in self
                     .ai_tabs
                     .values_mut()
@@ -10383,16 +10853,30 @@ impl JpdfApp {
                         tab.entries = Arc::clone(entries);
                     }
                     if had_live {
+                        let was_hidden = tab.active_turn_hidden;
                         tab.cancel = None;
                         tab.active_turn_id = None;
                         tab.live = None;
-                        tab.focus_composer_frames = 1;
+                        tab.active_turn_hidden = false;
+                        workflow_ctx = tab.workflow_turn.take();
+                        if !was_hidden {
+                            tab.focus_composer_frames = 1;
+                        }
                     }
-                    tab.scroll_to_bottom = true;
+                    if !hidden_turn {
+                        tab.scroll_to_bottom = true;
+                    }
                 }
                 if any_tab && self.ai_ensure_conversation_saved(&conversation_id) {
                     self.ai_persist_conversation(&conversation_id);
                     self.workspace_dirty = true;
+                }
+                if let Some(ctx) = workflow_ctx {
+                    if hidden_turn {
+                        self.ai_finish_hidden_turn(ctx, HiddenTurnOutcome::Completed);
+                    } else {
+                        self.ai_finalize_normal_workflow_turn(&conversation_id, ctx);
+                    }
                 }
                 self.ai_release_pdf_cache_if_idle();
             }
@@ -10404,16 +10888,32 @@ impl JpdfApp {
                 ..
             } => {
                 let _ = ctx;
+                let mut workflow_ctx = None;
+                let mut hidden_failure = None;
                 for tab in self.ai_tabs.values_mut().filter(|tab| {
                     tab.conversation_id == conversation_id && tab.active_turn_id == Some(turn_id)
                 }) {
+                    let was_hidden = tab.active_turn_hidden;
                     tab.cancel = None;
                     tab.active_turn_id = None;
                     tab.live = None;
-                    tab.error = Some(message.clone());
-                    tab.error_usage_limit = kind == responses::ProviderErrorKind::UsageLimit;
-                    tab.scroll_to_bottom = true;
-                    tab.focus_composer_frames = 1;
+                    tab.active_turn_hidden = false;
+                    workflow_ctx = tab.workflow_turn.take();
+                    if was_hidden {
+                        hidden_failure = Some(message.clone());
+                    } else {
+                        tab.error = Some(message.clone());
+                        tab.error_usage_limit = kind == responses::ProviderErrorKind::UsageLimit;
+                        tab.scroll_to_bottom = true;
+                        tab.focus_composer_frames = 1;
+                    }
+                }
+                if let Some(ctx) = workflow_ctx {
+                    if let Some(message) = hidden_failure {
+                        self.ai_finish_hidden_turn(ctx, HiddenTurnOutcome::Failed(message));
+                    } else {
+                        self.ai_abort_normal_workflow_turn(&conversation_id, ctx);
+                    }
                 }
                 self.ai_release_pdf_cache_if_idle();
             }
@@ -10421,13 +10921,27 @@ impl JpdfApp {
                 conversation_id,
                 turn_id,
             } => {
+                let mut workflow_ctx = None;
+                let mut was_hidden = false;
                 for tab in self.ai_tabs.values_mut().filter(|tab| {
                     tab.conversation_id == conversation_id && tab.active_turn_id == Some(turn_id)
                 }) {
+                    was_hidden = tab.active_turn_hidden;
                     tab.cancel = None;
                     tab.active_turn_id = None;
                     tab.live = None;
-                    tab.focus_composer_frames = 1;
+                    tab.active_turn_hidden = false;
+                    workflow_ctx = tab.workflow_turn.take();
+                    if !was_hidden {
+                        tab.focus_composer_frames = 1;
+                    }
+                }
+                if let Some(ctx) = workflow_ctx {
+                    if was_hidden {
+                        self.ai_finish_hidden_turn(ctx, HiddenTurnOutcome::Cancelled);
+                    } else {
+                        self.ai_abort_normal_workflow_turn(&conversation_id, ctx);
+                    }
                 }
                 self.ai_release_pdf_cache_if_idle();
             }
@@ -10525,11 +11039,1358 @@ impl JpdfApp {
         ))
     }
 
+    // ---------------------------------------------------------------------
+    // @presentation / @quiz workflow state, turns and navigation
+    // ---------------------------------------------------------------------
+
+    fn ai_load_workflow_states(&mut self, conversation_id: &str) {
+        if !self.ai_workflows_loaded.insert(conversation_id.to_string()) {
+            return;
+        }
+        for (workflow_id, kind, state) in self.storage.ai_workflow_states(conversation_id) {
+            match kind.as_str() {
+                "presentation" => {
+                    if let Ok(progress) = serde_json::from_str::<PresentationProgress>(&state) {
+                        self.ai_presentation_progress.insert(workflow_id, progress);
+                    }
+                }
+                "quiz_setup" => {
+                    if let Ok(setup) = serde_json::from_str::<QuizSetup>(&state) {
+                        self.ai_quiz_setups.insert(workflow_id, setup);
+                    }
+                }
+                "quiz_attempt" => {
+                    if let Ok(mut attempt) = serde_json::from_str::<QuizAttempt>(&state) {
+                        attempt.sanitize_loaded();
+                        self.ai_quiz_attempts.insert(workflow_id, attempt);
+                    }
+                }
+                "pending" => {
+                    if let Ok(pending) = serde_json::from_str::<PendingWorkflow>(&state) {
+                        self.ai_pending_workflows
+                            .insert(conversation_id.to_string(), pending.mode);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn ai_set_pending_workflow(&mut self, conversation_id: &str, mode: Option<WorkflowKind>) {
+        match mode {
+            Some(mode) => {
+                self.ai_pending_workflows
+                    .insert(conversation_id.to_string(), mode);
+                let state = serde_json::to_string(&PendingWorkflow { mode }).unwrap_or_default();
+                let _ = self.storage.save_ai_workflow_state(
+                    conversation_id,
+                    "pending",
+                    "pending",
+                    &state,
+                );
+            }
+            None => {
+                self.ai_pending_workflows.remove(conversation_id);
+                let _ = self
+                    .storage
+                    .delete_ai_workflow_state(conversation_id, "pending");
+            }
+        }
+    }
+
+    fn ai_save_presentation_progress(
+        &mut self,
+        conversation_id: &str,
+        deck_id: &str,
+        progress: &PresentationProgress,
+    ) {
+        self.ai_presentation_progress
+            .insert(deck_id.to_string(), progress.clone());
+        if let Ok(state) = serde_json::to_string(progress) {
+            let _ = self.storage.save_ai_workflow_state(
+                conversation_id,
+                deck_id,
+                "presentation",
+                &state,
+            );
+        }
+    }
+
+    fn ai_save_quiz_setup(&self, setup: &QuizSetup) {
+        if let Ok(state) = serde_json::to_string(setup) {
+            let _ = self.storage.save_ai_workflow_state(
+                &setup.conversation_id,
+                &setup.id,
+                "quiz_setup",
+                &state,
+            );
+        }
+    }
+
+    fn ai_save_quiz_attempt(&self, attempt: &QuizAttempt) {
+        if let Ok(state) = serde_json::to_string(attempt) {
+            let _ = self.storage.save_ai_workflow_state(
+                &attempt.conversation_id,
+                &attempt.id,
+                "quiz_attempt",
+                &state,
+            );
+        }
+    }
+
+    fn ai_drop_conversation_workflows(&mut self, conversation_id: &str) {
+        self.ai_workflows_loaded.remove(conversation_id);
+        self.ai_pending_workflows.remove(conversation_id);
+        let deck_ids: Vec<String> = self
+            .ai_tabs
+            .values()
+            .filter(|tab| tab.conversation_id == conversation_id)
+            .flat_map(|tab| {
+                tab.entries.iter().filter_map(|entry| match entry {
+                    ChatEntry::Presentation(deck) => Some(deck.id.clone()),
+                    _ => None,
+                })
+            })
+            .collect();
+        for deck_id in deck_ids {
+            self.ai_presentation_progress.remove(&deck_id);
+        }
+        let stale_presentations: Vec<String> = self
+            .ai_quiz_setups
+            .iter()
+            .filter(|(_, setup)| setup.conversation_id == conversation_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stale_presentations {
+            self.ai_quiz_setups.remove(&id);
+        }
+        let stale_attempts: Vec<String> = self
+            .ai_quiz_attempts
+            .iter()
+            .filter(|(_, attempt)| attempt.conversation_id == conversation_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &stale_attempts {
+            self.ai_quiz_attempts.remove(id);
+            self.ai_quiz_inputs.remove(id);
+        }
+        if self
+            .ai_active_presentation
+            .as_ref()
+            .is_some_and(|active| active.conversation_id == conversation_id)
+        {
+            self.ai_close_active_presentation(false);
+        }
+        let _ = self
+            .storage
+            .delete_ai_workflow_states_for_conversation(conversation_id);
+    }
+
+    /// Append local-only history items (workflow cards/markers) to every tab
+    /// showing the conversation, re-parse once, and persist when saved.
+    fn ai_append_local_history(
+        &mut self,
+        conversation_id: &str,
+        items: &[serde_json::Value],
+    ) -> bool {
+        let Some(base) = self
+            .ai_tabs
+            .values()
+            .find(|tab| tab.conversation_id == conversation_id)
+        else {
+            return false;
+        };
+        let mut history = (*base.history).clone();
+        history.extend(items.iter().cloned());
+        let history = Arc::new(history);
+        let entries = Arc::new(ai_ui::parse_history(&history));
+        let saved = base.saved;
+        let mut updated = false;
+        for tab in self
+            .ai_tabs
+            .values_mut()
+            .filter(|tab| tab.conversation_id == conversation_id)
+        {
+            if tab.running() {
+                continue;
+            }
+            tab.history = Arc::clone(&history);
+            tab.entries = Arc::clone(&entries);
+            tab.scroll_to_bottom = true;
+            updated = true;
+        }
+        if !updated {
+            return false;
+        }
+        if saved {
+            self.ai_persist_conversation(conversation_id);
+        }
+        true
+    }
+
+    /// Resolve a PDF that is open in the workspace (never a library-only book).
+    fn ai_resolve_workspace_document(
+        &self,
+        requested: Option<&str>,
+        default_path: &str,
+        default_title: &str,
+    ) -> Result<(String, String, usize), String> {
+        let mut docs: Vec<(String, String, usize)> = Vec::new();
+        for tab in self.tabs.values() {
+            if tab.robot.is_some() {
+                continue;
+            }
+            let doc = tab.doc.borrow();
+            if !docs.iter().any(|(path, _, _)| *path == doc.path) {
+                docs.push((doc.path.clone(), doc.title.clone(), doc.page_count()));
+            }
+        }
+        docs.sort_by(|a, b| {
+            a.1.to_ascii_lowercase()
+                .cmp(&b.1.to_ascii_lowercase())
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let available = || {
+            if docs.is_empty() {
+                "none".to_string()
+            } else {
+                docs.iter()
+                    .map(|(_, title, _)| title.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        };
+        let find = |name: &str| -> Option<&(String, String, usize)> {
+            let lower = name.to_ascii_lowercase();
+            docs.iter()
+                .find(|(path, title, _)| {
+                    title.eq_ignore_ascii_case(name) || path.eq_ignore_ascii_case(name)
+                })
+                .or_else(|| {
+                    docs.iter()
+                        .find(|(_, title, _)| title.to_ascii_lowercase().contains(&lower))
+                })
+        };
+        if let Some(name) = requested.map(str::trim).filter(|name| !name.is_empty()) {
+            if let Some((path, title, pages)) = find(name) {
+                return Ok((path.clone(), title.clone(), *pages));
+            }
+            if let Some((path, title, pages)) = docs.iter().find(|(path, title, _)| {
+                path == default_path || title.eq_ignore_ascii_case(default_title)
+            }) && (title.eq_ignore_ascii_case(name) || path.eq_ignore_ascii_case(name))
+            {
+                return Ok((path.clone(), title.clone(), *pages));
+            }
+            return Err(format!(
+                "No open workspace PDF matches \"{name}\". Present one of the open PDFs: {}.",
+                available()
+            ));
+        }
+        if let Some((path, title, pages)) = docs.iter().find(|(path, title, _)| {
+            path == default_path || title.eq_ignore_ascii_case(default_title)
+        }) {
+            return Ok((path.clone(), title.clone(), *pages));
+        }
+        Err(format!(
+            "This conversation's book isn't open in the workspace. Present one of the open PDFs: {}.",
+            available()
+        ))
+    }
+
+    fn ai_document_for_presentation(
+        &self,
+        deck: &PresentationDeck,
+    ) -> Option<Rc<RefCell<Document>>> {
+        if let Some(doc) = self.documents.get(&deck.document_path) {
+            return Some(doc.clone());
+        }
+        for tab in self.tabs.values() {
+            if tab.robot.is_some() {
+                continue;
+            }
+            let doc = tab.doc.borrow();
+            if doc.title.eq_ignore_ascii_case(&deck.document_title) {
+                return Some(tab.doc.clone());
+            }
+        }
+        None
+    }
+
+    fn ai_capture_previous_focus(&self) -> PreviousFocus {
+        PreviousFocus {
+            pane: self.workspace.active_pane(),
+            tab: self.workspace.active_tab(),
+            zoom_focus: self.zoom_focus,
+        }
+    }
+
+    fn ai_presentation_target_pane(&self, document_path: &str) -> Option<PaneId> {
+        let active = self.workspace.active_pane();
+        let pane_has = |pane: PaneId, same_doc: bool| -> bool {
+            self.workspace.pane(pane).is_some_and(|pane| {
+                pane.tabs.iter().any(|id| {
+                    self.tabs.get(id).is_some_and(|tab| {
+                        tab.robot.is_none() && (!same_doc || tab.doc.borrow().path == document_path)
+                    })
+                })
+            })
+        };
+        if let Some(pane) = active
+            && pane_has(pane, true)
+        {
+            return Some(pane);
+        }
+        let mut panes: Vec<PaneId> = self.workspace.panes.keys().copied().collect();
+        panes.sort_unstable();
+        if let Some(pane) = panes.iter().copied().find(|pane| pane_has(*pane, true)) {
+            return Some(pane);
+        }
+        if let Some(pane) = active
+            && pane_has(pane, false)
+        {
+            return Some(pane);
+        }
+        if let Some(pane) = panes.iter().copied().find(|pane| pane_has(*pane, false)) {
+            return Some(pane);
+        }
+        active.or_else(|| panes.first().copied())
+    }
+
+    fn ai_restore_previous_focus(&mut self, previous: PreviousFocus) {
+        self.show_library = false;
+        self.home_page = HomePage::Library;
+        let mut restored = false;
+        if let Some(tab) = previous.tab
+            && self.tabs.contains_key(&tab)
+            && !self.is_robot_tab(tab)
+            && let Some(pane) = self.workspace.pane_for_tab(tab)
+        {
+            self.workspace.set_active_pane(pane);
+            self.workspace.set_active_tab(pane, tab);
+            restored = true;
+        }
+        if !restored
+            && let Some(pane) = previous.pane
+            && let Some(active) = self.workspace.pane(pane).and_then(|pane| pane.active)
+            && !self.is_robot_tab(active)
+            && (self.tabs.contains_key(&active) || self.ai_tabs.contains_key(&active))
+        {
+            self.workspace.set_active_pane(pane);
+            restored = true;
+        }
+        if !restored
+            && let Some(active) = self.workspace.active_tab()
+            && !self.is_robot_tab(active)
+        {
+            restored = true;
+        }
+        if restored {
+            self.zoom_focus = previous.zoom_focus.filter(|id| {
+                !self.is_robot_tab(*id)
+                    && (self.tabs.contains_key(id) || self.ai_tabs.contains_key(id))
+            });
+        } else {
+            self.zoom_focus = None;
+        }
+        if self.workspace.is_empty() {
+            self.show_library = true;
+        }
+        self.after_tab_focus_change();
+        self.workspace_dirty = true;
+    }
+
+    fn ai_close_active_presentation(&mut self, restore_focus: bool) {
+        let Some(active) = self.ai_active_presentation.take() else {
+            return;
+        };
+        if self.tabs.contains_key(&active.tab_id) {
+            self.close_tab(active.tab_id);
+        }
+        if restore_focus {
+            self.ai_restore_previous_focus(active.previous_focus);
+        }
+    }
+
+    /// Open (or reuse) the robot presentation tab at `slide_index`.
+    fn ai_show_presentation_slide(
+        &mut self,
+        deck: Arc<PresentationDeck>,
+        conversation_id: &str,
+        slide_index: usize,
+    ) {
+        if deck.slides.is_empty() {
+            return;
+        }
+        let slide_index = deck.slide_index(slide_index);
+        let slide = &deck.slides[slide_index];
+        let reuse_tab = self
+            .ai_active_presentation
+            .as_ref()
+            .filter(|active| active.deck.id == deck.id && active.conversation_id == conversation_id)
+            .map(|active| active.tab_id)
+            .filter(|tab_id| {
+                self.tabs
+                    .get(tab_id)
+                    .and_then(|tab| tab.robot.as_ref())
+                    .is_some_and(|robot| {
+                        robot.deck_id == deck.id && robot.conversation_id == conversation_id
+                    })
+            });
+        if let Some(tab_id) = reuse_tab {
+            if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                tab.viewer
+                    .go_to_presentation_target(slide.page, slide.focus);
+            }
+            return;
+        }
+        let inherited_previous = if let Some(old) = self.ai_active_presentation.take() {
+            if self.tabs.contains_key(&old.tab_id) {
+                self.close_tab(old.tab_id);
+            }
+            Some(old.previous_focus)
+        } else {
+            None
+        };
+        let previous_focus = inherited_previous.unwrap_or_else(|| self.ai_capture_previous_focus());
+        let Some(doc_rc) = self.ai_document_for_presentation(&deck) else {
+            self.set_toast(
+                "The presentation's PDF is no longer open in the workspace.".to_string(),
+            );
+            return;
+        };
+        let document_path = doc_rc.borrow().path.clone();
+        let config = ViewerConfig {
+            zoom: self.settings.default_zoom_mode(),
+            layout: self.settings.default_layout,
+            rotation: Rotation::ZERO,
+            scroll_direction: self.settings.default_scroll_direction,
+            initial_page: slide.page.max(1),
+        };
+        let mut viewer = Viewer::new(doc_rc, config);
+        viewer.go_to_presentation_target(slide.page, slide.focus);
+        let doc = viewer.doc.clone();
+        let tab_id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.insert(
+            tab_id,
+            Tab {
+                doc,
+                viewer,
+                robot: Some(RobotTab {
+                    deck_id: deck.id.clone(),
+                    conversation_id: conversation_id.to_string(),
+                }),
+            },
+        );
+        let placed = self
+            .ai_presentation_target_pane(&document_path)
+            .is_some_and(|pane| self.workspace.add_tab(pane, tab_id, None));
+        if !placed {
+            if self.workspace.is_empty() {
+                let pane = self.next_pane_id;
+                self.next_pane_id += 1;
+                self.workspace.set_root_pane(pane, tab_id);
+            } else if let Some(pane) = self.workspace.active_pane() {
+                let _ = self.workspace.add_tab(pane, tab_id, None);
+            }
+        }
+        if let Some(pane) = self.workspace.pane_for_tab(tab_id) {
+            self.workspace.set_active_tab(pane, tab_id);
+        }
+        self.zoom_focus = Some(tab_id);
+        self.show_library = false;
+        self.home_page = HomePage::Library;
+        self.after_tab_focus_change();
+        self.workspace_dirty = true;
+        self.ai_active_presentation = Some(ActivePresentation {
+            deck,
+            conversation_id: conversation_id.to_string(),
+            tab_id,
+            previous_focus,
+        });
+    }
+
+    fn ai_handle_presentation_action(
+        &mut self,
+        deck: Arc<PresentationDeck>,
+        conversation_id: &str,
+        action: PresentationCardAction,
+    ) {
+        if deck.slides.is_empty() {
+            return;
+        }
+        let mut progress = self
+            .ai_presentation_progress
+            .get(&deck.id)
+            .cloned()
+            .unwrap_or_default();
+        progress.slide = deck.slide_index(progress.slide);
+        match action {
+            PresentationCardAction::Previous => {
+                if progress.slide > 0 {
+                    progress.slide -= 1;
+                }
+                progress.done = false;
+                let index = progress.slide;
+                self.ai_save_presentation_progress(conversation_id, &deck.id, &progress);
+                self.ai_show_presentation_slide(deck, conversation_id, index);
+            }
+            PresentationCardAction::Next => {
+                if progress.slide + 1 < deck.slides.len() {
+                    progress.slide += 1;
+                }
+                progress.done = false;
+                let index = progress.slide;
+                self.ai_save_presentation_progress(conversation_id, &deck.id, &progress);
+                self.ai_show_presentation_slide(deck, conversation_id, index);
+            }
+            PresentationCardAction::Replay => {
+                progress.slide = 0;
+                progress.done = false;
+                self.ai_save_presentation_progress(conversation_id, &deck.id, &progress);
+                self.ai_show_presentation_slide(deck, conversation_id, 0);
+            }
+            PresentationCardAction::Done => {
+                progress.done = true;
+                self.ai_save_presentation_progress(conversation_id, &deck.id, &progress);
+                if self
+                    .ai_active_presentation
+                    .as_ref()
+                    .is_some_and(|active| active.deck.id == deck.id)
+                {
+                    self.ai_close_active_presentation(true);
+                }
+            }
+        }
+    }
+
+    fn ai_active_presentation_overlays(&self) -> Vec<OverlayMark> {
+        let Some(active) = &self.ai_active_presentation else {
+            return Vec::new();
+        };
+        let progress = self
+            .ai_presentation_progress
+            .get(&active.deck.id)
+            .cloned()
+            .unwrap_or_default();
+        let index = active.deck.slide_index(progress.slide);
+        active
+            .deck
+            .slides
+            .get(index)
+            .map(|slide| slide.overlays.clone())
+            .unwrap_or_default()
+    }
+
+    fn ai_quiz_context_text(setup: Option<&QuizSetup>, fallback_title: &str) -> String {
+        match setup {
+            Some(setup) => {
+                let mut text = format!("Quiz: {}\nScope: {}", setup.title, setup.scope);
+                if !setup.instructions.trim().is_empty() {
+                    text.push_str(&format!("\nInstructions: {}", setup.instructions.trim()));
+                }
+                text
+            }
+            None => format!("Quiz: {fallback_title}"),
+        }
+    }
+
+    fn ai_quiz_question_from_draft(
+        question_id: String,
+        draft: workflow::QuizQuestionDraft,
+        images: Vec<ImageAttachment>,
+    ) -> QuizQuestion {
+        QuizQuestion {
+            id: question_id,
+            prompt: draft.prompt,
+            answer: draft.answer,
+            explanation: draft.explanation,
+            options: draft.options,
+            multiple: draft.multiple,
+            images,
+            user_answer: None,
+            verdict: None,
+            feedback: None,
+            revealed: false,
+            attempts: 0,
+        }
+    }
+
+    fn ai_stop_hidden_turn_for_attempt(&mut self, attempt_id: &str) {
+        let tab_id = self
+            .ai_tabs
+            .iter()
+            .find(|(_, tab)| {
+                tab.running()
+                    && tab.workflow_turn.as_ref().is_some_and(|ctx| match ctx {
+                        WorkflowTurnCtx::QuizNext { attempt_id: id, .. }
+                        | WorkflowTurnCtx::QuizGrade { attempt_id: id, .. } => id == attempt_id,
+                        _ => false,
+                    })
+            })
+            .map(|(id, _)| *id);
+        if let Some(tab_id) = tab_id {
+            self.ai_stop_turn(tab_id);
+        }
+    }
+
+    fn ai_start_hidden_turn(
+        &mut self,
+        ctx: &egui::Context,
+        tab_id: TabId,
+        workflow_ctx: WorkflowTurnCtx,
+        extra_tools: Vec<tools::ToolSpec>,
+        prompt: &str,
+        mode_prompt: &str,
+    ) -> Result<(), String> {
+        let Some(tab) = self.ai_tabs.get(&tab_id) else {
+            return Err("The AI conversation is no longer open.".to_string());
+        };
+        let conversation_id = tab.conversation_id.clone();
+        if self
+            .ai_tabs
+            .values()
+            .any(|tab| tab.conversation_id == conversation_id && tab.running())
+        {
+            return Err("Finish or stop the current response first.".to_string());
+        }
+        let provider = tab.provider;
+        let model = tab.model.clone();
+        if !self.ai_provider_ready(provider) {
+            return Err("Connect a provider in Settings → AI.".to_string());
+        }
+        if model.is_empty() {
+            return Err("Choose a model in the composer or Settings → AI.".to_string());
+        }
+        let effort = ai_effective_effort(&self.ai_state.models, provider, &model, &tab.effort);
+        let supports_images = self
+            .ai_model_info(provider, &model)
+            .map(|info| info.supports_images)
+            .unwrap_or(true);
+        let session_id = tab.session_id.clone();
+        let book_path = tab.book_path.clone();
+        let book_title = tab.book_title.clone();
+        let saved = tab.saved;
+        let overlays = self
+            .ai_overlays
+            .get(&conversation_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut history = (*tab.history).clone();
+        history.push(workflow::hidden_turn_history_item());
+        history.push(workflow::hidden_user_history_item(prompt));
+        let history = Arc::new(history);
+        let entries = Arc::new(ai_ui::parse_history(&history));
+        let turn_id = self.ai_next_turn_id;
+        self.ai_next_turn_id += 1;
+        let cancel = CancelToken::new();
+        for tab in self
+            .ai_tabs
+            .values_mut()
+            .filter(|tab| tab.conversation_id == conversation_id)
+        {
+            tab.history = Arc::clone(&history);
+            tab.entries = Arc::clone(&entries);
+        }
+        let Some(tab) = self.ai_tabs.get_mut(&tab_id) else {
+            return Err("The AI conversation is no longer open.".to_string());
+        };
+        tab.cancel = Some(cancel.clone());
+        tab.active_turn_id = Some(turn_id);
+        tab.live = None;
+        tab.active_turn_hidden = true;
+        tab.workflow_turn = Some(workflow_ctx);
+        tab.scroll_to_bottom = false;
+        tab.focus_composer_frames = 0;
+        tab.tool_feedback.clear();
+        if saved {
+            let _ = self.storage.save_ai_conversation_state(
+                &conversation_id,
+                &history,
+                &overlays,
+                util::now_unix_secs(),
+            );
+        }
+        self.ai_active_conversation
+            .insert(book_path, conversation_id.clone());
+        let mut instructions = tools::system_prompt(&book_title, supports_images);
+        instructions.push_str(&tools::general_custom_instructions_prompt(
+            &self.settings.ai_custom_instructions,
+        ));
+        instructions.push_str(mode_prompt);
+        instructions.push_str(&tools::quiz_custom_instructions_prompt(
+            &self.settings.ai_quiz_instructions,
+        ));
+        let wake_ctx = ctx.clone();
+        let job = AgentJob {
+            turn_id,
+            conversation_id,
+            backend: AgentBackend {
+                provider,
+                model,
+                reasoning_effort: effort,
+                store: self.ai_store.clone(),
+                chatgpt_endpoints: None,
+                go_url_override: None,
+            },
+            session_id,
+            instructions,
+            supports_images,
+            suggest_title: false,
+            extra_tools,
+            max_tool_rounds: tools::MAX_TOOL_STEPS,
+            read_only_pdf_tools: true,
+            history: (*history).clone(),
+            user_input: None,
+            cancel,
+            events: self.ai_tx.clone(),
+            wake: Arc::new(move || wake_ctx.request_repaint()),
+        };
+        let _ = std::thread::Builder::new()
+            .name("jpdf-ai-agent".to_string())
+            .spawn(move || agent::run(job));
+        Ok(())
+    }
+
+    fn ai_start_quiz_next_question(
+        &mut self,
+        ctx: &egui::Context,
+        tab_id: TabId,
+        attempt_id: &str,
+    ) -> bool {
+        let Some(attempt) = self.ai_quiz_attempts.get(attempt_id).cloned() else {
+            return false;
+        };
+        if attempt.status != QuizAttemptStatus::Active || attempt.pending {
+            return false;
+        }
+        let question_number = attempt.questions.len() + 1;
+        let setup = self
+            .ai_quiz_setups
+            .get(&attempt.quiz_id)
+            .or_else(|| {
+                self.ai_quiz_setups
+                    .values()
+                    .find(|s| s.id == attempt.quiz_id)
+            })
+            .cloned();
+        let context = Self::ai_quiz_context_text(setup.as_ref(), "Quiz");
+        let prompt = format!(
+            "[jpdf hidden quiz request]\nGenerate question {question_number} for this quiz attempt. The user hasn't seen it yet.\n\n{context}\nQuestions already asked: {}\nNever repeat a previous question. Call quiz_ask_question exactly once with the prompt, the canonical answer and an optional concise explanation, then end the turn without writing chat text.",
+            attempt.questions.len()
+        );
+        let previous_question_count = attempt.questions.len();
+        if let Some(stored) = self.ai_quiz_attempts.get_mut(attempt_id) {
+            stored.pending = true;
+            stored.last_error = None;
+            let updated = stored.clone();
+            self.ai_save_quiz_attempt(&updated);
+        }
+        let started = self.ai_start_hidden_turn(
+            ctx,
+            tab_id,
+            WorkflowTurnCtx::QuizNext {
+                attempt_id: attempt_id.to_string(),
+                previous_question_count,
+            },
+            tools::quiz_question_tool_specs(),
+            &prompt,
+            tools::quiz_question_prompt(),
+        );
+        match started {
+            Ok(()) => true,
+            Err(message) => {
+                if let Some(stored) = self.ai_quiz_attempts.get_mut(attempt_id) {
+                    stored.pending = false;
+                    stored.last_error = Some(message);
+                    let updated = stored.clone();
+                    self.ai_save_quiz_attempt(&updated);
+                }
+                false
+            }
+        }
+    }
+
+    fn ai_start_quiz(&mut self, ctx: &egui::Context, tab_id: TabId, quiz_id: &str) {
+        let Some(tab) = self.ai_tabs.get(&tab_id) else {
+            return;
+        };
+        let conversation_id = tab.conversation_id.clone();
+        if self
+            .ai_tabs
+            .values()
+            .any(|tab| tab.conversation_id == conversation_id && tab.running())
+        {
+            self.set_toast("Finish or stop the current response first.".to_string());
+            return;
+        }
+        if !self.ai_provider_ready(tab.provider) || tab.model.is_empty() {
+            self.set_toast("Connect a provider and choose a model first.".to_string());
+            return;
+        }
+        let Some(setup) = self.ai_quiz_setups.get(quiz_id).cloned() else {
+            self.set_toast("This quiz is no longer available.".to_string());
+            return;
+        };
+        if setup.conversation_id != conversation_id {
+            return;
+        }
+        let attempt_id = format!(
+            "attempt-{}",
+            util::random_uuid_v4().unwrap_or_else(|_| format!("{}", util::now_unix_secs()))
+        );
+        let attempt = QuizAttempt {
+            id: attempt_id.clone(),
+            quiz_id: quiz_id.to_string(),
+            conversation_id: conversation_id.clone(),
+            created_at: util::now_unix_secs(),
+            status: QuizAttemptStatus::Active,
+            questions: Vec::new(),
+            current: 0,
+            pending: false,
+            last_error: None,
+        };
+        self.ai_quiz_attempts
+            .insert(attempt_id.clone(), attempt.clone());
+        self.ai_save_quiz_attempt(&attempt);
+        self.ai_append_local_history(
+            &conversation_id,
+            &[workflow::quiz_attempt_history_item(quiz_id, &attempt_id)],
+        );
+        self.ai_start_quiz_next_question(ctx, tab_id, &attempt_id);
+    }
+
+    fn ai_submit_quiz_answer(&mut self, ctx: &egui::Context, tab_id: TabId, attempt_id: &str) {
+        let Some(attempt) = self.ai_quiz_attempts.get(attempt_id).cloned() else {
+            return;
+        };
+        if attempt.status != QuizAttemptStatus::Active || attempt.pending {
+            return;
+        }
+        let Some(stored_attempt) = self.ai_quiz_attempts.get(attempt_id) else {
+            return;
+        };
+        if !stored_attempt.at_last_question() {
+            return;
+        }
+        let Some(question) = stored_attempt.current_question().cloned() else {
+            return;
+        };
+        if question.verdict.is_some() || question.user_answer.is_some() || question.revealed {
+            return;
+        }
+        let Some(input) = self.ai_quiz_inputs.get(attempt_id) else {
+            return;
+        };
+        let Some(answer) = input.answer_text(&question) else {
+            return;
+        };
+        let setup = self
+            .ai_quiz_setups
+            .get(&attempt.quiz_id)
+            .or_else(|| {
+                self.ai_quiz_setups
+                    .values()
+                    .find(|s| s.id == attempt.quiz_id)
+            })
+            .cloned();
+        let context = Self::ai_quiz_context_text(setup.as_ref(), "Quiz");
+        let attempt_number = question.attempts + 1;
+        let question_id = question.id.clone();
+        let mut options_line = String::new();
+        if !question.options.is_empty() {
+            options_line = format!(
+                "Options: {}\n",
+                question
+                    .options
+                    .iter()
+                    .map(|option| format!("\"{option}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        let prompt = format!(
+            "[jpdf hidden quiz request]\nGrade the user's answer to the current quiz question.\n\n{context}\nQuestion {}: {}\n{options_line}Correct answer: {}\nExplanation: {}\nUser's answer (attempt {attempt_number}): {answer}\n\nCall quiz_record_grade now. If correct, also call quiz_ask_question for a fresh next question in the same turn; if wrong, only record the grade with an optional short hint. End the turn without writing chat text.",
+            attempt.current + 1,
+            question.prompt,
+            question.answer,
+            if question.explanation.trim().is_empty() {
+                "(none)"
+            } else {
+                question.explanation.trim()
+            },
+        );
+        {
+            let Some(stored) = self.ai_quiz_attempts.get_mut(attempt_id) else {
+                return;
+            };
+            if let Some(current) = stored.current_question_mut() {
+                current.user_answer = Some(answer);
+                current.verdict = None;
+                current.feedback = None;
+                current.revealed = false;
+                current.attempts = attempt_number;
+            }
+            stored.pending = true;
+            stored.last_error = None;
+            let updated = stored.clone();
+            self.ai_save_quiz_attempt(&updated);
+        }
+        let started = self.ai_start_hidden_turn(
+            ctx,
+            tab_id,
+            WorkflowTurnCtx::QuizGrade {
+                attempt_id: attempt_id.to_string(),
+                question_id,
+                graded: false,
+            },
+            tools::quiz_grade_tool_specs(),
+            &prompt,
+            tools::quiz_grade_prompt(),
+        );
+        match started {
+            Ok(()) => {}
+            Err(message) => {
+                if let Some(stored) = self.ai_quiz_attempts.get_mut(attempt_id) {
+                    if let Some(current) = stored.current_question_mut() {
+                        current.user_answer = None;
+                        current.attempts = current.attempts.saturating_sub(1);
+                    }
+                    stored.pending = false;
+                    stored.last_error = Some(message);
+                    let updated = stored.clone();
+                    self.ai_save_quiz_attempt(&updated);
+                }
+            }
+        }
+    }
+
+    fn ai_handle_quiz_action(
+        &mut self,
+        ctx: &egui::Context,
+        tab_id: TabId,
+        attempt_id: &str,
+        action: QuizCardAction,
+    ) {
+        match action {
+            QuizCardAction::Submit => {
+                self.ai_submit_quiz_answer(ctx, tab_id, attempt_id);
+            }
+            QuizCardAction::TryAgain => {
+                let updated = {
+                    let Some(attempt) = self.ai_quiz_attempts.get_mut(attempt_id) else {
+                        return;
+                    };
+                    if attempt.pending || attempt.status != QuizAttemptStatus::Active {
+                        return;
+                    }
+                    if !attempt.at_last_question() {
+                        return;
+                    }
+                    let Some(question) = attempt.current_question_mut() else {
+                        return;
+                    };
+                    question.user_answer = None;
+                    question.verdict = None;
+                    question.feedback = None;
+                    question.revealed = false;
+                    attempt.last_error = None;
+                    attempt.clone()
+                };
+                self.ai_save_quiz_attempt(&updated);
+                if let Some(question) = updated.current_question() {
+                    self.ai_quiz_inputs
+                        .insert(attempt_id.to_string(), QuizInputDraft::default());
+                    if let Some(input) = self.ai_quiz_inputs.get_mut(attempt_id) {
+                        input.reset_for(question);
+                    }
+                }
+            }
+            QuizCardAction::ShowAnswer => {
+                let updated = {
+                    let Some(attempt) = self.ai_quiz_attempts.get_mut(attempt_id) else {
+                        return;
+                    };
+                    if attempt.pending || attempt.status != QuizAttemptStatus::Active {
+                        return;
+                    }
+                    if !attempt.at_last_question() {
+                        return;
+                    }
+                    let Some(question) = attempt.current_question_mut() else {
+                        return;
+                    };
+                    question.revealed = true;
+                    attempt.last_error = None;
+                    attempt.clone()
+                };
+                self.ai_save_quiz_attempt(&updated);
+            }
+            QuizCardAction::Previous => {
+                let updated = {
+                    let Some(attempt) = self.ai_quiz_attempts.get_mut(attempt_id) else {
+                        return;
+                    };
+                    if attempt.pending || attempt.current == 0 {
+                        return;
+                    }
+                    attempt.current -= 1;
+                    attempt.last_error = None;
+                    attempt.clone()
+                };
+                self.ai_save_quiz_attempt(&updated);
+            }
+            QuizCardAction::Next => {
+                enum NextStep {
+                    Save(QuizAttempt),
+                    Generate,
+                    None,
+                }
+                let step = {
+                    let Some(attempt) = self.ai_quiz_attempts.get_mut(attempt_id) else {
+                        return;
+                    };
+                    if attempt.status == QuizAttemptStatus::Finished {
+                        if attempt.current + 1 < attempt.questions.len() {
+                            attempt.current += 1;
+                            NextStep::Save(attempt.clone())
+                        } else {
+                            NextStep::None
+                        }
+                    } else if attempt.pending {
+                        NextStep::None
+                    } else if attempt.current + 1 < attempt.questions.len() {
+                        attempt.current += 1;
+                        attempt.last_error = None;
+                        NextStep::Save(attempt.clone())
+                    } else if attempt
+                        .current_question()
+                        .is_some_and(QuizQuestion::resolved)
+                        || attempt.questions.is_empty()
+                    {
+                        NextStep::Generate
+                    } else {
+                        NextStep::None
+                    }
+                };
+                match step {
+                    NextStep::Save(updated) => self.ai_save_quiz_attempt(&updated),
+                    NextStep::Generate => {
+                        self.ai_start_quiz_next_question(ctx, tab_id, attempt_id);
+                    }
+                    NextStep::None => {}
+                }
+            }
+            QuizCardAction::Finish => {
+                self.ai_stop_hidden_turn_for_attempt(attempt_id);
+                let updated = {
+                    let Some(attempt) = self.ai_quiz_attempts.get_mut(attempt_id) else {
+                        return;
+                    };
+                    if attempt.status == QuizAttemptStatus::Finished {
+                        return;
+                    }
+                    attempt.status = QuizAttemptStatus::Finished;
+                    attempt.pending = false;
+                    attempt.last_error = None;
+                    attempt.clone()
+                };
+                self.ai_save_quiz_attempt(&updated);
+            }
+            QuizCardAction::StartQuiz | QuizCardAction::ViewImage(_) => {}
+        }
+    }
+
+    fn ai_finish_hidden_turn(&mut self, workflow_ctx: WorkflowTurnCtx, outcome: HiddenTurnOutcome) {
+        let attempt_id = match workflow_ctx {
+            WorkflowTurnCtx::QuizNext {
+                attempt_id,
+                previous_question_count,
+            } => {
+                let mut updated = None;
+                if let Some(attempt) = self.ai_quiz_attempts.get_mut(&attempt_id) {
+                    attempt.pending = false;
+                    if attempt.status == QuizAttemptStatus::Active {
+                        match &outcome {
+                            HiddenTurnOutcome::Completed => {
+                                if attempt.questions.len() == previous_question_count {
+                                    attempt.last_error = Some(
+                                        "The AI didn't return a question. Press Next to try again."
+                                            .to_string(),
+                                    );
+                                } else {
+                                    attempt.last_error = None;
+                                }
+                            }
+                            HiddenTurnOutcome::Failed(message) => {
+                                attempt.last_error = Some(message.clone());
+                            }
+                            HiddenTurnOutcome::Cancelled => {
+                                attempt.last_error = None;
+                            }
+                        }
+                    }
+                    updated = Some(attempt.clone());
+                }
+                if let Some(updated) = updated {
+                    self.ai_save_quiz_attempt(&updated);
+                }
+                return;
+            }
+            WorkflowTurnCtx::QuizGrade { attempt_id, .. } => attempt_id,
+            WorkflowTurnCtx::Presentation { .. } | WorkflowTurnCtx::QuizAuthor { .. } => return,
+        };
+        let mut updated = None;
+        if let Some(attempt) = self.ai_quiz_attempts.get_mut(&attempt_id) {
+            attempt.pending = false;
+            if attempt.status == QuizAttemptStatus::Active {
+                let needs_revert = attempt.current_question().is_some_and(|question| {
+                    question.user_answer.is_some()
+                        && question.verdict.is_none()
+                        && !question.revealed
+                });
+                if needs_revert {
+                    if let Some(question) = attempt.current_question_mut() {
+                        question.user_answer = None;
+                        question.attempts = question.attempts.saturating_sub(1);
+                    }
+                    attempt.last_error = Some(match &outcome {
+                        HiddenTurnOutcome::Failed(message) => message.clone(),
+                        HiddenTurnOutcome::Cancelled => {
+                            "Grading was interrupted. Submit your answer again.".to_string()
+                        }
+                        HiddenTurnOutcome::Completed => {
+                            "The AI didn't grade that answer. Submit it again.".to_string()
+                        }
+                    });
+                } else if let HiddenTurnOutcome::Failed(message) = &outcome {
+                    attempt.last_error = Some(message.clone());
+                } else {
+                    attempt.last_error = None;
+                }
+            }
+            updated = Some(attempt.clone());
+        }
+        if let Some(updated) = updated {
+            self.ai_save_quiz_attempt(&updated);
+        }
+    }
+
+    fn ai_finalize_normal_workflow_turn(&mut self, conversation_id: &str, ctx: WorkflowTurnCtx) {
+        match ctx {
+            WorkflowTurnCtx::Presentation { draft } => {
+                if let Some(draft) = draft.filter(|draft| !draft.slides.is_empty()) {
+                    let deck = Arc::new(PresentationDeck {
+                        id: draft.id,
+                        title: draft.title,
+                        document_path: draft.document_path,
+                        document_title: draft.document_title,
+                        slides: draft.slides,
+                        created_at: util::now_unix_secs(),
+                    });
+                    self.ai_append_local_history(
+                        conversation_id,
+                        &[workflow::presentation_history_item(&deck)],
+                    );
+                    let progress = PresentationProgress::default();
+                    self.ai_save_presentation_progress(conversation_id, &deck.id, &progress);
+                    self.ai_set_pending_workflow(conversation_id, None);
+                    self.ai_show_presentation_slide(Arc::clone(&deck), conversation_id, 0);
+                } else {
+                    self.ai_set_pending_workflow(conversation_id, Some(WorkflowKind::Presentation));
+                }
+            }
+            WorkflowTurnCtx::QuizAuthor { created_quiz_id } => {
+                if let Some(quiz_id) = created_quiz_id {
+                    self.ai_append_local_history(
+                        conversation_id,
+                        &[workflow::quiz_setup_history_item(&quiz_id)],
+                    );
+                    self.ai_set_pending_workflow(conversation_id, None);
+                } else {
+                    self.ai_set_pending_workflow(conversation_id, Some(WorkflowKind::Quiz));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn ai_abort_normal_workflow_turn(&mut self, conversation_id: &str, ctx: WorkflowTurnCtx) {
+        match ctx {
+            WorkflowTurnCtx::Presentation { .. } => {
+                self.ai_set_pending_workflow(conversation_id, Some(WorkflowKind::Presentation));
+            }
+            WorkflowTurnCtx::QuizAuthor { created_quiz_id } => {
+                if let Some(quiz_id) = created_quiz_id {
+                    self.ai_append_local_history(
+                        conversation_id,
+                        &[workflow::quiz_setup_history_item(&quiz_id)],
+                    );
+                    self.ai_set_pending_workflow(conversation_id, None);
+                } else {
+                    self.ai_set_pending_workflow(conversation_id, Some(WorkflowKind::Quiz));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn ai_poll_workflow_jobs(&mut self) {
+        let mut index = 0;
+        while index < self.ai_pending_slide_batches.len() {
+            let received = match self.ai_pending_slide_batches[index].receiver.try_recv() {
+                Ok(result) => Some(Ok(result)),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("The slide check was interrupted.".to_string()))
+                }
+            };
+            let Some(received) = received else {
+                index += 1;
+                continue;
+            };
+            let pending = self.ai_pending_slide_batches.remove(index);
+            match received {
+                Err(message) => {
+                    let _ = pending.reply.send(ToolReply::error(message));
+                }
+                Ok(results) => {
+                    let Some(current_len) = self.ai_tabs.get(&pending.tab_id).and_then(|tab| {
+                        match &tab.workflow_turn {
+                            Some(WorkflowTurnCtx::Presentation { draft: Some(draft) }) => {
+                                Some(draft.slides.len())
+                            }
+                            _ => None,
+                        }
+                    }) else {
+                        let _ = pending.reply.send(ToolReply::error(
+                            "The presentation draft is no longer active.",
+                        ));
+                        continue;
+                    };
+                    let mut errors = Vec::new();
+                    let mut slides = Vec::new();
+                    for (offset, result) in results.into_iter().enumerate() {
+                        match result {
+                            Ok(slide) => slides.push(slide),
+                            Err(message) => errors
+                                .push(format!("Slide {}: {message}", current_len + offset + 1)),
+                        }
+                    }
+                    if !errors.is_empty() {
+                        let _ = pending.reply.send(ToolReply::error(format!(
+                            "Slides were not added. Fix these and call presentation_add_slides again:\n- {}",
+                            errors.join("\n- ")
+                        )));
+                    } else if let Some(tab) = self.ai_tabs.get_mut(&pending.tab_id)
+                        && let Some(WorkflowTurnCtx::Presentation { draft: Some(draft) }) =
+                            tab.workflow_turn.as_mut()
+                    {
+                        let first = draft.slides.len() + 1;
+                        let last = first + slides.len() - 1;
+                        draft.slides.extend(slides);
+                        let range = if first == last {
+                            format!("slide {first}")
+                        } else {
+                            format!("slides {first}-{last}")
+                        };
+                        let summary =
+                            format!("Added {range} (total {} slides).", draft.slides.len());
+                        let _ = pending.reply.send(ToolReply::text(summary));
+                    } else {
+                        let _ = pending.reply.send(ToolReply::error(
+                            "The presentation draft is no longer active.",
+                        ));
+                    }
+                }
+            }
+            // The removed item shifts the next batch into `index`.
+        }
+
+        let mut index = 0;
+        while index < self.ai_pending_quiz_questions.len() {
+            let done = {
+                let pending = &mut self.ai_pending_quiz_questions[index];
+                let mut receiver_index = 0;
+                while receiver_index < pending.receivers.len() {
+                    match pending.receivers[receiver_index].try_recv() {
+                        Ok(Ok(image)) => {
+                            pending.images.push(image);
+                            pending.receivers.remove(receiver_index);
+                        }
+                        Ok(Err(message)) => {
+                            pending.error = Some(message);
+                            pending.receivers.remove(receiver_index);
+                        }
+                        Err(mpsc::TryRecvError::Empty) => receiver_index += 1,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            pending.error =
+                                Some("The question image couldn't be rendered.".to_string());
+                            pending.receivers.remove(receiver_index);
+                        }
+                    }
+                }
+                pending.receivers.is_empty()
+            };
+            if !done {
+                index += 1;
+                continue;
+            }
+            let pending = self.ai_pending_quiz_questions.remove(index);
+            if let Some(error) = pending.error {
+                let _ = pending.reply.send(ToolReply::error(error));
+                continue;
+            }
+            let active_quiz_turn = self.ai_tabs.get(&pending.tab_id).is_some_and(|tab| {
+                tab.workflow_turn.as_ref().is_some_and(|ctx| {
+                    matches!(
+                        ctx,
+                        WorkflowTurnCtx::QuizNext { .. } | WorkflowTurnCtx::QuizGrade { .. }
+                    )
+                })
+            });
+            if !active_quiz_turn {
+                let _ = pending
+                    .reply
+                    .send(ToolReply::error("The quiz turn is no longer active."));
+                continue;
+            }
+            let question = Self::ai_quiz_question_from_draft(
+                pending.question_id.clone(),
+                pending.draft.clone(),
+                pending.images,
+            );
+            let updated = {
+                let Some(attempt) = self.ai_quiz_attempts.get_mut(&pending.attempt_id) else {
+                    let _ = pending.reply.send(ToolReply::error(
+                        "This quiz attempt is no longer available.",
+                    ));
+                    continue;
+                };
+                if attempt.status != QuizAttemptStatus::Active {
+                    let _ = pending
+                        .reply
+                        .send(ToolReply::error("This quiz attempt is already finished."));
+                    continue;
+                }
+                attempt.questions.push(question);
+                attempt.current = attempt.questions.len() - 1;
+                attempt.last_error = None;
+                attempt.clone()
+            };
+            self.ai_save_quiz_attempt(&updated);
+            let _ = pending.reply.send(ToolReply::text(format!(
+                "Question {} is now displayed in the quiz card. Do not repeat it in chat; end the turn.",
+                updated.questions.len()
+            )));
+        }
+    }
+
     fn ai_handle_tool_request(
         &mut self,
         _ctx: &egui::Context,
         tab_id: TabId,
-        _call_id: String,
+        call_id: String,
         name: String,
         arguments: serde_json::Value,
         reply: Sender<ToolReply>,
@@ -10900,6 +12761,395 @@ impl JpdfApp {
                 self.ai_persist_conversation(&conversation_id);
                 let _ = reply.send(ToolReply::text("Cleared the temporary AI overlays."));
             }
+            "presentation_start" => {
+                let active_draft = self.ai_tabs.get(&tab_id).is_some_and(|tab| {
+                    matches!(
+                        tab.workflow_turn,
+                        Some(WorkflowTurnCtx::Presentation { .. })
+                    )
+                });
+                if !active_draft {
+                    let _ = reply.send(ToolReply::error(
+                        "presentation_start is only available in a @presentation turn.",
+                    ));
+                    return;
+                }
+                let Some(title) = Self::ai_arg_str(&arguments, "title")
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty())
+                else {
+                    let _ = reply.send(ToolReply::error(
+                        "presentation_start needs a non-empty title.",
+                    ));
+                    return;
+                };
+                let title: String = title.chars().take(120).collect();
+                let requested = Self::ai_arg_str(&arguments, "document");
+                let (path, doc_title, pages) =
+                    match self.ai_resolve_workspace_document(requested, &book_path, &book_title) {
+                        Ok(found) => found,
+                        Err(message) => {
+                            let _ = reply.send(ToolReply::error(message));
+                            return;
+                        }
+                    };
+                let deck_id = format!(
+                    "deck-{}",
+                    util::random_uuid_v4().unwrap_or_else(|_| format!("{}", util::now_unix_secs()))
+                );
+                let Some(tab) = self.ai_tabs.get_mut(&tab_id) else {
+                    let _ = reply.send(ToolReply::error("The AI conversation is no longer open."));
+                    return;
+                };
+                let Some(WorkflowTurnCtx::Presentation { draft }) = tab.workflow_turn.as_mut()
+                else {
+                    let _ = reply.send(ToolReply::error(
+                        "presentation_start is only available in a @presentation turn.",
+                    ));
+                    return;
+                };
+                if draft.is_some() {
+                    let _ = reply.send(ToolReply::error(
+                        "A presentation draft is already started. Add slides with presentation_add_slides.",
+                    ));
+                    return;
+                }
+                *draft = Some(PresentationDraft {
+                    id: deck_id,
+                    title: title.clone(),
+                    document_path: path,
+                    document_title: doc_title.clone(),
+                    slides: Vec::new(),
+                });
+                let _ = reply.send(ToolReply::text(format!(
+                    "Presentation \"{title}\" started for \"{doc_title}\" ({pages} pages). Add 1-3 slides at a time with presentation_add_slides, then call presentation_finish."
+                )));
+            }
+            "presentation_add_slides" => {
+                let document_path = {
+                    let Some(tab) = self.ai_tabs.get(&tab_id) else {
+                        let _ =
+                            reply.send(ToolReply::error("The AI conversation is no longer open."));
+                        return;
+                    };
+                    match &tab.workflow_turn {
+                        Some(WorkflowTurnCtx::Presentation { draft: Some(draft) }) => {
+                            draft.document_path.clone()
+                        }
+                        Some(WorkflowTurnCtx::Presentation { draft: None }) => {
+                            let _ = reply.send(ToolReply::error(
+                                "Call presentation_start before adding slides.",
+                            ));
+                            return;
+                        }
+                        _ => {
+                            let _ = reply.send(ToolReply::error(
+                                "presentation_add_slides is only available in a @presentation turn.",
+                            ));
+                            return;
+                        }
+                    }
+                };
+                let slides = match workflow::parse_presentation_slides(&arguments) {
+                    Ok(slides) => slides,
+                    Err(message) => {
+                        let _ = reply.send(ToolReply::error(message));
+                        return;
+                    }
+                };
+                let (tx, rx) = mpsc::channel();
+                self.ai_pdf.request(PdfJob::ResolveSlides {
+                    path: document_path,
+                    slides,
+                    reply: tx,
+                });
+                self.ai_pending_slide_batches
+                    .push(PendingPresentationBatch {
+                        tab_id,
+                        reply,
+                        receiver: rx,
+                    });
+            }
+            "presentation_finish" => {
+                let summary = match self
+                    .ai_tabs
+                    .get(&tab_id)
+                    .and_then(|tab| tab.workflow_turn.as_ref())
+                {
+                    Some(WorkflowTurnCtx::Presentation {
+                        draft: Some(draft),
+                    }) if !draft.slides.is_empty() => Ok(draft.slides.len()),
+                    Some(WorkflowTurnCtx::Presentation { .. }) => {
+                        Err("Add at least one slide with presentation_add_slides before presentation_finish.".to_string())
+                    }
+                    _ => Err(
+                        "presentation_finish is only available in a @presentation turn."
+                            .to_string(),
+                    ),
+                };
+                match summary {
+                    Ok(count) => {
+                        let _ = reply.send(ToolReply::text(format!(
+                            "Presentation finalized with {count} slide{}. The presentation tab opens when this turn ends; end with at most one short sentence.",
+                            if count == 1 { "" } else { "s" }
+                        )));
+                    }
+                    Err(message) => {
+                        let _ = reply.send(ToolReply::error(message));
+                    }
+                }
+            }
+            "quiz_create" => {
+                let (is_author, already) = match self
+                    .ai_tabs
+                    .get(&tab_id)
+                    .and_then(|tab| tab.workflow_turn.as_ref())
+                {
+                    Some(WorkflowTurnCtx::QuizAuthor { created_quiz_id }) => {
+                        (true, created_quiz_id.is_some())
+                    }
+                    _ => (false, false),
+                };
+                if !is_author {
+                    let _ = reply.send(ToolReply::error(
+                        "quiz_create is only available in an @quiz turn.",
+                    ));
+                    return;
+                }
+                if already {
+                    let _ = reply.send(ToolReply::error(
+                        "A quiz setup was already created this turn.",
+                    ));
+                    return;
+                }
+                let (title, scope, instructions) = match workflow::parse_quiz_create(&arguments) {
+                    Ok(values) => values,
+                    Err(message) => {
+                        let _ = reply.send(ToolReply::error(message));
+                        return;
+                    }
+                };
+                let quiz_id = format!(
+                    "quiz-{}",
+                    util::random_uuid_v4().unwrap_or_else(|_| format!("{}", util::now_unix_secs()))
+                );
+                let setup = QuizSetup {
+                    id: quiz_id.clone(),
+                    conversation_id: conversation_id.clone(),
+                    title,
+                    scope,
+                    instructions,
+                    created_at: util::now_unix_secs(),
+                };
+                self.ai_quiz_setups.insert(quiz_id.clone(), setup.clone());
+                self.ai_save_quiz_setup(&setup);
+                if let Some(tab) = self.ai_tabs.get_mut(&tab_id)
+                    && let Some(WorkflowTurnCtx::QuizAuthor { created_quiz_id }) =
+                        tab.workflow_turn.as_mut()
+                {
+                    *created_quiz_id = Some(quiz_id);
+                }
+                let _ = reply.send(ToolReply::text(
+                    "Quiz setup created. It appears in the chat with a Start quiz button when this turn ends. Don't write quiz questions now; confirm briefly or end the turn.",
+                ));
+            }
+            "quiz_ask_question" => {
+                let workflow = self
+                    .ai_tabs
+                    .get(&tab_id)
+                    .and_then(|tab| tab.workflow_turn.clone());
+                let attempt_id = match workflow {
+                    Some(WorkflowTurnCtx::QuizNext { attempt_id, .. }) => attempt_id,
+                    Some(WorkflowTurnCtx::QuizGrade {
+                        attempt_id, graded, ..
+                    }) => {
+                        if !graded {
+                            let _ = reply.send(ToolReply::error(
+                                "Record the grade with quiz_record_grade before asking the next question.",
+                            ));
+                            return;
+                        }
+                        attempt_id
+                    }
+                    _ => {
+                        let _ = reply.send(ToolReply::error(
+                            "quiz_ask_question is only available in a live quiz turn.",
+                        ));
+                        return;
+                    }
+                };
+                let draft = match workflow::parse_quiz_question(&arguments) {
+                    Ok(draft) => draft,
+                    Err(message) => {
+                        let _ = reply.send(ToolReply::error(message));
+                        return;
+                    }
+                };
+                let Some(attempt) = self.ai_quiz_attempts.get(&attempt_id).cloned() else {
+                    let _ = reply.send(ToolReply::error(
+                        "This quiz attempt is no longer available.",
+                    ));
+                    return;
+                };
+                if attempt.status != QuizAttemptStatus::Active {
+                    let _ = reply.send(ToolReply::error("This quiz attempt is already finished."));
+                    return;
+                }
+                if let Some(current) = attempt.current_question()
+                    && !current.resolved()
+                {
+                    let _ = reply.send(ToolReply::error(
+                        "The current question isn't resolved yet. Don't ask a new question until it is correct or the answer is shown.",
+                    ));
+                    return;
+                }
+                let question_number = attempt.questions.len() + 1;
+                let question_id = if call_id.trim().is_empty() {
+                    format!("q-{question_number}-{}", util::now_unix_secs())
+                } else {
+                    format!("q-{}-{question_number}", call_id)
+                };
+                if draft.images.is_empty() {
+                    let question =
+                        Self::ai_quiz_question_from_draft(question_id, draft, Vec::new());
+                    let updated = {
+                        let Some(stored) = self.ai_quiz_attempts.get_mut(&attempt_id) else {
+                            let _ = reply.send(ToolReply::error(
+                                "This quiz attempt is no longer available.",
+                            ));
+                            return;
+                        };
+                        stored.questions.push(question);
+                        stored.current = stored.questions.len() - 1;
+                        stored.last_error = None;
+                        stored.clone()
+                    };
+                    self.ai_save_quiz_attempt(&updated);
+                    let _ = reply.send(ToolReply::text(format!(
+                        "Question {} is now displayed in the quiz card. Do not repeat it in chat; end the turn.",
+                        updated.questions.len()
+                    )));
+                } else {
+                    let Some(book_path) =
+                        self.ai_tabs.get(&tab_id).map(|tab| tab.book_path.clone())
+                    else {
+                        let _ =
+                            reply.send(ToolReply::error("The AI conversation is no longer open."));
+                        return;
+                    };
+                    let mut receivers = Vec::new();
+                    for image in &draft.images {
+                        let (tx, rx) = mpsc::channel();
+                        self.ai_pdf.request(PdfJob::RenderQuizImage {
+                            path: book_path.clone(),
+                            page: image.page,
+                            rect: image.rect,
+                            max_width: 1000,
+                            reply: tx,
+                        });
+                        receivers.push(rx);
+                    }
+                    self.ai_pending_quiz_questions.push(PendingQuizQuestion {
+                        tab_id,
+                        attempt_id,
+                        question_id,
+                        draft,
+                        reply,
+                        receivers,
+                        images: Vec::new(),
+                        error: None,
+                    });
+                }
+            }
+            "quiz_record_grade" => {
+                let workflow = self
+                    .ai_tabs
+                    .get(&tab_id)
+                    .and_then(|tab| tab.workflow_turn.clone());
+                let Some(WorkflowTurnCtx::QuizGrade {
+                    attempt_id,
+                    question_id,
+                    graded,
+                }) = workflow
+                else {
+                    let _ = reply.send(ToolReply::error(
+                        "quiz_record_grade is only available while grading a quiz answer.",
+                    ));
+                    return;
+                };
+                if graded {
+                    let _ = reply.send(ToolReply::error(
+                        "The grade was already recorded for this answer.",
+                    ));
+                    return;
+                }
+                let verdict = match Self::ai_arg_str(&arguments, "verdict")
+                    .map(str::trim)
+                    .unwrap_or("")
+                {
+                    "correct" => QuizVerdict::Correct,
+                    "wrong" => QuizVerdict::Wrong,
+                    _ => {
+                        let _ = reply.send(ToolReply::error(
+                            "verdict must be \"correct\" or \"wrong\".",
+                        ));
+                        return;
+                    }
+                };
+                let hint = Self::ai_arg_str(&arguments, "hint")
+                    .map(str::trim)
+                    .filter(|hint| !hint.is_empty())
+                    .map(|hint| hint.chars().take(500).collect::<String>());
+                let updated = {
+                    let Some(attempt) = self.ai_quiz_attempts.get_mut(&attempt_id) else {
+                        let _ = reply.send(ToolReply::error(
+                            "This quiz attempt is no longer available.",
+                        ));
+                        return;
+                    };
+                    if attempt.status != QuizAttemptStatus::Active {
+                        let _ =
+                            reply.send(ToolReply::error("This quiz attempt is already finished."));
+                        return;
+                    }
+                    let Some(question) = attempt.current_question_mut() else {
+                        let _ = reply.send(ToolReply::error(
+                            "There is no current quiz question to grade.",
+                        ));
+                        return;
+                    };
+                    if question.id != question_id
+                        || question.user_answer.is_none()
+                        || question.verdict.is_some()
+                    {
+                        let _ = reply.send(ToolReply::error(
+                            "There is no unanswered submission to grade for the current question.",
+                        ));
+                        return;
+                    }
+                    question.verdict = Some(verdict);
+                    question.feedback = if verdict == QuizVerdict::Wrong {
+                        hint
+                    } else {
+                        None
+                    };
+                    attempt.last_error = None;
+                    attempt.clone()
+                };
+                if let Some(tab) = self.ai_tabs.get_mut(&tab_id)
+                    && let Some(WorkflowTurnCtx::QuizGrade { graded, .. }) =
+                        tab.workflow_turn.as_mut()
+                {
+                    *graded = true;
+                }
+                self.ai_save_quiz_attempt(&updated);
+                let message = if verdict == QuizVerdict::Correct {
+                    "Grade recorded: correct. Ask the next question now in this same turn with quiz_ask_question."
+                } else {
+                    "Grade recorded: wrong. Do not ask another question; the card shows Try again and Show answer."
+                };
+                let _ = reply.send(ToolReply::text(message));
+            }
             other => {
                 let _ = reply.send(ToolReply::error(format!("Unknown tool \"{other}\".")));
             }
@@ -11148,6 +13398,9 @@ impl JpdfApp {
             OpenSettings,
             OpenUsage,
             ViewImage(ImageAttachment),
+            Presentation(Arc<PresentationDeck>, PresentationCardAction),
+            QuizStart(String),
+            QuizStep(String, QuizCardAction),
         }
         let mut actions: Vec<Action> = Vec::new();
 
@@ -11155,6 +13408,7 @@ impl JpdfApp {
         let mut model_anchor: Option<Response> = None;
         let mut effort_anchor: Option<Response> = None;
         let mut history_anchor: Option<Response> = None;
+        let mut mention_anchor: Option<(Response, Vec<WorkflowKind>, MentionQuery)> = None;
         let composer = egui::Panel::bottom(Id::unique(("jpdf-ai-composer-panel", tab_id)))
             .frame(
                 Frame::NONE
@@ -11234,16 +13488,7 @@ impl JpdfApp {
                     && !files_reading
                     && images_ok
                     && has_content;
-                let send_enter = was_focused
-                    && can_send
-                    && ui.input_mut(|input| {
-                        if input.key_pressed(Key::Enter) && !input.modifiers.shift {
-                            input.consume_key(Modifiers::NONE, Key::Enter);
-                            true
-                        } else {
-                            false
-                        }
-                    });
+                let mut send_enter = false;
                 let mut model_open = tab.model_menu_open;
                 let mut effort_open = tab.effort_menu_open;
                 let mut history_open = tab.history_menu_open;
@@ -11340,16 +13585,159 @@ impl JpdfApp {
                             });
                             ui.add_space(6.0);
                         }
-                        let response = ui.add(
-                            egui::TextEdit::multiline(&mut tab.composer_text)
-                                .id(composer_id)
-                                .font(fonts::ui(13.0))
-                                .text_color(pal.ink)
-                                .hint_text(RichText::new("Ask about this book").color(pal.muted))
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(2)
-                                .frame(Frame::NONE),
-                        );
+                        let mut old_text = tab.composer_text.clone();
+                        let mut mention_selected_now = false;
+                        if was_focused {
+                            let caret_char =
+                                egui::text_edit::TextEditState::load(&ctx, composer_id)
+                                    .and_then(|state| state.cursor.char_range())
+                                    .map(|range| usize::from(range.primary.index));
+                            if let Some(caret_char) = caret_char
+                                && !tab.mention_suppressed
+                                && let Some(query) =
+                                    mention_query_at(&tab.composer_text, caret_char, tab.mention)
+                            {
+                                let candidates = mention_candidates(&query.query);
+                                if !candidates.is_empty() {
+                                    let len = candidates.len();
+                                    if ui.input_mut(|input| {
+                                        input.consume_key(Modifiers::NONE, Key::Escape)
+                                    }) {
+                                        tab.mention_suppressed = true;
+                                    } else if ui.input_mut(|input| {
+                                        input.consume_key(Modifiers::NONE, Key::ArrowUp)
+                                    }) {
+                                        tab.mention_index = if tab.mention_index == 0 {
+                                            len - 1
+                                        } else {
+                                            tab.mention_index - 1
+                                        };
+                                    } else if ui.input_mut(|input| {
+                                        input.consume_key(Modifiers::NONE, Key::ArrowDown)
+                                    }) {
+                                        tab.mention_index = (tab.mention_index + 1) % len;
+                                    } else if ui.input_mut(|input| {
+                                        input.consume_key(Modifiers::NONE, Key::Tab)
+                                            || input.consume_key(Modifiers::NONE, Key::Enter)
+                                    }) {
+                                        let kind = candidates[tab.mention_index.min(len - 1)];
+                                        if apply_composer_mention(
+                                            &ctx,
+                                            tab_id,
+                                            tab,
+                                            kind,
+                                            query.start,
+                                            query.end,
+                                        ) {
+                                            old_text = tab.composer_text.clone();
+                                            mention_selected_now = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let mention_range = tab.mention.map(|mention| (mention.start, mention.end));
+                        let mut layouter = |ui: &Ui,
+                                            text: &dyn egui::TextBuffer,
+                                            wrap_width: f32|
+                         -> Arc<egui::Galley> {
+                            let source = text.as_str();
+                            let mut job = LayoutJob::default();
+                            job.wrap.max_width = wrap_width;
+                            let base = egui::TextFormat {
+                                font_id: fonts::ui(13.0),
+                                color: pal.ink,
+                                ..Default::default()
+                            };
+                            let mention_span = mention_range.filter(|(start, end)| {
+                                start < end
+                                    && *end <= source.len()
+                                    && source.is_char_boundary(*start)
+                                    && source.is_char_boundary(*end)
+                                    && source
+                                        .get(*start..*end)
+                                        .is_some_and(|token| token.starts_with('@'))
+                            });
+                            if let Some((start, end)) = mention_span {
+                                if start > 0 {
+                                    job.append(&source[..start], 0.0, base.clone());
+                                }
+                                job.append(
+                                    &source[start..end],
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: fonts::ui_medium(13.0),
+                                        color: pal.accent_text,
+                                        background: pal.accent_soft,
+                                        ..Default::default()
+                                    },
+                                );
+                                if end < source.len() {
+                                    job.append(&source[end..], 0.0, base);
+                                }
+                            } else {
+                                job.append(source, 0.0, base);
+                            }
+                            ui.painter().layout_job(job)
+                        };
+                        let text_output = egui::TextEdit::multiline(&mut tab.composer_text)
+                            .id(composer_id)
+                            .font(fonts::ui(13.0))
+                            .text_color(pal.ink)
+                            .hint_text(RichText::new("Ask about this book").color(pal.muted))
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(2)
+                            .frame(Frame::NONE)
+                            .layouter(&mut layouter)
+                            .show(ui);
+                        let response = text_output.response.response.clone();
+                        let caret_char = text_output
+                            .cursor_range
+                            .map(|range| usize::from(range.primary.index));
+                        if mention_selected_now {
+                            let mut state = text_output.state.clone();
+                            let caret = tab.composer_text.chars().count();
+                            state
+                                .cursor
+                                .set_char_range(Some(egui::text::CCursorRange::one(
+                                    egui::text::CCursor::new(caret),
+                                )));
+                            state.store(&ctx, composer_id);
+                        }
+                        if tab.composer_text != old_text {
+                            sync_composer_mention(tab, &old_text);
+                            tab.mention_index = 0;
+                            tab.mention_suppressed = false;
+                        }
+                        if let Some(mention) = tab.mention
+                            && !mention_boundary_ok(&tab.composer_text, mention)
+                        {
+                            tab.mention = None;
+                        }
+                        if !mention_selected_now && response.has_focus() && !tab.mention_suppressed
+                        {
+                            let caret =
+                                caret_char.unwrap_or_else(|| tab.composer_text.chars().count());
+                            if let Some(query) =
+                                mention_query_at(&tab.composer_text, caret, tab.mention)
+                            {
+                                let candidates = mention_candidates(&query.query);
+                                if !candidates.is_empty() {
+                                    tab.mention_index = tab.mention_index.min(candidates.len() - 1);
+                                    mention_anchor = Some((response.clone(), candidates, query));
+                                }
+                            }
+                        }
+                        if was_focused && can_send && response.has_focus() {
+                            send_enter = ui.input_mut(|input| {
+                                if input.key_pressed(Key::Enter) && !input.modifiers.shift {
+                                    input.consume_key(Modifiers::NONE, Key::Enter);
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                        }
                         ui.add_space(6.0);
                         let row_w = ui.available_width();
                         let model_label_w = text_width(ui, &model_label, fonts::ui(12.5));
@@ -11553,6 +13941,78 @@ impl JpdfApp {
             composer.response.rect.min.y + 0.5,
             Stroke::new(1.0, pal.hairline),
         );
+
+        if let Some((anchor, candidates, query)) = mention_anchor.take() {
+            let selected_index = self
+                .ai_tabs
+                .get(&tab_id)
+                .map(|tab| tab.mention_index)
+                .unwrap_or(0);
+            let mut is_open = true;
+            let mut clicked = None;
+            Popup::from_response(&anchor)
+                .open_bool(&mut is_open)
+                .kind(PopupKind::Menu)
+                .layout(Layout::top_down_justified(Align::Min))
+                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                .align(RectAlign::TOP_START)
+                .gap(6.0)
+                .width(304.0)
+                .frame(popover_frame(pal))
+                .show(|ui| {
+                    ui.set_width(292.0);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(
+                        RichText::new("Workflows")
+                            .font(fonts::ui_medium(11.5))
+                            .color(pal.muted),
+                    );
+                    ui.add_space(2.0);
+                    for (index, kind) in candidates.iter().enumerate() {
+                        let highlighted = index == selected_index;
+                        let (rect, resp) = ui
+                            .allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
+                        let painter = ui.painter().with_clip_rect(ui.clip_rect());
+                        if highlighted || resp.hovered() {
+                            painter.rect_filled(rect, CornerRadius::same(4), pal.hover);
+                        }
+                        painter.text(
+                            pos2(rect.min.x + 8.0, rect.min.y + 6.0),
+                            Align2::LEFT_TOP,
+                            kind.token(),
+                            fonts::ui_medium(12.5),
+                            if highlighted || resp.hovered() {
+                                pal.ink
+                            } else {
+                                pal.text
+                            },
+                        );
+                        painter.text(
+                            pos2(rect.min.x + 8.0, rect.min.y + 23.0),
+                            Align2::LEFT_TOP,
+                            kind.description(),
+                            fonts::ui(11.5),
+                            pal.muted,
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            clicked = Some(*kind);
+                        }
+                    }
+                });
+            if let Some(kind) = clicked {
+                let popup_ctx = ui.ctx().clone();
+                if let Some(tab) = self.ai_tabs.get_mut(&tab_id)
+                    && apply_composer_mention(&popup_ctx, tab_id, tab, kind, query.start, query.end)
+                {
+                    tab.focus_composer_frames = 1;
+                }
+            } else if !is_open && let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
+                tab.mention_suppressed = true;
+            }
+        }
 
         if let Some(anchor) = history_anchor {
             let Some(snapshot) = self.ai_tabs.get(&tab_id) else {
@@ -11779,6 +14239,10 @@ impl JpdfApp {
                     return;
                 };
                 let textures = &mut self.ai_image_textures;
+                let presentation_progress = &self.ai_presentation_progress;
+                let quiz_setups = &self.ai_quiz_setups;
+                let quiz_attempts = &mut self.ai_quiz_attempts;
+                let quiz_inputs = &mut self.ai_quiz_inputs;
                 let ctx = ui.ctx().clone();
                 let show_setup = !provider_ready || tab.model.is_empty();
                 let scroll_salt = ("jpdf-ai-chat", tab_id, conversation_id.as_str());
@@ -11966,27 +14430,128 @@ impl JpdfApp {
                                             ui.add_space(8.0);
                                             index += 1;
                                         }
+                                        ChatEntry::Presentation(deck) => {
+                                            let progress = presentation_progress
+                                                .get(&deck.id)
+                                                .cloned()
+                                                .unwrap_or_default();
+                                            if let Some(card_action) =
+                                                ai_workflow_ui::presentation_card_ui(
+                                                    ui,
+                                                    pal,
+                                                    zoom,
+                                                    content_w,
+                                                    deck,
+                                                    &progress,
+                                                )
+                                            {
+                                                actions.push(Action::Presentation(
+                                                    Arc::clone(deck),
+                                                    card_action,
+                                                ));
+                                            }
+                                            ui.add_space(8.0);
+                                            index += 1;
+                                        }
+                                        ChatEntry::QuizSetup { quiz_id } => {
+                                            if let Some(setup) = quiz_setups.get(quiz_id) {
+                                                if let Some(card_action) =
+                                                    ai_workflow_ui::quiz_setup_card_ui(
+                                                        ui,
+                                                        pal,
+                                                        zoom,
+                                                        content_w,
+                                                        setup,
+                                                    )
+                                                    && card_action == QuizCardAction::StartQuiz
+                                                {
+                                                    actions.push(Action::QuizStart(
+                                                        quiz_id.clone(),
+                                                    ));
+                                                }
+                                            } else {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "This quiz setup is no longer available.",
+                                                    )
+                                                    .font(fonts::ui(12.0))
+                                                    .color(pal.muted),
+                                                );
+                                            }
+                                            ui.add_space(8.0);
+                                            index += 1;
+                                        }
+                                        ChatEntry::QuizAttempt { quiz_id, attempt_id } => {
+                                            if let Some(attempt) =
+                                                quiz_attempts.get_mut(attempt_id)
+                                            {
+                                                let input = quiz_inputs
+                                                    .entry(attempt_id.clone())
+                                                    .or_default();
+                                                let setup = quiz_setups.get(quiz_id);
+                                                if let Some(card_action) =
+                                                    ai_workflow_ui::quiz_attempt_card_ui(
+                                                        ui,
+                                                        pal,
+                                                        &ctx,
+                                                        zoom,
+                                                        content_w,
+                                                        attempt,
+                                                        setup,
+                                                        input,
+                                                        textures,
+                                                    )
+                                                {
+                                                    match card_action {
+                                                        QuizCardAction::ViewImage(image) => {
+                                                            actions.push(Action::ViewImage(image));
+                                                        }
+                                                        other => {
+                                                            actions.push(Action::QuizStep(
+                                                                attempt_id.clone(),
+                                                                other,
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "This quiz attempt is no longer available.",
+                                                    )
+                                                    .font(fonts::ui(12.0))
+                                                    .color(pal.muted),
+                                                );
+                                            }
+                                            ui.add_space(8.0);
+                                            index += 1;
+                                        }
                                         _ => {
                                             let start = index;
                                             while index < live_start
-                                                && !matches!(
+                                                && matches!(
                                                     tab.entries[index],
-                                                    ChatEntry::User { .. }
+                                                    ChatEntry::Assistant { .. }
+                                                        | ChatEntry::ToolCall { .. }
                                                 )
                                             {
                                                 index += 1;
                                             }
-                                            ai_assistant_turn_ui(
-                                                ui,
-                                                pal,
-                                                zoom,
-                                                tab_id,
-                                                content_w,
-                                                &tab.entries,
-                                                start,
-                                                index,
-                                                &tab.tool_feedback,
-                                            );
+                                            if index == start {
+                                                index += 1;
+                                            } else {
+                                                ai_assistant_turn_ui(
+                                                    ui,
+                                                    pal,
+                                                    zoom,
+                                                    tab_id,
+                                                    content_w,
+                                                    &tab.entries,
+                                                    start,
+                                                    index,
+                                                    &tab.tool_feedback,
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -12125,6 +14690,18 @@ impl JpdfApp {
                         image,
                     });
                 }
+                Action::Presentation(deck, card_action) => {
+                    let conversation_id = self
+                        .ai_tabs
+                        .get(&tab_id)
+                        .map(|tab| tab.conversation_id.clone())
+                        .unwrap_or_default();
+                    self.ai_handle_presentation_action(deck, &conversation_id, card_action);
+                }
+                Action::QuizStart(quiz_id) => self.ai_start_quiz(&ctx, tab_id, &quiz_id),
+                Action::QuizStep(attempt_id, card_action) => {
+                    self.ai_handle_quiz_action(&ctx, tab_id, &attempt_id, card_action);
+                }
             }
         }
     }
@@ -12191,11 +14768,52 @@ enum AiSettingsAction {
     RetryModels,
     OpenProviders,
     CloseProviders,
+    OpenInstructions,
     SetModelEnabled {
         provider: ProviderId,
         model: String,
         enabled: bool,
     },
+}
+
+fn ai_instruction_field(
+    ui: &mut Ui,
+    pal: &Palette,
+    title: &str,
+    caption: &str,
+    hint: &str,
+    salt: &str,
+    text: &mut String,
+) {
+    ui.label(
+        RichText::new(title)
+            .font(fonts::ui_medium(13.0))
+            .color(pal.ink),
+    );
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new(caption)
+            .font(fonts::ui(11.5))
+            .color(pal.muted),
+    );
+    ui.add_space(6.0);
+    Frame::NONE
+        .fill(pal.input_bg)
+        .stroke(Stroke::new(1.0, pal.hairline_soft))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(text)
+                    .id(Id::unique(("jpdf-ai-instructions", salt)))
+                    .font(fonts::ui(13.0))
+                    .text_color(pal.ink)
+                    .hint_text(RichText::new(hint).color(pal.muted))
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(4)
+                    .frame(Frame::NONE),
+            );
+        });
 }
 
 const AI_CHATGPT_USAGE_NOTE: &str = "ChatGPT plan usage isn't available through the API. Use Manage usage to open ChatGPT settings.";
@@ -12962,7 +15580,139 @@ impl JpdfApp {
             if let Some(effort) = picked_effort {
                 settings.ai_default_effort = effort;
             }
+
+            let has_custom = !settings.ai_custom_instructions.trim().is_empty()
+                || !settings.ai_presentation_instructions.trim().is_empty()
+                || !settings.ai_quiz_instructions.trim().is_empty();
+            let custom_caption = if has_custom {
+                "Extra guidance for chat, presentations and quizzes. Custom instructions are set."
+            } else {
+                "Extra guidance for chat, presentations and quizzes."
+            };
+            setting_row(
+                ui,
+                pal,
+                "Custom instructions",
+                custom_caption,
+                false,
+                button_width(ui, "Edit", None, 0.0),
+                |ui| {
+                    if button(ui, pal, "Edit", None, ButtonKind::Secondary, true, 0.0).clicked() {
+                        actions.push(AiSettingsAction::OpenInstructions);
+                    }
+                },
+            );
         });
+    }
+
+    fn ai_settings_instructions_ui(&mut self, ctx: &egui::Context, ui: &mut Ui, pal: &Palette) {
+        let before = self.settings.clone();
+        let mut back = false;
+        ScrollArea::vertical()
+            .id_salt("jpdf-settings-ai-instructions")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let avail_w = ui.available_width();
+                let content_w = (avail_w - 56.0).clamp(280.0, 680.0);
+                let left_pad = ((avail_w - content_w) * 0.5).max(28.0);
+                ui.add_space(26.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(left_pad);
+                    if button(
+                        ui,
+                        pal,
+                        "Back to settings",
+                        Some(Icon::ChevronLeft),
+                        ButtonKind::Ghost,
+                        true,
+                        0.0,
+                    )
+                    .clicked()
+                    {
+                        back = true;
+                    }
+                });
+                ui.add_space(10.0);
+                let (heading, _) = ui.allocate_exact_size(vec2(avail_w, 48.0), Sense::hover());
+                {
+                    let painter = ui.painter().with_clip_rect(ui.clip_rect());
+                    let galley = painter.layout_no_wrap(
+                        "Custom instructions".to_string(),
+                        fonts::ui_medium(24.0),
+                        pal.ink,
+                    );
+                    let size = galley.size();
+                    let pos = pos2(heading.min.x + left_pad, heading.min.y);
+                    painter.galley(pos, galley, pal.ink);
+                    painter.text(
+                        pos2(pos.x + size.x + 14.0, pos.y + size.y - 3.0),
+                        Align2::LEFT_BOTTOM,
+                        "Extra guidance for chat, presentations and quizzes.",
+                        fonts::ui(12.5),
+                        pal.muted,
+                    );
+                }
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(left_pad);
+                    ui.vertical(|ui| {
+                        ui.set_width(content_w);
+                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                        settings_panel(ui, pal, |ui| {
+                            Frame::NONE
+                                .inner_margin(Margin::same(14))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ai_instruction_field(
+                                        ui,
+                                        pal,
+                                        "General",
+                                        "Added to every AI conversation.",
+                                        "Describe how the AI should explain, format answers or treat you.",
+                                        "general",
+                                        &mut self.settings.ai_custom_instructions,
+                                    );
+                                    ui.add_space(14.0);
+                                    ai_instruction_field(
+                                        ui,
+                                        pal,
+                                        "Presentation",
+                                        "Added when building an @presentation deck.",
+                                        "Describe pacing, slide style, detail level or emphasis for presentations.",
+                                        "presentation",
+                                        &mut self.settings.ai_presentation_instructions,
+                                    );
+                                    ui.add_space(14.0);
+                                    ai_instruction_field(
+                                        ui,
+                                        pal,
+                                        "Quiz",
+                                        "Added for @quiz setup, live questions and grading.",
+                                        "Describe question style, difficulty, feedback or grading expectations for quizzes.",
+                                        "quiz",
+                                        &mut self.settings.ai_quiz_instructions,
+                                    );
+                                });
+                        });
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("Changes are saved automatically and apply to the next AI reply.")
+                                .font(fonts::ui(11.5))
+                                .color(pal.muted),
+                        );
+                        ui.add_space(26.0);
+                    });
+                });
+            });
+        if back {
+            self.ai_state.instructions_open = false;
+        }
+        if self.settings != before {
+            if let Err(error) = self.storage.save_settings(&self.settings) {
+                self.set_toast(format!("Couldn't save settings: {error}"));
+            }
+            ctx.request_repaint();
+        }
     }
 
     /// Dedicated Settings subpage: one flat panel per AI provider (connection
@@ -13487,11 +16237,18 @@ impl JpdfApp {
                     self.ai_state.models_loaded = false;
                     self.ai_refresh_models(ctx);
                 }
-                AiSettingsAction::OpenProviders => self.ai_state.providers_open = true,
+                AiSettingsAction::OpenProviders => {
+                    self.ai_state.providers_open = true;
+                    self.ai_state.instructions_open = false;
+                }
                 AiSettingsAction::CloseProviders => {
                     self.ai_state.providers_open = false;
                     self.ai_state.chatgpt_models_open = false;
                     self.ai_state.go_models_open = false;
+                }
+                AiSettingsAction::OpenInstructions => {
+                    self.ai_state.instructions_open = true;
+                    self.ai_state.providers_open = false;
                 }
                 AiSettingsAction::SetModelEnabled {
                     provider,
@@ -13773,6 +16530,7 @@ impl eframe::App for JpdfApp {
         if self.home_page != HomePage::Settings || !self.show_library {
             self.settings_undo_open = false;
             self.ai_state.providers_open = false;
+            self.ai_state.instructions_open = false;
             self.ai_state.chatgpt_models_open = false;
             self.ai_state.go_models_open = false;
         }
@@ -13965,6 +16723,7 @@ impl eframe::App for JpdfApp {
                 });
             if nav_clicked {
                 self.ai_state.providers_open = false;
+                self.ai_state.instructions_open = false;
                 self.ai_state.chatgpt_models_open = false;
                 self.ai_state.go_models_open = false;
                 self.settings_undo_open = false;
@@ -17236,19 +19995,30 @@ fn remap_workspace(
     workspace
 }
 
+/// Tab-strip entry: `(tab id, title, is_main_tab, is_robot_presentation_tab)`.
+type TabEntry = (TabId, String, bool, bool);
+
 fn tab_entries_for(
     tabs: &HashMap<TabId, Tab>,
     ai_tabs: &HashMap<TabId, AiTab>,
     ids: &[TabId],
     main_tab: Option<TabId>,
-) -> Vec<(TabId, String, bool)> {
+) -> Vec<TabEntry> {
     ids.iter()
         .filter_map(|id| {
             if let Some(tab) = tabs.get(id) {
                 let doc = tab.doc.borrow();
-                return Some((*id, doc.title.clone(), main_tab == Some(*id)));
+                let is_robot = tab.robot.is_some();
+                return Some((
+                    *id,
+                    doc.title.clone(),
+                    !is_robot && main_tab == Some(*id),
+                    is_robot,
+                ));
             }
-            ai_tabs.get(id).map(|tab| (*id, tab.title.clone(), false))
+            ai_tabs
+                .get(id)
+                .map(|tab| (*id, tab.title.clone(), false, false))
         })
         .collect()
 }
@@ -17281,7 +20051,7 @@ struct StripOutput {
     tab_rects: Vec<(TabId, Rect)>,
 }
 
-fn tab_widths(ui: &Ui, entries: &[(TabId, String, bool)], available: f32) -> Vec<f32> {
+fn tab_widths(ui: &Ui, entries: &[TabEntry], available: f32) -> Vec<f32> {
     let count = entries.len();
     if count == 0 {
         return Vec::new();
@@ -17290,7 +20060,7 @@ fn tab_widths(ui: &Ui, entries: &[(TabId, String, bool)], available: f32) -> Vec
     let available = available.max(24.0);
     let natural: Vec<f32> = entries
         .iter()
-        .map(|(_, title, _is_main)| {
+        .map(|(_, title, _, _)| {
             let text = text_width(ui, title, font.clone());
             let overhead = 44.0;
             (text + overhead).clamp(metrics::TAB_MIN_WIDTH, metrics::TAB_MAX_WIDTH)
@@ -17318,7 +20088,7 @@ fn tabstrip_paint(
     ui: &mut Ui,
     pal: &Palette,
     strip_rect: Rect,
-    entries: &[(TabId, String, bool)],
+    entries: &[TabEntry],
     active: Option<TabId>,
     pane_active: bool,
     show_plus: bool,
@@ -17358,7 +20128,9 @@ fn tabstrip_paint(
     let close_size = metrics::TAB_CLOSE_SIZE;
     let mut x = strip_rect.min.x + 4.0;
 
-    for ((tab_id, title, is_main), width) in entries.iter().zip(widths.iter()) {
+    for ((tab_id, title, is_main, is_robot), width) in entries.iter().zip(widths.iter()) {
+        let is_main = *is_main;
+        let is_robot = *is_robot;
         let tab_rect = Rect::from_min_size(pos2(x, tab_y), vec2(*width, tab_h));
         x += *width + 2.0;
         let is_active = active == Some(*tab_id);
@@ -17368,28 +20140,37 @@ fn tabstrip_paint(
             pos2(tab_rect.max.x - 6.0 - close_size * 0.5, tab_rect.center().y),
             Vec2::splat(close_size),
         );
-        let close_resp = if *is_main {
+        let close_resp = if is_main || is_robot {
             None
         } else {
             Some(ui.interact(close_rect, id.with(("close", *tab_id)), Sense::click()))
         };
-        let crown_resp = if *is_main {
+        let crown_resp = if is_main {
             Some(ui.interact(close_rect, id.with(("crown", *tab_id)), Sense::hover()))
+        } else {
+            None
+        };
+        let robot_resp = if is_robot {
+            Some(ui.interact(close_rect, id.with(("robot", *tab_id)), Sense::hover()))
         } else {
             None
         };
         let close_hovered = close_resp.as_ref().is_some_and(|resp| resp.hovered());
         let crown_hovered = crown_resp.as_ref().is_some_and(|resp| resp.hovered());
-        let tab_hovered =
-            tab_resp.hovered() || close_hovered || crown_hovered || tab_resp.dragged();
-        let show_close = !*is_main && (is_active || tab_hovered);
+        let robot_hovered = robot_resp.as_ref().is_some_and(|resp| resp.hovered());
+        let tab_hovered = tab_resp.hovered()
+            || close_hovered
+            || crown_hovered
+            || robot_hovered
+            || tab_resp.dragged();
+        let show_close = !is_main && !is_robot && (is_active || tab_hovered);
 
         if close_resp.as_ref().is_some_and(|resp| resp.clicked()) {
             out.close = Some(*tab_id);
         } else if tab_resp.clicked() {
             out.activate = Some(*tab_id);
         }
-        if tab_resp.drag_started() {
+        if tab_resp.drag_started() && !is_robot {
             let grab_x = tab_resp
                 .interact_pointer_pos()
                 .map(|p| p.x - tab_rect.min.x)
@@ -17456,11 +20237,23 @@ fn tabstrip_paint(
                 text_color,
             );
         }
-        if *is_main {
+        if is_main {
             paint_icon(
                 &painter,
                 Rect::from_center_size(close_rect.center(), Vec2::splat(13.0)),
                 Icon::Crown,
+                if is_active && pane_active {
+                    pal.accent_text
+                } else {
+                    pal.muted
+                },
+                1.55,
+            );
+        } else if is_robot {
+            paint_icon(
+                &painter,
+                Rect::from_center_size(close_rect.center(), Vec2::splat(14.0)),
+                Icon::Robot,
                 if is_active && pane_active {
                     pal.accent_text
                 } else {
@@ -17487,7 +20280,7 @@ fn tabstrip_paint(
                 1.6,
             );
         }
-        if crown_hovered {
+        if crown_hovered || robot_hovered {
             ui.ctx().set_cursor_icon(CursorIcon::Default);
         } else if tab_hovered || close_hovered {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -17498,7 +20291,10 @@ fn tabstrip_paint(
         if let Some(crown_resp) = crown_resp {
             let _ = crown_resp.on_hover_text("Main Tab");
         }
-        if truncated && !close_hovered && !crown_hovered {
+        if let Some(robot_resp) = robot_resp {
+            let _ = robot_resp.on_hover_text("AI presentation tab");
+        }
+        if truncated && !close_hovered && !crown_hovered && !robot_hovered {
             let _ = tab_resp.on_hover_text(title);
         }
         out.tab_rects.push((*tab_id, tab_rect));
@@ -19014,7 +21810,11 @@ mod tests {
             },
         );
         viewer.last_scale = last_scale;
-        Tab { doc, viewer }
+        Tab {
+            doc,
+            viewer,
+            robot: None,
+        }
     }
 
     fn custom_scale(tab: &Tab) -> Option<f32> {
@@ -19286,6 +22086,7 @@ mod tests {
                     initial_page: 1,
                 },
             ),
+            robot: None,
         };
         let other = make_tab_with_pages(ZoomMode::Width, 1.0, 5);
         let mut tabs = HashMap::new();
@@ -19318,6 +22119,7 @@ mod tests {
                     initial_page: 1,
                 },
             ),
+            robot: None,
         };
         let other = make_tab_with_pages(ZoomMode::Width, 1.0, 5);
         let mut tabs = HashMap::new();
@@ -19350,6 +22152,7 @@ mod tests {
                     initial_page: 1,
                 },
             ),
+            robot: None,
         };
         let mut tabs = HashMap::new();
         tabs.insert(1, first);
@@ -19501,6 +22304,7 @@ mod tests {
                     initial_page: 1,
                 },
             ),
+            robot: None,
         };
         let b1 = make_tab_with_pages(ZoomMode::Width, 1.0, 5);
         b1.doc.borrow_mut().main_tab = Some(3);
@@ -20058,11 +22862,14 @@ mod tests {
         );
         let entries = tab_entries_for(&tabs, &ai_tabs, &[1, 2, 3, 99], Some(1));
         assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0], (1, "Test".to_string(), true));
-        assert_eq!(entries[1], (2, "Explain chapter 2".to_string(), false));
+        assert_eq!(entries[0], (1, "Test".to_string(), true, false));
+        assert_eq!(
+            entries[1],
+            (2, "Explain chapter 2".to_string(), false, false)
+        );
         // Only the single workspace main tab is crowned, never another PDF's
         // own progress-writing tab.
-        assert_eq!(entries[2], (3, "Test".to_string(), false));
+        assert_eq!(entries[2], (3, "Test".to_string(), false, false));
     }
 
     #[test]
@@ -20324,6 +23131,7 @@ mod tests {
                     initial_page: 1,
                 },
             ),
+            robot: None,
         };
         let b_main = make_tab(ZoomMode::Width, 1.0);
         b_main.doc.borrow_mut().path = r"C:\Books\Physics.pdf".to_string();
@@ -20772,5 +23580,122 @@ mod tests {
             pdf_attachment_error_message("missing.pdf", PdfAttachmentError::Read),
             "\"missing.pdf\" couldn't be read."
         );
+    }
+
+    #[test]
+    fn robot_tab_strip_entry_renders_without_close_or_crown() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let pal = theme::palette(false);
+        let entries: Vec<TabEntry> = vec![
+            (1, "Main".to_string(), true, false),
+            (2, "Deck".to_string(), false, true),
+            (3, "Side".to_string(), false, false),
+        ];
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 40.0))),
+            ..Default::default()
+        };
+        let mut painted: Option<StripOutput> = None;
+        let mut output = ctx.run_ui(raw, |ui| {
+            let rect = ui.max_rect();
+            painted = Some(tabstrip_paint(
+                ui,
+                &pal,
+                rect,
+                &entries,
+                Some(2),
+                true,
+                true,
+                false,
+                None,
+                false,
+                Id::unique("jpdf-robot-strip-test"),
+            ));
+        });
+        output.textures_delta.clear();
+        let out = painted.unwrap();
+        assert_eq!(out.tab_rects.len(), 3);
+        assert!(out.close.is_none());
+        assert!(out.activate.is_none());
+        assert!(out.drag_started.is_none());
+        assert!(!out.open_dialog);
+    }
+
+    #[test]
+    fn composer_mentions_track_edits_and_only_apply_after_selection() {
+        let ctx = egui::Context::default();
+        assert!(mention_query_at("mail@pre", 8, None).is_none());
+        let query = mention_query_at("Explain @pre", "Explain @pre".chars().count(), None).unwrap();
+        assert_eq!(query.query, "pre");
+        assert_eq!((query.start, query.end), (8, 12));
+        assert_eq!(mention_candidates("pre"), vec![WorkflowKind::Presentation]);
+        assert_eq!(
+            mention_candidates(""),
+            vec![WorkflowKind::Presentation, WorkflowKind::Quiz]
+        );
+        assert!(mention_candidates("zzz").is_empty());
+        assert!(
+            mention_query_at(
+                "Explain @presentation ",
+                "Explain @presentation ".chars().count(),
+                None
+            )
+            .is_none()
+        );
+
+        let mut tab = make_ai_tab("conv_m", r"C:\Books\Math.pdf", "Chat");
+        tab.composer_text = "Explain @pre".to_string();
+        assert!(apply_composer_mention(
+            &ctx,
+            1,
+            &mut tab,
+            WorkflowKind::Presentation,
+            8,
+            12
+        ));
+        assert_eq!(tab.composer_text, "Explain @presentation ");
+        let mention = tab.mention.unwrap();
+        assert_eq!((mention.start, mention.end), (8, 21));
+        assert!(mention_boundary_ok(&tab.composer_text, mention));
+        assert!(
+            mention_query_at(
+                &tab.composer_text,
+                tab.composer_text.chars().count(),
+                tab.mention
+            )
+            .is_none()
+        );
+
+        let mut old = tab.composer_text.clone();
+        tab.composer_text.insert_str(0, "Please ");
+        sync_composer_mention(&mut tab, &old);
+        let shifted = tab.mention.unwrap();
+        assert_eq!((shifted.start, shifted.end), (15, 28));
+        old = tab.composer_text.clone();
+        tab.composer_text.push_str("chapter 2");
+        sync_composer_mention(&mut tab, &old);
+        assert_eq!(tab.mention.unwrap().end, 28);
+        old = tab.composer_text.clone();
+        tab.composer_text.replace_range(15..16, "x");
+        sync_composer_mention(&mut tab, &old);
+        assert!(tab.mention.is_none());
+
+        tab.composer_text = "@quiz".to_string();
+        assert!(apply_composer_mention(
+            &ctx,
+            1,
+            &mut tab,
+            WorkflowKind::Quiz,
+            0,
+            5
+        ));
+        assert_eq!(tab.composer_text, "@quiz ");
+        assert_eq!(tab.mention.unwrap().kind, WorkflowKind::Quiz);
+        tab.composer_text.insert(5, 'x');
+        assert!(!mention_boundary_ok(
+            &tab.composer_text,
+            tab.mention.unwrap()
+        ));
     }
 }

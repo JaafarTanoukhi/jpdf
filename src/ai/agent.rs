@@ -17,7 +17,7 @@ use super::responses::{
     StreamEvent,
 };
 use super::store::CredentialStore;
-use super::tools::{self, MAX_TOOL_STEPS, ToolReply, ToolSpec};
+use super::tools::{self, ToolReply, ToolSpec};
 use crate::http::CancelToken;
 
 #[derive(Clone, Debug)]
@@ -48,6 +48,14 @@ pub struct AgentJob {
     pub supports_images: bool,
     /// Offer the first-turn-only conversation title tool.
     pub suggest_title: bool,
+    /// Workflow-specific tools offered for this turn in addition to the base
+    /// PDF tool catalog.
+    pub extra_tools: Vec<ToolSpec>,
+    /// Maximum tool-call rounds before the final answer-only request.
+    pub max_tool_rounds: usize,
+    /// Offer only the read-only PDF tools (workflow and quiz turns never touch
+    /// the user's live viewer or overlays).
+    pub read_only_pdf_tools: bool,
     pub history: Vec<Value>,
     pub user_input: Option<UserInput>,
     pub cancel: CancelToken,
@@ -401,6 +409,9 @@ pub fn run(job: AgentJob) {
         instructions,
         supports_images,
         suggest_title,
+        extra_tools,
+        max_tool_rounds,
+        read_only_pdf_tools,
         mut history,
         user_input,
         cancel,
@@ -438,7 +449,12 @@ pub fn run(job: AgentJob) {
         }
     }
 
-    let mut tool_specs = tools::tool_specs(supports_images);
+    let mut tool_specs = if read_only_pdf_tools {
+        tools::read_only_tool_specs(supports_images)
+    } else {
+        tools::tool_specs(supports_images)
+    };
+    tool_specs.extend(extra_tools);
     if suggest_title {
         tool_specs.push(tools::title_tool_spec());
     }
@@ -451,7 +467,7 @@ pub fn run(job: AgentJob) {
             sink.cancelled();
             return;
         }
-        let offer_tools = tool_rounds < MAX_TOOL_STEPS;
+        let offer_tools = tool_rounds < max_tool_rounds.max(1);
         let offered: &[ToolSpec] = if offer_tools { &tool_specs } else { &[] };
         let final_instructions = (!offer_tools).then(|| {
             format!(
@@ -501,7 +517,7 @@ pub fn run(job: AgentJob) {
                         });
                     }
                     StreamEvent::ToolCallStarted { call_id, name } => {
-                        if name == tools::TITLE_TOOL_NAME {
+                        if name == tools::TITLE_TOOL_NAME || tools::is_hidden_tool(&name) {
                             hidden_tool_calls.insert(call_id);
                             return;
                         }
@@ -824,6 +840,9 @@ mod tests {
             instructions: "Be helpful.".to_string(),
             supports_images: true,
             suggest_title: false,
+            extra_tools: Vec::new(),
+            max_tool_rounds: tools::MAX_TOOL_STEPS,
+            read_only_pdf_tools: false,
             history: Vec::new(),
             user_input: Some(UserInput {
                 text: "Explain page 2".to_string(),
@@ -944,6 +963,9 @@ mod tests {
             instructions: format!("Be helpful.\n\n{}", tools::title_instruction()),
             supports_images: false,
             suggest_title: true,
+            extra_tools: Vec::new(),
+            max_tool_rounds: tools::MAX_TOOL_STEPS,
+            read_only_pdf_tools: false,
             history: Vec::new(),
             user_input: Some(UserInput {
                 text: "Explain page 2".to_string(),
@@ -1028,6 +1050,9 @@ mod tests {
             instructions: format!("Be helpful.\n\n{}", tools::title_instruction()),
             supports_images: false,
             suggest_title: true,
+            extra_tools: Vec::new(),
+            max_tool_rounds: tools::MAX_TOOL_STEPS,
+            read_only_pdf_tools: false,
             history: Vec::new(),
             user_input: Some(UserInput {
                 text: "what page am i on right now".to_string(),
@@ -1115,6 +1140,9 @@ mod tests {
             instructions: "Be helpful.".to_string(),
             supports_images: false,
             suggest_title: false,
+            extra_tools: Vec::new(),
+            max_tool_rounds: tools::MAX_TOOL_STEPS,
+            read_only_pdf_tools: false,
             history: Vec::new(),
             user_input: Some(UserInput {
                 text: "Outline?".to_string(),
@@ -1192,6 +1220,9 @@ mod tests {
             instructions: "Be helpful.".to_string(),
             supports_images: false,
             suggest_title: false,
+            extra_tools: Vec::new(),
+            max_tool_rounds: tools::MAX_TOOL_STEPS,
+            read_only_pdf_tools: false,
             history: Vec::new(),
             user_input: Some(UserInput {
                 text: "Hi".to_string(),
@@ -1285,6 +1316,9 @@ mod tests {
             instructions: "Be helpful.".to_string(),
             supports_images: true,
             suggest_title: false,
+            extra_tools: Vec::new(),
+            max_tool_rounds: tools::MAX_TOOL_STEPS,
+            read_only_pdf_tools: false,
             history: Vec::new(),
             user_input: Some(UserInput {
                 text: "Hi".to_string(),

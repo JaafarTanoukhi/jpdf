@@ -796,6 +796,29 @@ impl Viewer {
         }
     }
 
+    /// Navigate an AI presentation view to a slide's page and focus point.
+    /// Each call re-applies the target deterministically, so going back to an
+    /// earlier slide returns to the place the deck intended even after the
+    /// user scrolled or zoomed elsewhere.
+    pub fn go_to_presentation_target(&mut self, page: usize, focus: Option<NormPoint>) {
+        let target = page.clamp(1, self.page_count.max(1));
+        self.page = target;
+        self.workspace_page = target;
+        self.transient_navigation = false;
+        self.focus = None;
+        self.pending_anchor = None;
+        self.page_wheel_accum = 0.0;
+        if self.layout == LayoutMode::Paged {
+            self.scroll = Vec2::ZERO;
+            self.pending_jump = None;
+            self.pending_reveal = None;
+        } else {
+            self.pending_jump = Some(target);
+            self.pending_reveal = focus.map(|point| (target, point.x, point.y));
+        }
+        self.view_dirty = true;
+    }
+
     pub fn next_page(&mut self) {
         if self.page < self.page_count {
             self.go_to_page(self.page + 1);

@@ -93,12 +93,14 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   *Default PDF app → Set as default* (opens Windows Default apps for jpdf). Reading also has
   **Undo/Redo applies on** — a multi-pick of Marks, Zoom, Navigation, Layout and
   Rotation (all on by default) shown as a compact dropdown of checkbox rows.
-  **AI** has three rows — **Providers** (a quiet summary plus **Manage providers**,
+  **AI** has four rows — **Providers** (a quiet summary plus **Manage providers**,
   which opens the in-page **AI providers** subpage), **Default model** (model picker
-  grouped by provider), and **Default effort** (Auto or any effort level reported
+  grouped by provider), **Default effort** (Auto or any effort level reported
   by the model selected in Default model; used for new conversations when the
   selected model supports it; disabled with a tooltip when no default model is
-  selected). The subpage has one flat panel per provider: **ChatGPT plan**
+  selected) and **Custom instructions** (opens a subpage with autosaved General,
+  Presentation and Quiz fields appended to the AI prompts; they cannot override
+  tools or safety). The providers subpage has one flat panel per provider: **ChatGPT plan**
   connects with the official **Sign in with ChatGPT** flow (ChatGPT Plus/Pro plan
   usage) and notes that plan usage is managed in ChatGPT settings (with **Manage
   usage**); **OpenCode Go** connects with a personal API key and shows 5-hour, weekly
@@ -230,6 +232,44 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 
 **AI assistant (PDF-scoped)**
 
+- **Workflows in the composer:** type `@` at a word boundary in the AI composer
+  to open the workflow picker. Up/Down moves the highlight, Tab/Enter or a
+  click selects, Esc or clicking outside closes it, and Space simply leaves
+  plain text. Only a selected mention becomes a highlighted token; typing
+  `@presentation` or `@quiz` by hand without selecting it stays ordinary text.
+  If the AI needs more information it asks first, and your next reply continues
+  the same workflow. Settings → AI → **Custom instructions** opens a subpage
+  with autosaved General, Presentation and Quiz instructions that are appended
+  to the matching AI prompts (they never override tools or safety).
+- **`@presentation`:** the AI builds a guided slide deck from a PDF currently
+  open in the workspace (never a library-only book), reading the pages and
+  adding 1–4 slides at a time: each slide has a short Markdown/LaTeX chat
+  explanation plus a page with temporary highlights (exact text or rectangles),
+  framed regions and notes. When it finishes, a temporary **AI presentation
+  tab** opens beside your chat in the active PDF pane with a robot icon instead
+  of the crown/X (it can't be closed or dragged by hand and is never saved in
+  your workspace or reading progress). Its temporary overlays belong only to
+  that tab; your tabs and marks stay untouched. The chat card shows the current
+  slide's explanation with **Previous / Next / Done**: changing slides takes
+  the presentation tab exactly to the page and focus the deck intended, even
+  if you scrolled or zoomed away, and navigating from the chat while viewing
+  another tab does not steal focus back. Done closes the presentation tab,
+  restores where you were and leaves the card in the transcript with **Replay**
+  and navigation so you can replay the same deck later. The presentation tab
+  supports normal reading controls (scroll, zoom, rotate, selection).
+- **`@quiz`:** the AI asks for missing scope (at least the pages or concepts to
+  cover) before creating a quiz. The setup card has a permanent **Start quiz**
+  button so you can start another endless attempt with the same title, scope
+  and instructions at any time. Each attempt is an interactive card with
+  free-text or multiple-choice answers (plus optional page/region images):
+  submit an answer and the AI grades it live; correct answers show a tick and
+  move straight to the next question, wrong answers offer **Try again** or
+  **Show answer** with an optional hint. Questions are grounded in the book's
+  material, support Markdown and LaTeX, and never repeat within an attempt.
+  Footer **Previous / Next / Finish quiz** controls navigate questions and
+  finish the attempt; finished attempts stay in the conversation as saved
+  review cards you can step through with every answer, verdict, canonical
+  answer and explanation.
 - A native AI chat tab opens from the rail chat button, `A`, the selection bar
   **Ask AI**, or the **Ask** region tool `R` in its own side-by-side pane to the
   right of the PDF (not as a tab inside the PDF's pane); AI tabs can still be
@@ -282,7 +322,11 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   marks, render pages or zoomed regions (vision models only), navigate the viewer
   without saving progress, and draw temporary rectangles, text highlights and
   note cards. Overlays belong to the conversation and never modify the PDF or
-  your real marks. Text-only models are not offered image tools.
+  your real marks. Text-only models are not offered image tools. In a
+  `@presentation` turn it also gets `presentation_start`,
+  `presentation_add_slides` and `presentation_finish`; in `@quiz` it gets
+  `quiz_create`, and live attempt turns get `quiz_ask_question` and
+  `quiz_record_grade` with PDF page/region images for quiz questions.
 - **Attachments beyond images:** the composer paperclip button opens a native
   multi-select file picker (All supported files / Images / Documents and text),
   and dropping files onto an active AI tab (or AI pop-out) attaches them too:
@@ -649,9 +693,11 @@ configurable cache budget in Settings.
   `%APPDATA%\jpdf\library-path.txt` so the uninstaller offers to delete the right
   folder.
 - Reading positions, marks, settings, remembered per-book layouts, AI
-  conversations/overlays/search index (`ai_conversations.effort` and
-  `ai_conversations.search_text`): `%APPDATA%\jpdf\jpdf.db` (SQLite). The schema
-  is created fresh on open; older development databases are not migrated.
+  conversations/state/search index (`ai_conversations.effort` and
+  `ai_conversations.search_text`), and workflow state (presentation progress,
+  quiz setups/attempts, pending workflow modes in `ai_workflow_state`):
+  `%APPDATA%\jpdf\jpdf.db` (SQLite). The schema is created fresh on open; older
+  development databases are not migrated.
 - AI provider credentials (ChatGPT OAuth tokens and the OpenCode Go key):
   `%APPDATA%\jpdf\ai\credentials.bin`, DPAPI-encrypted for the current Windows
   user; `host.json` holds the installation's stable agent host id.
@@ -688,21 +734,23 @@ src/
   http.rs            WinHTTP client (TLS, proxy, redirects, POST, SSE streaming) without crates
   sha256.rs          small SHA-256 for update verification and OAuth PKCE
   ai/mod.rs          native AI harness module root (no OpenCode/Codex dependency)
-  ai/agent.rs        background agent turn loop: streaming, tools, cancel, errors
+  ai/agent.rs        background agent turn loop: streaming, tools, cancel, errors, workflow tools
+  ai/workflow.rs     @presentation/@quiz state, history markers and argument validation
   ai/chatgpt.rs      Sign in with ChatGPT OAuth (PKCE loopback, JWKS, refresh rotation)
   ai/go_provider.rs  OpenCode Go key validation, model list and usage meters
   ai/responses.rs    shared Responses request builder, SSE decoder, image/file/input helpers
   ai/crypto.rs       Windows CNG RS256 verification/random + DPAPI secret protection
   ai/store.rs        DPAPI-encrypted credential store and install host id
   ai/clipboard.rs    Win32 clipboard image reader (PNG / DIB → PNG) for pasting
-  ai/pdf_worker.rs   background PDF text/search/render/highlight worker + attachment extraction
-  ai/tools.rs        PDF tool schemas, system prompt and tool reply types
+  ai/pdf_worker.rs   background PDF text/search/render/highlight worker, slide resolver, quiz image renderer
+  ai/tools.rs        PDF + workflow tool schemas, system/workflow prompts and tool reply types
   ai/overlay.rs      conversation-scoped temporary overlay marks (rect/highlight/note)
-  ai_ui.rs           chat history parser (with file-attachment chips), Markdown + LaTeX math renderer and image thumbnail cache
+  ai_ui.rs           chat history parser (attachments, workflow cards, hidden turns), Markdown + LaTeX math renderer and image thumbnail cache
+  ai_workflow_ui.rs  presentation and quiz cards in the AI transcript
   engine/mod.rs      document probing, render worker pool, job queue
   engine/text.rs     text-layer extraction through hayro's Device interface
   model.rs           annotations, colors, rotation math, normalized coordinates
-  storage.rs         SQLite storage (books, marks, settings, AI conversations/state/search index)
+  storage.rs         SQLite storage (books, marks, settings, AI conversations/state/search index, workflow state)
   theme.rs           palette tokens, metrics, fonts, WCAG contrast tests, egui styling
   icons.rs           vector icons drawn with egui shapes (no icon font)
   widgets.rs         buttons, segmented control, switch, swatches, menus, text helpers

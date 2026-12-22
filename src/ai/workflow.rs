@@ -1,0 +1,699 @@
+//! Workflow data for `@presentation` decks and `@quiz` attempts: transcript
+//! items, persisted state and validation helpers shared by the UI, the agent
+//! tools and the PDF worker.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::overlay::OverlayMark;
+use super::responses::ImageAttachment;
+use crate::model::{NormPoint, NormRect, clamp_to_page};
+
+/// Local-only history items. Provider requests convert or drop them.
+pub const PRESENTATION_ITEM_TYPE: &str = "jpdf_presentation";
+pub const QUIZ_SETUP_ITEM_TYPE: &str = "jpdf_quiz_setup";
+pub const QUIZ_ATTEMPT_ITEM_TYPE: &str = "jpdf_quiz_attempt";
+pub const HIDDEN_TURN_ITEM_TYPE: &str = "jpdf_hidden_turn";
+pub const HIDDEN_USER_ITEM_TYPE: &str = "jpdf_hidden_user";
+
+pub fn is_local_workflow_item_type(item_type: Option<&str>) -> bool {
+    matches!(
+        item_type,
+        Some(
+            PRESENTATION_ITEM_TYPE
+                | QUIZ_SETUP_ITEM_TYPE
+                | QUIZ_ATTEMPT_ITEM_TYPE
+                | HIDDEN_TURN_ITEM_TYPE
+                | HIDDEN_USER_ITEM_TYPE
+        )
+    )
+}
+
+/// The two mention-driven AI workflows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowKind {
+    Presentation,
+    Quiz,
+}
+
+impl WorkflowKind {
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Presentation => "@presentation",
+            Self::Quiz => "@quiz",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Presentation => "Presentation",
+            Self::Quiz => "Quiz",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Presentation => "Build a guided slide walkthrough of the PDF",
+            Self::Quiz => "Start an adaptive quiz on the book",
+        }
+    }
+
+    pub fn parse_token(token: &str) -> Option<Self> {
+        match token {
+            "@presentation" => Some(Self::Presentation),
+            "@quiz" => Some(Self::Quiz),
+            _ => None,
+        }
+    }
+}
+
+/// Persisted authoring intent for a conversation waiting on more information
+/// from the user before the workflow output can be produced.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PendingWorkflow {
+    pub mode: WorkflowKind,
+}
+
+// ---------------------------------------------------------------------------
+// Presentation deck
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PresentationSlide {
+    #[serde(default)]
+    pub title: Option<String>,
+    pub explanation: String,
+    pub page: usize,
+    #[serde(default)]
+    pub overlays: Vec<OverlayMark>,
+    #[serde(default)]
+    pub focus: Option<NormPoint>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PresentationDeck {
+    pub id: String,
+    pub title: String,
+    pub document_path: String,
+    pub document_title: String,
+    pub slides: Vec<PresentationSlide>,
+    pub created_at: i64,
+}
+
+impl PresentationDeck {
+    pub fn slide_index(&self, index: usize) -> usize {
+        index.min(self.slides.len().saturating_sub(1))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PresentationProgress {
+    pub slide: usize,
+    #[serde(default)]
+    pub done: bool,
+}
+
+pub fn presentation_history_item(deck: &PresentationDeck) -> Value {
+    json!({ "type": PRESENTATION_ITEM_TYPE, "deck": deck })
+}
+
+pub fn quiz_setup_history_item(quiz_id: &str) -> Value {
+    json!({ "type": QUIZ_SETUP_ITEM_TYPE, "quiz_id": quiz_id })
+}
+
+pub fn quiz_attempt_history_item(quiz_id: &str, attempt_id: &str) -> Value {
+    json!({
+        "type": QUIZ_ATTEMPT_ITEM_TYPE,
+        "quiz_id": quiz_id,
+        "attempt_id": attempt_id
+    })
+}
+
+pub fn hidden_turn_history_item() -> Value {
+    json!({ "type": HIDDEN_TURN_ITEM_TYPE })
+}
+
+pub fn hidden_user_history_item(text: &str) -> Value {
+    json!({ "type": HIDDEN_USER_ITEM_TYPE, "content": text })
+}
+
+// ---------------------------------------------------------------------------
+// Presentation tool argument parsing (resolved by the PDF worker)
+// ---------------------------------------------------------------------------
+
+pub const MAX_SLIDES_PER_CALL: usize = 4;
+pub const MAX_HIGHLIGHTS_PER_SLIDE: usize = 10;
+pub const MAX_RECTANGLES_PER_SLIDE: usize = 4;
+pub const MAX_NOTES_PER_SLIDE: usize = 4;
+
+#[derive(Clone, Debug)]
+pub struct SlideHighlightInput {
+    pub text: Option<String>,
+    pub rect: Option<NormRect>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SlideRectInput {
+    pub rect: NormRect,
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SlideNoteInput {
+    pub text: String,
+    pub point: Option<NormPoint>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SlideInput {
+    pub title: Option<String>,
+    pub explanation: String,
+    pub page: usize,
+    pub focus: Option<NormRect>,
+    pub highlights: Vec<SlideHighlightInput>,
+    pub rectangles: Vec<SlideRectInput>,
+    pub notes: Vec<SlideNoteInput>,
+}
+
+fn arg_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+fn arg_f32(value: &Value, key: &str) -> Option<f32> {
+    value
+        .get(key)
+        .and_then(Value::as_f64)
+        .map(|number| number as f32)
+        .filter(|number| number.is_finite())
+}
+
+fn arg_usize(value: &Value, key: &str) -> Option<usize> {
+    value
+        .get(key)
+        .and_then(Value::as_u64)
+        .map(|number| number as usize)
+}
+
+fn parse_rect(value: &Value, what: &str) -> Result<NormRect, String> {
+    let (Some(x), Some(y), Some(width), Some(height)) = (
+        arg_f32(value, "x"),
+        arg_f32(value, "y"),
+        arg_f32(value, "width"),
+        arg_f32(value, "height"),
+    ) else {
+        return Err(format!(
+            "{what} needs numeric x, y, width and height (fractions of the page)."
+        ));
+    };
+    clamp_to_page(NormRect::new(x, y, width, height))
+        .ok_or_else(|| format!("{what} is empty or outside the page."))
+}
+
+/// Validate one `presentation_add_slides` tool call.
+pub fn parse_presentation_slides(args: &Value) -> Result<Vec<SlideInput>, String> {
+    let Some(slides) = args.get("slides").and_then(Value::as_array) else {
+        return Err("presentation_add_slides needs a \"slides\" array.".to_string());
+    };
+    if slides.is_empty() {
+        return Err("Add at least one slide.".to_string());
+    }
+    if slides.len() > MAX_SLIDES_PER_CALL {
+        return Err(format!(
+            "Add at most {MAX_SLIDES_PER_CALL} slides per call (got {}). Split the batch.",
+            slides.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(slides.len());
+    for (index, slide) in slides.iter().enumerate() {
+        let label = format!("Slide {}", index + 1);
+        if !slide.is_object() {
+            return Err(format!("{label} must be an object."));
+        }
+        let Some(explanation) = arg_str(slide, "explanation")
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        else {
+            return Err(format!("{label} needs a non-empty \"explanation\"."));
+        };
+        let Some(page) = arg_usize(slide, "page").filter(|page| *page >= 1) else {
+            return Err(format!("{label} needs a 1-based \"page\" number."));
+        };
+        let title = arg_str(slide, "title")
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string);
+        let focus = match slide.get("focus") {
+            Some(Value::Null) | None => None,
+            Some(value) => Some(parse_rect(value, &format!("{label} focus"))?),
+        };
+        let mut highlights = Vec::new();
+        if let Some(items) = slide.get("highlights").and_then(Value::as_array) {
+            if items.len() > MAX_HIGHLIGHTS_PER_SLIDE {
+                return Err(format!(
+                    "{label} has too many highlights (at most {MAX_HIGHLIGHTS_PER_SLIDE})."
+                ));
+            }
+            for (item_index, item) in items.iter().enumerate() {
+                let what = format!("{label} highlight {}", item_index + 1);
+                if let Some(text) = arg_str(item, "text")
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    highlights.push(SlideHighlightInput {
+                        text: Some(text.to_string()),
+                        rect: None,
+                    });
+                } else if item.get("x").is_some() || item.get("width").is_some() {
+                    let rect = parse_rect(item, &what)?;
+                    highlights.push(SlideHighlightInput {
+                        text: None,
+                        rect: Some(rect),
+                    });
+                } else {
+                    return Err(format!(
+                        "{what} needs an exact \"text\" phrase or numeric x, y, width and height."
+                    ));
+                }
+            }
+        }
+        let mut rectangles = Vec::new();
+        if let Some(items) = slide.get("rectangles").and_then(Value::as_array) {
+            if items.len() > MAX_RECTANGLES_PER_SLIDE {
+                return Err(format!(
+                    "{label} has too many rectangles (at most {MAX_RECTANGLES_PER_SLIDE})."
+                ));
+            }
+            for (item_index, item) in items.iter().enumerate() {
+                let what = format!("{label} rectangle {}", item_index + 1);
+                let rect = parse_rect(item, &what)?;
+                let label_text = arg_str(item, "label")
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(|text| text.chars().take(80).collect::<String>());
+                rectangles.push(SlideRectInput {
+                    rect,
+                    label: label_text,
+                });
+            }
+        }
+        let mut notes = Vec::new();
+        if let Some(items) = slide.get("notes").and_then(Value::as_array) {
+            if items.len() > MAX_NOTES_PER_SLIDE {
+                return Err(format!(
+                    "{label} has too many notes (at most {MAX_NOTES_PER_SLIDE})."
+                ));
+            }
+            for (item_index, item) in items.iter().enumerate() {
+                let what = format!("{label} note {}", item_index + 1);
+                let Some(text) = arg_str(item, "text")
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                else {
+                    return Err(format!("{what} needs non-empty \"text\"."));
+                };
+                let point = match (arg_f32(item, "x"), arg_f32(item, "y")) {
+                    (Some(x), Some(y)) => Some(NormPoint {
+                        x: x.clamp(0.02, 0.86),
+                        y: y.clamp(0.02, 0.9),
+                    }),
+                    (None, None) => None,
+                    _ => {
+                        return Err(format!(
+                            "{what} needs both x and y (fractions of the page) or neither."
+                        ));
+                    }
+                };
+                notes.push(SlideNoteInput {
+                    text: text.chars().take(280).collect(),
+                    point,
+                });
+            }
+        }
+        out.push(SlideInput {
+            title,
+            explanation: explanation.to_string(),
+            page,
+            focus,
+            highlights,
+            rectangles,
+            notes,
+        });
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Quiz state
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuizSetup {
+    pub id: String,
+    pub conversation_id: String,
+    pub title: String,
+    pub scope: String,
+    #[serde(default)]
+    pub instructions: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuizAttemptStatus {
+    #[default]
+    Active,
+    Finished,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuizVerdict {
+    Correct,
+    Wrong,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuizQuestion {
+    pub id: String,
+    pub prompt: String,
+    pub answer: String,
+    #[serde(default)]
+    pub explanation: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub multiple: bool,
+    #[serde(default)]
+    pub images: Vec<ImageAttachment>,
+    #[serde(default)]
+    pub user_answer: Option<String>,
+    #[serde(default)]
+    pub verdict: Option<QuizVerdict>,
+    #[serde(default)]
+    pub feedback: Option<String>,
+    #[serde(default)]
+    pub revealed: bool,
+    #[serde(default)]
+    pub attempts: u32,
+}
+
+impl QuizQuestion {
+    /// True once the user answered correctly or revealed the answer.
+    pub fn resolved(&self) -> bool {
+        self.verdict == Some(QuizVerdict::Correct) || self.revealed
+    }
+
+    /// True when the question was shown and has not been resolved or tried yet.
+    pub fn awaiting_first_answer(&self) -> bool {
+        self.user_answer.is_none() && self.verdict.is_none() && !self.revealed
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuizAttempt {
+    pub id: String,
+    pub quiz_id: String,
+    pub conversation_id: String,
+    pub created_at: i64,
+    #[serde(default)]
+    pub status: QuizAttemptStatus,
+    #[serde(default)]
+    pub questions: Vec<QuizQuestion>,
+    #[serde(default)]
+    pub current: usize,
+    /// True while a hidden AI turn is producing the next question or grading.
+    #[serde(default)]
+    pub pending: bool,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+impl QuizAttempt {
+    pub fn sanitize_loaded(&mut self) {
+        self.pending = false;
+        if self.questions.is_empty() {
+            self.current = 0;
+        } else {
+            self.current = self.current.min(self.questions.len() - 1);
+        }
+        // An active question interrupted before grading returns to an editable
+        // unanswered state instead of getting stuck.
+        if self.status == QuizAttemptStatus::Active
+            && let Some(question) = self.questions.get_mut(self.current)
+            && question.user_answer.is_some()
+            && question.verdict.is_none()
+            && !question.revealed
+        {
+            question.user_answer = None;
+            question.attempts = question.attempts.saturating_sub(1);
+        }
+    }
+
+    pub fn current_question(&self) -> Option<&QuizQuestion> {
+        self.questions.get(self.current)
+    }
+
+    pub fn current_question_mut(&mut self) -> Option<&mut QuizQuestion> {
+        let index = self.current;
+        self.questions.get_mut(index)
+    }
+
+    pub fn at_last_question(&self) -> bool {
+        self.current + 1 >= self.questions.len()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct QuizImageInput {
+    pub page: usize,
+    pub rect: Option<NormRect>,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuizQuestionDraft {
+    pub prompt: String,
+    pub answer: String,
+    pub explanation: String,
+    pub options: Vec<String>,
+    pub multiple: bool,
+    pub images: Vec<QuizImageInput>,
+}
+
+pub const MAX_QUIZ_OPTIONS: usize = 8;
+pub const MAX_QUIZ_IMAGES: usize = 2;
+pub const MAX_QUIZ_QUESTION_CHARS: usize = 4_000;
+pub const MAX_QUIZ_ANSWER_CHARS: usize = 2_000;
+pub const MAX_QUIZ_EXPLANATION_CHARS: usize = 4_000;
+
+/// Validate a `quiz_ask_question` tool call.
+pub fn parse_quiz_question(args: &Value) -> Result<QuizQuestionDraft, String> {
+    let Some(prompt) = arg_str(args, "prompt")
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    else {
+        return Err("quiz_ask_question needs a non-empty \"prompt\".".to_string());
+    };
+    let Some(answer) = arg_str(args, "answer")
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    else {
+        return Err("quiz_ask_question needs a non-empty \"answer\".".to_string());
+    };
+    let explanation = arg_str(args, "explanation")
+        .map(str::trim)
+        .unwrap_or("")
+        .chars()
+        .take(MAX_QUIZ_EXPLANATION_CHARS)
+        .collect::<String>();
+    let mut options = Vec::new();
+    if let Some(items) = args.get("options").and_then(Value::as_array) {
+        if items.len() > MAX_QUIZ_OPTIONS {
+            return Err(format!("At most {MAX_QUIZ_OPTIONS} options are allowed."));
+        }
+        for item in items {
+            let Some(option) = item.as_str().map(str::trim).filter(|text| !text.is_empty()) else {
+                return Err("Every option must be a non-empty string.".to_string());
+            };
+            if options.iter().any(|existing: &String| existing == option) {
+                return Err(format!("Duplicate option \"{option}\"."));
+            }
+            options.push(option.to_string());
+        }
+        if options.len() == 1 {
+            return Err("Multiple-choice questions need at least 2 options.".to_string());
+        }
+    }
+    let multiple = args
+        .get("multiple")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if multiple && options.is_empty() {
+        return Err("\"multiple\" requires an options array.".to_string());
+    }
+    let mut images = Vec::new();
+    if let Some(items) = args.get("images").and_then(Value::as_array) {
+        if items.len() > MAX_QUIZ_IMAGES {
+            return Err(format!("At most {MAX_QUIZ_IMAGES} images per question."));
+        }
+        for item in items {
+            let Some(page) = arg_usize(item, "page").filter(|page| *page >= 1) else {
+                return Err("Each quiz image needs a 1-based \"page\".".to_string());
+            };
+            let rect = if item.get("x").is_some()
+                || item.get("y").is_some()
+                || item.get("width").is_some()
+                || item.get("height").is_some()
+            {
+                Some(parse_rect(item, "Quiz image region")?)
+            } else {
+                None
+            };
+            images.push(QuizImageInput { page, rect });
+        }
+    }
+    Ok(QuizQuestionDraft {
+        prompt: prompt.chars().take(MAX_QUIZ_QUESTION_CHARS).collect(),
+        answer: answer.chars().take(MAX_QUIZ_ANSWER_CHARS).collect(),
+        explanation,
+        options,
+        multiple,
+        images,
+    })
+}
+
+pub fn parse_quiz_create(args: &Value) -> Result<(String, String, String), String> {
+    let Some(title) = arg_str(args, "title")
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    else {
+        return Err("quiz_create needs a non-empty \"title\".".to_string());
+    };
+    let Some(scope) = arg_str(args, "scope")
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    else {
+        return Err("quiz_create needs a non-empty \"scope\".".to_string());
+    };
+    let instructions = arg_str(args, "instructions")
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    Ok((
+        title.chars().take(120).collect(),
+        scope.chars().take(600).collect(),
+        instructions.chars().take(600).collect(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_presentation_slides_and_rejects_bad_geometry() {
+        let args = json!({
+            "slides": [
+                {
+                    "title": "Idea",
+                    "explanation": "Look at the **definition**.",
+                    "page": 4,
+                    "highlights": [
+                        {"text": "electric field"},
+                        {"x": 0.1, "y": 0.2, "width": 0.3, "height": 0.05}
+                    ],
+                    "rectangles": [{"x": 0.1, "y": 0.5, "width": 0.4, "height": 0.2, "label": "Eq. 2"}],
+                    "notes": [{"text": "Remember this"}, {"text": "Pinned", "x": 0.7, "y": 0.6}],
+                    "focus": {"x": 0.1, "y": 0.15, "width": 0.3, "height": 0.2}
+                }
+            ]
+        });
+        let slides = parse_presentation_slides(&args).unwrap();
+        assert_eq!(slides.len(), 1);
+        assert_eq!(slides[0].page, 4);
+        assert_eq!(slides[0].highlights.len(), 2);
+        assert!(slides[0].highlights[0].text.is_some());
+        assert!(slides[0].highlights[1].rect.is_some());
+        assert_eq!(slides[0].notes[1].point.unwrap().x, 0.7);
+
+        let too_many = json!({"slides": vec![json!({"explanation":"x","page":1}); 5]});
+        assert!(parse_presentation_slides(&too_many).is_err());
+        let bad_rect = json!({"slides": [{
+            "explanation": "x",
+            "page": 1,
+            "highlights": [{"x": 1.2, "y": 0.1, "width": 0.2, "height": 0.1}]
+        }]});
+        assert!(parse_presentation_slides(&bad_rect).is_err());
+        let no_topic = json!({"slides": [{"explanation": " ", "page": 1}]});
+        assert!(parse_presentation_slides(&no_topic).is_err());
+    }
+
+    #[test]
+    fn parses_quiz_question_and_options() {
+        let args = json!({
+            "prompt": "Pick the prime",
+            "answer": "7",
+            "explanation": "7 has no divisors.",
+            "options": ["4", "7", "9"],
+            "images": [{"page": 2}, {"page": 3, "x": 0.1, "y": 0.1, "width": 0.4, "height": 0.2}]
+        });
+        let draft = parse_quiz_question(&args).unwrap();
+        assert_eq!(draft.options.len(), 3);
+        assert!(!draft.multiple);
+        assert_eq!(draft.images.len(), 2);
+        assert!(draft.images[0].rect.is_none());
+        assert!(draft.images[1].rect.is_some());
+
+        let single = json!({"prompt": "Q", "answer": "A", "options": ["only"]});
+        assert!(parse_quiz_question(&single).is_err());
+        let dup = json!({"prompt": "Q", "answer": "A", "options": ["x", "x"]});
+        assert!(parse_quiz_question(&dup).is_err());
+        let no_answer = json!({"prompt": "Q"});
+        assert!(parse_quiz_question(&no_answer).is_err());
+    }
+
+    #[test]
+    fn quiz_attempt_and_setup_round_trip_with_defaults() {
+        let setup = QuizSetup {
+            id: "quiz-1".to_string(),
+            conversation_id: "conv".to_string(),
+            title: "Cells".to_string(),
+            scope: "Pages 10-12, organelles".to_string(),
+            instructions: String::new(),
+            created_at: 5,
+        };
+        let json = serde_json::to_string(&setup).unwrap();
+        assert_eq!(serde_json::from_str::<QuizSetup>(&json).unwrap(), setup);
+
+        let mut attempt = QuizAttempt {
+            id: "attempt-1".to_string(),
+            quiz_id: "quiz-1".to_string(),
+            conversation_id: "conv".to_string(),
+            created_at: 6,
+            status: QuizAttemptStatus::Active,
+            questions: Vec::new(),
+            current: 9,
+            pending: true,
+            last_error: None,
+        };
+        attempt.sanitize_loaded();
+        assert!(!attempt.pending);
+        assert_eq!(attempt.current, 0);
+        let q = QuizQuestion {
+            id: "q1".to_string(),
+            prompt: "Q".to_string(),
+            answer: "A".to_string(),
+            explanation: String::new(),
+            options: Vec::new(),
+            multiple: false,
+            images: Vec::new(),
+            user_answer: None,
+            verdict: None,
+            feedback: None,
+            revealed: false,
+            attempts: 0,
+        };
+        assert!(q.awaiting_first_answer());
+        assert!(!q.resolved());
+    }
+}

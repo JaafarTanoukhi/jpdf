@@ -60,11 +60,13 @@ pub enum Icon {
     Search,
     Paperclip,
     FileText,
+    /// AI presentation tab badge and workflow cards.
+    Robot,
 }
 
 impl Icon {
     /// Total number of icons (keeps exhaustive matches honest in tests).
-    pub const COUNT: usize = 52;
+    pub const COUNT: usize = 53;
 }
 
 /// Paint a wider bookmark outline with a numeric count centered inside it
@@ -513,6 +515,17 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
             seg(8.2, 9.2, 15.8, 9.2);
             seg(8.2, 12.8, 15.8, 12.8);
             seg(8.2, 16.4, 13.0, 16.4);
+        }
+        Icon::Robot => {
+            // Simple robot face: antenna, rounded head, two eyes and a mouth.
+            rounded_rect(4.4, 7.6, 19.6, 19.6, 3.4);
+            seg(12.0, 7.6, 12.0, 5.4);
+            painter.circle_filled(p(12.0, 4.0), 1.35 * k, color);
+            painter.circle_filled(p(9.1, 12.4), 1.25 * k, color);
+            painter.circle_filled(p(14.9, 12.4), 1.25 * k, color);
+            seg(8.8, 16.1, 15.2, 16.1);
+            seg(4.4, 11.6, 2.6, 11.6);
+            seg(19.6, 11.6, 21.4, 11.6);
         }
     }
 }

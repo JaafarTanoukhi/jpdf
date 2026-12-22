@@ -742,7 +742,7 @@ all-caps); concrete numerals for page counts.
   - Marks: Group marks by segmented (By mark / By page; default By mark; shared
     with the Marks drawer toggle) and a Multiple bookmarks switch (default off;
     keeps more than one bookmark per book).
-  - AI: three rows only — `Providers` (quiet single-line summary caption:
+  - AI: four rows — `Providers` (quiet single-line summary caption:
     "No providers connected." / "ChatGPT plan connected." / "OpenCode Go
     connected." / "ChatGPT plan and OpenCode Go connected." / "ChatGPT plan
     needs sign-in."; right-aligned Secondary "Manage providers" button opening
@@ -760,8 +760,19 @@ all-caps); concrete numerals for page counts.
     selected; changing Default model clears an unsupported effort; stored as
     `Settings.ai_default_effort`, empty = Auto and seeds new drafts only when
     the draft's model matches the selected Default model and reports that
-    effort).
+    effort), and `Custom instructions` (caption "Extra guidance for chat,
+    presentations and quizzes." plus Secondary "Edit" opening the Custom
+    instructions subpage).
     Connecting Go verifies the key against models + usage before saving.
+  - AI custom instructions subpage (in-page Settings screen, not a modal; same
+    sidebar, 680 px centred column, vertical scroll): Ghost "Back to settings"
+    (`ChevronLeft`) above the `ui_medium` 24 px "Custom instructions" title +
+    muted 12.5 px tagline "Extra guidance for chat, presentations and quizzes.";
+    one flat `settings_panel` with 14 px inner margin containing three
+    `input_bg` multiline fields (General, Presentation, Quiz) with `ui_medium`
+    labels, muted captions, `None` hints and 14 px gaps; changes save
+    automatically (footer note "Changes are saved automatically and apply to
+    the next AI reply.").
   - AI providers subpage (in-page Settings screen, not a modal; same sidebar,
     680 px centred column, vertical scroll): Ghost "Back to settings"
     (`ChevronLeft`) above the `ui_medium` 24 px "AI providers" title + muted
@@ -801,6 +812,23 @@ all-caps); concrete numerals for page counts.
       automatic model selection. Disconnected/not-ready providers show a
       disabled "No models" button with a caption explaining what to
       connect/enable first.
+  - `@presentation` / `@quiz` cards in the AI transcript reuse the same flat
+    surface + 1 px hairline + radius 4 panel, `Robot` accent icon header, muted
+    meta line and standard buttons:
+    - Presentation card: deck title, "Slide N of M · Page P" (or "Finished ·
+      Page P"), optional slide title, Markdown explanation and footer Previous
+      / Next (Done on the last slide; Replay + Previous after finishing).
+    - Quiz setup card: title + "Quiz", scope/instructions Markdown and the
+      always-visible Primary "Start quiz" button.
+    - Quiz attempt card: title + "Question N of M" / "Finished · N of M
+      correct", Markdown question, optional 2 px-radius PDF images, free-text
+      `input_bg` field or 4 px option rows with 14 px check squares (selected
+      accent-soft + check), Primary Submit; correct shows a Check + "Correct"
+      (tick only), wrong shows X + "Not quite" + hint with Secondary "Try
+      again" / "Show answer"; footer Secondary Previous / Next and Ghost
+      "Finish quiz" (or "Finished" label and Previous/Next in review). Saved
+      review shows your answer in a `surface_alt` box, verdict, canonical
+      answer and explanation.
   - Appearance: Theme segmented (System / Light / Dark) — changes apply and persist
     immediately.
   - Memory: Page cache log slider (64–2048 MB, step 16, readout box "N MB").

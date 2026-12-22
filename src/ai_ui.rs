@@ -2,6 +2,7 @@
 //! lightweight Markdown rendering and PNG thumbnail caching.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,10 @@ use eframe::egui::{
 use serde_json::Value;
 
 use crate::ai::responses::{FileAttachmentHeader, ImageAttachment, parse_file_attachment_header};
+use crate::ai::workflow::{
+    HIDDEN_TURN_ITEM_TYPE, HIDDEN_USER_ITEM_TYPE, PRESENTATION_ITEM_TYPE, PresentationDeck,
+    QUIZ_ATTEMPT_ITEM_TYPE, QUIZ_SETUP_ITEM_TYPE,
+};
 use crate::icons::{Icon, paint_icon};
 use crate::theme::{self, Palette, fonts};
 use crate::widgets::paint_truncated;
@@ -37,6 +42,12 @@ pub enum ChatEntry {
         output_images: usize,
         is_error: bool,
     },
+    /// A completed `@presentation` deck, played from its card in the chat.
+    Presentation(Arc<PresentationDeck>),
+    /// A `@quiz` setup card with its permanent Start quiz button.
+    QuizSetup { quiz_id: String },
+    /// One saved `@quiz` attempt (live or finished).
+    QuizAttempt { quiz_id: String, attempt_id: String },
 }
 
 #[derive(Clone, Debug)]
@@ -166,6 +177,7 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
     let mut assistant_run: Option<(String, String)> = None;
     let mut tool_index: HashMap<String, usize> = HashMap::new();
     let mut last_assistant_index: Option<usize> = None;
+    let mut hidden_turn = false;
 
     let flush_assistant = |entries: &mut Vec<ChatEntry>,
                            run: &mut Option<(String, String)>,
@@ -184,6 +196,60 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
 
     for item in history {
         let item_type = item.get("type").and_then(Value::as_str);
+        if item_type == Some(HIDDEN_TURN_ITEM_TYPE) {
+            flush_assistant(&mut entries, &mut assistant_run, &mut last_assistant_index);
+            last_assistant_index = None;
+            hidden_turn = true;
+            continue;
+        }
+        if item_type == Some(HIDDEN_USER_ITEM_TYPE) {
+            continue;
+        }
+        if item_type == Some(PRESENTATION_ITEM_TYPE) {
+            flush_assistant(&mut entries, &mut assistant_run, &mut last_assistant_index);
+            last_assistant_index = None;
+            hidden_turn = false;
+            if let Some(deck) = item
+                .get("deck")
+                .and_then(|value| serde_json::from_value::<PresentationDeck>(value.clone()).ok())
+            {
+                entries.push(ChatEntry::Presentation(Arc::new(deck)));
+            }
+            continue;
+        }
+        if item_type == Some(QUIZ_SETUP_ITEM_TYPE) {
+            flush_assistant(&mut entries, &mut assistant_run, &mut last_assistant_index);
+            last_assistant_index = None;
+            hidden_turn = false;
+            if let Some(quiz_id) = item.get("quiz_id").and_then(Value::as_str) {
+                entries.push(ChatEntry::QuizSetup {
+                    quiz_id: quiz_id.to_string(),
+                });
+            }
+            continue;
+        }
+        if item_type == Some(QUIZ_ATTEMPT_ITEM_TYPE) {
+            flush_assistant(&mut entries, &mut assistant_run, &mut last_assistant_index);
+            last_assistant_index = None;
+            hidden_turn = false;
+            if let (Some(quiz_id), Some(attempt_id)) = (
+                item.get("quiz_id").and_then(Value::as_str),
+                item.get("attempt_id").and_then(Value::as_str),
+            ) {
+                entries.push(ChatEntry::QuizAttempt {
+                    quiz_id: quiz_id.to_string(),
+                    attempt_id: attempt_id.to_string(),
+                });
+            }
+            continue;
+        }
+        if hidden_turn {
+            if item.get("role").and_then(Value::as_str) == Some("user") {
+                hidden_turn = false;
+            } else {
+                continue;
+            }
+        }
         if item_type == Some("additional_tools") {
             continue;
         }
@@ -259,7 +325,8 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
                 .and_then(Value::as_str)
                 .unwrap_or("tool")
                 .to_string();
-            if name == crate::ai::tools::TITLE_TOOL_NAME {
+            if name == crate::ai::tools::TITLE_TOOL_NAME || crate::ai::tools::is_hidden_tool(&name)
+            {
                 continue;
             }
             let arguments = match item.get("arguments") {
@@ -3399,6 +3466,79 @@ mod tests {
         assert_eq!(format_elapsed_ms(7_400), "7s");
         assert_eq!(format_elapsed_ms(65_000), "1m 5s");
         assert_eq!(format_elapsed_ms(3_600_000), "1h 0m");
+    }
+
+    #[test]
+    fn parse_history_renders_workflow_cards_and_hides_hidden_turns() {
+        let deck = crate::ai::workflow::PresentationDeck {
+            id: "deck-1".to_string(),
+            title: "Proof walkthrough".to_string(),
+            document_path: r"C:\Books\Bio.pdf".to_string(),
+            document_title: "Bio".to_string(),
+            slides: vec![crate::ai::workflow::PresentationSlide {
+                title: Some("Start".to_string()),
+                explanation: "Look at the definition.".to_string(),
+                page: 3,
+                overlays: Vec::new(),
+                focus: None,
+            }],
+            created_at: 1,
+        };
+        let history = vec![
+            serde_json::json!({"role": "user", "content": "@presentation explain it"}),
+            serde_json::json!({"role": "assistant", "content": "Here is the deck."}),
+            crate::ai::workflow::presentation_history_item(&deck),
+            crate::ai::workflow::quiz_setup_history_item("quiz-1"),
+            crate::ai::workflow::hidden_turn_history_item(),
+            crate::ai::workflow::hidden_user_history_item("Generate question 1"),
+            serde_json::json!({
+                "type": "function_call",
+                "call_id": "call_q1",
+                "name": "quiz_ask_question",
+                "arguments": "{}"
+            }),
+            serde_json::json!({
+                "type": "function_call_output",
+                "call_id": "call_q1",
+                "output": "Question 1 is shown."
+            }),
+            serde_json::json!({"role": "assistant", "content": "hidden internal text"}),
+            crate::ai::workflow::quiz_attempt_history_item("quiz-1", "attempt-1"),
+            crate::ai::workflow::hidden_turn_history_item(),
+            crate::ai::workflow::hidden_user_history_item("Grade the answer"),
+            serde_json::json!({"role": "assistant", "content": "hidden grade text"}),
+            serde_json::json!({"role": "user", "content": "Visible follow-up"}),
+            serde_json::json!({"role": "assistant", "content": "Visible reply"}),
+        ];
+        let entries = parse_history(&history);
+        assert_eq!(entries.len(), 7, "{entries:?}");
+        assert!(
+            matches!(&entries[0], ChatEntry::User { text, .. } if text == "@presentation explain it")
+        );
+        assert!(
+            matches!(&entries[1], ChatEntry::Assistant { text, .. } if text == "Here is the deck.")
+        );
+        match &entries[2] {
+            ChatEntry::Presentation(parsed) => {
+                assert_eq!(parsed.id, "deck-1");
+                assert_eq!(parsed.slides.len(), 1);
+                assert_eq!(parsed.slides[0].page, 3);
+            }
+            other => panic!("unexpected deck entry: {other:?}"),
+        }
+        assert!(matches!(&entries[3], ChatEntry::QuizSetup { quiz_id } if quiz_id == "quiz-1"));
+        assert!(
+            matches!(&entries[4], ChatEntry::QuizAttempt { quiz_id, attempt_id } if quiz_id == "quiz-1" && attempt_id == "attempt-1")
+        );
+        assert!(matches!(&entries[5], ChatEntry::User { text, .. } if text == "Visible follow-up"));
+        assert!(
+            matches!(&entries[6], ChatEntry::Assistant { text, .. } if text == "Visible reply")
+        );
+        let dump = format!("{entries:?}");
+        assert!(!dump.contains("hidden internal text"));
+        assert!(!dump.contains("hidden grade text"));
+        assert!(!dump.contains("quiz_ask_question"));
+        assert!(!dump.contains("Question 1 is shown"));
     }
 
     #[test]

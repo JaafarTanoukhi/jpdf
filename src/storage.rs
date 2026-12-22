@@ -107,6 +107,15 @@ pub struct Settings {
     /// Model ids the user hid from each provider's model picker.
     pub ai_chatgpt_disabled_models: Vec<String>,
     pub ai_opencode_go_disabled_models: Vec<String>,
+    /// Extra guidance appended to every AI conversation's system prompt.
+    #[serde(default)]
+    pub ai_custom_instructions: String,
+    /// Extra guidance appended to @presentation workflow prompts.
+    #[serde(default)]
+    pub ai_presentation_instructions: String,
+    /// Extra guidance appended to @quiz workflow prompts.
+    #[serde(default)]
+    pub ai_quiz_instructions: String,
 }
 
 impl Default for Settings {
@@ -133,6 +142,9 @@ impl Default for Settings {
             ai_default_effort: String::new(),
             ai_chatgpt_disabled_models: Vec::new(),
             ai_opencode_go_disabled_models: Vec::new(),
+            ai_custom_instructions: String::new(),
+            ai_presentation_instructions: String::new(),
+            ai_quiz_instructions: String::new(),
         }
     }
 }
@@ -279,6 +291,13 @@ CREATE TABLE IF NOT EXISTS ai_conversation_state (
     conversation_id TEXT PRIMARY KEY REFERENCES ai_conversations(id) ON DELETE CASCADE,
     history TEXT NOT NULL,
     overlays TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS ai_workflow_state (
+    conversation_id TEXT NOT NULL,
+    workflow_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    state TEXT NOT NULL,
+    PRIMARY KEY (conversation_id, workflow_id)
 );
 ";
 
@@ -508,8 +527,68 @@ impl Storage {
             "DELETE FROM ai_conversation_state WHERE conversation_id = ?1",
             params![id],
         )?;
+        self.conn.execute(
+            "DELETE FROM ai_workflow_state WHERE conversation_id = ?1",
+            params![id],
+        )?;
         self.conn
             .execute("DELETE FROM ai_conversations WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// All persisted workflow rows for one conversation: `(workflow_id, kind, state JSON)`.
+    pub fn ai_workflow_states(&self, conversation_id: &str) -> Vec<(String, String, String)> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT workflow_id, kind, state FROM ai_workflow_state
+             WHERE conversation_id = ?1 ORDER BY workflow_id",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![conversation_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+    }
+
+    pub fn save_ai_workflow_state(
+        &self,
+        conversation_id: &str,
+        workflow_id: &str,
+        kind: &str,
+        state: &str,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO ai_workflow_state (conversation_id, workflow_id, kind, state)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(conversation_id, workflow_id) DO UPDATE SET
+                kind = excluded.kind,
+                state = excluded.state",
+            params![conversation_id, workflow_id, kind, state],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_ai_workflow_state(
+        &self,
+        conversation_id: &str,
+        workflow_id: &str,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "DELETE FROM ai_workflow_state WHERE conversation_id = ?1 AND workflow_id = ?2",
+            params![conversation_id, workflow_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_ai_workflow_states_for_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "DELETE FROM ai_workflow_state WHERE conversation_id = ?1",
+            params![conversation_id],
+        )?;
         Ok(())
     }
 
@@ -1041,12 +1120,35 @@ struct ContentMatch {
 pub fn search_text_from_history(history: &[serde_json::Value]) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut total = 0usize;
+    let mut hidden_turn = false;
     for item in history {
         if total >= MAX_AI_SEARCH_TEXT_CHARS {
             break;
         }
         let item_type = item.get("type").and_then(serde_json::Value::as_str);
         let role = item.get("role").and_then(serde_json::Value::as_str);
+        if item_type == Some(crate::ai::workflow::HIDDEN_TURN_ITEM_TYPE) {
+            hidden_turn = true;
+            continue;
+        }
+        if matches!(
+            item_type,
+            Some(crate::ai::workflow::PRESENTATION_ITEM_TYPE)
+                | Some(crate::ai::workflow::QUIZ_SETUP_ITEM_TYPE)
+                | Some(crate::ai::workflow::QUIZ_ATTEMPT_ITEM_TYPE)
+        ) {
+            hidden_turn = false;
+            continue;
+        }
+        if item_type == Some(crate::ai::workflow::HIDDEN_USER_ITEM_TYPE) {
+            continue;
+        }
+        if role == Some("user") {
+            hidden_turn = false;
+        }
+        if hidden_turn {
+            continue;
+        }
         if !matches!(role, Some("user") | Some("assistant")) {
             continue;
         }
@@ -1329,6 +1431,52 @@ mod tests {
             },
         };
         vec![a, b, c]
+    }
+
+    #[test]
+    fn ai_workflow_state_round_trip_and_delete() {
+        let s = Storage::open_in_memory().unwrap();
+        s.insert_ai_conversation(&AiConversationRecord {
+            id: "conv_w".to_string(),
+            book_path: r"C:\Books\Bio.pdf".to_string(),
+            book_title: "Bio".to_string(),
+            title: "Chat".to_string(),
+            provider: "chatgpt".to_string(),
+            model: "gpt".to_string(),
+            effort: String::new(),
+            session_id: "ses".to_string(),
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+        s.save_ai_workflow_state("conv_w", "quiz-1", "quiz_setup", r#"{"id":"quiz-1"}"#)
+            .unwrap();
+        s.save_ai_workflow_state("conv_w", "quiz-1", "quiz_setup", r#"{"id":"quiz-1","x":2}"#)
+            .unwrap();
+        s.save_ai_workflow_state("conv_w", "pending", "pending", r#"{"mode":"quiz"}"#)
+            .unwrap();
+        let rows = s.ai_workflow_states("conv_w");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0],
+            (
+                "pending".to_string(),
+                "pending".to_string(),
+                r#"{"mode":"quiz"}"#.to_string()
+            )
+        );
+        assert_eq!(
+            rows[1],
+            (
+                "quiz-1".to_string(),
+                "quiz_setup".to_string(),
+                r#"{"id":"quiz-1","x":2}"#.to_string()
+            )
+        );
+        s.delete_ai_workflow_state("conv_w", "pending").unwrap();
+        assert_eq!(s.ai_workflow_states("conv_w").len(), 1);
+        s.delete_ai_conversation("conv_w").unwrap();
+        assert!(s.ai_workflow_states("conv_w").is_empty());
     }
 
     #[test]

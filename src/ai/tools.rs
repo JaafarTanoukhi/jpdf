@@ -267,8 +267,309 @@ pub fn system_prompt(book_title: &str, images_supported: bool) -> String {
 }
 
 pub const MAX_TOOL_STEPS: usize = 8;
+/// @presentation decks are built incrementally (read, add a few slides, repeat)
+/// so they get more rounds than an ordinary answer.
+pub const MAX_PRESENTATION_TOOL_STEPS: usize = 20;
 pub const TITLE_TOOL_NAME: &str = "set_conversation_title";
 pub const MAX_GENERATED_TITLE_CHARS: usize = 60;
+
+pub const PRESENTATION_START_TOOL: &str = "presentation_start";
+pub const PRESENTATION_ADD_SLIDES_TOOL: &str = "presentation_add_slides";
+pub const PRESENTATION_FINISH_TOOL: &str = "presentation_finish";
+pub const QUIZ_CREATE_TOOL: &str = "quiz_create";
+pub const QUIZ_ASK_QUESTION_TOOL: &str = "quiz_ask_question";
+pub const QUIZ_RECORD_GRADE_TOOL: &str = "quiz_record_grade";
+
+/// Tools that change the user's live viewer or conversation overlays. Workflow
+/// turns (and quiz turns) only get read-only PDF tools so they can never touch
+/// the user's current tab or marks.
+pub fn is_viewer_mutating_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "navigate_to_page"
+            | "draw_rectangle"
+            | "highlight_text"
+            | "add_temporary_note"
+            | "clear_overlays"
+    )
+}
+
+/// Read-only subset of the PDF tools for workflow/quiz turns.
+pub fn read_only_tool_specs(supports_images: bool) -> Vec<ToolSpec> {
+    tool_specs(supports_images)
+        .into_iter()
+        .filter(|tool| !is_viewer_mutating_tool(tool.name))
+        .collect()
+}
+
+/// Workflow tools never appear as rows in the transcript's work log.
+pub fn is_hidden_tool(name: &str) -> bool {
+    matches!(
+        name,
+        PRESENTATION_START_TOOL
+            | PRESENTATION_ADD_SLIDES_TOOL
+            | PRESENTATION_FINISH_TOOL
+            | QUIZ_CREATE_TOOL
+            | QUIZ_ASK_QUESTION_TOOL
+            | QUIZ_RECORD_GRADE_TOOL
+    )
+}
+
+fn slide_rect_schema(description: &str) -> Value {
+    json!({
+        "type": "object",
+        "description": description,
+        "properties": {
+            "x": {"type": "number", "description": "Left edge as a fraction (0 to 1) of the page width."},
+            "y": {"type": "number", "description": "Top edge as a fraction (0 to 1) of the page height."},
+            "width": {"type": "number", "description": "Width as a fraction (0 to 1) of the page width."},
+            "height": {"type": "number", "description": "Height as a fraction (0 to 1) of the page height."}
+        },
+        "required": ["x", "y", "width", "height"],
+        "additionalProperties": false
+    })
+}
+
+/// Tools offered only while building an `@presentation` deck.
+pub fn presentation_tool_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: PRESENTATION_START_TOOL,
+            description: "Start building an AI presentation. The deck plays back as guided slides: each slide opens its page in a temporary AI tab with overlays while its explanation appears in the chat. Call this first, add slides 1-3 at a time with presentation_add_slides, then call presentation_finish.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Short title of the presentation."},
+                    "document": {"type": "string", "description": "Optional title of a PDF currently open in the workspace to present. Defaults to this conversation's book. Library-only PDFs can't be presented."}
+                },
+                "required": ["title"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: PRESENTATION_ADD_SLIDES_TOOL,
+            description: "Append 1 to 4 slides to the presentation draft. Prefer batches of 1-3 slides. Each slide shows one page of the chosen PDF with highlights/rectangles/notes and its explanation in the chat. Each slide replaces the previous slide's overlays.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "slides": {
+                        "type": "array",
+                        "description": "Slides to append, in order (1 to 4 per call).",
+                        "minItems": 1,
+                        "maxItems": 4,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string", "description": "Optional short slide heading."},
+                                "explanation": {"type": "string", "description": "The scoped chat explanation for this slide. Markdown and LaTeX math are supported."},
+                                "page": {"type": "integer", "description": "1-based page number to show."},
+                                "focus": slide_rect_schema("Optional region to center the viewer on when this slide opens (defaults to the first highlight or rectangle)."),
+                                "highlights": {
+                                    "type": "array",
+                                    "description": "Temporary highlights on this page. Use either an exact text phrase from the page (text) or a rectangle (x, y, width, height as fractions of the page).",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "text": {"type": "string", "description": "Exact text phrase on the page to highlight."},
+                                            "x": {"type": "number", "description": "Left edge as a fraction (0 to 1) of the page width."},
+                                            "y": {"type": "number", "description": "Top edge as a fraction (0 to 1) of the page height."},
+                                            "width": {"type": "number", "description": "Width as a fraction (0 to 1) of the page width."},
+                                            "height": {"type": "number", "description": "Height as a fraction (0 to 1) of the page height."}
+                                        },
+                                        "additionalProperties": false
+                                    }
+                                },
+                                "rectangles": {
+                                    "type": "array",
+                                    "description": "Optional framed regions (equations, figures, diagrams).",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "x": {"type": "number", "description": "Left edge as a fraction (0 to 1) of the page width."},
+                                            "y": {"type": "number", "description": "Top edge as a fraction (0 to 1) of the page height."},
+                                            "width": {"type": "number", "description": "Width as a fraction (0 to 1) of the page width."},
+                                            "height": {"type": "number", "description": "Height as a fraction (0 to 1) of the page height."},
+                                            "label": {"type": "string", "description": "Optional short label shown with the rectangle."}
+                                        },
+                                        "required": ["x", "y", "width", "height"],
+                                        "additionalProperties": false
+                                    }
+                                },
+                                "notes": {
+                                    "type": "array",
+                                    "description": "Short temporary note cards on this page. Without x/y they are placed beside the first highlight.",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "text": {"type": "string", "description": "Short note text."},
+                                            "x": {"type": "number", "description": "Optional left position as a fraction (0 to 1) of the page width."},
+                                            "y": {"type": "number", "description": "Optional top position as a fraction (0 to 1) of the page height."}
+                                        },
+                                        "required": ["text"],
+                                        "additionalProperties": false
+                                    }
+                                }
+                            },
+                            "required": ["explanation", "page"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["slides"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: PRESENTATION_FINISH_TOOL,
+            description: "Finish the presentation draft once the slides are complete. The presentation tab opens when this turn ends.",
+            parameters: json!({"type": "object", "properties": {}, "additionalProperties": false}),
+        },
+    ]
+}
+
+/// Tools offered while handling an `@quiz` authoring turn.
+pub fn quiz_author_tool_specs() -> Vec<ToolSpec> {
+    vec![ToolSpec {
+        name: QUIZ_CREATE_TOOL,
+        description: "Create the interactive quiz card in this chat once you know at least which pages or concepts to quiz on. The card gets a permanent Start quiz button; questions are asked one at a time when a quiz attempt runs. Don't call this before the scope is clear; ask the user first.",
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "Short quiz title."},
+                "scope": {"type": "string", "description": "What the quiz covers: pages, concepts, and any user constraints such as number of questions, style or difficulty."},
+                "instructions": {"type": "string", "description": "Optional short rules for attempts of this quiz."}
+            },
+            "required": ["title", "scope"],
+            "additionalProperties": false
+        }),
+    }]
+}
+
+fn quiz_question_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: QUIZ_ASK_QUESTION_TOOL,
+        description: "Show the next quiz question in the active quiz attempt. Provide the prompt, the canonical answer, and a concise explanation grounded in the book. Add options for multiple choice, or images (PDF page/region crops from this conversation's book) when a figure or equation must be seen.",
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "Question text. Markdown and LaTeX math are supported."},
+                "answer": {"type": "string", "description": "The canonical correct answer."},
+                "explanation": {"type": "string", "description": "Optional concise explanation shown after the user reveals the answer."},
+                "options": {
+                    "type": "array",
+                    "description": "Optional choices for a multiple-choice question (2 to 8). Omit for free-response questions.",
+                    "items": {"type": "string"}
+                },
+                "multiple": {"type": "boolean", "description": "True when more than one option is correct. Defaults to false."},
+                "images": {
+                    "type": "array",
+                    "description": "Optional images rendered from the conversation's book inside the question card (up to 2). Use page alone for a full page, or include a region.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "page": {"type": "integer", "description": "1-based page number of this conversation's book."},
+                            "x": {"type": "number", "description": "Left edge as a fraction (0 to 1) of the page width."},
+                            "y": {"type": "number", "description": "Top edge as a fraction (0 to 1) of the page height."},
+                            "width": {"type": "number", "description": "Width as a fraction (0 to 1) of the page width."},
+                            "height": {"type": "number", "description": "Height as a fraction (0 to 1) of the page height."}
+                        },
+                        "required": ["page"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "required": ["prompt", "answer"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+fn quiz_grade_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: QUIZ_RECORD_GRADE_TOOL,
+        description: "Record the grade for the user's submitted answer to the current quiz question. Call with verdict \"correct\" when right (then call quiz_ask_question in the same turn for the next question), or \"wrong\" with an optional short hint when wrong (never reveal the answer; the card offers Try again and Show answer).",
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "verdict": {"type": "string", "enum": ["correct", "wrong"], "description": "Whether the user's answer is correct."},
+                "hint": {"type": "string", "description": "Optional short hint when the answer is wrong. Don't reveal the answer."}
+            },
+            "required": ["verdict"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+/// Tools for a live quiz turn that asks the next question.
+pub fn quiz_question_tool_specs() -> Vec<ToolSpec> {
+    vec![quiz_question_tool_spec()]
+}
+
+/// Tools for a live quiz turn that grades the user's answer.
+pub fn quiz_grade_tool_specs() -> Vec<ToolSpec> {
+    vec![quiz_grade_tool_spec(), quiz_question_tool_spec()]
+}
+
+fn custom_section(heading: &str, intro: &str, text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    format!("\n\n## {heading}\n{intro}\n{trimmed}")
+}
+
+/// General custom instructions from Settings → AI, appended to every prompt.
+pub fn general_custom_instructions_prompt(text: &str) -> String {
+    custom_section(
+        "User custom instructions (general)",
+        "The user added these general instructions for AI conversations in jpdf Settings. Follow them when they don't conflict with the rules above:",
+        text,
+    )
+}
+
+pub fn presentation_custom_instructions_prompt(text: &str) -> String {
+    custom_section(
+        "User custom instructions (@presentation)",
+        "The user added these instructions for presentations in jpdf Settings. Follow them when they don't conflict with the rules above:",
+        text,
+    )
+}
+
+pub fn quiz_custom_instructions_prompt(text: &str) -> String {
+    custom_section(
+        "User custom instructions (@quiz)",
+        "The user added these instructions for quizzes in jpdf Settings. Follow them when they don't conflict with the rules above:",
+        text,
+    )
+}
+
+pub fn presentation_mode_prompt() -> &'static str {
+    "\n\n## Active workflow: @presentation\n\
+     The user selected the @presentation workflow. Build a guided presentation from a PDF that is currently open in the workspace. Never present a library-only PDF that isn't open in a workspace tab. In this workflow the viewer navigation and overlay tools are not offered; use only the read-only PDF tools and the presentation tools.\n\
+     - First inspect what you need (search_document, get_page_text, render_page/render_region) so page numbers, wording and equations are exact.\n\
+     - Call presentation_start with a short title and the open PDF title if the conversation's book isn't the right one.\n\
+     - Then call presentation_add_slides in small batches (1-3 slides per call, never more than 4). Use as many slides as the question truly needs and optimize for the clearest, most digestible explanation possible: one idea per slide, a short scoped explanation in the chat, and a page with highlights/rectangles/notes that direct attention. Highlight exact phrases from the page when possible (you can verify the text with get_page_text); otherwise frame regions as rectangles. Place notes so they don't cover the content being discussed. Each slide replaces the previous slide's overlays.\n\
+     - Call presentation_finish when the deck is complete. The presentation tab opens when your turn ends.\n\
+     - If a tool reports invalid data, fix it and retry; never silently skip a slide. After presentation_finish, write at most one short sentence (or nothing). If the request is too vague to choose a sensible topic or book, ask one brief clarifying question without calling tools."
+}
+
+pub fn quiz_author_prompt() -> &'static str {
+    "\n\n## Active workflow: @quiz\n\
+     The user selected the @quiz workflow. You must know at least what pages or concepts to quiz the user on before creating a quiz. This workflow only offers read-only PDF tools and quiz tools, never viewer navigation or overlay tools. If the request doesn't make that clear, ask one short question (for example which pages or topics) and end your turn without calling tools. If the user is no longer asking for a quiz, answer them normally.\n\
+     Once the pages or concepts are clear (including any user constraints such as number of questions, question style, difficulty or focus), call quiz_create exactly once with a short title, the scope and optional instructions. Do not write quiz questions yet: the quiz appears in the chat with a Start quiz button, and questions are asked one at a time when a quiz attempt runs. After quiz_create, write at most one short confirmation sentence."
+}
+
+pub fn quiz_question_prompt() -> &'static str {
+    "\n\n## Active workflow: @quiz (live quiz attempt)\n\
+     A quiz attempt is running in the chat. Generate the next question now. You may inspect the book with the PDF tools. Questions and their answers must be grounded in the concepts and material of this conversation's book and follow the quiz scope and instructions; they don't need to exist verbatim in the book. Optimize for learning value and coverage, and never repeat a question already asked in this quiz attempt. Vary question forms when useful (short answer, numeric, multiple choice, image-based).\n\
+     Call quiz_ask_question exactly once with the prompt, the canonical answer and an optional concise explanation (plus options/multiple for multiple choice, or images from this book when a figure or equation must be seen). Do not write any chat text after the tool succeeds; end the turn."
+}
+
+pub fn quiz_grade_prompt() -> &'static str {
+    "\n\n## Active workflow: @quiz (grade an answer)\n\
+     Grade the user's submitted answer to the current quiz question. Compare it to the canonical answer and the book's material: accept equivalent wording, notation or units; numeric answers need the right value (allow reasonable rounding unless exactness was asked). Call quiz_record_grade with verdict \"correct\" or \"wrong\" (plus a short hint when wrong, never revealing the answer).\n\
+     If the answer is correct, also call quiz_ask_question once in the same turn to show a fresh next question following the live-quiz-question rules. If the answer is wrong, do not ask another question. Do not write any chat text; end the turn after the tools."
+}
 
 /// First-turn-only tool that asks the model to name the conversation in the
 /// same turn as its first reply.
@@ -319,6 +620,28 @@ pub fn sanitize_generated_title(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod title_tests {
     use super::*;
+
+    #[test]
+    fn read_only_pdf_tools_exclude_viewer_and_overlay_mutations() {
+        let read_only = read_only_tool_specs(true);
+        let names: Vec<&str> = read_only.iter().map(|tool| tool.name).collect();
+        for banned in [
+            "navigate_to_page",
+            "draw_rectangle",
+            "highlight_text",
+            "add_temporary_note",
+            "clear_overlays",
+        ] {
+            assert!(!names.contains(&banned), "{banned} should be excluded");
+        }
+        assert!(names.contains(&"get_page_text"));
+        assert!(names.contains(&"render_region"));
+        let all = tool_specs(true);
+        assert!(all.iter().any(|tool| tool.name == "navigate_to_page"));
+        assert!(is_hidden_tool(PRESENTATION_ADD_SLIDES_TOOL));
+        assert!(is_hidden_tool(QUIZ_RECORD_GRADE_TOOL));
+        assert!(!is_hidden_tool("get_page_text"));
+    }
 
     #[test]
     fn parses_and_sanitizes_generated_titles() {

@@ -17,9 +17,10 @@ use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
 use super::overlay::{OverlayKind, OverlayMark};
 use super::responses::{ImageAttachment, ToolResultContent};
 use super::tools::{ToolReply, ToolReplySender};
+use super::workflow::{PresentationSlide, SlideInput};
 use crate::engine::text::{TextPage, extract_text};
 use crate::engine::{PageInfo, render_target};
-use crate::model::{NormRect, clamp_to_page};
+use crate::model::{NormPoint, NormRect, clamp_to_page};
 
 const MAX_TEXT_CHARS: usize = 24_000;
 const MAX_OUTLINE_ENTRIES: usize = 300;
@@ -85,6 +86,21 @@ pub enum PdfJob {
         path: String,
         reply: Sender<Result<PdfAttachmentText, PdfAttachmentError>>,
     },
+    /// Resolve a batch of presentation slides (validate pages, locate text
+    /// highlights, clamp rectangles and place notes).
+    ResolveSlides {
+        path: String,
+        slides: Vec<SlideInput>,
+        reply: Sender<Vec<Result<PresentationSlide, String>>>,
+    },
+    /// Render a full page or region crop for a quiz question card.
+    RenderQuizImage {
+        path: String,
+        page: usize,
+        rect: Option<NormRect>,
+        max_width: u32,
+        reply: Sender<Result<ImageAttachment, String>>,
+    },
     /// Drop the cached parsed PDF at the end of an AI turn.
     ClearCache,
 }
@@ -139,6 +155,24 @@ impl PdfJob {
             }
             PdfJob::ExtractAttachment { path, reply } => {
                 let result = job_extract_attachment(&path);
+                let _ = reply.send(result);
+            }
+            PdfJob::ResolveSlides {
+                path,
+                slides,
+                reply,
+            } => {
+                let result = job_resolve_slides(cache, &path, &slides);
+                let _ = reply.send(result);
+            }
+            PdfJob::RenderQuizImage {
+                path,
+                page,
+                rect,
+                max_width,
+                reply,
+            } => {
+                let result = job_render_quiz_image(cache, &path, page, rect, max_width);
                 let _ = reply.send(result);
             }
             PdfJob::ClearCache => cache.clear(),
@@ -633,6 +667,150 @@ fn job_search(cache: &mut WorkerCache, path: &str, query: &str, max_results: usi
     }
 }
 
+fn job_render_quiz_image(
+    cache: &mut WorkerCache,
+    path: &str,
+    page: usize,
+    rect: Option<NormRect>,
+    max_width: u32,
+) -> Result<ImageAttachment, String> {
+    let width = max_width.clamp(400, 1600);
+    let reply = match rect {
+        Some(rect) => job_render_region(cache, path, page, rect, Some(width)),
+        None => job_render_page(cache, path, page, Some(width)),
+    };
+    if reply.result.is_error {
+        return Err(reply.result.text);
+    }
+    reply
+        .result
+        .images
+        .into_iter()
+        .next()
+        .ok_or_else(|| "The page couldn't be rendered as an image.".to_string())
+}
+
+fn default_note_point(anchor: Option<NormRect>, index: usize) -> NormPoint {
+    let offset = index as f32 * 0.12;
+    match anchor {
+        Some(rect) => NormPoint {
+            x: (rect.x + rect.w + 0.02).clamp(0.05, 0.72),
+            y: (rect.y + 0.02 + offset).clamp(0.04, 0.84),
+        },
+        None => NormPoint {
+            x: 0.68,
+            y: (0.08 + offset).clamp(0.04, 0.84),
+        },
+    }
+}
+
+fn resolve_one_slide(
+    cache: &mut WorkerCache,
+    input: &SlideInput,
+) -> Result<PresentationSlide, String> {
+    let index = {
+        let pdf = cache
+            .pdf
+            .as_ref()
+            .ok_or_else(|| "The PDF couldn't be opened.".to_string())?;
+        page_index(pdf, input.page)?
+    };
+    let mut overlays = Vec::new();
+    let mut focus_rect: Option<NormRect> = input.focus;
+    for highlight in &input.highlights {
+        if let Some(text) = &highlight.text {
+            let rects = {
+                let pdf = cache
+                    .pdf
+                    .as_ref()
+                    .ok_or_else(|| "The PDF couldn't be opened.".to_string())?;
+                let Some(text_page) = cache.text.get(pdf, index) else {
+                    return Err(format!("Page {} couldn't be read.", input.page));
+                };
+                if text_page.is_empty() {
+                    return Err(format!(
+                        "Page {} has no text layer to highlight. Frame the region with a rectangle instead.",
+                        input.page
+                    ));
+                }
+                highlight_text_rects(&text_page, input.page, text)?
+            };
+            if focus_rect.is_none()
+                && let Some(first) = rects.first()
+            {
+                focus_rect = Some(*first);
+            }
+            overlays.push(OverlayMark {
+                page: input.page,
+                kind: OverlayKind::Highlight { rects },
+            });
+        } else if let Some(rect) = highlight.rect {
+            if focus_rect.is_none() {
+                focus_rect = Some(rect);
+            }
+            overlays.push(OverlayMark {
+                page: input.page,
+                kind: OverlayKind::Highlight { rects: vec![rect] },
+            });
+        }
+    }
+    for rectangle in &input.rectangles {
+        if focus_rect.is_none() {
+            focus_rect = Some(rectangle.rect);
+        }
+        overlays.push(OverlayMark {
+            page: input.page,
+            kind: OverlayKind::Rectangle {
+                rect: rectangle.rect,
+                label: rectangle.label.clone(),
+            },
+        });
+    }
+    let mut first_note_point = None;
+    for (note_index, note) in input.notes.iter().enumerate() {
+        let point = note
+            .point
+            .unwrap_or_else(|| default_note_point(focus_rect, note_index));
+        first_note_point.get_or_insert(point);
+        overlays.push(OverlayMark {
+            page: input.page,
+            kind: OverlayKind::Note {
+                point,
+                text: note.text.clone(),
+            },
+        });
+    }
+    let focus = if let Some(rect) = focus_rect {
+        Some(NormPoint {
+            x: (rect.x + rect.w * 0.5).clamp(0.0, 1.0),
+            y: (rect.y + rect.h * 0.5).clamp(0.0, 1.0),
+        })
+    } else {
+        first_note_point
+    };
+    Ok(PresentationSlide {
+        title: input.title.clone(),
+        explanation: input.explanation.clone(),
+        page: input.page,
+        overlays,
+        focus,
+    })
+}
+
+fn job_resolve_slides(
+    cache: &mut WorkerCache,
+    path: &str,
+    slides: &[SlideInput],
+) -> Vec<Result<PresentationSlide, String>> {
+    if let Err(message) = cache.ensure_pdf(path) {
+        return slides.iter().map(|_| Err(message.clone())).collect();
+    }
+    slides
+        .iter()
+        .map(|slide| resolve_one_slide(cache, slide))
+        .collect()
+}
+
 fn job_highlight_text(cache: &mut WorkerCache, path: &str, page: usize, needle: &str) -> ToolReply {
     let needle = needle.trim();
     if needle.is_empty() {
@@ -652,6 +830,31 @@ fn job_highlight_text(cache: &mut WorkerCache, path: &str, page: usize, needle: 
     };
     if text_page.is_empty() {
         return ToolReply::error(format!("Page {page} has no text layer to highlight."));
+    }
+    let rects = match highlight_text_rects(&text_page, page, needle) {
+        Ok(rects) => rects,
+        Err(message) => return ToolReply::error(message),
+    };
+    ToolReply {
+        result: ToolResultContent::text(format!(
+            "Highlighted \"{}\" on page {page}.",
+            needle.split_whitespace().collect::<Vec<_>>().join(" ")
+        )),
+        overlays: vec![OverlayMark {
+            page,
+            kind: OverlayKind::Highlight { rects },
+        }],
+    }
+}
+
+fn highlight_text_rects(
+    text_page: &TextPage,
+    page: usize,
+    needle: &str,
+) -> Result<Vec<NormRect>, String> {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return Err("No text was given to highlight.".to_string());
     }
     // Build a whitespace-collapsed lowercase haystack mapped to glyph indices.
     let mut haystack: Vec<char> = Vec::new();
@@ -680,21 +883,21 @@ fn job_highlight_text(cache: &mut WorkerCache, path: &str, page: usize, needle: 
     }
     let (needle_chars, _) = normalize_search_text(needle);
     if needle_chars.is_empty() || needle_chars.len() > haystack.len() {
-        return ToolReply::error(format!("Couldn't find \"{needle}\" on page {page}."));
+        return Err(format!("Couldn't find \"{needle}\" on page {page}."));
     }
     let Some(offset) = haystack
         .windows(needle_chars.len())
         .position(|window| window == needle_chars.as_slice())
     else {
-        return ToolReply::error(format!("Couldn't find \"{needle}\" on page {page}."));
+        return Err(format!("Couldn't find \"{needle}\" on page {page}."));
     };
     let start_glyph = glyph_map[offset];
     let end_glyph = glyph_map[offset + needle_chars.len() - 1];
     let Some(selection) = text_page.selection(start_glyph, end_glyph) else {
-        return ToolReply::error(format!("Couldn't select \"{needle}\" on page {page}."));
+        return Err(format!("Couldn't select \"{needle}\" on page {page}."));
     };
     if selection.rects.is_empty() {
-        return ToolReply::error(format!("Couldn't find \"{needle}\" on page {page}."));
+        return Err(format!("Couldn't find \"{needle}\" on page {page}."));
     }
     let width = text_page.width.max(1.0);
     let height = text_page.height.max(1.0);
@@ -711,20 +914,9 @@ fn job_highlight_text(cache: &mut WorkerCache, path: &str, page: usize, needle: 
         }
     }
     if rects.is_empty() {
-        return ToolReply::error(format!("Couldn't highlight \"{needle}\" on page {page}."));
+        return Err(format!("Couldn't highlight \"{needle}\" on page {page}."));
     }
-    let matched = selection
-        .text
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    ToolReply {
-        result: ToolResultContent::text(format!("Highlighted \"{matched}\" on page {page}.")),
-        overlays: vec![OverlayMark {
-            page,
-            kind: OverlayKind::Highlight { rects },
-        }],
-    }
+    Ok(rects)
 }
 
 // ---------------------------------------------------------------------------
@@ -1027,6 +1219,90 @@ mod tests {
         }
         let reply = job_highlight_text(&mut cache, &path, 1, "not there");
         assert!(reply.result.is_error);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn resolves_presentation_slides_and_renders_quiz_images() {
+        let path = temp_pdf("workflow", &sample_pdf());
+        let mut cache = WorkerCache::new();
+        let slides = vec![
+            crate::ai::workflow::SlideInput {
+                title: Some("Intro".to_string()),
+                explanation: "Read the opening.".to_string(),
+                page: 1,
+                focus: None,
+                highlights: vec![
+                    crate::ai::workflow::SlideHighlightInput {
+                        text: Some("Hello PDF".to_string()),
+                        rect: None,
+                    },
+                    crate::ai::workflow::SlideHighlightInput {
+                        text: None,
+                        rect: Some(NormRect::new(0.1, 0.1, 0.4, 0.1)),
+                    },
+                ],
+                rectangles: vec![crate::ai::workflow::SlideRectInput {
+                    rect: NormRect::new(0.05, 0.05, 0.8, 0.25),
+                    label: Some("Header".to_string()),
+                }],
+                notes: vec![crate::ai::workflow::SlideNoteInput {
+                    text: "Remember this".to_string(),
+                    point: None,
+                }],
+            },
+            crate::ai::workflow::SlideInput {
+                title: None,
+                explanation: "Second page.".to_string(),
+                page: 2,
+                focus: Some(NormRect::new(0.2, 0.2, 0.2, 0.2)),
+                highlights: vec![],
+                rectangles: vec![],
+                notes: vec![],
+            },
+        ];
+        let results = job_resolve_slides(&mut cache, &path, &slides);
+        assert_eq!(results.len(), 2);
+        let first = results[0].as_ref().unwrap();
+        assert_eq!(first.page, 1);
+        assert_eq!(first.overlays.len(), 4);
+        assert!(first.focus.is_some());
+        match &first.overlays[0].kind {
+            OverlayKind::Highlight { rects } => assert!(!rects.is_empty()),
+            other => panic!("unexpected first overlay {other:?}"),
+        }
+        let second = results[1].as_ref().unwrap();
+        let focus = second.focus.unwrap();
+        assert!((focus.x - 0.3).abs() < 0.001);
+        assert!((focus.y - 0.3).abs() < 0.001);
+
+        let bad = vec![crate::ai::workflow::SlideInput {
+            title: None,
+            explanation: "Missing phrase.".to_string(),
+            page: 1,
+            focus: None,
+            highlights: vec![crate::ai::workflow::SlideHighlightInput {
+                text: Some("not on the page".to_string()),
+                rect: None,
+            }],
+            rectangles: vec![],
+            notes: vec![],
+        }];
+        assert!(job_resolve_slides(&mut cache, &path, &bad)[0].is_err());
+
+        let full = job_render_quiz_image(&mut cache, &path, 1, None, 800).unwrap();
+        assert_eq!(full.media_type, "image/png");
+        assert!(full.approx_bytes() > 100);
+        let crop = job_render_quiz_image(
+            &mut cache,
+            &path,
+            2,
+            Some(NormRect::new(0.0, 0.0, 0.5, 0.5)),
+            800,
+        )
+        .unwrap();
+        assert_eq!(crop.media_type, "image/png");
+        assert!(job_render_quiz_image(&mut cache, &path, 9, None, 800).is_err());
         let _ = std::fs::remove_file(path);
     }
 
