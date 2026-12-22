@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::time::Instant;
 
 use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, FontId, RichText, Sense, TextFormat, TextureHandle,
@@ -25,6 +26,8 @@ pub enum ChatEntry {
     Assistant {
         text: String,
         reasoning: String,
+        /// Wall-clock time for the completed assistant turn, when recorded.
+        duration_ms: Option<u64>,
     },
     ToolCall {
         call_id: String,
@@ -46,6 +49,7 @@ pub struct LiveTool {
 #[derive(Clone, Debug)]
 pub struct LiveTurn {
     pub turn_id: u64,
+    pub started_at: Instant,
     pub text: String,
     pub reasoning: String,
     pub tools: Vec<LiveTool>,
@@ -55,10 +59,23 @@ impl LiveTurn {
     pub fn new(turn_id: u64) -> Self {
         Self {
             turn_id,
+            started_at: Instant::now(),
             text: String::new(),
             reasoning: String::new(),
             tools: Vec::new(),
         }
+    }
+}
+
+/// Human-readable elapsed time for the Working/Worked header (minimum 1s).
+pub fn format_elapsed_ms(ms: u64) -> String {
+    let secs = (ms / 1000).max(1);
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
     }
 }
 
@@ -148,18 +165,38 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
     let mut entries: Vec<ChatEntry> = Vec::new();
     let mut assistant_run: Option<(String, String)> = None;
     let mut tool_index: HashMap<String, usize> = HashMap::new();
+    let mut last_assistant_index: Option<usize> = None;
 
-    let flush_assistant = |entries: &mut Vec<ChatEntry>, run: &mut Option<(String, String)>| {
+    let flush_assistant = |entries: &mut Vec<ChatEntry>,
+                           run: &mut Option<(String, String)>,
+                           last_assistant_index: &mut Option<usize>| {
         if let Some((reasoning, text)) = run.take()
             && (!reasoning.trim().is_empty() || !text.trim().is_empty())
         {
-            entries.push(ChatEntry::Assistant { text, reasoning });
+            entries.push(ChatEntry::Assistant {
+                text,
+                reasoning,
+                duration_ms: None,
+            });
+            *last_assistant_index = Some(entries.len() - 1);
         }
     };
 
     for item in history {
         let item_type = item.get("type").and_then(Value::as_str);
         if item_type == Some("additional_tools") {
+            continue;
+        }
+        if item_type == Some(crate::ai::responses::TURN_TIMING_ITEM_TYPE) {
+            flush_assistant(&mut entries, &mut assistant_run, &mut last_assistant_index);
+            if let (Some(duration_ms), Some(index)) = (
+                item.get("duration_ms").and_then(Value::as_u64),
+                last_assistant_index,
+            ) && let Some(ChatEntry::Assistant { duration_ms: slot, .. }) =
+                entries.get_mut(index)
+            {
+                *slot = Some(duration_ms);
+            }
             continue;
         }
         if item_type == Some("reasoning") {
@@ -208,7 +245,7 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
             continue;
         }
         if item_type == Some("function_call") {
-            flush_assistant(&mut entries, &mut assistant_run);
+            flush_assistant(&mut entries, &mut assistant_run, &mut last_assistant_index);
             let call_id = item
                 .get("call_id")
                 .and_then(Value::as_str)
@@ -263,7 +300,8 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
         }
         match item.get("role").and_then(Value::as_str) {
             Some("user") => {
-                flush_assistant(&mut entries, &mut assistant_run);
+                flush_assistant(&mut entries, &mut assistant_run, &mut last_assistant_index);
+                last_assistant_index = None;
                 let (text, images, files) =
                     user_content_from_content(item.get("content").unwrap_or(&Value::Null));
                 if !text.trim().is_empty() || !images.is_empty() || !files.is_empty() {
@@ -290,7 +328,7 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
             _ => {}
         }
     }
-    flush_assistant(&mut entries, &mut assistant_run);
+    flush_assistant(&mut entries, &mut assistant_run, &mut last_assistant_index);
     entries
 }
 
@@ -3113,6 +3151,59 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert!(matches!(&entries[0], ChatEntry::User { .. }));
         assert!(matches!(&entries[1], ChatEntry::Assistant { text, .. } if text == "Here is the proof."));
+    }
+
+    #[test]
+    fn parse_history_attaches_turn_timing_and_formats_elapsed() {
+        let history = vec![
+            serde_json::json!({"role": "user", "content": "Check page 4."}),
+            serde_json::json!({
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "Look up the page."}]
+            }),
+            serde_json::json!({
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "get_page_text",
+                "arguments": "{\"page\":4}"
+            }),
+            serde_json::json!({
+                "type": "function_call_output",
+                "call_id": "call_1",
+                "output": "Page 4 text."
+            }),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "The answer is on page 4."
+            }),
+            crate::ai::responses::turn_timing_item(7000),
+            serde_json::json!({"role": "user", "content": "Next."}),
+            serde_json::json!({"role": "assistant", "content": "Second answer."}),
+        ];
+        let entries = parse_history(&history);
+        assert_eq!(entries.len(), 6);
+        match &entries[3] {
+            ChatEntry::Assistant {
+                text, duration_ms, ..
+            } => {
+                assert_eq!(text, "The answer is on page 4.");
+                assert_eq!(*duration_ms, Some(7000));
+            }
+            other => panic!("unexpected final assistant entry: {other:?}"),
+        }
+        match &entries[5] {
+            ChatEntry::Assistant {
+                text, duration_ms, ..
+            } => {
+                assert_eq!(text, "Second answer.");
+                assert_eq!(*duration_ms, None);
+            }
+            other => panic!("unexpected second assistant entry: {other:?}"),
+        }
+        assert_eq!(format_elapsed_ms(0), "1s");
+        assert_eq!(format_elapsed_ms(7_400), "7s");
+        assert_eq!(format_elapsed_ms(65_000), "1m 5s");
+        assert_eq!(format_elapsed_ms(3_600_000), "1h 0m");
     }
 
     #[test]

@@ -459,6 +459,328 @@ fn ai_zoom_factor(current: f32, factor: f32) -> f32 {
     ai_zoom_clamp(ai_zoom_clamp(current) * factor)
 }
 
+fn ai_reasoning_section_ui(
+    ui: &mut Ui,
+    pal: &Palette,
+    zoom: f32,
+    reasoning: &str,
+    id_salt: (&'static str, u64, usize),
+) {
+    egui::CollapsingHeader::new(
+        RichText::new("Reasoning")
+            .font(fonts::ui_medium(12.0 * zoom))
+            .color(pal.muted),
+    )
+    .id_salt(id_salt)
+    .default_open(false)
+    .show(ui, |ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(reasoning)
+                    .font(fonts::ui(12.0 * zoom))
+                    .color(pal.muted),
+            )
+            .selectable(true)
+            .wrap(),
+        );
+    });
+    ui.add_space(4.0);
+}
+
+fn ai_tool_call_row_ui(
+    ui: &mut Ui,
+    pal: &Palette,
+    zoom: f32,
+    row_salt: (&'static str, u64, usize),
+    name: &str,
+    arguments: &str,
+    summary: Option<&str>,
+    output_images: usize,
+    failed: bool,
+) {
+    let status = if summary.is_some() {
+        if failed { "Failed" } else { "Done" }
+    } else {
+        "Running…"
+    };
+    let header = format!("{} · {}", ai_ui::humanize_tool_name(name), status);
+    let header_color = if failed { pal.danger } else { pal.text };
+    ui.push_id(("jpdf-ai-tool-row", row_salt), |ui| {
+        egui::CollapsingHeader::new(
+            RichText::new(header)
+                .font(fonts::ui_medium(12.5 * zoom))
+                .color(header_color),
+        )
+        .id_salt(("jpdf-ai-tool-header", row_salt))
+        .default_open(false)
+        .show(ui, |ui| {
+            if !arguments.trim().is_empty() {
+                ui.label(
+                    RichText::new("Arguments")
+                        .font(fonts::ui_medium(11.5 * zoom))
+                        .color(pal.muted),
+                );
+                Frame::NONE
+                    .fill(pal.input_bg)
+                    .stroke(Stroke::new(1.0, pal.hairline_soft))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(ai_ui::format_json_pretty(arguments))
+                                    .font(fonts::mono(11.5 * zoom))
+                                    .color(pal.text),
+                            )
+                            .selectable(true)
+                            .wrap(),
+                        );
+                    });
+                ui.add_space(4.0);
+            }
+            if let Some(summary) = summary {
+                ui.label(
+                    RichText::new("Result")
+                        .font(fonts::ui_medium(11.5 * zoom))
+                        .color(pal.muted),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(summary)
+                            .font(fonts::ui(12.0 * zoom))
+                            .color(if failed { pal.danger } else { pal.text }),
+                    )
+                    .selectable(true)
+                    .wrap(),
+                );
+                if output_images > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "{output_images} image{} returned to the model",
+                            if output_images == 1 { "" } else { "s" }
+                        ))
+                        .font(fonts::ui(11.5 * zoom))
+                        .color(pal.muted),
+                    );
+                }
+            } else {
+                ui.label(
+                    RichText::new("Waiting for the tool result…")
+                        .font(fonts::ui(12.0 * zoom))
+                        .color(pal.muted),
+                );
+            }
+        });
+    });
+    ui.add_space(4.0);
+}
+
+fn ai_work_entry_ui(
+    ui: &mut Ui,
+    pal: &Palette,
+    zoom: f32,
+    tab_id: u64,
+    index: usize,
+    entry: &ChatEntry,
+    tool_feedback: &HashMap<String, (String, bool)>,
+    include_text: bool,
+) {
+    match entry {
+        ChatEntry::Assistant {
+            text, reasoning, ..
+        } => {
+            if !reasoning.trim().is_empty() {
+                ai_reasoning_section_ui(
+                    ui,
+                    pal,
+                    zoom,
+                    reasoning,
+                    ("jpdf-ai-reasoning", tab_id, index),
+                );
+            }
+            if include_text && !text.trim().is_empty() {
+                ai_ui::markdown_ui_scaled(ui, pal, text, zoom);
+                ui.add_space(4.0);
+            }
+        }
+        ChatEntry::ToolCall {
+            call_id,
+            name,
+            arguments,
+            output_text,
+            output_images,
+            is_error,
+        } => {
+            let feedback = tool_feedback.get(call_id);
+            let failed = *is_error || feedback.is_some_and(|(_, error)| *error);
+            let summary = output_text
+                .clone()
+                .or_else(|| feedback.map(|(summary, _)| summary.clone()));
+            ai_tool_call_row_ui(
+                ui,
+                pal,
+                zoom,
+                ("jpdf-ai-tool", tab_id, index),
+                name,
+                arguments,
+                summary.as_deref(),
+                *output_images,
+                failed,
+            );
+        }
+        ChatEntry::User { .. } => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ai_assistant_turn_ui(
+    ui: &mut Ui,
+    pal: &Palette,
+    zoom: f32,
+    tab_id: u64,
+    content_w: f32,
+    entries: &[ChatEntry],
+    start: usize,
+    end: usize,
+    tool_feedback: &HashMap<String, (String, bool)>,
+) {
+    if start >= end {
+        return;
+    }
+    let final_index = match entries.get(end - 1) {
+        Some(ChatEntry::Assistant { text, .. }) if !text.trim().is_empty() => Some(end - 1),
+        _ => None,
+    };
+    let duration_ms = entries[start..end].iter().rev().find_map(|entry| match entry {
+        ChatEntry::Assistant { duration_ms, .. } => *duration_ms,
+        _ => None,
+    });
+    let has_work = entries[start..end].iter().enumerate().any(|(offset, entry)| {
+        let index = start + offset;
+        match entry {
+            ChatEntry::Assistant {
+                text, reasoning, ..
+            } => {
+                !reasoning.trim().is_empty()
+                    || (Some(index) != final_index && !text.trim().is_empty())
+            }
+            ChatEntry::ToolCall { .. } => true,
+            ChatEntry::User { .. } => false,
+        }
+    });
+    if duration_ms.is_some() || has_work {
+        let label = match duration_ms {
+            Some(duration_ms) => {
+                format!("Worked for {}", ai_ui::format_elapsed_ms(duration_ms))
+            }
+            None => "Worked".to_string(),
+        };
+        ui.push_id(("jpdf-ai-worked", tab_id, start), |ui| {
+            egui::CollapsingHeader::new(
+                RichText::new(label)
+                    .font(fonts::ui_medium(12.5 * zoom))
+                    .color(pal.muted),
+            )
+            .id_salt(("jpdf-ai-worked-header", tab_id, start))
+            .default_open(false)
+            .show(ui, |ui| {
+                for index in start..end {
+                    ai_work_entry_ui(
+                        ui,
+                        pal,
+                        zoom,
+                        tab_id,
+                        index,
+                        &entries[index],
+                        tool_feedback,
+                        Some(index) != final_index,
+                    );
+                }
+            });
+        });
+        ui.add_space(4.0);
+    }
+    if let Some(index) = final_index
+        && let ChatEntry::Assistant { text, .. } = &entries[index]
+    {
+        ui.scope(|ui| {
+            ui.set_width(content_w);
+            ai_ui::markdown_ui_scaled(ui, pal, text, zoom);
+        });
+    }
+    ui.add_space(8.0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ai_live_turn_ui(
+    ui: &mut Ui,
+    pal: &Palette,
+    zoom: f32,
+    tab_id: u64,
+    entries: &[ChatEntry],
+    start: usize,
+    live: &LiveTurn,
+    tool_feedback: &HashMap<String, (String, bool)>,
+) {
+    ui.ctx().request_repaint_after(Duration::from_millis(250));
+    let elapsed_ms = live
+        .started_at
+        .elapsed()
+        .as_millis()
+        .min(u64::MAX as u128) as u64;
+    let label = format!("Working for {}", ai_ui::format_elapsed_ms(elapsed_ms));
+    ui.push_id(("jpdf-ai-working", tab_id), |ui| {
+        egui::CollapsingHeader::new(
+            RichText::new(label)
+                .font(fonts::ui_medium(12.5 * zoom))
+                .color(pal.muted),
+        )
+        .id_salt(("jpdf-ai-working-header", tab_id))
+        .default_open(false)
+        .show(ui, |ui| {
+            for index in start..entries.len() {
+                ai_work_entry_ui(
+                    ui,
+                    pal,
+                    zoom,
+                    tab_id,
+                    index,
+                    &entries[index],
+                    tool_feedback,
+                    true,
+                );
+            }
+            if !live.reasoning.trim().is_empty() {
+                ai_reasoning_section_ui(
+                    ui,
+                    pal,
+                    zoom,
+                    &live.reasoning,
+                    ("jpdf-ai-live-reasoning", tab_id, 0),
+                );
+            }
+            if !live.text.trim().is_empty() {
+                ai_ui::markdown_ui_scaled(ui, pal, &live.text, zoom);
+                ui.add_space(4.0);
+            }
+            for (tool_index, tool) in live.tools.iter().enumerate() {
+                ai_tool_call_row_ui(
+                    ui,
+                    pal,
+                    zoom,
+                    ("jpdf-ai-live-tool", tab_id, tool_index),
+                    &tool.name,
+                    &tool.arguments,
+                    None,
+                    0,
+                    false,
+                );
+            }
+        });
+    });
+    ui.add_space(8.0);
+}
+
 fn default_ai_zoom() -> f32 {
     1.0
 }
@@ -9461,6 +9783,17 @@ impl JpdfApp {
                 conversation_id,
                 turn_id,
             } => {
+                let duration_ms = self
+                    .ai_tabs
+                    .values()
+                    .find(|tab| {
+                        tab.conversation_id == conversation_id
+                            && tab.active_turn_id == Some(turn_id)
+                    })
+                    .and_then(|tab| tab.live.as_ref())
+                    .map(|live| {
+                        live.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64
+                    });
                 let mut any_tab = false;
                 for tab in self
                     .ai_tabs
@@ -9468,7 +9801,19 @@ impl JpdfApp {
                     .filter(|tab| tab.conversation_id == conversation_id)
                 {
                     any_tab = true;
-                    if tab.active_turn_id == Some(turn_id) {
+                    let had_live = tab.active_turn_id == Some(turn_id);
+                    if let Some(duration_ms) = duration_ms {
+                        let already_timed = tab
+                            .history
+                            .last()
+                            .and_then(|item| item.get("type").and_then(serde_json::Value::as_str))
+                            == Some(responses::TURN_TIMING_ITEM_TYPE);
+                        if !already_timed {
+                            tab.history.push(responses::turn_timing_item(duration_ms));
+                        }
+                        tab.entries = ai_ui::parse_history(&tab.history);
+                    }
+                    if had_live {
                         tab.cancel = None;
                         tab.active_turn_id = None;
                         tab.live = None;
@@ -10968,8 +11313,18 @@ impl JpdfApp {
                                         });
                                     ui.add_space(12.0);
                                 }
-                                for (index, entry) in tab.entries.iter().enumerate() {
-                                    match entry {
+                                let live_start = if tab.live.is_some() {
+                                    tab.entries
+                                        .iter()
+                                        .rposition(|entry| matches!(entry, ChatEntry::User { .. }))
+                                        .map(|index| index + 1)
+                                        .unwrap_or(0)
+                                } else {
+                                    tab.entries.len()
+                                };
+                                let mut index = 0;
+                                while index < live_start {
+                                    match &tab.entries[index] {
                                         ChatEntry::User { text, images, files } => {
                                             ui.with_layout(Layout::top_down(Align::Max), |ui| {
                                                 Frame::NONE
@@ -11027,192 +11382,43 @@ impl JpdfApp {
                                                     });
                                             });
                                             ui.add_space(8.0);
+                                            index += 1;
                                         }
-                                        ChatEntry::Assistant { text, reasoning } => {
-                                            ui.scope(|ui| {
-                                                ui.set_width(content_w);
-                                                if !reasoning.trim().is_empty() {
-                                                    egui::CollapsingHeader::new(
-                                                        RichText::new("Reasoning")
-                                                            .font(fonts::ui_medium(12.0 * zoom))
-                                                            .color(pal.muted),
-                                                    )
-                                                    .id_salt(("jpdf-ai-reasoning", index))
-                                                    .default_open(false)
-                                                    .show(ui, |ui| {
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(reasoning)
-                                                                    .font(fonts::ui(12.0 * zoom))
-                                                                    .color(pal.muted),
-                                                            )
-                                                            .selectable(true)
-                                                            .wrap(),
-                                                        );
-                                                    });
-                                                    ui.add_space(4.0);
-                                                }
-                                                ai_ui::markdown_ui_scaled(ui, pal, text, zoom);
-                                            });
-                                            ui.add_space(8.0);
-                                        }
-                                        ChatEntry::ToolCall {
-                                            call_id,
-                                            name,
-                                            arguments,
-                                            output_text,
-                                            output_images,
-                                            is_error,
-                                        } => {
-                                            let feedback = tab.tool_feedback.get(call_id);
-                                            let feedback_error = feedback.is_some_and(|(_, err)| *err);
-                                            let failed = *is_error || feedback_error;
-                                            let summary = output_text.clone().or_else(|| {
-                                                feedback.map(|(summary, _)| summary.clone())
-                                            });
-                                            let status = if summary.is_some() {
-                                                if failed { "Failed" } else { "Done" }
-                                            } else {
-                                                "Running…"
-                                            };
-                                            let header = format!(
-                                                "{} · {}",
-                                                ai_ui::humanize_tool_name(name),
-                                                status
-                                            );
-                                            let header_color = if failed { pal.danger } else { pal.text };
-                                            ui.push_id(("jpdf-ai-tool", index), |ui| {
-                                                egui::CollapsingHeader::new(
-                                                    RichText::new(header)
-                                                        .font(fonts::ui_medium(12.5 * zoom))
-                                                        .color(header_color),
+                                        _ => {
+                                            let start = index;
+                                            while index < live_start
+                                                && !matches!(
+                                                    tab.entries[index],
+                                                    ChatEntry::User { .. }
                                                 )
-                                                .id_salt(("jpdf-ai-tool-header", call_id))
-                                                .default_open(false)
-                                                .show(ui, |ui| {
-                                                    if !arguments.trim().is_empty() {
-                                                        ui.label(
-                                                            RichText::new("Arguments")
-                                                                .font(fonts::ui_medium(11.5 * zoom))
-                                                                .color(pal.muted),
-                                                        );
-                                                        Frame::NONE
-                                                            .fill(pal.input_bg)
-                                                            .stroke(Stroke::new(1.0, pal.hairline_soft))
-                                                            .corner_radius(CornerRadius::same(4))
-                                                            .inner_margin(Margin::same(8))
-                                                            .show(ui, |ui| {
-                                                                ui.add(
-                                                                    egui::Label::new(
-                                                                        RichText::new(ai_ui::format_json_pretty(arguments))
-                                                                            .font(fonts::mono(11.5 * zoom))
-                                                                            .color(pal.text),
-                                                                    )
-                                                                    .selectable(true)
-                                                                    .wrap(),
-                                                                );
-                                                            });
-                                                        ui.add_space(4.0);
-                                                    }
-                                                    if let Some(summary) = summary {
-                                                        ui.label(
-                                                            RichText::new("Result")
-                                                                .font(fonts::ui_medium(11.5 * zoom))
-                                                                .color(pal.muted),
-                                                        );
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(summary)
-                                                                    .font(fonts::ui(12.0 * zoom))
-                                                                    .color(if failed { pal.danger } else { pal.text }),
-                                                            )
-                                                            .selectable(true)
-                                                            .wrap(),
-                                                        );
-                                                        if *output_images > 0 {
-                                                            ui.label(
-                                                                RichText::new(format!(
-                                                                    "{} image{} returned to the model",
-                                                                    output_images,
-                                                                    if *output_images == 1 { "" } else { "s" }
-                                                                ))
-                                                                .font(fonts::ui(11.5 * zoom))
-                                                                .color(pal.muted),
-                                                            );
-                                                        }
-                                                    } else {
-                                                        ui.label(
-                                                            RichText::new("Waiting for the tool result…")
-                                                                .font(fonts::ui(12.0 * zoom))
-                                                                .color(pal.muted),
-                                                        );
-                                                    }
-                                                });
-                                            });
-                                            ui.add_space(4.0);
+                                            {
+                                                index += 1;
+                                            }
+                                            ai_assistant_turn_ui(
+                                                ui,
+                                                pal,
+                                                zoom,
+                                                tab_id,
+                                                content_w,
+                                                &tab.entries,
+                                                start,
+                                                index,
+                                                &tab.tool_feedback,
+                                            );
                                         }
                                     }
                                 }
                                 if let Some(live) = tab.live.as_ref() {
-                                    if !live.reasoning.trim().is_empty() {
-                                        egui::CollapsingHeader::new(
-                                            RichText::new("Reasoning")
-                                                .font(fonts::ui_medium(12.0 * zoom))
-                                                .color(pal.muted),
-                                        )
-                                        .id_salt(("jpdf-ai-live-reasoning", tab_id))
-                                        .default_open(true)
-                                        .show(ui, |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&live.reasoning)
-                                                        .font(fonts::ui(12.0 * zoom))
-                                                        .color(pal.muted),
-                                                )
-                                                .selectable(true)
-                                                .wrap(),
-                                            );
-                                        });
-                                        ui.add_space(4.0);
-                                    }
-                                    if !live.text.trim().is_empty() {
-                                        ui.scope(|ui| {
-                                            ui.set_width(content_w);
-                                            ai_ui::markdown_ui_scaled(ui, pal, &live.text, zoom);
-                                        });
-                                        ui.add_space(8.0);
-                                    }
-                                    for tool in &live.tools {
-                                        let label = format!(
-                                            "{} · Running…",
-                                            ai_ui::humanize_tool_name(&tool.name)
-                                        );
-                                        Frame::NONE
-                                            .fill(pal.surface)
-                                            .stroke(Stroke::new(1.0, pal.hairline_soft))
-                                            .corner_radius(CornerRadius::same(4))
-                                            .inner_margin(Margin::symmetric(10, 6))
-                                            .show(ui, |ui| {
-                                                ui.set_width(content_w - 20.0);
-                                                ui.label(
-                                                    RichText::new(label)
-                                                        .font(fonts::ui_medium(12.0 * zoom))
-                                                        .color(pal.text),
-                                                );
-                                                if !tool.arguments.trim().is_empty() {
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(ai_ui::format_json_pretty(&tool.arguments))
-                                                                .font(fonts::mono(11.0 * zoom))
-                                                                .color(pal.muted),
-                                                        )
-                                                        .selectable(true)
-                                                        .wrap(),
-                                                    );
-                                                }
-                                            });
-                                        ui.add_space(4.0);
-                                    }
+                                    ai_live_turn_ui(
+                                        ui,
+                                        pal,
+                                        zoom,
+                                        tab_id,
+                                        &tab.entries,
+                                        live_start,
+                                        live,
+                                        &tab.tool_feedback,
+                                    );
                                 }
                                 if let Some(error) = &tab.error {
                                     let usage_limit = tab.error_usage_limit;

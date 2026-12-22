@@ -193,6 +193,14 @@ pub fn assistant_partial_item(text: &str) -> Value {
     json!({ "role": "assistant", "content": text })
 }
 
+/// Local-only history item recording how long a completed assistant turn took.
+/// Stripped from provider requests by `prepare_input`.
+pub const TURN_TIMING_ITEM_TYPE: &str = "jpdf_turn_timing";
+
+pub fn turn_timing_item(duration_ms: u64) -> Value {
+    json!({ "type": TURN_TIMING_ITEM_TYPE, "duration_ms": duration_ms })
+}
+
 /// Approximate character budget for one request's input history (roughly
 /// 100k tokens). Older user turns are omitted before sending once the input
 /// exceeds this; the full transcript stays in the local database for display.
@@ -248,7 +256,13 @@ fn prepare_input_with_budget(
     supports_images: bool,
     budget: usize,
 ) -> Vec<Value> {
-    let mut items = history.to_vec();
+    let mut items: Vec<Value> = history
+        .iter()
+        .filter(|item| {
+            item.get("type").and_then(Value::as_str) != Some(TURN_TIMING_ITEM_TYPE)
+        })
+        .cloned()
+        .collect();
     let mut keep = RECENT_IMAGE_LIMIT;
     for item in items.iter_mut().rev() {
         sanitize_images(item, supports_images, &mut keep);
@@ -1304,6 +1318,24 @@ mod tests {
             }));
             assert_eq!(chunk[1]["role"], "assistant");
         }
+    }
+
+    #[test]
+    fn prepare_input_strips_local_turn_timing_items() {
+        let history = vec![
+            user_input_item("Question", &[], &[]),
+            json!({"role": "assistant", "content": "Answer"}),
+            turn_timing_item(7000),
+            user_input_item("Follow-up", &[], &[]),
+        ];
+        let prepared = prepare_input(&history, true);
+        assert_eq!(prepared.len(), 3);
+        assert!(prepared.iter().all(|item| {
+            item.get("type").and_then(Value::as_str) != Some(TURN_TIMING_ITEM_TYPE)
+        }));
+        assert_eq!(prepared[0]["role"], "user");
+        assert_eq!(prepared[1]["content"], "Answer");
+        assert_eq!(prepared[2]["role"], "user");
     }
 
     #[test]

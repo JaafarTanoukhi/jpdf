@@ -289,11 +289,16 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 - **Chat rendering:** streaming Markdown with inline/display LaTeX math (math
   rendered as readable Unicode/rich text, display math in its own well; headings,
   lists, quotes, tables, code blocks, inline code) with plain assistant prose on
-  the chat background, collapsible reasoning and tool calls (arguments, result
-  summary, error state), clickable attached-image thumbnails, file attachment
-  chips on user turns, error cards with recovery actions, and a compact composer
-  with Send/Stop. There is no provider/plan line under the composer; a danger
-  warning appears when an image is attached to a text-only model.
+  the chat background. Each assistant turn groups its work behind one arrow:
+  `Working for Ns` with a ticking timer while running (collapsed shows only the
+  header; expand to watch reasoning, intermediate prose and tool calls), then
+  after completion the answer appears below `Worked for Ns` (expandable to the
+  same reasoning and tool-call log; duration is saved with the conversation).
+  Collapsible reasoning and tool rows show arguments, result summary and error
+  state; also clickable attached-image thumbnails, file attachment chips on user
+  turns, error cards with recovery actions, and a compact composer with
+  Send/Stop. There is no provider/plan line under the composer; a danger warning
+  appears when an image is attached to a text-only model.
 
 ## Keyboard shortcuts
 

@@ -841,8 +841,15 @@ all-caps); concrete numerals for page counts.
   chips with a 16 px `BookOpen` (PDF) / `FileText` icon, truncated 12 px
   `ui_medium` filename and muted 11 px `kind · detail` caption such as
   `PDF · 12 pages` / `Text · 4 KB`); assistant turns render plainly on the desk
-  column (no card, border or inner padding) with a collapsible `Reasoning`
-  section (muted 12 px, closed by default) above the Markdown body; tool calls
+  column (no card, border or inner padding). Each assistant turn is wrapped in
+  one outer collapsible work section: while running `Working for Ns` (muted
+  ui_medium 12.5 px, live ticking timer, closed by default; expanded shows the
+  turn's `Reasoning` blocks, intermediate prose and tool call rows); after
+  completion the final Markdown answer renders below `Worked for Ns`
+  (expandable to the same work log; duration persisted as a local-only
+  `jpdf_turn_timing` history item stripped from provider requests; legacy
+  histories show `Worked`). Inside work, reasoning sections are collapsible
+  (`Reasoning`, muted 12 px, closed by default) and tool calls
   are collapsible rows (`Tool name · Done/Failed/Running…`, danger header on
   errors) whose body shows pretty JSON `mono` arguments and the result summary
   (or "Waiting for the tool result…"). Markdown: 13 px body, `ui_medium`
@@ -853,10 +860,12 @@ all-caps); concrete numerals for page counts.
   (`input_bg`, 1 px `hairline_soft`, 4 px radius), inline math (`\(…\)` /
   `$…$`) in the surrounding 13 px UI font with raised/lowered scripts and `mono`
   fallback glyphs for symbols Source Sans 3 lacks; links are `accent_text`.
-  Live turns stream the same shapes (plain assistant body, reasoning, tool
-  arguments). Transcript zoom (60%–250% per AI tab) scales all of these chat
-  fonts and their Markdown vitals (headings, body, code/math wells, tables,
-  quotes, lists, user text, reasoning and tool rows), with the composer/chrome
+  Live turns stream into the expanded `Working for Ns` contents (intermediate
+  Markdown body, reasoning, tool arguments and running/done tool rows) while the
+  collapsed header shows only the arrow, `Working` and its timer. Transcript zoom
+  (60%–250% per AI tab) scales all of these chat fonts and their Markdown vitals
+  (headings, body, code/math wells, tables, quotes, lists, user text, reasoning,
+  tool rows and Working/Worked headers), with the composer/chrome
   left at fixed size. Errors sit in a `danger_bg` + `danger_border` 4 px card with
   "Manage usage" (plan limit) and/or "Open AI settings" (auth/model) buttons
   (attachment errors share this card, joined by newlines).

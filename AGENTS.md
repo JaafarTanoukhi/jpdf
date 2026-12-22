@@ -92,7 +92,7 @@ checkout.
 
 ```sh
 cargo check --all-targets          # must finish with 0 warnings
-cargo test                         # 194 tests: 178 lib + 7 engine + 6 perf + 3 real books
+cargo test                         # 196 tests: 180 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 5 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -364,9 +364,10 @@ with no rotate/layout/reading-ribbon controls. Top-bar zoom controls, zoom
 menu, `Ctrl`+wheel/pinch, `Ctrl`+`+`/`-`/`0` and keyboard scroll keys
 (`PageUp`/`PageDown`/`Home`/`End`, arrows) affect only the AI transcript and
 never the PDF pane: zoom scales assistant Markdown (body, headings, lists,
-quotes, tables, code, math), user text, reasoning and tool calls while the
-composer stays fixed; scroll keys drive the chat ScrollArea (wheel scrolls the
-hovered transcript; `stick_to_bottom` is suspended for explicit scroll commands
+quotes, tables, code, math), user text, reasoning, tool calls and
+Working/Worked headers while the composer stays fixed; scroll keys drive the
+chat ScrollArea (wheel scrolls the hovered transcript; `stick_to_bottom` is
+suspended for explicit scroll commands
 and targets clamp to the measured max offset). Clicking the PDF pane switches
 chrome and shortcuts back to PDF controls; an AI-only workspace (no PDF tab)
 shows only a minimal 48 px bar with the wordmark back to the library. AI controls
@@ -447,10 +448,18 @@ result; mouse hover updates it; arrows are consumed before the single-line field
 so the caret doesn't jump), Enter opens the highlighted result, Esc closes;
 empty states read "No conversations yet." / "No matching conversations.".
 Streaming Markdown with inline/display LaTeX math, reasoning and collapsible
-tool calls with stop/cancel. Assistant prose is plain on the desk column (no
-card; user turns stay right-aligned bubbles); only fenced code and display-math
-blocks are `input_bg` wells. Math in `src/ai_ui.rs` is dependency-free LaTeX →
-Unicode/rich-text runs (`\(…\)`, `$…$`, `\[…\]`, `$$…$$`, scripts, fractions,
+tool calls with stop/cancel. Each assistant turn is one outer collapsible work
+section: while running it reads `Working for Ns` with a live ticking timer
+(collapsed by default; expanding shows the turn's reasoning blocks, intermediate
+prose and tool call rows); after completion the final answer renders below a
+`Worked for Ns` header (expandable to the same work log). The wall-clock duration
+is persisted as a local-only `jpdf_turn_timing` history item stripped from
+provider requests by `responses::prepare_input`; legacy histories without it
+show `Worked`. Nested work rows keep the collapsible `Reasoning` and
+`Tool name · Done/Failed/Running…` shapes. Assistant prose is plain on the desk
+column (no card; user turns stay right-aligned bubbles); only fenced code and
+display-math blocks are `input_bg` wells. Math in `src/ai_ui.rs` is
+dependency-free LaTeX → Unicode/rich-text runs (`\(…\)`, `$…$`, `\[…\]`, `$$…$$`, scripts, fractions,
 roots, Greek/operators). Tools are PDF-only plus the first-turn-only hidden
 `set_conversation_title` naming tool:
 `list_open_documents`, `get_document_info`, `get_outline`, `search_document`,
