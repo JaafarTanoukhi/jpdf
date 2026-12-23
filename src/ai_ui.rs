@@ -2700,7 +2700,94 @@ fn resolve_math_at(text: &str, start: usize) -> Option<(usize, Vec<MathRun>, boo
     ))
 }
 
-fn append_inline_markdown(job: &mut egui::text::LayoutJob, text: &str, style: &InlineStyle) {
+/// One clickable link inside an inline Markdown [`egui::text::LayoutJob`]:
+/// `start..end` are character offsets (not bytes) into `job.text`, matching
+/// egui's galley glyph indexing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LinkSpan {
+    start: usize,
+    end: usize,
+    url: String,
+}
+
+/// Parse `[label](destination)` starting at `start` (`text[start] == '['`).
+/// Returns `(label_end, destination, next_index)` where the label is
+/// `text[start + 1..label_end]` and the destination is trimmed, without
+/// surrounding `<...>` or an optional title. Parentheses inside the
+/// destination are balanced, so URLs like `.../Matrix_(mathematics)` stay
+/// intact.
+fn parse_markdown_link(text: &str, start: usize) -> Option<(usize, &str, usize)> {
+    let label_end = start + 1 + text[start + 1..].find("](")?;
+    let url_start = label_end + 2;
+    let rest = &text[url_start..];
+    if let Some(after_angle) = rest.strip_prefix('<') {
+        let close = after_angle.find('>')?;
+        let destination = &after_angle[..close];
+        let tail = &after_angle[close + 1..];
+        let close_paren = tail.find(')')?;
+        let next = url_start + 1 + close + 1 + close_paren + 1;
+        return Some((label_end, destination.trim(), next));
+    }
+    let mut depth = 1usize;
+    let mut destination_end: Option<usize> = None;
+    let mut quote: Option<char> = None;
+    let mut i = url_start;
+    while i < text.len() {
+        let ch = char_at(text, i)?;
+        if ch == '\\'
+            && destination_end.is_none()
+            && let Some(next) = char_at(text, i + 1)
+        {
+            i += 1 + next.len_utf8();
+            continue;
+        }
+        if let Some(active) = quote {
+            if ch == active {
+                quote = None;
+            }
+        } else if destination_end.is_some() && (ch == '"' || ch == '\'') {
+            quote = Some(ch);
+        } else {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        let end = destination_end.unwrap_or(i);
+                        return Some((label_end, text[url_start..end].trim(), i + 1));
+                    }
+                }
+                ch if ch.is_whitespace() && destination_end.is_none() => {
+                    destination_end = Some(i);
+                }
+                _ => {}
+            }
+        }
+        i += ch.len_utf8();
+    }
+    None
+}
+
+/// Whether a Markdown link destination is an openable http(s) URL (same rules
+/// as `shell::open_web_url`: non-empty host, no whitespace or control chars).
+fn is_web_destination(url: &str) -> bool {
+    let url = url.trim();
+    if url.is_empty() || url.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"));
+    rest.is_some_and(|rest| !rest.split(['/', '?', '#']).next().unwrap_or("").is_empty())
+}
+
+fn append_inline_markdown(
+    job: &mut egui::text::LayoutJob,
+    text: &str,
+    style: &InlineStyle,
+    links: &mut Vec<LinkSpan>,
+) {
     let mut plain = String::new();
     let mut i = 0usize;
     let flush = |job: &mut egui::text::LayoutJob, plain: &mut String| {
@@ -2751,7 +2838,7 @@ fn append_inline_markdown(job: &mut egui::text::LayoutJob, text: &str, style: &I
                     flush(job, &mut plain);
                     let mut strong_italic = with_bold(&with_italic(style));
                     strong_italic.strong_font = style.strong_font.clone();
-                    append_inline_markdown(job, &text[i + 3..end], &strong_italic);
+                    append_inline_markdown(job, &text[i + 3..end], &strong_italic, links);
                     i = end + 3;
                     continue;
                 }
@@ -2761,7 +2848,7 @@ fn append_inline_markdown(job: &mut egui::text::LayoutJob, text: &str, style: &I
                     && !text[i + 2..end].trim().is_empty()
                 {
                     flush(job, &mut plain);
-                    append_inline_markdown(job, &text[i + 2..end], &with_bold(style));
+                    append_inline_markdown(job, &text[i + 2..end], &with_bold(style), links);
                     i = end + 2;
                     continue;
                 }
@@ -2772,7 +2859,7 @@ fn append_inline_markdown(job: &mut egui::text::LayoutJob, text: &str, style: &I
                     && !text[i + 1..end].trim().is_empty()
                 {
                     flush(job, &mut plain);
-                    append_inline_markdown(job, &text[i + 1..end], &with_italic(style));
+                    append_inline_markdown(job, &text[i + 1..end], &with_italic(style), links);
                     i = end + 1;
                     continue;
                 }
@@ -2787,7 +2874,7 @@ fn append_inline_markdown(job: &mut egui::text::LayoutJob, text: &str, style: &I
                     && !text[i + 2..end].trim().is_empty()
                 {
                     flush(job, &mut plain);
-                    append_inline_markdown(job, &text[i + 2..end], &with_bold(style));
+                    append_inline_markdown(job, &text[i + 2..end], &with_bold(style), links);
                     i = end + 2;
                     continue;
                 }
@@ -2800,7 +2887,7 @@ fn append_inline_markdown(job: &mut egui::text::LayoutJob, text: &str, style: &I
                     && !text[i + 1..end].trim().is_empty()
                 {
                     flush(job, &mut plain);
-                    append_inline_markdown(job, &text[i + 1..end], &with_italic(style));
+                    append_inline_markdown(job, &text[i + 1..end], &with_italic(style), links);
                     i = end + 1;
                     continue;
                 }
@@ -2814,7 +2901,7 @@ fn append_inline_markdown(job: &mut egui::text::LayoutJob, text: &str, style: &I
                     flush(job, &mut plain);
                     let mut struck = style.clone();
                     struck.strikethrough = true;
-                    append_inline_markdown(job, &text[i + 2..end], &struck);
+                    append_inline_markdown(job, &text[i + 2..end], &struck, links);
                     i = end + 2;
                     continue;
                 }
@@ -2830,7 +2917,7 @@ fn append_inline_markdown(job: &mut egui::text::LayoutJob, text: &str, style: &I
                     let mut image_style = style.clone();
                     image_style.italics = true;
                     image_style.color = style.link_color;
-                    append_inline_markdown(job, alt, &image_style);
+                    append_inline_markdown(job, alt, &image_style, links);
                     i = i + 2 + label_end + 2 + url_end + 1;
                     continue;
                 }
@@ -2838,16 +2925,23 @@ fn append_inline_markdown(job: &mut egui::text::LayoutJob, text: &str, style: &I
                 i += ch.len_utf8();
             }
             '[' => {
-                if let Some(label_end) = text[i + 1..].find("](")
-                    && let Some(url_end) = text[i + 1 + label_end + 2..].find(')')
-                {
-                    let label = &text[i + 1..i + 1 + label_end];
+                if let Some((label_end, url, next)) = parse_markdown_link(text, i) {
+                    let label = &text[i + 1..label_end];
                     flush(job, &mut plain);
                     let mut link_style = style.clone();
                     link_style.underline = true;
                     link_style.color = style.link_color;
-                    append_inline_markdown(job, label, &link_style);
-                    i = i + 1 + label_end + 2 + url_end + 1;
+                    let start_char = job.text.chars().count();
+                    append_inline_markdown(job, label, &link_style, links);
+                    let end_char = job.text.chars().count();
+                    if end_char > start_char && is_web_destination(url) {
+                        links.push(LinkSpan {
+                            start: start_char,
+                            end: end_char,
+                            url: url.to_string(),
+                        });
+                    }
+                    i = next;
                     continue;
                 }
                 plain.push(ch);
@@ -2856,11 +2950,21 @@ fn append_inline_markdown(job: &mut egui::text::LayoutJob, text: &str, style: &I
             '<' if text[i..].starts_with("<http://") || text[i..].starts_with("<https://") => {
                 if let Some(end) = text[i + 1..].find('>') {
                     flush(job, &mut plain);
+                    let url = &text[i + 1..i + 1 + end];
                     let mut link_style = style.clone();
                     link_style.underline = true;
                     link_style.color = style.link_color;
                     link_style.font_id = style.font_id.clone();
-                    job.append(&text[i + 1..i + 1 + end], 0.0, link_style.format());
+                    let start_char = job.text.chars().count();
+                    job.append(url, 0.0, link_style.format());
+                    let end_char = job.text.chars().count();
+                    if end_char > start_char && is_web_destination(url) {
+                        links.push(LinkSpan {
+                            start: start_char,
+                            end: end_char,
+                            url: url.to_string(),
+                        });
+                    }
                     i = i + 1 + end + 1;
                     continue;
                 }
@@ -2881,7 +2985,7 @@ fn append_inline_markdown(job: &mut egui::text::LayoutJob, text: &str, style: &I
 }
 
 #[allow(clippy::too_many_arguments)]
-fn inline_layout_job(
+fn inline_layout_job_with_links(
     text: &str,
     base_font: FontId,
     strong_font: FontId,
@@ -2891,7 +2995,7 @@ fn inline_layout_job(
     code_bg: Color32,
     code_stroke: Color32,
     mono_font: FontId,
-) -> egui::text::LayoutJob {
+) -> (egui::text::LayoutJob, Vec<LinkSpan>) {
     let normalized;
     let text = if text.contains('\u{ff5c}') {
         normalized = text.replace('\u{ff5c}', "|");
@@ -2913,8 +3017,35 @@ fn inline_layout_job(
         underline: false,
         strikethrough: false,
     };
-    append_inline_markdown(&mut job, text, &style);
-    job
+    let mut links = Vec::new();
+    append_inline_markdown(&mut job, text, &style, &mut links);
+    (job, links)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inline_layout_job(
+    text: &str,
+    base_font: FontId,
+    strong_font: FontId,
+    color: Color32,
+    link_color: Color32,
+    code_color: Color32,
+    code_bg: Color32,
+    code_stroke: Color32,
+    mono_font: FontId,
+) -> egui::text::LayoutJob {
+    inline_layout_job_with_links(
+        text,
+        base_font,
+        strong_font,
+        color,
+        link_color,
+        code_color,
+        code_bg,
+        code_stroke,
+        mono_font,
+    )
+    .0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2931,7 +3062,7 @@ pub(crate) fn inline_label_fonts_search(
     if text.trim().is_empty() {
         return;
     }
-    let mut job = inline_layout_job(
+    let (mut job, links) = inline_layout_job_with_links(
         text,
         base_font,
         strong_font,
@@ -2946,7 +3077,104 @@ pub(crate) fn inline_label_fonts_search(
     if let Some(search) = search {
         apply_search_highlight(&mut job, search, pal);
     }
-    ui.add(egui::Label::new(job).selectable(true).wrap());
+    if links.is_empty() {
+        ui.add(egui::Label::new(job).selectable(true).wrap());
+        return;
+    }
+    let galley = wrapped_label_galley(ui, job);
+    let response = ui.add(egui::Label::new(Arc::clone(&galley)).selectable(true));
+    if let Some(url) = clicked_inline_link(ui, &response, &galley, &links) {
+        crate::shell::open_web_url(url);
+    }
+}
+
+/// Lay out a wrapping label job the way `egui::Label::wrap` would, so the same
+/// galley can be handed to the label for painting/selection and reused here
+/// for link hit-testing.
+fn wrapped_label_galley(ui: &mut Ui, mut job: egui::text::LayoutJob) -> Arc<egui::Galley> {
+    let available_width = ui.available_width();
+    if ui.layout().main_dir() == egui::Direction::LeftToRight
+        && ui.layout().main_wrap()
+        && available_width.is_finite()
+    {
+        let cursor = ui.cursor();
+        let first_row_indentation = available_width - ui.available_size_before_wrap().x;
+        job.wrap.max_width = available_width;
+        job.first_row_min_height = cursor.height();
+        job.halign = egui::Align::LEFT;
+        job.justify = false;
+        if let Some(first_section) = job.sections.first_mut() {
+            first_section.leading_space = first_row_indentation;
+        }
+    } else {
+        job.wrap.max_width = available_width;
+        job.halign = ui.layout().horizontal_placement();
+        job.justify = ui.layout().horizontal_justify();
+    }
+    ui.fonts_mut(|fonts| fonts.layout_job(job))
+}
+
+/// Index into `links` of the link whose glyph covers `pos` (galley-local
+/// coordinates), if any. Uses the laid-out glyph rectangles, so clicks map to
+/// the exact character under the pointer.
+fn link_at(pos: egui::Vec2, galley: &egui::Galley, links: &[LinkSpan]) -> Option<usize> {
+    let mut row_start = 0usize;
+    for row in &galley.rows {
+        let rect = row.rect();
+        if pos.y >= rect.top() && pos.y < rect.bottom() {
+            for (index, glyph) in row.glyphs.iter().enumerate() {
+                let left = row.pos.x + glyph.pos.x;
+                let right = left + glyph.advance_width;
+                if pos.x >= left && pos.x < right {
+                    let char_index = row_start + index;
+                    return links
+                        .iter()
+                        .position(|span| char_index >= span.start && char_index < span.end);
+                }
+            }
+            return None;
+        }
+        row_start += row.glyphs.len() + usize::from(row.ends_with_newline);
+    }
+    None
+}
+
+/// Hand cursor + URL tooltip while hovering an inline link, and return the URL
+/// when a link is clicked. Only http(s) destinations are stored as
+/// [`LinkSpan`]s, so nothing else can be returned.
+fn clicked_inline_link<'a>(
+    ui: &Ui,
+    response: &egui::Response,
+    galley: &egui::Galley,
+    links: &'a [LinkSpan],
+) -> Option<&'a str> {
+    if !response.hovered() {
+        return None;
+    }
+    let pointer = ui.ctx().pointer_hover_pos()?;
+    if !response.rect.contains(pointer) {
+        return None;
+    }
+    let galley_pos = if galley.job.halign == egui::Align::Center {
+        response.rect.center_top()
+    } else if galley.job.halign == egui::Align::RIGHT {
+        response.rect.right_top()
+    } else {
+        response.rect.left_top()
+    };
+    let index = link_at(pointer - galley_pos, galley, links)?;
+    let link = links.get(index)?;
+    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    egui::Tooltip::always_open(
+        ui.ctx().clone(),
+        response.layer_id,
+        response.id.with("jpdf-ai-link-tooltip"),
+        egui::PopupAnchor::Pointer,
+    )
+    .show(|ui| {
+        ui.label(link.url.as_str());
+    });
+    response.clicked().then_some(link.url.as_str())
 }
 
 /// Build a wrapped inline Markdown/LaTeX text layout job (used by quiz
@@ -4068,6 +4296,227 @@ mod tests {
                 .any(|section| section.format.color == pal.accent_text),
             "link should use the accent text token"
         );
+    }
+
+    #[test]
+    fn markdown_link_spans_keep_urls_and_balanced_parentheses() {
+        let pal = theme::palette(false);
+        let text = "See [arXiv:2511.02864](https://arxiv.org/abs/2511.02864), [Matrix (math)](https://en.wikipedia.org/wiki/Matrix_(mathematics)), [titled](https://example.com/a \"A (title)\"), <https://example.org/auto>, [**bold** link](https://bold.example/x), and [bad](javascript:alert(1)).";
+        let (job, links) = inline_layout_job_with_links(
+            text,
+            fonts::ui(13.0),
+            fonts::ui_medium(13.0),
+            pal.text,
+            pal.accent_text,
+            pal.ink,
+            pal.input_bg,
+            pal.hairline_soft,
+            fonts::mono(12.0),
+        );
+        let chars: Vec<char> = job.text.chars().collect();
+        let span_text = |span: &LinkSpan| chars[span.start..span.end].iter().collect::<String>();
+        assert_eq!(links.len(), 5, "{links:?}\n{}", job.text);
+        assert_eq!(span_text(&links[0]), "arXiv:2511.02864");
+        assert_eq!(links[0].url, "https://arxiv.org/abs/2511.02864");
+        assert_eq!(span_text(&links[1]), "Matrix (math)");
+        assert_eq!(
+            links[1].url,
+            "https://en.wikipedia.org/wiki/Matrix_(mathematics)"
+        );
+        assert_eq!(span_text(&links[2]), "titled");
+        assert_eq!(links[2].url, "https://example.com/a");
+        assert_eq!(span_text(&links[3]), "https://example.org/auto");
+        assert_eq!(links[3].url, "https://example.org/auto");
+        assert_eq!(span_text(&links[4]), "bold link");
+        assert_eq!(links[4].url, "https://bold.example/x");
+        assert!(job.text.contains("and bad."), "{}", job.text);
+        for link in &links {
+            assert!(link.start < link.end && link.end <= chars.len());
+            assert!(
+                !link.url.contains("javascript:"),
+                "non-http destination must not become clickable: {link:?}"
+            );
+        }
+        assert!(is_web_destination("https://example.com/a"));
+        assert!(is_web_destination("HTTP://example.com"));
+        for rejected in [
+            "",
+            "javascript:alert(1)",
+            "ftp://example.com/file",
+            "file:///C:/x",
+            "https://",
+            "https:///path",
+            "https://example.com/a b",
+            "relative/path",
+        ] {
+            assert!(!is_web_destination(rejected), "{rejected:?}");
+        }
+    }
+
+    #[test]
+    fn link_at_hits_the_exact_glyphs_of_a_link_label() {
+        let pal = theme::palette(false);
+        let (mut job, links) = inline_layout_job_with_links(
+            "Go to [the paper](https://arxiv.org/abs/2511.02864) now.",
+            fonts::ui(13.0),
+            fonts::ui_medium(13.0),
+            pal.text,
+            pal.accent_text,
+            pal.ink,
+            pal.input_bg,
+            pal.hairline_soft,
+            fonts::mono(12.0),
+        );
+        job.wrap.break_anywhere = true;
+        job.wrap.max_width = 400.0;
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].url, "https://arxiv.org/abs/2511.02864");
+        let ctx = egui::Context::default();
+        let mut laid_out = None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            laid_out = Some(ui.fonts_mut(|fonts| fonts.layout_job(job.clone())));
+        });
+        output.textures_delta.clear();
+        let galley = laid_out.expect("galley");
+        let row = galley.rows.first().expect("a text row");
+        let y = row.rect().center().y;
+        let centre_x = |index: usize| {
+            let glyph = &row.glyphs[index];
+            row.pos.x + glyph.pos.x + glyph.advance_width * 0.5
+        };
+        assert_eq!(links[0].start, 6);
+        assert_eq!(links[0].end, 15);
+        // Every glyph of "the paper" is inside the link, including the very
+        // left and right pixels of the first and last glyph.
+        for index in links[0].start..links[0].end {
+            let glyph = &row.glyphs[index];
+            let left = row.pos.x + glyph.pos.x;
+            let right = left + glyph.advance_width;
+            assert_eq!(
+                link_at(vec2(left + 0.1, y), &galley, &links),
+                Some(0),
+                "left edge of glyph {index}"
+            );
+            assert_eq!(
+                link_at(vec2(right - 0.1, y), &galley, &links),
+                Some(0),
+                "right edge of glyph {index}"
+            );
+        }
+        // The space before and the word after are not part of the link.
+        assert_eq!(link_at(vec2(centre_x(5), y), &galley, &links), None);
+        assert_eq!(link_at(vec2(centre_x(15), y), &galley, &links), None);
+        assert_eq!(link_at(vec2(centre_x(0), y), &galley, &links), None);
+        // Vertical positions outside the row do not hit.
+        assert_eq!(
+            link_at(
+                vec2(centre_x(6), row.rect().bottom() + 2.0),
+                &galley,
+                &links
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn clicking_a_markdown_link_reports_its_url() {
+        let pal = theme::palette(false);
+        let (mut job, links) = inline_layout_job_with_links(
+            "Go to [the paper](https://arxiv.org/abs/2511.02864) now.",
+            fonts::ui(13.0),
+            fonts::ui_medium(13.0),
+            pal.text,
+            pal.accent_text,
+            pal.ink,
+            pal.input_bg,
+            pal.hairline_soft,
+            fonts::mono(12.0),
+        );
+        job.wrap.break_anywhere = true;
+        assert_eq!(links.len(), 1);
+        let ctx = egui::Context::default();
+        let run = |events: Vec<egui::Event>,
+                   anchor: &mut Option<egui::Pos2>,
+                   other: &mut Option<egui::Pos2>,
+                   clicked: &mut Option<String>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(600.0, 200.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let galley = wrapped_label_galley(ui, job.clone());
+                let response = ui.add(egui::Label::new(Arc::clone(&galley)).selectable(true));
+                let row = &galley.rows[0];
+                if anchor.is_none() {
+                    let glyph = &row.glyphs[links[0].start + 2];
+                    let local = vec2(
+                        row.pos.x + glyph.pos.x + glyph.advance_width * 0.5,
+                        row.rect().center().y,
+                    );
+                    *anchor = Some(response.rect.min + local);
+                    let first = &row.glyphs[0];
+                    let local = vec2(
+                        row.pos.x + first.pos.x + first.advance_width * 0.5,
+                        row.rect().center().y,
+                    );
+                    *other = Some(response.rect.min + local);
+                }
+                if let Some(url) = clicked_inline_link(ui, &response, &galley, &links) {
+                    *clicked = Some(url.to_string());
+                }
+            });
+            output.textures_delta.clear();
+        };
+        let press = |pos: egui::Pos2, pressed: bool| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let mut anchor = None;
+        let mut other = None;
+        let mut clicked = None;
+        run(Vec::new(), &mut anchor, &mut other, &mut clicked);
+        let anchor = anchor.expect("link anchor");
+        let other = other.expect("non-link anchor");
+
+        // Press and release on the link reports that link's URL on release.
+        let mut seen_anchor: Option<egui::Pos2> = None;
+        let mut seen_other: Option<egui::Pos2> = None;
+        run(
+            press(anchor, true),
+            &mut seen_anchor,
+            &mut seen_other,
+            &mut clicked,
+        );
+        assert_eq!(clicked, None, "nothing opens on press alone");
+        run(press(anchor, false), &mut None, &mut None, &mut clicked);
+        assert_eq!(clicked.as_deref(), Some("https://arxiv.org/abs/2511.02864"));
+
+        // Press and release on ordinary text reports no link.
+        clicked = None;
+        run(
+            press(other, true),
+            &mut seen_anchor,
+            &mut seen_other,
+            &mut clicked,
+        );
+        run(
+            press(other, false),
+            &mut seen_anchor,
+            &mut seen_other,
+            &mut clicked,
+        );
+        assert_eq!(clicked, None);
     }
 
     #[test]

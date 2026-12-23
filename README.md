@@ -428,7 +428,13 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   rendered as readable Unicode/rich text, display math in its own well; a clear
   heading hierarchy (24/20/16.5/14.5 px semibold headings over 13 px body),
   lists, quotes, tables, code blocks, inline code) with plain assistant prose on
-  the chat background. Assistant replies can include native `jpdf-visual` cards,
+  the chat background. **Markdown links are clickable:** hovering a link
+  (`[label](url)` or `<https://…>`, including Wikipedia URLs with parentheses)
+  shows a hand cursor and the URL, and clicking opens it in the default browser
+  (`http://` and `https://` only; other schemes stay styled text that does
+  nothing). That covers prose, headings, lists, tables, quotes and reasoning
+  sections; links inside quiz option labels are not clickable because clicking
+  selects the option. Assistant replies can include native `jpdf-visual` cards,
   large typography, steps, callouts and plots, and images from the PDF or direct
   web URLs appear under the answer as clickable cards (JPEG/WebP/GIF/PNG). User messages render as plain left-aligned text in their
   bubble (Markdown/LaTeX syntax stays literal), and missing math or set symbols
@@ -826,7 +832,7 @@ src/
                      copy/group/move operations
   covers.rs          background first-page cover renderer for the library
   icon.rs            procedural app icon (one source for window, exe and .ico)
-  shell.rs           opens Windows Default apps (ms-settings URI) and HTTPS links
+  shell.rs           opens Windows Default apps (ms-settings URI), HTTPS provider links and clicked http(s) AI chat links
   update.rs          release checks, notes state, verified download, updater script
   http.rs            WinHTTP client (TLS, proxy, redirects, POST, SSE streaming) without crates
   sha256.rs          small SHA-256 for update verification and OAuth PKCE

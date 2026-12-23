@@ -388,7 +388,8 @@ and plan-limit error cards, plan usage errors map to recovery actions, no invent
 pricing. Credentials
 live only in DPAPI-encrypted `%APPDATA%\jpdf\ai\credentials.bin` (+ `host.json` host
 id); tokens and API keys never go into SQLite, logs or UI. `shell::open_url` is
-HTTPS-only. Tests use local mock servers and `JPDF_AI_GO_BASE_URL` only; never call
+HTTPS-only (provider links); `shell::open_web_url` opens validated `http://` /
+`https://` links clicked in AI chat Markdown. Tests use local mock servers and `JPDF_AI_GO_BASE_URL` only; never call
 real providers or the real `%APPDATA%\jpdf`.
 
 AI is a workspace tab kind (`ai_tabs`, same tab strip/splits/pop-outs/workspace
@@ -569,6 +570,30 @@ hierarchy (`ui_medium` H1 24, H2 20, H3 16.5, H4 14.5, H5 13.5, H6 13 px against
 13 px body, all scaled by transcript zoom; H5/H6 muted; extra space before/after
 headings, 6 px paragraph spacing and 2 px list spacing), guarded by rendering
 tests.
+**Clickable links:** `[label](url)` and `<https://…>` inline Markdown runs are
+recorded as `LinkSpan`s (character offsets into the `LayoutJob` text + URL —
+only for http(s) destinations with a host and no whitespace; other schemes stay
+styled but inert) while the `LayoutJob` is built. Link destinations keep
+balanced parentheses (`…/Matrix_(mathematics)`), optional titles
+(`[x](url "title")`) and `<…>` destinations, so Wikipedia-style URLs are not cut
+at the first `)`. `inline_label_fonts_search` renders jobs that contain links
+through `wrapped_label_galley` (replicating egui's label wrap rules: normal
+layouts and horizontal-wrapped first-row indentation) and hands the galley to a
+selectable `Label`; `clicked_inline_link` then hit-tests the exact glyph
+rectangles of the galley (`link_at`) so hovering a link sets
+`CursorIcon::PointingHand` and shows a `Tooltip::always_open` at the pointer
+with the URL, and a primary click returns the URL so
+`shell::open_web_url` opens it in the default browser (`http://` and
+`https://` only; `file:`, `javascript:`, `ms-settings:` … are rejected).
+Links are clickable everywhere `inline_label_fonts_search` renders Markdown:
+assistant prose, headings, lists, tables, quotes, reasoning sections, tool
+summaries and visual text. Quiz option labels built with `inline_markdown_job`
+stay non-clickable because clicking selects the option; bare URLs outside
+Markdown links are not auto-linkified. Guarded by
+`clicking_a_markdown_link_reports_its_url`,
+`link_at_hits_the_exact_glyphs_of_a_link_label` and
+`markdown_link_spans_keep_urls_and_balanced_parentheses` in `ai_ui::tests`, and
+`shell::tests::web_links_accept_only_http_urls_with_a_host`.
 
 **Rich explanations, visuals and images (AI):** the system prompt tells the
 model to answer the user's question directly first, then teach richly with clear
@@ -1030,7 +1055,7 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates, AI, and the AI providers subpage); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing; `+` starts a fresh unsaved AI chat tab on AI panes or opens the PDF picker on PDF tabs), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon for PDF panes; conversation-title top bar with AI transcript zoom and a quiet AI status bar on AI panes), AI chat UI/compact composer, click-to-view image lightbox modal, searchable conversations popover, deferred draft conversations + AI title tool, duplicate-tab sync, multi-kind attachment pipeline and chips, conversation lifecycle, agent-event and PDF-tool dispatch, modals; open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
 | `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction, attached-file block headers + persistence markers, local workflow item stripping/hidden prompt conversion), `agent.rs` (background turn loop with no artificial tool-round limit + tool round-trips, mid-turn steer inbox checked at model-step boundaries, hidden first-turn title tool/event, extra workflow tools), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/layout-target/render/highlight worker, presentation slide target resolver and quiz image renderer + attachment text extraction), `tools.rs` (PDF/visual tool schemas/prompt, rich explanation + jpdf-visual schema guidance, title tool + sanitizer, presentation/quiz workflow tool schemas and prompts, custom instruction prompt helpers), `visual.rs` (validated `jpdf-visual` blocks: statement/cards/steps/callout/plot rendering and visible text), `web_image.rs` (WinHTTP direct image URL fetch/validation and source labels), `html_text.rs` (in-tree HTML → readable text with headings/lists/links/tables/code, MediaWiki data-mw TeX math, entity decoding and URL resolution), `web_research.rs` (SearXNG HTML-search `web_search` with the learned `searxng.txt` instance list, `read_web_page`, and `lookup_reference` for Wikipedia/arXiv/Crossref), `web_pdf.rs` (in-memory external PDF download/cache, text extraction and page renders for `open_web_pdf`), `marks.rs` (persisted AI mark proposal groups and statuses), `workflow.rs` (presentation/quiz state structs incl. `fit_region`, history marker types `jpdf_steer_user`/`jpdf_ai_image`, workflow argument parsers and tests), `overlay.rs` (presentation slide overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
 | `src/ai_workflow_ui.rs` | `@presentation` and `@quiz` transcript cards (presentation Previous/Next/Done/Replay card, permanent Start quiz setup card, interactive quiz attempt card with inline Markdown/math option rows, instant local MC grading, Skip, Try again / Show answer / per-choice review, Previous/Next/Finish quiz, collapsed one-row finished summary + View Attempt/Hide attempt review, robot+academic-cap loading animation) plus `QuizInputDraft`. |
-| `src/ai_ui.rs` | AI transcript parser (`parse_history`, attached-file chips, workflow cards, hidden turns, consumed steer reordering above one work run, visual image entries resolved from tool outputs, DSML stripping), Markdown hierarchy + LaTeX renderer (H1 24/H2 20/H3 16.5/H4 14.5/H5-H6 13 vs 13 body, nested emphasis/links/lists/quotes/tables/code wells, `jpdf-visual` fence dispatch, centered math/wrap-anywhere), plain-text wrapper for user answers, image decode (PNG/JPEG/WebP/GIF via `image` crate) + bounded LRU thumbnail texture cache, model picker row, tool-name formatting. |
+| `src/ai_ui.rs` | AI transcript parser (`parse_history`, attached-file chips, workflow cards, hidden turns, consumed steer reordering above one work run, visual image entries resolved from tool outputs, DSML stripping), Markdown hierarchy + LaTeX renderer (H1 24/H2 20/H3 16.5/H4 14.5/H5-H6 13 vs 13 body, nested emphasis/links/lists/quotes/tables/code wells, `jpdf-visual` fence dispatch, centered math/wrap-anywhere, clickable Markdown links with glyph hit-testing, URL tooltip and `shell::open_web_url`), plain-text wrapper for user answers, image decode (PNG/JPEG/WebP/GIF via `image` crate) + bounded LRU thumbnail texture cache, model picker row, tool-name formatting. |
 | `src/find.rs` | Browser-style find: floating find bar UI, global find state (focused tab or visible tabs when unfocused), PDF text corpus/match tracking, AI visible-message matching, PDF/AI highlight helpers, matcher utilities and tests. |
 | `src/history.rs` | Unified app undo/redo timeline: `HistoryEntry` (shared mark edits, scoped `ViewChange`s with `ViewSnapshot`s, `SelectionSnapshot` for active pane/tab/pop-out + `zoom_focus`), lazy coalescing (`close_pending`), `UndoCategories` ("Undo/Redo applies on") and pruning. |
 | `src/viewer.rs` | One view: stage painting, layout/anchor math, scroll engine, preview lookup, selection, markup tools, note popover, selection bar, scrollbars, per-view requests. |
@@ -1039,7 +1064,7 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/library.rs` | Folder-backed Library: default `Documents\jpdf\Library` root or custom setting (`JPDF_DATA_DIR\Library` when set), `library-path.txt` marker for the uninstaller, move-library contents, scan folders/PDFs/`.lnk` shortcuts (unsupported ignored; Recents always first; `.jpdf-order` custom folder order), Shell Link COM shortcut create/resolve (Windows-only, no extra crates), copy/group/move/delete helpers, Recents shortcut creation. |
 | `src/covers.rs` | One background worker that renders first-page cover bitmaps for the library (keyed by normalized PDF path). |
 | `src/icon.rs` | Procedural app icon (rounded tile + red geometric J + baseline) in two colour variants: dark (charcoal tile, white baseline) and light (inverted: white tile, hairline ring, charcoal baseline; same red J). Feeds the theme-matched in-app wordmark textures, the runtime window/taskbar icon (follows the theme), `assets/jpdf.ico` (dark variant), the exe resource and the installer. |
-| `src/shell.rs` | Windows shell hand-off: opens `ms-settings:defaultapps?registeredAppUser=jpdf` via `ShellExecuteW` (no window, no console flash) and HTTPS-only `open_url` for links (ChatGPT usage, sign-in). `REGISTERED_APP_NAME` must match the installer's `RegisteredApplications` value name. |
+| `src/shell.rs` | Windows shell hand-off: opens `ms-settings:defaultapps?registeredAppUser=jpdf` via `ShellExecuteW` (no window, no console flash), HTTPS-only `open_url` for provider links (ChatGPT usage, sign-in) and `open_web_url` for clicked AI chat links (validated `http://` / `https://` only, lowercase scheme, non-empty host, no whitespace/control chars). `REGISTERED_APP_NAME` must match the installer's `RegisteredApplications` value name. |
 | `src/update.rs` | Update rules: GitHub release parsing, strict `vMAJOR.MINOR.PATCH` comparison, bundled release notes, `updates.json` state, verified download + staging, PowerShell updater script + hidden launch. |
 | `src/http.rs` + `src/sha256.rs` | WinHTTP FFI client (TLS, system proxy, redirects, buffered GET/POST, 64 KiB streaming and cancellable SSE streams) and a dependency-free SHA-256 for asset digest checks and OAuth PKCE. Windows-only (no cfg stubs). |
 | `src/engine/` | Worker pool, generation-aware multi-document job queue (`open_document`/`close_generation`/`request_render_for`/`request_text_for`/`retain_desired_multi`/`drain_limited`), hayro wrapper, compact text layer. |

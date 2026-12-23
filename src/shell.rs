@@ -169,6 +169,43 @@ pub fn open_url(url: &str) {
     open_uri(url);
 }
 
+/// Validate and normalize an http(s) URL for opening from a UI link (AI chat
+/// Markdown): lowercase scheme, non-empty host, no whitespace or control
+/// characters. Other schemes (`file:`, `javascript:`, `ms-settings:`, …) are
+/// rejected.
+fn openable_web_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let scheme_len = if lower.starts_with("https://") {
+        "https://".len()
+    } else if lower.starts_with("http://") {
+        "http://".len()
+    } else {
+        return None;
+    };
+    let rest = &trimmed[scheme_len..];
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("{}{}", &lower[..scheme_len], rest))
+}
+
+/// Open an `http://` or `https://` link in the default browser (clickable
+/// links in AI replies). Anything else is ignored.
+pub fn open_web_url(url: &str) {
+    if let Some(url) = openable_web_url(url) {
+        open_uri(&url);
+    }
+}
+
 /// Hand an `ms-settings:` or HTTPS URI to the shell (no console window,
 /// returns at once).
 pub fn open_uri(uri: &str) {
@@ -207,5 +244,38 @@ pub fn open_uri(uri: &str) {
             std::ptr::null(),
             1, // SW_SHOWNORMAL
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_links_accept_only_http_urls_with_a_host() {
+        assert_eq!(
+            openable_web_url("https://arxiv.org/abs/2511.02864").as_deref(),
+            Some("https://arxiv.org/abs/2511.02864")
+        );
+        assert_eq!(
+            openable_web_url("  HTTP://Example.com/Path?q=1#top ").as_deref(),
+            Some("http://Example.com/Path?q=1#top")
+        );
+        for rejected in [
+            "",
+            "   ",
+            "https://",
+            "https:///path",
+            "http://",
+            "ftp://example.com/file",
+            "file:///C:/Windows/win.ini",
+            "javascript:alert(1)",
+            "ms-settings:defaultapps",
+            "https://example.com/has space",
+            "https://example.com/\ncontrolled",
+            "www.example.com",
+        ] {
+            assert_eq!(openable_web_url(rejected), None, "{rejected:?}");
+        }
     }
 }
