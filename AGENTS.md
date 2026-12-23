@@ -701,8 +701,9 @@ question). `quiz_author_tool_specs` offers `quiz_create` plus `quiz_ask_question
 for that first question. Multiple-choice questions with per-option
 correctness/feedback are graded locally and instantly in the card: correct shows
 tick + next, wrong shows per-wrong-choice explanations immediately with
-`Try again` / `Show answer`; free-text submissions show "Checking your answer"
-while the AI grades, and the card explains that. Every active question supports
+`Try again` / `Show answer`; free-text submissions show only the quiet
+"Checking your answer" loading row while the AI grades (no explanatory helper
+text or other meta prompt-leak copy in the quiz UI). Every active question supports
 `Skip` (records `Skipped`, never counts as correct, shows in review/summary,
 auto-advances). While the user reads/answers the current question, a background
 hidden prefetch turn (`WorkflowTurnCtx::QuizPrefetch`) prepares the next question
@@ -730,12 +731,15 @@ Previous / Next / Finish quiz; Next is disabled until resolved (or zero
 questions to retry). `QuizQuestion.selected_options` persists the chosen
 multiple-choice indices (older saved questions fall back to matching the answer).
 For multiple-choice questions the end states (after `Show answer` on the live
-card and in finished-attempt review) show only the `Choices` breakdown: each
-option with its explanation, a red (`danger`) X on the chosen wrong option(s),
-the red (`accent_text`) Check on the correct option(s) and a normal muted X on
-unchosen wrong options; the old `Your answer` / `Not quite` / hint / `Answer` /
-explanation blocks are omitted there. Free-text questions keep the
-answer/verdict/hint/answer/explanation review. Finishing collapses the attempt in
+card and in finished-attempt review) show a `surface_alt` `Your Answer:` box
+(the chosen option text, or `Skipped` / `No answer`) followed by the `Choices`
+breakdown: each option with its explanation, a red (`danger`) X on the chosen
+wrong option(s), the red (`accent_text`) Check on the correct option(s) and a
+normal muted X on unchosen wrong options; the old `Not quite` / hint / `Answer` /
+explanation blocks are omitted there. Free-text questions keep the `Your Answer:`
+box (the actual typed answer), verdict, hint, canonical answer and explanation.
+The setup card has no meta/caption helper text; the fresh free-text question has
+no "answers are checked by the AI" helper line. Finishing collapses the attempt in
 the transcript to a one-row summary card (title, score, skipped count when
 non-zero) with a Secondary `View Attempt` button; clicking expands the saved
 review card (`Previous`/`Next` across questions plus `Hide attempt` to collapse

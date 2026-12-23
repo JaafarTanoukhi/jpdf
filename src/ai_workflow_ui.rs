@@ -342,17 +342,10 @@ pub fn quiz_setup_card_ui(
             ai_ui::markdown_ui_scaled(ui, pal, &setup.instructions, zoom);
         }
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Questions are asked one at a time; each attempt is saved below.")
-                    .font(fonts::ui(11.5))
-                    .color(pal.muted),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if button(ui, pal, "Start quiz", None, ButtonKind::Primary, true, 0.0).clicked() {
-                    action = Some(QuizCardAction::StartQuiz);
-                }
-            });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if button(ui, pal, "Start quiz", None, ButtonKind::Primary, true, 0.0).clicked() {
+                action = Some(QuizCardAction::StartQuiz);
+            }
         });
     });
     action
@@ -445,15 +438,57 @@ fn question_prompt_ui(
     render_question_images(ui, ctx, textures, q, content_w, action);
 }
 
+fn has_choice_details(q: &QuizQuestion) -> bool {
+    q.options.len() >= 2
+        && (!q.correct_options.is_empty()
+            || q.option_feedback
+                .iter()
+                .any(|feedback| !feedback.trim().is_empty()))
+}
+
+fn your_answer_box_ui(ui: &mut Ui, pal: &Palette, zoom: f32, q: &QuizQuestion) {
+    Frame::NONE
+        .fill(pal.surface_alt)
+        .stroke(Stroke::new(1.0, pal.hairline_soft))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Your Answer:")
+                    .font(fonts::ui_medium(11.5))
+                    .color(pal.muted),
+            );
+            ui.add_space(2.0);
+            let answer = q
+                .user_answer
+                .as_deref()
+                .map(str::trim)
+                .filter(|answer| !answer.is_empty());
+            if q.verdict == Some(QuizVerdict::Skipped) {
+                ui.label(
+                    RichText::new("Skipped")
+                        .font(fonts::ui(12.5))
+                        .color(pal.muted),
+                );
+            } else if let Some(answer) = answer {
+                if q.options.is_empty() {
+                    ai_ui::plain_text_ui_scaled(ui, answer, zoom, pal.text);
+                } else {
+                    ai_ui::markdown_ui_scaled(ui, pal, answer, zoom);
+                }
+            } else {
+                ui.label(
+                    RichText::new("No answer")
+                        .font(fonts::ui(12.5))
+                        .color(pal.muted),
+                );
+            }
+        });
+}
+
 fn choices_review_ui(ui: &mut Ui, pal: &Palette, zoom: f32, q: &QuizQuestion) -> bool {
-    if q.options.len() < 2 {
-        return false;
-    }
-    let has_detail = !q.correct_options.is_empty()
-        || q.option_feedback
-            .iter()
-            .any(|feedback| !feedback.trim().is_empty());
-    if !has_detail {
+    if !has_choice_details(q) {
         return false;
     }
     let chosen = q.chosen_options();
@@ -499,36 +534,17 @@ fn review_answer_ui(
     q: &QuizQuestion,
     show_explanation: bool,
 ) {
-    if !q.options.is_empty()
-        && (show_explanation || q.revealed)
-        && choices_review_ui(ui, pal, zoom, q)
-    {
+    if !q.options.is_empty() && (show_explanation || q.revealed) && has_choice_details(q) {
+        ui.add_space(8.0);
+        your_answer_box_ui(ui, pal, zoom, q);
+        choices_review_ui(ui, pal, zoom, q);
         return;
     }
     ui.add_space(8.0);
     if q.verdict == Some(QuizVerdict::Skipped) {
         skipped_line(ui, pal);
     } else {
-        let your_answer = q.user_answer.as_deref().unwrap_or("No answer");
-        Frame::NONE
-            .fill(pal.surface_alt)
-            .stroke(Stroke::new(1.0, pal.hairline_soft))
-            .corner_radius(CornerRadius::same(4))
-            .inner_margin(Margin::same(8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new("Your answer")
-                        .font(fonts::ui_medium(11.5))
-                        .color(pal.muted),
-                );
-                ui.add_space(2.0);
-                if q.options.is_empty() {
-                    ai_ui::plain_text_ui_scaled(ui, your_answer, zoom, pal.text);
-                } else {
-                    ai_ui::markdown_ui_scaled(ui, pal, your_answer, zoom);
-                }
-            });
+        your_answer_box_ui(ui, pal, zoom, q);
         if let Some(verdict) = q.verdict {
             ui.add_space(8.0);
             match verdict {
@@ -799,35 +815,7 @@ pub fn quiz_attempt_card_ui(
                 }
                 Some(QuizVerdict::Wrong) if !q.revealed => {
                     ui.add_space(8.0);
-                    Frame::NONE
-                        .fill(pal.surface_alt)
-                        .stroke(Stroke::new(1.0, pal.hairline_soft))
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(Margin::same(8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(
-                                RichText::new("Your answer")
-                                    .font(fonts::ui_medium(11.5))
-                                    .color(pal.muted),
-                            );
-                            ui.add_space(2.0);
-                            if q.options.is_empty() {
-                                ai_ui::plain_text_ui_scaled(
-                                    ui,
-                                    q.user_answer.as_deref().unwrap_or("No answer"),
-                                    zoom,
-                                    pal.text,
-                                );
-                            } else {
-                                ai_ui::markdown_ui_scaled(
-                                    ui,
-                                    pal,
-                                    q.user_answer.as_deref().unwrap_or("No answer"),
-                                    zoom,
-                                );
-                            }
-                        });
+                    your_answer_box_ui(ui, pal, zoom, q);
                     ui.add_space(8.0);
                     status_line(ui, pal, Icon::X, "Not quite", true);
                     if let Some(feedback) = q
@@ -919,14 +907,6 @@ pub fn quiz_attempt_card_ui(
                                         .frame(Frame::NONE),
                                 );
                             });
-                        ui.add_space(3.0);
-                        ui.label(
-                            RichText::new(
-                                "Free-text answers are checked by the AI after you submit.",
-                            )
-                            .font(fonts::ui(11.5))
-                            .color(pal.muted),
-                        );
                     } else {
                         let multiple = q.multiple;
                         for (option_index, option) in q.options.iter().enumerate() {
@@ -1263,8 +1243,8 @@ mod tests {
         assert!(texts.iter().any(|text| text == "Hide attempt"), "{texts:?}");
         assert!(texts.iter().any(|text| text == "Choices"), "{texts:?}");
         assert!(
-            !texts.iter().any(|text| text == "Your answer"),
-            "multiple-choice finished review shows only the choices: {texts:?}"
+            texts.iter().any(|text| text == "Your Answer:"),
+            "multiple-choice finished review shows the user's answer label: {texts:?}"
         );
 
         let active = QuizAttempt {
@@ -1282,7 +1262,7 @@ mod tests {
             "background next-question prep must stay silent: {texts:?}"
         );
 
-        let mut revealed_question = local_question;
+        let mut revealed_question = local_question.clone();
         revealed_question.verdict = Some(QuizVerdict::Wrong);
         revealed_question.revealed = true;
         revealed_question.user_answer = Some("not quite".to_string());
@@ -1295,11 +1275,47 @@ mod tests {
         };
         let texts = run(&revealed, false);
         assert!(texts.iter().any(|text| text == "Choices"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "Your Answer:"), "{texts:?}");
+        assert!(
+            texts.iter().any(|text| text.contains("not quite")),
+            "chosen answer text is shown: {texts:?}"
+        );
         assert!(
             !texts
                 .iter()
-                .any(|text| text == "Your answer" || text == "Answer" || text == "Not quite"),
-            "revealed multiple-choice review shows only choices: {texts:?}"
+                .any(|text| text == "Answer" || text == "Not quite"),
+            "revealed multiple-choice review stays choices-focused: {texts:?}"
+        );
+
+        let mut free_question = local_question;
+        free_question.id = "q-free".to_string();
+        free_question.prompt = "Explain the proof.".to_string();
+        free_question.answer = "Canonical answer.".to_string();
+        free_question.explanation = "Explanation.".to_string();
+        free_question.options.clear();
+        free_question.option_feedback.clear();
+        free_question.correct_options.clear();
+        free_question.selected_options.clear();
+        free_question.multiple = false;
+        free_question.user_answer = Some("my typed answer".to_string());
+        free_question.verdict = Some(QuizVerdict::Wrong);
+        free_question.revealed = true;
+        free_question.feedback = None;
+        let free_attempt = QuizAttempt {
+            status: QuizAttemptStatus::Active,
+            questions: vec![free_question],
+            current: 0,
+            ..finished.clone()
+        };
+        let texts = run(&free_attempt, false);
+        assert!(texts.iter().any(|text| text == "Your Answer:"), "{texts:?}");
+        assert!(
+            texts.iter().any(|text| text == "my typed answer"),
+            "free-text review shows the user's actual answer: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("Canonical answer.")),
+            "{texts:?}"
         );
 
         let mut empty = finished.clone();

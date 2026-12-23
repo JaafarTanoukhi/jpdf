@@ -844,8 +844,8 @@ all-caps); concrete numerals for page counts.
       silently.
     - Quiz attempt card: title + "Question N of M" / "Finished · N of M
       correct" (plus skipped count), Markdown question, optional 2 px-radius
-      PDF images, free-text `input_bg` field (with muted "Free-text answers are
-      checked by the AI after you submit." hint) or 4 px Markdown/LaTeX option
+      PDF images, free-text `input_bg` field (no helper caption) or 4 px
+      Markdown/LaTeX option
       rows with 14 px check squares (selected accent-soft + check), Primary
       Submit and Secondary/Ghost Skip; correct shows a Check + "Correct" and
       advances, wrong shows X + "Not quite" + per-choice feedback hint (or the
@@ -859,13 +859,15 @@ all-caps); concrete numerals for page counts.
       "Finish quiz" (or "Finished" label and Previous/Next in review). Finished
       attempts collapse to a one-row summary card (Robot icon, title, score +
       skipped count, Secondary "View Attempt"); expanding shows the saved
-      review with Previous/Next and Ghost "Hide attempt". Free-text review shows
-      a `surface_alt` "Your answer" box, verdict, canonical answer and
-      explanation; multiple-choice end states (after "Show answer" and in
-      finished review) show only the "Choices" breakdown with each option's
-      explanation, a red (`danger`) X on chosen wrong options, a red
-      (`accent_text`) Check on correct options and a muted X on unchosen wrong
-      options.
+      review with Previous/Next and Ghost "Hide attempt". Reviews and end
+      states show a `surface_alt` "Your Answer:" box with the user's actual
+      answer (chosen option text for multiple choice, typed answer for
+      free-text; Skipped / No answer when absent). Free-text review also keeps
+      verdict, canonical answer and explanation; multiple-choice end states
+      (after "Show answer" and in finished review) show the "Choices" breakdown
+      with each option's explanation, a red (`danger`) X on chosen wrong
+      options, a red (`accent_text`) Check on correct options and a muted X on
+      unchosen wrong options.
   - Appearance: Theme segmented (System / Light / Dark) — changes apply and persist
     immediately.
   - Memory: Page cache log slider (64–2048 MB, step 16, readout box "N MB").

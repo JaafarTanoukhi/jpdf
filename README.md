@@ -273,9 +273,10 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   **Skip** moves on without counting the question as correct. Questions are
   grounded in the book's material, support Markdown and LaTeX, and never repeat
   within an attempt. Multiple-choice end reviews (after **Show answer** and in
-  finished attempts) show only the **Choices** breakdown with a red X on the
-  chosen wrong option(s), a red tick on the correct option(s) and muted X marks
-  on other wrong options; free-text reviews keep your answer, verdict and
+  finished attempts) show a **Your Answer:** box with the chosen choice, then the
+  **Choices** breakdown with a red X on the chosen wrong option(s), a red tick on
+  the correct option(s) and muted X marks on other wrong options; free-text
+  reviews keep your **Your Answer:** box with the typed answer, verdict and
   canonical answer/explanation. Footer **Previous / Next / Finish quiz** controls
   navigate questions and finish the attempt; finished attempts collapse to a
   one-row summary (title, score and skipped count) with **View Attempt** to
