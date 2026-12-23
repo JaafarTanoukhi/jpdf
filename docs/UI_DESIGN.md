@@ -839,10 +839,14 @@ all-caps); concrete numerals for page counts.
     - Presentation card: deck title, "Slide N of M · Page P" (or "Finished ·
       Page P"), optional slide title, Markdown explanation and footer Previous
       / Next (Done on the last slide; Replay + Previous after finishing).
+      In-progress presentation drafts are persisted after every accepted slide
+      batch and resumed on the next message after a failed/cancelled turn or
+      restart.
     - Quiz setup card: title + "Quiz", scope/instructions Markdown and the
-      always-visible Primary "Start quiz" button. The first attempt and question
-      1 are created in the same `@quiz` authoring turn so they appear with the
-      first AI reply; the next question starts prefetching immediately and
+      always-visible Primary "Start quiz" button. The backend creates the first
+      attempt when the authoring turn ends and starts question 1 as a hidden
+      turn automatically; the attempt card shows "Preparing the first question"
+      until question 1 arrives, then the next question starts prefetching
       silently.
     - Quiz attempt card: title + "Question N of M" / "Finished · N of M
       correct" (plus skipped count), Markdown question, optional 2 px-radius
@@ -859,9 +863,9 @@ all-caps); concrete numerals for page counts.
       answer" and Ghost "Skip". A small functional loading row (accent `Robot`
       + `AcademicCap` icon with three stepping dots, 90 ms repaints) shows only
       "Checking your answer" while free-text grading runs or "Preparing the
-      first question" while a manually started attempt waits for question 1;
-      background next-question prefetching is silent and never shows
-      "Preparing the next question". Footer Secondary Previous / Next and Ghost
+      first question" while an attempt has no question yet; background
+      next-question prefetching is silent and never shows "Preparing the next
+      question". Footer Secondary Previous / Next and Ghost
       "Finish quiz" (or "Finished" label and Previous/Next in review). Finished
       attempts collapse to a one-row summary card (Robot icon, title, score +
       skipped count, Secondary "View Attempt"); expanding shows the saved

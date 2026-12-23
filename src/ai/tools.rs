@@ -232,10 +232,6 @@ pub fn system_prompt(book_title: &str, images_supported: bool) -> String {
     )
 }
 
-pub const MAX_TOOL_STEPS: usize = 8;
-/// @presentation decks are built incrementally (read, add a few slides, repeat)
-/// so they get more rounds than an ordinary answer.
-pub const MAX_PRESENTATION_TOOL_STEPS: usize = 20;
 pub const TITLE_TOOL_NAME: &str = "set_conversation_title";
 pub const MAX_GENERATED_TITLE_CHARS: usize = 60;
 
@@ -394,23 +390,20 @@ pub fn presentation_tool_specs() -> Vec<ToolSpec> {
 
 /// Tools offered while handling an `@quiz` authoring turn.
 pub fn quiz_author_tool_specs() -> Vec<ToolSpec> {
-    vec![
-        ToolSpec {
-            name: QUIZ_CREATE_TOOL,
-            description: "Create the interactive quiz card in this chat once you know at least which pages or concepts to quiz on. The first attempt starts automatically with question 1 once this turn ends, so call quiz_ask_question once for question 1 right after this succeeds. The card keeps a Start quiz button for more attempts later. Don't call this before the scope is clear; ask the user first.",
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "title": {"type": "string", "description": "Short quiz title."},
-                    "scope": {"type": "string", "description": "What the quiz covers: pages, concepts, and any user constraints such as number of questions, style or difficulty."},
-                    "instructions": {"type": "string", "description": "Optional short rules for attempts of this quiz."}
-                },
-                "required": ["title", "scope"],
-                "additionalProperties": false
-            }),
-        },
-        quiz_question_tool_spec(),
-    ]
+    vec![ToolSpec {
+        name: QUIZ_CREATE_TOOL,
+        description: "Create the interactive quiz card in this chat once you know at least which pages or concepts to quiz on. The first attempt starts automatically with question 1 once this turn ends. The card keeps a Start quiz button for more attempts later. Don't call this before the scope is clear; ask the user first.",
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "Short quiz title."},
+                "scope": {"type": "string", "description": "What the quiz covers: pages, concepts, and any user constraints such as number of questions, style or difficulty."},
+                "instructions": {"type": "string", "description": "Optional short rules for attempts of this quiz."}
+            },
+            "required": ["title", "scope"],
+            "additionalProperties": false
+        }),
+    }]
 }
 
 fn quiz_question_tool_spec() -> ToolSpec {
@@ -464,7 +457,7 @@ fn quiz_question_tool_spec() -> ToolSpec {
 fn quiz_grade_tool_spec() -> ToolSpec {
     ToolSpec {
         name: QUIZ_RECORD_GRADE_TOOL,
-        description: "Record the grade for the user's submitted free-response answer to the current quiz question. Call with verdict \"correct\" when right, or \"wrong\" with an optional short hint when wrong (never reveal the answer; the card offers Try again and Show answer). Do not ask another question in this turn.",
+        description: "Record the grade for the user's submitted free-response answer to the current quiz question. Call with verdict \"correct\" when right, or \"wrong\" with an optional short hint when wrong (never reveal the answer; the card offers Try again and Show answer).",
         parameters: json!({
             "type": "object",
             "properties": {
@@ -527,25 +520,31 @@ pub fn presentation_mode_prompt() -> &'static str {
      - Call presentation_start with a short title and the open PDF title if the conversation's book isn't the right one.\n\
      - Then call presentation_add_slides in small batches (1-3 slides per call, never more than 4). Use as many slides as the question truly needs and optimize for the clearest, most digestible explanation possible: one idea per slide, a short scoped explanation in the chat, and a page with highlights/rectangles/notes that direct attention. Highlight exact phrases from the page when possible (you can verify the text with get_page_text); otherwise frame regions as rectangles. Place notes so they don't cover the content being discussed. Each slide replaces the previous slide's overlays.\n\
      - Call presentation_finish when the deck is complete. The presentation tab opens when your turn ends.\n\
-     - If a tool reports invalid data, fix it and retry; never silently skip a slide. After presentation_finish, write at most one short sentence (or nothing). If the request is too vague to choose a sensible topic or book, ask one brief clarifying question without calling tools."
+     - If a tool reports invalid data, fix it and retry; never silently skip a slide. If the request is too vague to choose a sensible topic or book, ask one brief clarifying question without calling tools."
+}
+
+pub fn presentation_resume_prompt(title: &str, slide_count: usize) -> String {
+    format!(
+        "\n\nA presentation draft is already in progress: \"{title}\" with {slide_count} saved slide{}. Continue it with presentation_add_slides instead of starting over.",
+        if slide_count == 1 { "" } else { "s" }
+    )
 }
 
 pub fn quiz_author_prompt() -> &'static str {
     "\n\n## Active workflow: @quiz\n\
      The user selected the @quiz workflow. You must know at least what pages or concepts to quiz the user on before creating a quiz. This workflow only offers read-only PDF tools and quiz tools, never viewer navigation or overlay tools. If the request doesn't make that clear, ask one short question (for example which pages or topics) and end your turn without calling tools. If the user is no longer asking for a quiz, answer them normally.\n\
-     Once the pages or concepts are clear (including any user constraints such as number of questions, question style, difficulty or focus), call quiz_create exactly once with a short title, the scope and optional instructions. Immediately after quiz_create succeeds, call quiz_ask_question exactly once for question 1 of the automatically started first attempt, using the live quiz question format (prompt, canonical answer, concise explanation, and options objects with text, correct and per-choice explanation for multiple choice). The quiz card and question 1 appear together when your turn ends, and the next question starts preparing automatically. Never write quiz questions in chat. After quiz_ask_question succeeds, write at most one short confirmation sentence and end the turn."
+     Once the pages or concepts are clear (including any user constraints such as number of questions, question style, difficulty or focus), call quiz_create with a short title, the scope and optional instructions. The first attempt and its first question start automatically when your turn ends."
 }
 
 pub fn quiz_question_prompt() -> &'static str {
     "\n\n## Active workflow: @quiz (live quiz attempt)\n\
      A quiz attempt is running in the chat. Generate the next question now. You may inspect the book with the PDF tools. Questions and their answers must be grounded in the concepts and material of this conversation's book and follow the quiz scope and instructions; they don't need to exist verbatim in the book. Optimize for learning value and coverage, and never repeat a question already asked in this quiz attempt. Vary question forms when useful (short answer, numeric, multiple choice, image-based).\n\
-     Call quiz_ask_question exactly once with the prompt, the canonical answer and an optional concise explanation. For a multiple-choice question, include options as objects with `text`, `correct` (true/false) and a short `explanation` for every choice, set `multiple` to true only when more than one choice is correct, and make sure the correct answers match `multiple`. Multiple-choice questions are graded instantly from those fields; free-response questions are graded later by the model. Include images from this book when a figure or equation must be seen. Do not write any chat text after the tool succeeds; end the turn."
+     Call quiz_ask_question with the prompt, the canonical answer and an optional concise explanation. For a multiple-choice question, include options as objects with `text`, `correct` (true/false) and a short `explanation` for every choice, set `multiple` to true only when more than one choice is correct, and make sure the correct answers match `multiple`. Multiple-choice questions are graded instantly from those fields; free-response questions are graded later by the model. Include images from this book when a figure or equation must be seen."
 }
 
 pub fn quiz_grade_prompt() -> &'static str {
     "\n\n## Active workflow: @quiz (grade an answer)\n\
-     Grade the user's submitted free-response answer to the current quiz question. Compare it to the canonical answer and the book's material: accept equivalent wording, notation or units; numeric answers need the right value (allow reasonable rounding unless exactness was asked). Call quiz_record_grade with verdict \"correct\" or \"wrong\" (plus a short hint when wrong, never revealing the answer).\n\
-     Do not call quiz_ask_question in this turn; the next question is prepared separately. Do not write any chat text; end the turn after the tool."
+     Grade the user's submitted free-response answer to the current quiz question. Compare it to the canonical answer and the book's material: accept equivalent wording, notation or units; numeric answers need the right value (allow reasonable rounding unless exactness was asked). Call quiz_record_grade with verdict \"correct\" or \"wrong\" (plus a short hint when wrong, never revealing the answer)."
 }
 
 /// First-turn-only tool that asks the model to name the conversation in the
@@ -636,14 +635,17 @@ mod title_tests {
     }
 
     #[test]
-    fn quiz_author_offers_create_and_first_question_tools() {
+    fn quiz_author_only_offers_quiz_create_and_starts_automatically() {
         let tools = quiz_author_tool_specs();
         let names: Vec<&str> = tools.iter().map(|tool| tool.name).collect();
-        assert_eq!(names, vec![QUIZ_CREATE_TOOL, QUIZ_ASK_QUESTION_TOOL]);
+        assert_eq!(names, vec![QUIZ_CREATE_TOOL]);
         let prompt = quiz_author_prompt();
         assert!(prompt.contains("quiz_create"));
-        assert!(prompt.contains("quiz_ask_question"));
-        assert!(prompt.contains("question 1"));
+        assert!(prompt.contains("start automatically"));
+        assert!(!prompt.contains(QUIZ_ASK_QUESTION_TOOL));
+        let resume = presentation_resume_prompt("Cell cycle", 3);
+        assert!(resume.contains("Cell cycle"));
+        assert!(resume.contains("3 saved slides"));
     }
 
     #[test]

@@ -179,6 +179,23 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
     let mut tool_index: HashMap<String, usize> = HashMap::new();
     let mut last_assistant_index: Option<usize> = None;
     let mut hidden_turn = false;
+    let mut turn_entry_start = 0usize;
+
+    fn suppress_workflow_prose(entries: &mut [ChatEntry]) {
+        for entry in entries {
+            if let ChatEntry::Assistant {
+                text,
+                reasoning,
+                duration_ms,
+            } = entry
+            {
+                text.clear();
+                if reasoning.trim().is_empty() {
+                    *duration_ms = None;
+                }
+            }
+        }
+    }
 
     let flush_assistant = |entries: &mut Vec<ChatEntry>,
                            run: &mut Option<(String, String)>,
@@ -208,6 +225,7 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
         }
         if item_type == Some(PRESENTATION_ITEM_TYPE) {
             flush_assistant(&mut entries, &mut assistant_run, &mut last_assistant_index);
+            suppress_workflow_prose(&mut entries[turn_entry_start..]);
             last_assistant_index = None;
             hidden_turn = false;
             if let Some(deck) = item
@@ -220,6 +238,7 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
         }
         if item_type == Some(QUIZ_SETUP_ITEM_TYPE) {
             flush_assistant(&mut entries, &mut assistant_run, &mut last_assistant_index);
+            suppress_workflow_prose(&mut entries[turn_entry_start..]);
             last_assistant_index = None;
             hidden_turn = false;
             if let Some(quiz_id) = item.get("quiz_id").and_then(Value::as_str) {
@@ -383,6 +402,7 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
                         images,
                         files,
                     });
+                    turn_entry_start = entries.len();
                 }
             }
             Some("assistant") => {
@@ -4277,6 +4297,7 @@ mod tests {
         };
         let history = vec![
             serde_json::json!({"role": "user", "content": "@presentation explain it"}),
+            serde_json::json!({"type": "reasoning", "summary": [{"text": "Planning the deck"}]}),
             serde_json::json!({"role": "assistant", "content": "Here is the deck."}),
             crate::ai::workflow::presentation_history_item(&deck),
             crate::ai::workflow::quiz_setup_history_item("quiz-1"),
@@ -4300,14 +4321,24 @@ mod tests {
             serde_json::json!({"role": "assistant", "content": "hidden grade text"}),
             serde_json::json!({"role": "user", "content": "Visible follow-up"}),
             serde_json::json!({"role": "assistant", "content": "Visible reply"}),
+            crate::ai::workflow::quiz_attempt_history_item("quiz-1", "attempt-2"),
         ];
         let entries = parse_history(&history);
-        assert_eq!(entries.len(), 7, "{entries:?}");
+        assert_eq!(entries.len(), 8, "{entries:?}");
         assert!(
             matches!(&entries[0], ChatEntry::User { text, .. } if text == "@presentation explain it")
         );
         assert!(
-            matches!(&entries[1], ChatEntry::Assistant { text, .. } if text == "Here is the deck.")
+            matches!(
+                &entries[1],
+                ChatEntry::Assistant {
+                    text,
+                    reasoning,
+                    ..
+                } if text.is_empty() && reasoning == "Planning the deck"
+            ),
+            "workflow card turns suppress assistant prose but keep the work log: {:?}",
+            entries[1]
         );
         match &entries[2] {
             ChatEntry::Presentation(parsed) => {
@@ -4324,6 +4355,9 @@ mod tests {
         assert!(matches!(&entries[5], ChatEntry::User { text, .. } if text == "Visible follow-up"));
         assert!(
             matches!(&entries[6], ChatEntry::Assistant { text, .. } if text == "Visible reply")
+        );
+        assert!(
+            matches!(&entries[7], ChatEntry::QuizAttempt { quiz_id, attempt_id } if quiz_id == "quiz-1" && attempt_id == "attempt-2")
         );
         let dump = format!("{entries:?}");
         assert!(!dump.contains("hidden internal text"));

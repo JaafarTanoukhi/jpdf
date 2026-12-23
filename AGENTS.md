@@ -102,7 +102,7 @@ checkout.
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo check --all-targets          # must finish with 0 warnings
-cargo test -- --test-threads=1     # 234 tests: 218 lib + 7 engine + 6 perf + 3 real books
+cargo test -- --test-threads=1     # 236 tests: 220 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 8 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -599,8 +599,9 @@ tokens (BookOpen/FileText icon, truncated filename, `PDF · N pages` / `Text · 
 ready), with remove X tooltips ("Remove image" / "Remove attachment"); errors use
 the existing error card without blocking other attachments. Requests stream through
 `http::stream_request` with a `CancelToken`; agent turns run on a background thread
-with UI tool round-trips (max 8 tool rounds, then one answer-only request whose
-instructions explicitly disable tools and tool-call markup), cancelled/final-step
+with UI tool round-trips and have no artificial tool-round cap: the loop keeps
+offering every tool on every request until the model returns a final answer
+without tool calls, the provider errors, or the user presses Stop. Cancelled
 tool calls get replayable synthetic outputs, and errors persist partial text.
 DeepSeek/OpenCode Go DSML tool-call markup emitted inside assistant text is
 stripped from assistant text and converted into synthetic `function_call` items
@@ -638,13 +639,20 @@ splits, pop-outs, deferred drafts and the title tool are unchanged.
 
 **`@presentation`:** the model builds a deck incrementally through hidden
 tools `presentation_start` (title + optional open-workspace PDF; never a
-library-only book), `presentation_add_slides` (1–4 slides per call, 20 tool
-rounds max; each slide has a Markdown/LaTeX chat explanation, a 1-based page,
-optional focus/rectangles, highlights by exact text phrase or normalized rect
-and notes; text highlights are resolved/validated on the background
+library-only book), `presentation_add_slides` (1–4 slides per call; there is no
+tool-round cap; each slide has a Markdown/LaTeX chat explanation, a 1-based
+page, optional focus/rectangles, highlights by exact text phrase or normalized
+rect and notes; text highlights are resolved/validated on the background
 `PdfWorker` via `PdfJob::ResolveSlides`, which also clamps geometry and places
 default note positions and the focus point; invalid text/geometry returns a
-clear tool error so the model retries) and `presentation_finish`. Completed
+clear tool error so the model retries) and `presentation_finish`. The in-progress
+`PresentationDraft` is persisted incrementally in `ai_workflow_state`
+(`presentation_draft`) after `presentation_start` and every accepted slide
+batch, so a failed/cancelled turn or app restart doesn't lose slides: the next
+message in a pending `@presentation` workflow resumes the saved draft (and the
+prompt notes the saved title/slide count; `presentation_start` rejects a
+duplicate draft). A completed turn finalizes any non-empty draft even without
+`presentation_finish` and deletes the draft row. Completed
 decks are stored in history as local-only `jpdf_presentation` items (stripped
 from provider requests by `prepare_item`, rendered by `parse_history` as a
 presentation card) containing ordered slides with resolved overlays and focus.
@@ -676,15 +684,18 @@ what pages or concepts to quiz on; otherwise it asks first (the pending
 workflow state continues the mode on the user's reply). `quiz_create` creates
 a `QuizSetup` (`ai_workflow_state` kind `quiz_setup`) rendered as a setup card
 whose `Start quiz` button is always present, so the user can start another
-attempt with the same title/scope/instructions at any time. In the same `@quiz`
-authoring turn the model immediately calls `quiz_ask_question` once for question 1;
-the handler creates the first `QuizAttempt` (`WorkflowTurnCtx::QuizAuthor { created_quiz_id, attempt_id }`),
-and when the turn ends (`ai_commit_quiz_author_turn`) the setup marker
-`jpdf_quiz_setup` and attempt marker `jpdf_quiz_attempt` are appended together so the
-first reply already shows the quiz card and question 1; `ai_quiz_tick` starts the
-question-2 prefetch on the same frame. If the model didn't ask a question (or the
-attempt stayed empty), the orphan attempt is dropped and only the setup card is
-appended. Each later `Start quiz` click creates another `QuizAttempt` (kind
+attempt with the same title/scope/instructions at any time. `quiz_author_tool_specs`
+offers only `quiz_create`; on a successful authoring turn `ai_commit_quiz_author_turn`
+creates the first `QuizAttempt`, appends the setup marker `jpdf_quiz_setup` and
+attempt marker `jpdf_quiz_attempt` together, and starts the hidden
+`WorkflowTurnCtx::QuizNext` turn for question 1 itself, so automatic question 1
+never depends on the model making a second tool call. (If the authoring turn
+fails or is cancelled after `quiz_create`, only the setup card is appended and
+`Start quiz` starts an attempt later.) While question 1 is generated the
+attempt card shows "Preparing the first question"; if the hidden turn finishes
+without a question the attempt stores an explicit retry error and Next starts
+it again. `ai_quiz_tick` starts the question-2 prefetch once question 1 exists.
+Each later `Start quiz` click creates another `QuizAttempt` (kind
 `quiz_attempt`) with a local history marker `jpdf_quiz_attempt` and runs hidden
 AI turns that never show a Working bubble, focus change, scroll jump, chat
 bubbles or tool rows: local `jpdf_hidden_turn` markers and `jpdf_hidden_user`
@@ -696,9 +707,13 @@ optional `options` as objects `{text, correct, explanation}` with `multiple`,
 and up to 2 page/region `images` rendered on the background worker via
 `PdfJob::RenderQuizImage` and stored in the attempt; legacy string options still
 parse but need AI grading) and `quiz_record_grade` (`correct` / `wrong` plus an
-optional wrong-answer hint; grading turns only grade and never ask the next
-question). `quiz_author_tool_specs` offers `quiz_create` plus `quiz_ask_question`
-for that first question. Multiple-choice questions with per-option
+optional wrong-answer hint; grading turns only expose and run
+`quiz_record_grade`, never a next-question tool). Hidden question turns get
+only `quiz_ask_question`, prefetch/next turns require an unresolved/current-state
+check, and grade turns reject duplicate/out-of-order calls. Quiz prompts carry
+content/style/scope rules only; structural requirements are enforced in Rust
+(and hidden/card turns suppress trailing assistant prose in `parse_history`
+while preserving reasoning/tool work logs). Multiple-choice questions with per-option
 correctness/feedback are graded locally and instantly in the card: correct shows
 tick + next, wrong shows per-wrong-choice explanations immediately with
 `Try again` / `Show answer`; free-text submissions show only the quiet
@@ -714,7 +729,8 @@ cancels the prefetch and discards the prepared question silently with no effect
 on the attempt). The small animated robot-with-academic-cap + three-dot loading
 row (`Icon::AcademicCap`, drawn with tokens, 90 ms repaint) shows only for
 "Checking your answer" while free-text grading runs and "Preparing the first
-question" while a manually started attempt waits for question 1; next-question
+question" while an attempt has no question yet (auto-started or manually
+restarted); next-question
 prefetching is completely silent and there is no "Preparing the next question"
 text or indicator in the UI. A prefetch turn also never swaps the composer Send
 button to Stop or blocks Send: sending cancels the prefetch and sends once the
@@ -873,9 +889,9 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/widgets.rs` | Standard components: `button`, `icon_button`, `rail_button`, `toolbar_button`, `segmented`, `scroll_layout_switch` (split Scroll button + direction dropdown), `switch`, `swatch_dot`, `menu_item`, `check_item`, `popover_frame`, `paint_truncated`, `paint_clamped`, width helpers. |
 | `src/icons.rs` | 24-unit vector icons painted with egui shapes (includes `Crown` for main tabs, `Robot` for the AI presentation tab and `AcademicCap` for the quiz loading indicator). Add new icons here (update `Icon::COUNT`). |
 | `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates, AI, and the AI providers subpage); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing; `+` starts a fresh unsaved AI chat tab on AI panes or opens the PDF picker on PDF tabs), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon for PDF panes; conversation-title top bar with AI transcript zoom and a quiet AI status bar on AI panes), AI chat UI/compact composer, click-to-view image lightbox modal, searchable conversations popover, deferred draft conversations + AI title tool, duplicate-tab sync, multi-kind attachment pipeline and chips, conversation lifecycle, agent-event and PDF-tool dispatch, modals; open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
-| `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction, attached-file block headers + persistence markers, local workflow item stripping/hidden prompt conversion), `agent.rs` (background turn loop + tool round-trips, hidden first-turn title tool/event, extra workflow tools + configurable tool-round limit), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/render/highlight worker, presentation slide resolver and quiz image renderer + attachment text extraction), `tools.rs` (PDF tool schemas/prompt, title tool + sanitizer, presentation/quiz workflow tool schemas and prompts, custom instruction prompt helpers), `marks.rs` (persisted AI mark proposal groups and statuses), `workflow.rs` (presentation/quiz state structs, history marker types, workflow argument parsers and tests), `overlay.rs` (presentation slide overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
+| `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction, attached-file block headers + persistence markers, local workflow item stripping/hidden prompt conversion), `agent.rs` (background turn loop with no artificial tool-round limit + tool round-trips, hidden first-turn title tool/event, extra workflow tools), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/render/highlight worker, presentation slide resolver and quiz image renderer + attachment text extraction), `tools.rs` (PDF tool schemas/prompt, title tool + sanitizer, presentation/quiz workflow tool schemas and prompts, custom instruction prompt helpers), `marks.rs` (persisted AI mark proposal groups and statuses), `workflow.rs` (presentation/quiz state structs, history marker types, workflow argument parsers and tests), `overlay.rs` (presentation slide overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
 | `src/ai_workflow_ui.rs` | `@presentation` and `@quiz` transcript cards (presentation Previous/Next/Done/Replay card, permanent Start quiz setup card, interactive quiz attempt card with inline Markdown/math option rows, instant local MC grading, Skip, Try again / Show answer / per-choice review, Previous/Next/Finish quiz, collapsed one-row finished summary + View Attempt/Hide attempt review, robot+academic-cap loading animation) plus `QuizInputDraft`. |
-| `src/ai_ui.rs` | AI transcript parser (`parse_history`, splitting attached-file blocks into chips, workflow cards and hidden turns, stripping DSML), inline/block Markdown + LaTeX math renderer (nested emphasis/escapes/links/code/lists/quotes/tables/centered math/wrap-anywhere), plain-text wrapper for user answers, background PNG decode + bounded LRU thumbnail texture cache with clickable thumbnails, model picker row, tool-name formatting. |
+| `src/ai_ui.rs` | AI transcript parser (`parse_history`, splitting attached-file blocks into chips, workflow cards and hidden turns, structurally suppressing assistant prose on workflow-card turns while keeping reasoning/tool work logs, stripping DSML), inline/block Markdown + LaTeX math renderer (nested emphasis/escapes/links/code/lists/quotes/tables/centered math/wrap-anywhere), plain-text wrapper for user answers, background PNG decode + bounded LRU thumbnail texture cache with clickable thumbnails, model picker row, tool-name formatting. |
 | `src/find.rs` | Browser-style find: floating find bar UI, global find state (focused tab or visible tabs when unfocused), PDF text corpus/match tracking, AI visible-message matching, PDF/AI highlight helpers, matcher utilities and tests. |
 | `src/history.rs` | Unified app undo/redo timeline: `HistoryEntry` (shared mark edits, scoped `ViewChange`s with `ViewSnapshot`s, `SelectionSnapshot` for active pane/tab/pop-out + `zoom_focus`), lazy coalescing (`close_pending`), `UndoCategories` ("Undo/Redo applies on") and pruning. |
 | `src/viewer.rs` | One view: stage painting, layout/anchor math, scroll engine, preview lookup, selection, markup tools, note popover, selection bar, scrollbars, per-view requests. |

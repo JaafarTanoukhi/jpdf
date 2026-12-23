@@ -50,8 +50,6 @@ pub struct AgentJob {
     /// Workflow-specific tools offered for this turn in addition to the base
     /// PDF tool catalog.
     pub extra_tools: Vec<ToolSpec>,
-    /// Maximum tool-call rounds before the final answer-only request.
-    pub max_tool_rounds: usize,
     /// Offer only the read-only PDF tools (workflow and quiz turns never touch
     /// the user's live viewer or saved marks).
     pub read_only_pdf_tools: bool,
@@ -399,7 +397,6 @@ pub fn run(job: AgentJob) {
         supports_images,
         suggest_title,
         extra_tools,
-        max_tool_rounds,
         read_only_pdf_tools,
         mut history,
         user_input,
@@ -448,7 +445,6 @@ pub fn run(job: AgentJob) {
         tool_specs.push(tools::title_tool_spec());
     }
     let available: HashSet<&'static str> = tool_specs.iter().map(|tool| tool.name).collect();
-    let mut tool_rounds = 0usize;
     let mut title_emitted = false;
 
     loop {
@@ -456,13 +452,6 @@ pub fn run(job: AgentJob) {
             sink.cancelled();
             return;
         }
-        let offer_tools = tool_rounds < max_tool_rounds.max(1);
-        let offered: &[ToolSpec] = if offer_tools { &tool_specs } else { &[] };
-        let final_instructions = (!offer_tools).then(|| {
-            format!(
-                "{instructions}\n\nAll tool calls are disabled for this final response. Do not call tools or emit tool-call markup. Answer the user's question now using the information already gathered."
-            )
-        });
         let config = match resolve_request(&backend, &session_id) {
             Ok(config) => config,
             Err(error) => {
@@ -474,9 +463,9 @@ pub fn run(job: AgentJob) {
         let body = responses::build_request_body(
             backend.provider,
             &backend.model,
-            final_instructions.as_deref().unwrap_or(&instructions),
+            &instructions,
             input_for_request,
-            offered,
+            &tool_specs,
             (!backend.reasoning_effort.is_empty()).then_some(backend.reasoning_effort.as_str()),
         );
         let mut text_acc = String::new();
@@ -584,29 +573,6 @@ pub fn run(job: AgentJob) {
             sink.completed();
             return;
         }
-        if !offer_tools {
-            // The model still asked for tools on the final answer-only request:
-            // answer every call so history stays replayable, then stop.
-            for call in &tool_calls {
-                let reply = ToolReply::error(
-                    "Stopped: the tool step limit was reached. Answer with what you already have.",
-                );
-                history.push(responses::function_call_output_item(
-                    &call.call_id,
-                    &reply.result,
-                ));
-            }
-            let _ = sink.history(&history);
-            let error = ProviderError {
-                kind: ProviderErrorKind::Incomplete,
-                message: "Stopped after too many tool calls without a final answer.".to_string(),
-                code: None,
-                retryable: false,
-            };
-            sink.failed(&error);
-            return;
-        }
-
         let mut cancelled_during_tools = false;
         for (index, call) in tool_calls.iter().enumerate() {
             if cancel.is_cancelled() {
@@ -670,7 +636,6 @@ pub fn run(job: AgentJob) {
             sink.cancelled();
             return;
         }
-        tool_rounds += 1;
     }
 }
 
@@ -830,7 +795,6 @@ mod tests {
             supports_images: true,
             suggest_title: false,
             extra_tools: Vec::new(),
-            max_tool_rounds: tools::MAX_TOOL_STEPS,
             read_only_pdf_tools: false,
             history: Vec::new(),
             user_input: Some(UserInput {
@@ -918,6 +882,89 @@ mod tests {
     }
 
     #[test]
+    fn tool_loops_continue_past_old_step_limits_until_the_model_finishes() {
+        let mut responses = Vec::new();
+        for _ in 0..22 {
+            responses.push(sse_completed(serde_json::json!({
+                "id": "resp_tool",
+                "status": "completed",
+                "output": [
+                    {"type": "function_call", "id": "fc_n", "call_id": "call_n", "name": "get_outline", "arguments": "{}"}
+                ]
+            })));
+        }
+        responses.push(sse_completed(serde_json::json!({
+            "id": "resp_final",
+            "status": "completed",
+            "output": [
+                {"type": "message", "id": "msg_done", "role": "assistant", "content": [{"type": "output_text", "text": "Done after reading everything."}]}
+            ]
+        })));
+        let server = MockServer::start(responses);
+        let (store, dir) = temp_store("many_rounds");
+        let (tx, rx) = mpsc::channel();
+        let job = AgentJob {
+            turn_id: 9,
+            conversation_id: "conv_many".to_string(),
+            backend: AgentBackend {
+                provider: ProviderId::OpenCodeGo,
+                model: "test-model".to_string(),
+                reasoning_effort: String::new(),
+                store,
+                chatgpt_endpoints: None,
+                go_url_override: Some(server.url.clone()),
+            },
+            session_id: "ses_test".to_string(),
+            instructions: "Be helpful.".to_string(),
+            supports_images: false,
+            suggest_title: false,
+            extra_tools: Vec::new(),
+            read_only_pdf_tools: true,
+            history: Vec::new(),
+            user_input: Some(UserInput {
+                text: "Read everything".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+            }),
+            cancel: CancelToken::new(),
+            events: tx,
+            wake: Arc::new(|| {}),
+        };
+        let worker = std::thread::spawn(move || run(job));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut tool_requests = 0usize;
+        let mut completed = false;
+        while Instant::now() < deadline && !completed {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(AgentEvent::ToolRequest { reply, .. }) => {
+                    tool_requests += 1;
+                    reply.send(ToolReply::text("outline")).unwrap();
+                }
+                Ok(AgentEvent::Completed { .. }) => completed = true,
+                Ok(AgentEvent::Failed { message, .. }) => panic!("agent failed: {message}"),
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        worker.join().unwrap();
+        assert!(completed, "agent should finish without a tool-round cap");
+        assert_eq!(tool_requests, 22);
+        let bodies = server.finish();
+        assert_eq!(bodies.len(), 23);
+        for body in &bodies {
+            let parsed: Value = serde_json::from_str(body).unwrap();
+            assert!(
+                parsed["tools"]
+                    .as_array()
+                    .is_some_and(|tools| !tools.is_empty()),
+                "tools must stay available on every request: {parsed}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn first_turn_title_tool_emits_suggestion_and_continues_to_answer() {
         let first = sse_completed(serde_json::json!({
             "id": "resp_1",
@@ -953,7 +1000,6 @@ mod tests {
             supports_images: false,
             suggest_title: true,
             extra_tools: Vec::new(),
-            max_tool_rounds: tools::MAX_TOOL_STEPS,
             read_only_pdf_tools: false,
             history: Vec::new(),
             user_input: Some(UserInput {
@@ -1040,7 +1086,6 @@ mod tests {
             supports_images: false,
             suggest_title: true,
             extra_tools: Vec::new(),
-            max_tool_rounds: tools::MAX_TOOL_STEPS,
             read_only_pdf_tools: false,
             history: Vec::new(),
             user_input: Some(UserInput {
@@ -1130,7 +1175,6 @@ mod tests {
             supports_images: false,
             suggest_title: false,
             extra_tools: Vec::new(),
-            max_tool_rounds: tools::MAX_TOOL_STEPS,
             read_only_pdf_tools: false,
             history: Vec::new(),
             user_input: Some(UserInput {
@@ -1210,7 +1254,6 @@ mod tests {
             supports_images: false,
             suggest_title: false,
             extra_tools: Vec::new(),
-            max_tool_rounds: tools::MAX_TOOL_STEPS,
             read_only_pdf_tools: false,
             history: Vec::new(),
             user_input: Some(UserInput {
@@ -1306,7 +1349,6 @@ mod tests {
             supports_images: true,
             suggest_title: false,
             extra_tools: Vec::new(),
-            max_tool_rounds: tools::MAX_TOOL_STEPS,
             read_only_pdf_tools: false,
             history: Vec::new(),
             user_input: Some(UserInput {

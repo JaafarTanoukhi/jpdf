@@ -1167,7 +1167,7 @@ fn apply_composer_mention(
     true
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct PresentationDraft {
     id: String,
     title: String,
@@ -1184,7 +1184,6 @@ enum WorkflowTurnCtx {
     },
     QuizAuthor {
         created_quiz_id: Option<String>,
-        attempt_id: Option<String>,
     },
     QuizNext {
         attempt_id: String,
@@ -1684,6 +1683,7 @@ pub struct JpdfApp {
     ai_next_attachment_id: u64,
     ai_next_turn_id: u64,
     ai_presentation_progress: HashMap<String, PresentationProgress>,
+    ai_presentation_drafts: HashMap<String, PresentationDraft>,
     ai_quiz_setups: HashMap<String, QuizSetup>,
     ai_quiz_attempts: HashMap<String, QuizAttempt>,
     /// Pre-generated next question per active attempt, kept out of the saved
@@ -1863,6 +1863,7 @@ impl JpdfApp {
             ai_next_attachment_id: 1,
             ai_next_turn_id: 1,
             ai_presentation_progress: HashMap::new(),
+            ai_presentation_drafts: HashMap::new(),
             ai_quiz_setups: HashMap::new(),
             ai_quiz_attempts: HashMap::new(),
             ai_quiz_prefetched: HashMap::new(),
@@ -3228,13 +3229,6 @@ impl JpdfApp {
                 )
             {
                 self.ai_finish_hidden_turn(ctx, HiddenTurnOutcome::Cancelled);
-            }
-            if let Some(WorkflowTurnCtx::QuizAuthor {
-                attempt_id: Some(attempt_id),
-                ..
-            }) = tab.workflow_turn.as_ref()
-            {
-                self.ai_discard_quiz_attempt(&tab.conversation_id, attempt_id);
             }
             self.ai_pending_crops.retain(|crop| crop.tab_id != tab_id);
             if !self
@@ -10870,6 +10864,7 @@ impl JpdfApp {
             .unwrap_or(true);
         let provider_ready = self.ai_provider_ready(provider);
         let pending_mode = self.ai_pending_workflows.get(&conversation_id).copied();
+        let pending_draft = self.ai_presentation_drafts.get(&conversation_id).cloned();
         let turn_id = self.ai_next_turn_id;
         let job_info = {
             let Some(tab) = self.ai_tabs.get_mut(&tab_id) else {
@@ -10931,10 +10926,11 @@ impl JpdfApp {
             tab.live = Some(LiveTurn::new(turn_id));
             tab.active_turn_hidden = false;
             tab.workflow_turn = workflow_mode.map(|mode| match mode {
-                WorkflowKind::Presentation => WorkflowTurnCtx::Presentation { draft: None },
+                WorkflowKind::Presentation => WorkflowTurnCtx::Presentation {
+                    draft: pending_draft.clone(),
+                },
                 WorkflowKind::Quiz => WorkflowTurnCtx::QuizAuthor {
                     created_quiz_id: None,
-                    attempt_id: None,
                 },
             });
             tab.scroll_to_bottom = true;
@@ -10978,15 +10974,19 @@ impl JpdfApp {
             &self.settings.ai_custom_instructions,
         ));
         let mut extra_tools: Vec<tools::ToolSpec> = Vec::new();
-        let mut max_tool_rounds = tools::MAX_TOOL_STEPS;
         match workflow_mode {
             Some(WorkflowKind::Presentation) => {
                 instructions.push_str(tools::presentation_mode_prompt());
+                if let Some(draft) = &pending_draft {
+                    instructions.push_str(&tools::presentation_resume_prompt(
+                        &draft.title,
+                        draft.slides.len(),
+                    ));
+                }
                 instructions.push_str(&tools::presentation_custom_instructions_prompt(
                     &self.settings.ai_presentation_instructions,
                 ));
                 extra_tools = tools::presentation_tool_specs();
-                max_tool_rounds = tools::MAX_PRESENTATION_TOOL_STEPS;
             }
             Some(WorkflowKind::Quiz) => {
                 instructions.push_str(tools::quiz_author_prompt());
@@ -11018,7 +11018,6 @@ impl JpdfApp {
             supports_images,
             suggest_title,
             extra_tools,
-            max_tool_rounds,
             read_only_pdf_tools: workflow_mode.is_some(),
             history,
             user_input: Some(UserInput {
@@ -11533,11 +11532,11 @@ impl JpdfApp {
                     self.ai_persist_conversation(&conversation_id);
                     self.workspace_dirty = true;
                 }
-                if let Some(ctx) = workflow_ctx {
+                if let Some(workflow) = workflow_ctx {
                     if hidden_turn {
-                        self.ai_finish_hidden_turn(ctx, HiddenTurnOutcome::Completed);
+                        self.ai_finish_hidden_turn(workflow, HiddenTurnOutcome::Completed);
                     } else {
-                        self.ai_finalize_normal_workflow_turn(&conversation_id, ctx);
+                        self.ai_finalize_normal_workflow_turn(ctx, &conversation_id, workflow);
                     }
                 }
                 self.ai_release_pdf_cache_if_idle();
@@ -11549,7 +11548,6 @@ impl JpdfApp {
                 kind,
                 ..
             } => {
-                let _ = ctx;
                 let mut workflow_ctx = None;
                 let mut hidden_failure = None;
                 for tab in self.ai_tabs.values_mut().filter(|tab| {
@@ -11570,11 +11568,11 @@ impl JpdfApp {
                         tab.focus_composer_frames = 1;
                     }
                 }
-                if let Some(ctx) = workflow_ctx {
+                if let Some(workflow) = workflow_ctx {
                     if let Some(message) = hidden_failure {
-                        self.ai_finish_hidden_turn(ctx, HiddenTurnOutcome::Failed(message));
+                        self.ai_finish_hidden_turn(workflow, HiddenTurnOutcome::Failed(message));
                     } else {
-                        self.ai_abort_normal_workflow_turn(&conversation_id, ctx);
+                        self.ai_abort_normal_workflow_turn(ctx, &conversation_id, workflow);
                     }
                 }
                 self.ai_release_pdf_cache_if_idle();
@@ -11598,11 +11596,11 @@ impl JpdfApp {
                         tab.focus_composer_frames = 1;
                     }
                 }
-                if let Some(ctx) = workflow_ctx {
+                if let Some(workflow) = workflow_ctx {
                     if was_hidden {
-                        self.ai_finish_hidden_turn(ctx, HiddenTurnOutcome::Cancelled);
+                        self.ai_finish_hidden_turn(workflow, HiddenTurnOutcome::Cancelled);
                     } else {
-                        self.ai_abort_normal_workflow_turn(&conversation_id, ctx);
+                        self.ai_abort_normal_workflow_turn(ctx, &conversation_id, workflow);
                     }
                 }
                 self.ai_release_pdf_cache_if_idle();
@@ -11716,6 +11714,15 @@ impl JpdfApp {
                         self.ai_presentation_progress.insert(workflow_id, progress);
                     }
                 }
+                "presentation_draft" => {
+                    if let Ok(draft) = serde_json::from_str::<PresentationDraft>(&state) {
+                        self.ai_presentation_drafts
+                            .insert(conversation_id.to_string(), draft);
+                        self.ai_pending_workflows
+                            .entry(conversation_id.to_string())
+                            .or_insert(WorkflowKind::Presentation);
+                    }
+                }
                 "quiz_setup" => {
                     if let Ok(setup) = serde_json::from_str::<QuizSetup>(&state) {
                         self.ai_quiz_setups.insert(workflow_id, setup);
@@ -11778,6 +11785,26 @@ impl JpdfApp {
         }
     }
 
+    fn ai_save_presentation_draft(&mut self, conversation_id: &str, draft: &PresentationDraft) {
+        self.ai_presentation_drafts
+            .insert(conversation_id.to_string(), draft.clone());
+        if let Ok(state) = serde_json::to_string(draft) {
+            let _ = self.storage.save_ai_workflow_state(
+                conversation_id,
+                "presentation_draft",
+                "presentation_draft",
+                &state,
+            );
+        }
+    }
+
+    fn ai_delete_presentation_draft(&mut self, conversation_id: &str) {
+        self.ai_presentation_drafts.remove(conversation_id);
+        let _ = self
+            .storage
+            .delete_ai_workflow_state(conversation_id, "presentation_draft");
+    }
+
     fn ai_save_quiz_setup(&self, setup: &QuizSetup) {
         if let Ok(state) = serde_json::to_string(setup) {
             let _ = self.storage.save_ai_workflow_state(
@@ -11803,6 +11830,7 @@ impl JpdfApp {
     fn ai_drop_conversation_workflows(&mut self, conversation_id: &str) {
         self.ai_workflows_loaded.remove(conversation_id);
         self.ai_pending_workflows.remove(conversation_id);
+        self.ai_presentation_drafts.remove(conversation_id);
         let deck_ids: Vec<String> = self
             .ai_tabs
             .values()
@@ -12285,18 +12313,6 @@ impl JpdfApp {
         }
     }
 
-    fn ai_discard_quiz_attempt(&mut self, conversation_id: &str, attempt_id: &str) {
-        self.ai_quiz_attempts.remove(attempt_id);
-        self.ai_quiz_inputs.remove(attempt_id);
-        self.ai_quiz_prefetched.remove(attempt_id);
-        self.ai_quiz_prefetching.remove(attempt_id);
-        self.ai_quiz_prefetch_errors.remove(attempt_id);
-        self.ai_quiz_review_open.remove(attempt_id);
-        let _ = self
-            .storage
-            .delete_ai_workflow_state(conversation_id, attempt_id);
-    }
-
     fn ai_cancel_quiz_prefetch(&mut self, attempt_id: &str) {
         self.ai_quiz_prefetching.remove(attempt_id);
         self.ai_quiz_prefetch_errors.remove(attempt_id);
@@ -12488,7 +12504,6 @@ impl JpdfApp {
             supports_images,
             suggest_title: false,
             extra_tools,
-            max_tool_rounds: tools::MAX_TOOL_STEPS,
             read_only_pdf_tools: true,
             history: (*history).clone(),
             user_input: None,
@@ -12526,7 +12541,7 @@ impl JpdfApp {
             .cloned();
         let context = Self::ai_quiz_context_text(setup.as_ref(), "Quiz");
         let prompt = format!(
-            "[jpdf hidden quiz request]\nGenerate question {question_number} for this quiz attempt. The user hasn't seen it yet.\n\n{context}\nQuestions already asked: {}\nNever repeat a previous question. Call quiz_ask_question exactly once with the prompt, the canonical answer, a concise explanation and (for multiple choice) options objects with text, correct and per-choice explanation, then end the turn without writing chat text.",
+            "[jpdf hidden quiz request]\nGenerate question {question_number} for this quiz attempt. The user hasn't seen it yet.\n\n{context}\nQuestions already asked: {}\nNever repeat a previous question. Use quiz_ask_question to return the question.",
             attempt.questions.len()
         );
         let previous_question_count = attempt.questions.len();
@@ -12592,7 +12607,7 @@ impl JpdfApp {
             .cloned();
         let context = Self::ai_quiz_context_text(setup.as_ref(), "Quiz");
         let prompt = format!(
-            "[jpdf hidden quiz request]\nPrepare question {question_number} for this quiz attempt in the background. The user is still working on an earlier question and hasn't seen this one yet. Do not mention this request.\n\n{context}\nQuestions already asked: {}\nNever repeat a previous question. Call quiz_ask_question exactly once with the prompt, the canonical answer, a concise explanation and (for multiple choice) options objects with text, correct and per-choice explanation, then end the turn without writing chat text.",
+            "[jpdf hidden quiz request]\nPrepare question {question_number} for this quiz attempt in the background. The user is still working on an earlier question and hasn't seen this one yet.\n\n{context}\nQuestions already asked: {}\nNever repeat a previous question. Use quiz_ask_question to return the question.",
             attempt.questions.len()
         );
         let result = self.ai_start_hidden_turn(
@@ -12670,7 +12685,7 @@ impl JpdfApp {
             );
         }
         let prompt = format!(
-            "[jpdf hidden quiz request]\nGrade the user's free-response answer to the current quiz question.\n\n{context}\nQuestion {}: {}\n{options_line}Correct answer: {}\nExplanation: {}\nUser's answer (attempt {attempt_number}): {answer}\n\nCall quiz_record_grade now with verdict \"correct\" or \"wrong\" (plus a short hint when wrong, never revealing the answer). Do not ask another question and do not write chat text; end the turn after the tool.",
+            "[jpdf hidden quiz request]\nGrade the user's free-response answer to the current quiz question.\n\n{context}\nQuestion {}: {}\n{options_line}Correct answer: {}\nExplanation: {}\nUser's answer (attempt {attempt_number}): {answer}\n\nUse quiz_record_grade with verdict \"correct\" or \"wrong\" (plus a short hint when wrong, never revealing the answer).",
             attempt.current + 1,
             question.prompt,
             question.answer,
@@ -13269,8 +13284,13 @@ impl JpdfApp {
         }
     }
 
-    fn ai_finalize_normal_workflow_turn(&mut self, conversation_id: &str, ctx: WorkflowTurnCtx) {
-        match ctx {
+    fn ai_finalize_normal_workflow_turn(
+        &mut self,
+        ctx: &egui::Context,
+        conversation_id: &str,
+        workflow: WorkflowTurnCtx,
+    ) {
+        match workflow {
             WorkflowTurnCtx::Presentation { draft } => {
                 if let Some(draft) = draft.filter(|draft| !draft.slides.is_empty()) {
                     let deck = Arc::new(PresentationDeck {
@@ -13285,6 +13305,7 @@ impl JpdfApp {
                         conversation_id,
                         &[workflow::presentation_history_item(&deck)],
                     );
+                    self.ai_delete_presentation_draft(conversation_id);
                     let progress = PresentationProgress::default();
                     self.ai_save_presentation_progress(conversation_id, &deck.id, &progress);
                     self.ai_set_pending_workflow(conversation_id, None);
@@ -13293,71 +13314,78 @@ impl JpdfApp {
                     self.ai_set_pending_workflow(conversation_id, Some(WorkflowKind::Presentation));
                 }
             }
-            WorkflowTurnCtx::QuizAuthor {
-                created_quiz_id,
-                attempt_id,
-            } => {
-                self.ai_commit_quiz_author_turn(conversation_id, created_quiz_id, attempt_id);
+            WorkflowTurnCtx::QuizAuthor { created_quiz_id } => {
+                self.ai_commit_quiz_author_turn(ctx, conversation_id, created_quiz_id, true);
             }
             _ => {}
         }
     }
 
-    fn ai_abort_normal_workflow_turn(&mut self, conversation_id: &str, ctx: WorkflowTurnCtx) {
-        match ctx {
+    fn ai_abort_normal_workflow_turn(
+        &mut self,
+        ctx: &egui::Context,
+        conversation_id: &str,
+        workflow: WorkflowTurnCtx,
+    ) {
+        match workflow {
             WorkflowTurnCtx::Presentation { .. } => {
                 self.ai_set_pending_workflow(conversation_id, Some(WorkflowKind::Presentation));
             }
-            WorkflowTurnCtx::QuizAuthor {
-                created_quiz_id,
-                attempt_id,
-            } => {
-                self.ai_commit_quiz_author_turn(conversation_id, created_quiz_id, attempt_id);
+            WorkflowTurnCtx::QuizAuthor { created_quiz_id } => {
+                self.ai_commit_quiz_author_turn(ctx, conversation_id, created_quiz_id, false);
             }
             _ => {}
         }
     }
 
-    /// Make an `@quiz` authoring turn's setup and its automatically started
-    /// first attempt (with question 1) visible once the turn ends.
+    /// Make an `@quiz` authoring turn's setup visible. On successful authoring,
+    /// the backend creates the first attempt and starts its first question as a
+    /// hidden turn instead of relying on the model to make a second tool call.
     fn ai_commit_quiz_author_turn(
         &mut self,
+        ctx: &egui::Context,
         conversation_id: &str,
         created_quiz_id: Option<String>,
-        attempt_id: Option<String>,
+        auto_start: bool,
     ) {
         let Some(quiz_id) = created_quiz_id else {
             self.ai_set_pending_workflow(conversation_id, Some(WorkflowKind::Quiz));
             return;
         };
-        let mut attempt_marker = None;
-        let mut orphan = None;
-        if let Some(attempt_id) = attempt_id {
-            let has_questions = self
-                .ai_quiz_attempts
-                .get(&attempt_id)
-                .is_some_and(|attempt| !attempt.questions.is_empty());
-            if has_questions {
-                if let Some(attempt) = self.ai_quiz_attempts.get_mut(&attempt_id) {
-                    attempt.pending = false;
-                    attempt.last_error = None;
-                    let updated = attempt.clone();
-                    self.ai_save_quiz_attempt(&updated);
-                }
-                attempt_marker = Some(attempt_id);
-            } else {
-                orphan = Some(attempt_id);
-            }
-        }
-        if let Some(attempt_id) = orphan {
-            self.ai_discard_quiz_attempt(conversation_id, &attempt_id);
-        }
         let mut items = vec![workflow::quiz_setup_history_item(&quiz_id)];
-        if let Some(attempt_id) = attempt_marker {
-            items.push(workflow::quiz_attempt_history_item(&quiz_id, &attempt_id));
+        let mut attempt_id = None;
+        if auto_start {
+            let id = format!(
+                "attempt-{}",
+                util::random_uuid_v4().unwrap_or_else(|_| format!("{}", util::now_unix_secs()))
+            );
+            let attempt = QuizAttempt {
+                id: id.clone(),
+                quiz_id: quiz_id.clone(),
+                conversation_id: conversation_id.to_string(),
+                created_at: util::now_unix_secs(),
+                status: QuizAttemptStatus::Active,
+                questions: Vec::new(),
+                current: 0,
+                pending: false,
+                last_error: None,
+            };
+            self.ai_quiz_attempts.insert(id.clone(), attempt.clone());
+            self.ai_save_quiz_attempt(&attempt);
+            items.push(workflow::quiz_attempt_history_item(&quiz_id, &id));
+            attempt_id = Some(id);
         }
         self.ai_append_local_history(conversation_id, &items);
         self.ai_set_pending_workflow(conversation_id, None);
+        if let Some(attempt_id) = attempt_id
+            && let Some(tab_id) = self
+                .ai_tabs
+                .iter()
+                .find(|(_, tab)| tab.conversation_id == conversation_id)
+                .map(|(id, _)| *id)
+        {
+            self.ai_start_quiz_next_question(ctx, tab_id, &attempt_id);
+        }
     }
 
     fn ai_poll_mark_jobs(&mut self) {
@@ -13463,6 +13491,7 @@ impl JpdfApp {
                                 .push(format!("Slide {}: {message}", current_len + offset + 1)),
                         }
                     }
+                    let mut saved_draft = None;
                     if !errors.is_empty() {
                         let _ = pending.reply.send(ToolReply::error(format!(
                             "Slides were not added. Fix these and call presentation_add_slides again:\n- {}",
@@ -13475,6 +13504,7 @@ impl JpdfApp {
                         let first = draft.slides.len() + 1;
                         let last = first + slides.len() - 1;
                         draft.slides.extend(slides);
+                        saved_draft = Some((tab.conversation_id.clone(), draft.clone()));
                         let range = if first == last {
                             format!("slide {first}")
                         } else {
@@ -13487,6 +13517,9 @@ impl JpdfApp {
                         let _ = pending.reply.send(ToolReply::error(
                             "The presentation draft is no longer active.",
                         ));
+                    }
+                    if let Some((conversation_id, draft)) = saved_draft {
+                        self.ai_save_presentation_draft(&conversation_id, &draft);
                     }
                 }
             }
@@ -13533,10 +13566,6 @@ impl JpdfApp {
                     WorkflowTurnCtx::QuizPrefetch { attempt_id, .. } if pending.prefetch => {
                         attempt_id == &pending.attempt_id
                     }
-                    WorkflowTurnCtx::QuizAuthor {
-                        attempt_id: Some(attempt_id),
-                        ..
-                    } if !pending.prefetch => attempt_id == &pending.attempt_id,
                     _ => false,
                 })
             });
@@ -13567,9 +13596,9 @@ impl JpdfApp {
                 self.ai_quiz_prefetched
                     .insert(pending.attempt_id.clone(), question);
                 self.ai_quiz_prefetch_errors.remove(&pending.attempt_id);
-                let _ = pending.reply.send(ToolReply::text(
-                    "Next question prepared in the background. It stays hidden until the current question resolves; end the turn without mentioning it.",
-                ));
+                let _ = pending
+                    .reply
+                    .send(ToolReply::text("Next question prepared."));
                 continue;
             }
             let updated = {
@@ -13592,7 +13621,7 @@ impl JpdfApp {
             };
             self.ai_save_quiz_attempt(&updated);
             let _ = pending.reply.send(ToolReply::text(format!(
-                "Question {} is now displayed in the quiz card. Do not repeat it in chat; end the turn.",
+                "Question {} is displayed in the quiz card.",
                 updated.questions.len()
             )));
         }
@@ -14104,30 +14133,36 @@ impl JpdfApp {
                     "deck-{}",
                     util::random_uuid_v4().unwrap_or_else(|_| format!("{}", util::now_unix_secs()))
                 );
-                let Some(tab) = self.ai_tabs.get_mut(&tab_id) else {
-                    let _ = reply.send(ToolReply::error("The AI conversation is no longer open."));
-                    return;
+                let created_draft = {
+                    let Some(tab) = self.ai_tabs.get_mut(&tab_id) else {
+                        let _ =
+                            reply.send(ToolReply::error("The AI conversation is no longer open."));
+                        return;
+                    };
+                    let Some(WorkflowTurnCtx::Presentation { draft }) = tab.workflow_turn.as_mut()
+                    else {
+                        let _ = reply.send(ToolReply::error(
+                            "presentation_start is only available in a @presentation turn.",
+                        ));
+                        return;
+                    };
+                    if draft.is_some() {
+                        let _ = reply.send(ToolReply::error(
+                            "A presentation draft is already started. Add slides with presentation_add_slides.",
+                        ));
+                        return;
+                    }
+                    let new_draft = PresentationDraft {
+                        id: deck_id,
+                        title: title.clone(),
+                        document_path: path,
+                        document_title: doc_title.clone(),
+                        slides: Vec::new(),
+                    };
+                    *draft = Some(new_draft.clone());
+                    new_draft
                 };
-                let Some(WorkflowTurnCtx::Presentation { draft }) = tab.workflow_turn.as_mut()
-                else {
-                    let _ = reply.send(ToolReply::error(
-                        "presentation_start is only available in a @presentation turn.",
-                    ));
-                    return;
-                };
-                if draft.is_some() {
-                    let _ = reply.send(ToolReply::error(
-                        "A presentation draft is already started. Add slides with presentation_add_slides.",
-                    ));
-                    return;
-                }
-                *draft = Some(PresentationDraft {
-                    id: deck_id,
-                    title: title.clone(),
-                    document_path: path,
-                    document_title: doc_title.clone(),
-                    slides: Vec::new(),
-                });
+                self.ai_save_presentation_draft(&conversation_id, &created_draft);
                 let _ = reply.send(ToolReply::text(format!(
                     "Presentation \"{title}\" started for \"{doc_title}\" ({pages} pages). Add 1-3 slides at a time with presentation_add_slides, then call presentation_finish."
                 )));
@@ -14197,7 +14232,7 @@ impl JpdfApp {
                 match summary {
                     Ok(count) => {
                         let _ = reply.send(ToolReply::text(format!(
-                            "Presentation finalized with {count} slide{}. The presentation tab opens when this turn ends; end with at most one short sentence.",
+                            "Presentation finalized with {count} slide{}. The presentation tab opens when this turn ends.",
                             if count == 1 { "" } else { "s" }
                         )));
                     }
@@ -14212,9 +14247,9 @@ impl JpdfApp {
                     .get(&tab_id)
                     .and_then(|tab| tab.workflow_turn.as_ref())
                 {
-                    Some(WorkflowTurnCtx::QuizAuthor {
-                        created_quiz_id, ..
-                    }) => (true, created_quiz_id.is_some()),
+                    Some(WorkflowTurnCtx::QuizAuthor { created_quiz_id }) => {
+                        (true, created_quiz_id.is_some())
+                    }
                     _ => (false, false),
                 };
                 if !is_author {
@@ -14251,28 +14286,19 @@ impl JpdfApp {
                 self.ai_quiz_setups.insert(quiz_id.clone(), setup.clone());
                 self.ai_save_quiz_setup(&setup);
                 if let Some(tab) = self.ai_tabs.get_mut(&tab_id)
-                    && let Some(WorkflowTurnCtx::QuizAuthor {
-                        created_quiz_id, ..
-                    }) = tab.workflow_turn.as_mut()
+                    && let Some(WorkflowTurnCtx::QuizAuthor { created_quiz_id }) =
+                        tab.workflow_turn.as_mut()
                 {
                     *created_quiz_id = Some(quiz_id);
                 }
                 let _ = reply.send(ToolReply::text(
-                    "Quiz setup created. Call quiz_ask_question exactly once now for question 1 of the automatically started first attempt (prompt, canonical answer, explanation, and options objects for multiple choice). The setup and question 1 will appear together when this turn ends. Don't write the question in chat; after the tool succeeds, write at most one short confirmation sentence and end the turn.",
+                    "Quiz setup created. The first attempt and question 1 will start when this turn ends.",
                 ));
             }
             "quiz_ask_question" => {
                 enum AskMode {
-                    Next {
-                        attempt_id: String,
-                    },
-                    Prefetch {
-                        attempt_id: String,
-                    },
-                    Author {
-                        quiz_id: String,
-                        attempt_id: Option<String>,
-                    },
+                    Next { attempt_id: String },
+                    Prefetch { attempt_id: String },
                 }
                 let workflow = self
                     .ai_tabs
@@ -14311,21 +14337,6 @@ impl JpdfApp {
                         }
                         AskMode::Prefetch { attempt_id }
                     }
-                    Some(WorkflowTurnCtx::QuizAuthor {
-                        created_quiz_id,
-                        attempt_id,
-                    }) => {
-                        let Some(quiz_id) = created_quiz_id else {
-                            let _ = reply.send(ToolReply::error(
-                                "Call quiz_create before quiz_ask_question for the first question.",
-                            ));
-                            return;
-                        };
-                        AskMode::Author {
-                            quiz_id,
-                            attempt_id,
-                        }
-                    }
                     Some(WorkflowTurnCtx::QuizGrade { .. }) => {
                         let _ = reply.send(ToolReply::error(
                             "quiz_ask_question isn't available while grading; only call quiz_record_grade.",
@@ -14334,7 +14345,7 @@ impl JpdfApp {
                     }
                     _ => {
                         let _ = reply.send(ToolReply::error(
-                            "quiz_ask_question is only available in a live quiz turn.",
+                            "quiz_ask_question is only available while a quiz question is being generated.",
                         ));
                         return;
                     }
@@ -14349,41 +14360,6 @@ impl JpdfApp {
                 let (attempt_id, prefetch) = match mode {
                     AskMode::Next { attempt_id } => (attempt_id, false),
                     AskMode::Prefetch { attempt_id } => (attempt_id, true),
-                    AskMode::Author {
-                        quiz_id,
-                        attempt_id,
-                    } => {
-                        if let Some(attempt_id) = attempt_id {
-                            (attempt_id, false)
-                        } else {
-                            let attempt_id = format!(
-                                "attempt-{}",
-                                util::random_uuid_v4()
-                                    .unwrap_or_else(|_| format!("{}", util::now_unix_secs()))
-                            );
-                            let attempt = QuizAttempt {
-                                id: attempt_id.clone(),
-                                quiz_id,
-                                conversation_id: conversation_id.clone(),
-                                created_at: util::now_unix_secs(),
-                                status: QuizAttemptStatus::Active,
-                                questions: Vec::new(),
-                                current: 0,
-                                pending: false,
-                                last_error: None,
-                            };
-                            self.ai_quiz_attempts
-                                .insert(attempt_id.clone(), attempt.clone());
-                            if let Some(tab) = self.ai_tabs.get_mut(&tab_id)
-                                && let Some(WorkflowTurnCtx::QuizAuthor {
-                                    attempt_id: slot, ..
-                                }) = tab.workflow_turn.as_mut()
-                            {
-                                *slot = Some(attempt_id.clone());
-                            }
-                            (attempt_id, false)
-                        }
-                    }
                 };
                 let Some(attempt) = self.ai_quiz_attempts.get(&attempt_id).cloned() else {
                     let _ = reply.send(ToolReply::error(
@@ -14416,9 +14392,7 @@ impl JpdfApp {
                     if prefetch {
                         self.ai_quiz_prefetched.insert(attempt_id.clone(), question);
                         self.ai_quiz_prefetch_errors.remove(&attempt_id);
-                        let _ = reply.send(ToolReply::text(
-                            "Next question prepared in the background. It stays hidden until the current question resolves; end the turn without mentioning it.",
-                        ));
+                        let _ = reply.send(ToolReply::text("Next question prepared."));
                     } else {
                         let updated = {
                             let Some(stored) = self.ai_quiz_attempts.get_mut(&attempt_id) else {
@@ -14434,7 +14408,7 @@ impl JpdfApp {
                         };
                         self.ai_save_quiz_attempt(&updated);
                         let _ = reply.send(ToolReply::text(format!(
-                            "Question {} is now displayed in the quiz card. Do not repeat it in chat; end the turn.",
+                            "Question {} is displayed in the quiz card.",
                             updated.questions.len()
                         )));
                     }
@@ -14555,9 +14529,9 @@ impl JpdfApp {
                 }
                 self.ai_save_quiz_attempt(&updated);
                 let message = if verdict == QuizVerdict::Correct {
-                    "Grade recorded: correct. End the turn; the next question is prepared separately."
+                    "Grade recorded: correct."
                 } else {
-                    "Grade recorded: wrong. Do not ask another question; the card shows Try again and Show answer."
+                    "Grade recorded: wrong."
                 };
                 let _ = reply.send(ToolReply::text(message));
             }
@@ -23696,6 +23670,26 @@ mod tests {
         );
         assert!((custom_scale(&tabs[&2]).unwrap() - 1.44).abs() < 1e-4);
         assert!((custom_scale(&tabs[&1]).unwrap() - zoomed).abs() < 1e-4);
+    }
+
+    #[test]
+    fn presentation_draft_round_trips_for_resume() {
+        let draft = PresentationDraft {
+            id: "deck-1".to_string(),
+            title: "Chapter 1".to_string(),
+            document_path: r"C:\Books\Mechanics.pdf".to_string(),
+            document_title: "Mechanics".to_string(),
+            slides: vec![PresentationSlide {
+                title: Some("Intro".to_string()),
+                explanation: "Start here.".to_string(),
+                page: 7,
+                overlays: Vec::new(),
+                focus: None,
+            }],
+        };
+        let raw = serde_json::to_string(&draft).unwrap();
+        let loaded: PresentationDraft = serde_json::from_str(&raw).unwrap();
+        assert_eq!(loaded, draft);
     }
 
     #[test]

@@ -1371,6 +1371,79 @@ mod tests {
             "{texts:?}"
         );
 
+        let mut pending_question = free_attempt.questions[0].clone();
+        pending_question.user_answer = Some("draft answer".to_string());
+        pending_question.verdict = None;
+        pending_question.revealed = false;
+        pending_question.feedback = None;
+        let pending_grade = QuizAttempt {
+            status: QuizAttemptStatus::Active,
+            questions: vec![pending_question.clone()],
+            current: 0,
+            pending: true,
+            last_error: None,
+            ..free_attempt.clone()
+        };
+        let texts = run(&pending_grade, false);
+        assert!(texts.iter().any(|text| text == "Your Answer:"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "draft answer"), "{texts:?}");
+        assert!(
+            texts.iter().any(|text| text == "Checking your answer"),
+            "{texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "Correct" || text == "Wrong"),
+            "ungraded answers never show a verdict: {texts:?}"
+        );
+
+        let mut failed_question = pending_question;
+        failed_question.user_answer = None;
+        let failed_grade = QuizAttempt {
+            status: QuizAttemptStatus::Active,
+            questions: vec![failed_question],
+            current: 0,
+            pending: false,
+            last_error: Some("The AI didn't grade that answer. Submit it again.".to_string()),
+            ..free_attempt.clone()
+        };
+        let texts = run(&failed_grade, false);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("didn't grade that answer")),
+            "{texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "Correct" || text == "Wrong" || text == "Checking your answer"),
+            "missing grades stay recoverable instead of faking a verdict: {texts:?}"
+        );
+
+        let missing_question = QuizAttempt {
+            status: QuizAttemptStatus::Active,
+            questions: Vec::new(),
+            current: 0,
+            pending: false,
+            last_error: Some(
+                "The AI didn't return a question. Press Next to try again.".to_string(),
+            ),
+            ..free_attempt
+        };
+        let texts = run(&missing_question, false);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("didn't return a question")),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "Next"),
+            "missing questions leave Next available for retry: {texts:?}"
+        );
+
         let mut empty = finished.clone();
         empty.status = QuizAttemptStatus::Active;
         empty.questions.clear();

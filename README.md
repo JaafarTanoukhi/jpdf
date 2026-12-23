@@ -245,7 +245,10 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   open in the workspace (never a library-only book), reading the pages and
   adding 1–4 slides at a time: each slide has a short Markdown/LaTeX chat
   explanation plus a page with temporary highlights (exact text or rectangles),
-  framed regions and notes. When it finishes, a temporary **AI presentation
+  framed regions and notes. Tool calls aren't capped — the AI can keep reading
+  and adding slides until it finishes or you press Stop — and in-progress drafts
+  are saved after each slide batch, so a failed/cancelled turn or restart can
+  resume the same deck on your next reply. When it finishes, a temporary **AI presentation
   tab** opens beside your chat in the active PDF pane with a robot icon instead
   of the crown/X (it can't be closed or dragged by hand and is never saved in
   your workspace or reading progress). Its temporary overlays belong only to
@@ -258,9 +261,11 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   can replay the same deck later. The presentation tab supports normal reading
   controls (scroll, zoom, rotate, selection).
 - **`@quiz`:** the AI asks for missing scope (at least the pages or concepts to
-  cover) before creating a quiz. When the first reply arrives the quiz card and
-  question 1 are already set up, and question 2 starts preparing in the
-  background (without any “preparing next question” indicator in the UI). The
+  cover) before creating a quiz. The quiz card and its first attempt start
+  together, and jpdf automatically generates question 1 in a hidden turn (no
+  reliance on the model remembering a second tool call); question 2 then starts
+  preparing in the background (without any "preparing next question" indicator
+  in the UI). The
   setup card keeps a permanent **Start quiz** button so you can start another
   endless attempt with the same title, scope and instructions at any time. Each
   attempt is an interactive card with free-text or multiple-choice answers (plus
@@ -345,10 +350,13 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   modified. Text-only models are not offered image tools. In a
   `@presentation` turn it also gets `presentation_start`,
   `presentation_add_slides` and `presentation_finish`; in `@quiz` it gets
-  `quiz_create`, and live attempt turns get `quiz_ask_question` and
-  `quiz_record_grade` with PDF page/region images for quiz questions. Workflow
+  `quiz_create`, while hidden question turns get `quiz_ask_question` and
+  hidden grading turns get `quiz_record_grade` with PDF page/region images for
+  quiz questions. Workflow
   and quiz turns only receive read-only PDF tools, so they can never navigate the
-  viewer or create highlights or notes.
+  viewer or create highlights or notes. Assistant prose on workflow-card turns
+  is suppressed by the transcript parser (reasoning/tool work stays under Worked),
+  and the agent loop has no artificial tool-call limit.
 - **Attachments beyond images:** the composer paperclip button opens a native
   multi-select file picker (All supported files / Images / Documents and text),
   and dropping files onto an active AI tab (or AI pop-out) attaches them too:
