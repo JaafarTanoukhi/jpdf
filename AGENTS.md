@@ -102,7 +102,7 @@ checkout.
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo check --all-targets          # must finish with 0 warnings
-cargo test -- --test-threads=1     # 237 tests: 221 lib + 7 engine + 6 perf + 3 real books
+cargo test -- --test-threads=1     # 238 tests: 222 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 8 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -436,7 +436,16 @@ footer row with a paperclip `Attach files` button, a model selector
 (`Provider / Model`, opens the grouped provider model popover above), a 28×28
 Clock `Conversations` icon button (opens the searchable conversations popover;
 no title text or chevron), and a 28×28 Primary Send / Secondary Stop action on
-the right. There is no provider/plan context line under the composer; only the
+the right. While a visible turn runs the footer keeps Stop and shows Steer
+(Primary Send icon, tooltip "Steer response (Enter)") beside it; accepted
+steers show as compact `surface_alt` "Steering" chips inside the composer until
+the agent appends them to history. `AgentJob.steer_rx` is a channel into the
+running normal turn; `agent::run` drains it before every model request and
+after a no-tool response before completing (never in the middle of a tool-call
+batch), appends each as a normal user input item, emits `SteerConsumed` +
+`HistoryUpdated`, and continues the same turn. Hidden quiz turns get no steer
+channel; `Stop` clears the turn, and any unconsumed steer is restored to the
+composer with a toast instead of being lost. There is no provider/plan context line under the composer; only the
 danger "This model doesn't accept images." warning appears below it when an
 image is attached to a text-only model.
 
@@ -897,7 +906,7 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/widgets.rs` | Standard components: `button`, `icon_button`, `rail_button`, `toolbar_button`, `segmented`, `scroll_layout_switch` (split Scroll button + direction dropdown), `switch`, `swatch_dot`, `menu_item`, `check_item`, `popover_frame`, `paint_truncated`, `paint_clamped`, width helpers. |
 | `src/icons.rs` | 24-unit vector icons painted with egui shapes (includes `Crown` for main tabs, `Robot` for the AI presentation tab and `AcademicCap` for the quiz loading indicator). Add new icons here (update `Icon::COUNT`). |
 | `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates, AI, and the AI providers subpage); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing; `+` starts a fresh unsaved AI chat tab on AI panes or opens the PDF picker on PDF tabs), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon for PDF panes; conversation-title top bar with AI transcript zoom and a quiet AI status bar on AI panes), AI chat UI/compact composer, click-to-view image lightbox modal, searchable conversations popover, deferred draft conversations + AI title tool, duplicate-tab sync, multi-kind attachment pipeline and chips, conversation lifecycle, agent-event and PDF-tool dispatch, modals; open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
-| `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction, attached-file block headers + persistence markers, local workflow item stripping/hidden prompt conversion), `agent.rs` (background turn loop with no artificial tool-round limit + tool round-trips, hidden first-turn title tool/event, extra workflow tools), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/layout-target/render/highlight worker, presentation slide target resolver and quiz image renderer + attachment text extraction), `tools.rs` (PDF tool schemas/prompt, title tool + sanitizer, presentation/quiz workflow tool schemas and prompts, custom instruction prompt helpers), `marks.rs` (persisted AI mark proposal groups and statuses), `workflow.rs` (presentation/quiz state structs, history marker types, workflow argument parsers and tests), `overlay.rs` (presentation slide overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
+| `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction, attached-file block headers + persistence markers, local workflow item stripping/hidden prompt conversion), `agent.rs` (background turn loop with no artificial tool-round limit + tool round-trips, mid-turn steer inbox checked at model-step boundaries, hidden first-turn title tool/event, extra workflow tools), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/layout-target/render/highlight worker, presentation slide target resolver and quiz image renderer + attachment text extraction), `tools.rs` (PDF tool schemas/prompt, title tool + sanitizer, presentation/quiz workflow tool schemas and prompts, custom instruction prompt helpers), `marks.rs` (persisted AI mark proposal groups and statuses), `workflow.rs` (presentation/quiz state structs, history marker types, workflow argument parsers and tests), `overlay.rs` (presentation slide overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
 | `src/ai_workflow_ui.rs` | `@presentation` and `@quiz` transcript cards (presentation Previous/Next/Done/Replay card, permanent Start quiz setup card, interactive quiz attempt card with inline Markdown/math option rows, instant local MC grading, Skip, Try again / Show answer / per-choice review, Previous/Next/Finish quiz, collapsed one-row finished summary + View Attempt/Hide attempt review, robot+academic-cap loading animation) plus `QuizInputDraft`. |
 | `src/ai_ui.rs` | AI transcript parser (`parse_history`, splitting attached-file blocks into chips, workflow cards and hidden turns, structurally suppressing assistant prose on workflow-card turns while keeping reasoning/tool work logs, stripping DSML), inline/block Markdown + LaTeX math renderer (nested emphasis/escapes/links/code/lists/quotes/tables/centered math/wrap-anywhere), plain-text wrapper for user answers, background PNG decode + bounded LRU thumbnail texture cache with clickable thumbnails, model picker row, tool-name formatting. |
 | `src/find.rs` | Browser-style find: floating find bar UI, global find state (focused tab or visible tabs when unfocused), PDF text corpus/match tracking, AI visible-message matching, PDF/AI highlight helpers, matcher utilities and tests. |

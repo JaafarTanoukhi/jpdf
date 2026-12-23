@@ -5,7 +5,7 @@
 //! Every colour, font, radius and measurement comes from `crate::theme` and
 //! `crate::widgets`; see `docs/UI_DESIGN.md` before adding or changing UI.
 
-use crate::ai::agent::{self, AgentBackend, AgentEvent, AgentJob, UserInput};
+use crate::ai::agent::{self, AgentBackend, AgentEvent, AgentJob, SteerMessage, UserInput};
 use crate::ai::chatgpt;
 use crate::ai::go_provider::{self, GoUsage};
 use crate::ai::marks::{AiMarkProposal, AiMarkProposalItem, AiMarkStatus};
@@ -1303,6 +1303,10 @@ struct AiTab {
     workflow_turn: Option<WorkflowTurnCtx>,
     /// True while a hidden workflow turn (quiz grading/question) runs.
     active_turn_hidden: bool,
+    /// Inbox for steering the visible running turn at the next model boundary.
+    steer_tx: Option<Sender<SteerMessage>>,
+    /// Steers accepted by the current turn but not yet appended to history.
+    pending_steers: Vec<SteerMessage>,
 }
 
 impl AiTab {
@@ -1347,6 +1351,8 @@ impl AiTab {
             mention_suppressed: false,
             workflow_turn: None,
             active_turn_hidden: false,
+            steer_tx: None,
+            pending_steers: Vec::new(),
         }
     }
 
@@ -1368,6 +1374,11 @@ impl AiTab {
     /// stay invisible.
     fn user_running(&self) -> bool {
         self.running() && !self.quiz_prefetching()
+    }
+
+    /// True while a visible turn can accept mid-turn steering messages.
+    fn can_steer(&self) -> bool {
+        self.running() && !self.active_turn_hidden && self.steer_tx.is_some()
     }
 
     /// Another tab showing the same conversation (own composer/scroll/zoom).
@@ -1410,6 +1421,8 @@ impl AiTab {
             mention_suppressed: false,
             workflow_turn: None,
             active_turn_hidden: false,
+            steer_tx: None,
+            pending_steers: Vec::new(),
         }
     }
 }
@@ -1684,6 +1697,7 @@ pub struct JpdfApp {
     ai_pending_attachments: Vec<PendingAttachment>,
     ai_next_attachment_id: u64,
     ai_next_turn_id: u64,
+    ai_next_steer_id: u64,
     ai_presentation_progress: HashMap<String, PresentationProgress>,
     ai_presentation_drafts: HashMap<String, PresentationDraft>,
     ai_quiz_setups: HashMap<String, QuizSetup>,
@@ -1864,6 +1878,7 @@ impl JpdfApp {
             ai_pending_attachments: Vec::new(),
             ai_next_attachment_id: 1,
             ai_next_turn_id: 1,
+            ai_next_steer_id: 1,
             ai_presentation_progress: HashMap::new(),
             ai_presentation_drafts: HashMap::new(),
             ai_quiz_setups: HashMap::new(),
@@ -10828,7 +10843,93 @@ impl JpdfApp {
             .filter(|v| v.is_finite())
     }
 
+    fn ai_steer_message(&mut self, ctx: &egui::Context, tab_id: TabId) {
+        let Some(tab) = self.ai_tabs.get(&tab_id) else {
+            return;
+        };
+        if !tab.can_steer() || tab.pending_region.is_some() {
+            return;
+        }
+        let provider = tab.provider;
+        let model = tab.model.clone();
+        let supports_images = self
+            .ai_model_info(provider, &model)
+            .map(|info| info.supports_images)
+            .unwrap_or(true);
+        let text = tab.composer_text.trim().to_string();
+        let has_content =
+            !text.is_empty() || !tab.composer_images.is_empty() || !tab.composer_files.is_empty();
+        if !has_content {
+            return;
+        }
+        if tab
+            .composer_files
+            .iter()
+            .any(|file| matches!(file.state, ComposerFileState::Reading))
+        {
+            return;
+        }
+        if !supports_images && !tab.composer_images.is_empty() {
+            if let Some(tab) = self.ai_tabs.get_mut(&tab_id) {
+                tab.error = Some(
+                    "The selected model doesn't accept images. Choose a vision-capable model or remove the image."
+                        .to_string(),
+                );
+                tab.error_usage_limit = false;
+            }
+            return;
+        }
+        let images = tab.composer_images.clone();
+        let files: Vec<FileAttachment> = tab
+            .composer_files
+            .iter()
+            .filter_map(|file| match &file.state {
+                ComposerFileState::Ready(attachment) => Some(attachment.clone()),
+                ComposerFileState::Reading => None,
+            })
+            .collect();
+        let message = SteerMessage {
+            id: self.ai_next_steer_id,
+            input: UserInput {
+                text,
+                images,
+                files,
+            },
+        };
+        let sent = self
+            .ai_tabs
+            .get_mut(&tab_id)
+            .and_then(|tab| {
+                let tx = tab.steer_tx.clone()?;
+                tx.send(message.clone()).ok()?;
+                tab.pending_steers.push(message);
+                tab.composer_text.clear();
+                tab.composer_images.clear();
+                tab.composer_files.clear();
+                tab.mention = None;
+                tab.mention_index = 0;
+                tab.mention_suppressed = false;
+                tab.error = None;
+                tab.error_usage_limit = false;
+                tab.scroll_to_bottom = true;
+                Some(())
+            })
+            .is_some();
+        if sent {
+            self.ai_next_steer_id += 1;
+            ctx.request_repaint();
+        } else {
+            self.set_toast(
+                "The response is finishing; press Send to send your message.".to_string(),
+            );
+        }
+    }
+
     fn ai_send_message(&mut self, ctx: &egui::Context, tab_id: TabId) {
+        if self.ai_tabs.get(&tab_id).is_some_and(AiTab::can_steer) {
+            self.ai_steer_message(ctx, tab_id);
+            return;
+        }
         let Some(snapshot) = self.ai_tabs.get(&tab_id) else {
             return;
         };
@@ -10868,6 +10969,7 @@ impl JpdfApp {
         let pending_mode = self.ai_pending_workflows.get(&conversation_id).copied();
         let pending_draft = self.ai_presentation_drafts.get(&conversation_id).cloned();
         let turn_id = self.ai_next_turn_id;
+        let (steer_tx, steer_rx) = mpsc::channel();
         let job_info = {
             let Some(tab) = self.ai_tabs.get_mut(&tab_id) else {
                 return;
@@ -10935,6 +11037,8 @@ impl JpdfApp {
                     created_quiz_id: None,
                 },
             });
+            tab.steer_tx = Some(steer_tx);
+            tab.pending_steers.clear();
             tab.scroll_to_bottom = true;
             let suggest_title = !tab.saved;
             (
@@ -10950,6 +11054,7 @@ impl JpdfApp {
                 files,
                 explicit_mode,
                 workflow_mode,
+                steer_rx,
             )
         };
         self.ai_next_turn_id += 1;
@@ -10966,6 +11071,7 @@ impl JpdfApp {
             files,
             explicit_mode,
             workflow_mode,
+            steer_rx,
         ) = job_info;
         self.ai_unspawn_pending_marks(&conversation_id);
         if explicit_mode.is_some() {
@@ -11027,6 +11133,7 @@ impl JpdfApp {
                 images,
                 files,
             }),
+            steer_rx: Some(steer_rx),
             cancel,
             events: self.ai_tx.clone(),
             wake: Arc::new(move || wake_ctx.request_repaint()),
@@ -11428,6 +11535,17 @@ impl JpdfApp {
                         .insert(call_id.clone(), (summary.clone(), is_error));
                 }
             }
+            AgentEvent::SteerConsumed {
+                conversation_id,
+                turn_id,
+                steer_id,
+            } => {
+                for tab in self.ai_tabs.values_mut().filter(|tab| {
+                    tab.conversation_id == conversation_id && tab.active_turn_id == Some(turn_id)
+                }) {
+                    tab.pending_steers.retain(|steer| steer.id != steer_id);
+                }
+            }
             AgentEvent::TitleSuggested {
                 conversation_id,
                 turn_id: _,
@@ -11504,10 +11622,11 @@ impl JpdfApp {
                     .map(|history| Arc::new(ai_ui::parse_history(history)));
                 let mut any_tab = false;
                 let mut workflow_ctx = None;
-                for tab in self
+                let mut leftover_steers = Vec::new();
+                for (tab_id, tab) in self
                     .ai_tabs
-                    .values_mut()
-                    .filter(|tab| tab.conversation_id == conversation_id)
+                    .iter_mut()
+                    .filter(|(_, tab)| tab.conversation_id == conversation_id)
                 {
                     any_tab = true;
                     let had_live = tab.active_turn_id == Some(turn_id);
@@ -11521,6 +11640,11 @@ impl JpdfApp {
                         tab.active_turn_id = None;
                         tab.live = None;
                         tab.active_turn_hidden = false;
+                        tab.steer_tx = None;
+                        if !tab.pending_steers.is_empty() {
+                            leftover_steers
+                                .push((*tab_id, std::mem::take(&mut tab.pending_steers)));
+                        }
                         workflow_ctx = tab.workflow_turn.take();
                         if !was_hidden {
                             tab.focus_composer_frames = 1;
@@ -11541,6 +11665,7 @@ impl JpdfApp {
                         self.ai_finalize_normal_workflow_turn(ctx, &conversation_id, workflow);
                     }
                 }
+                self.ai_restore_leftover_steers(leftover_steers);
                 self.ai_release_pdf_cache_if_idle();
             }
             AgentEvent::Failed {
@@ -11552,7 +11677,8 @@ impl JpdfApp {
             } => {
                 let mut workflow_ctx = None;
                 let mut hidden_failure = None;
-                for tab in self.ai_tabs.values_mut().filter(|tab| {
+                let mut leftover_steers = Vec::new();
+                for (tab_id, tab) in self.ai_tabs.iter_mut().filter(|(_, tab)| {
                     tab.conversation_id == conversation_id && tab.active_turn_id == Some(turn_id)
                 }) {
                     let was_hidden = tab.active_turn_hidden;
@@ -11560,6 +11686,10 @@ impl JpdfApp {
                     tab.active_turn_id = None;
                     tab.live = None;
                     tab.active_turn_hidden = false;
+                    tab.steer_tx = None;
+                    if !tab.pending_steers.is_empty() {
+                        leftover_steers.push((*tab_id, std::mem::take(&mut tab.pending_steers)));
+                    }
                     workflow_ctx = tab.workflow_turn.take();
                     if was_hidden {
                         hidden_failure = Some(message.clone());
@@ -11577,6 +11707,7 @@ impl JpdfApp {
                         self.ai_abort_normal_workflow_turn(ctx, &conversation_id, workflow);
                     }
                 }
+                self.ai_restore_leftover_steers(leftover_steers);
                 self.ai_release_pdf_cache_if_idle();
             }
             AgentEvent::Cancelled {
@@ -11585,7 +11716,8 @@ impl JpdfApp {
             } => {
                 let mut workflow_ctx = None;
                 let mut was_hidden = false;
-                for tab in self.ai_tabs.values_mut().filter(|tab| {
+                let mut leftover_steers = Vec::new();
+                for (tab_id, tab) in self.ai_tabs.iter_mut().filter(|(_, tab)| {
                     tab.conversation_id == conversation_id && tab.active_turn_id == Some(turn_id)
                 }) {
                     was_hidden = tab.active_turn_hidden;
@@ -11593,6 +11725,10 @@ impl JpdfApp {
                     tab.active_turn_id = None;
                     tab.live = None;
                     tab.active_turn_hidden = false;
+                    tab.steer_tx = None;
+                    if !tab.pending_steers.is_empty() {
+                        leftover_steers.push((*tab_id, std::mem::take(&mut tab.pending_steers)));
+                    }
                     workflow_ctx = tab.workflow_turn.take();
                     if !was_hidden {
                         tab.focus_composer_frames = 1;
@@ -11605,9 +11741,46 @@ impl JpdfApp {
                         self.ai_abort_normal_workflow_turn(ctx, &conversation_id, workflow);
                     }
                 }
+                self.ai_restore_leftover_steers(leftover_steers);
                 self.ai_release_pdf_cache_if_idle();
             }
         }
+    }
+
+    fn ai_restore_leftover_steers(&mut self, leftovers: Vec<(TabId, Vec<SteerMessage>)>) {
+        if leftovers.is_empty() {
+            return;
+        }
+        let mut next_file_id = self.ai_next_attachment_id;
+        for (tab_id, steers) in leftovers {
+            let Some(tab) = self.ai_tabs.get_mut(&tab_id) else {
+                continue;
+            };
+            for steer in steers {
+                let text = steer.input.text.trim();
+                if !text.is_empty() {
+                    if !tab.composer_text.trim().is_empty() {
+                        tab.composer_text.push('\n');
+                    }
+                    tab.composer_text.push_str(text);
+                }
+                tab.composer_images.extend(steer.input.images);
+                for attachment in steer.input.files {
+                    tab.composer_files.push(ComposerFile {
+                        id: next_file_id,
+                        name: attachment.name.clone(),
+                        state: ComposerFileState::Ready(attachment),
+                    });
+                    next_file_id += 1;
+                }
+            }
+            tab.scroll_to_bottom = true;
+        }
+        self.ai_next_attachment_id = next_file_id;
+        self.set_toast(
+            "The response finished before your steer was applied. Press Send to continue."
+                .to_string(),
+        );
     }
 
     /// Drop the AI PDF worker's parsed document once no turn is running.
@@ -12471,6 +12644,8 @@ impl JpdfApp {
         tab.live = None;
         tab.active_turn_hidden = true;
         tab.workflow_turn = Some(workflow_ctx);
+        tab.steer_tx = None;
+        tab.pending_steers.clear();
         tab.scroll_to_bottom = false;
         tab.focus_composer_frames = 0;
         tab.tool_feedback.clear();
@@ -12509,6 +12684,7 @@ impl JpdfApp {
             read_only_pdf_tools: true,
             history: (*history).clone(),
             user_input: None,
+            steer_rx: None,
             cancel,
             events: self.ai_tx.clone(),
             wake: Arc::new(move || wake_ctx.request_repaint()),
@@ -14972,6 +15148,14 @@ impl JpdfApp {
                     && !files_reading
                     && images_ok
                     && has_content;
+                let steerable = tab.can_steer();
+                let can_steer = ready
+                    && steerable
+                    && tab.pending_region.is_none()
+                    && !files_reading
+                    && images_ok
+                    && has_content;
+                let enter_submits = if running { can_steer } else { can_send };
                 let mut send_enter = false;
                 let mut model_open = tab.model_menu_open;
                 let mut effort_open = tab.effort_menu_open;
@@ -14991,6 +15175,34 @@ impl JpdfApp {
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
+                        if !tab.pending_steers.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                for steer in &tab.pending_steers {
+                                    Frame::NONE
+                                        .fill(pal.surface_alt)
+                                        .stroke(Stroke::new(1.0, pal.hairline_soft))
+                                        .corner_radius(CornerRadius::same(4))
+                                        .inner_margin(Margin::symmetric(8, 4))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                ui.label(
+                                                    RichText::new("Steering")
+                                                        .font(fonts::ui_medium(11.0))
+                                                        .color(pal.muted),
+                                                );
+                                                ui.label(
+                                                    RichText::new(steer_preview(&steer.input))
+                                                        .font(fonts::ui(12.0))
+                                                        .color(pal.text),
+                                                );
+                                            });
+                                        });
+                                }
+                            });
+                            ui.add_space(6.0);
+                        }
                         if !tab.composer_images.is_empty()
                             || !tab.composer_files.is_empty()
                             || tab.pending_region.is_some()
@@ -15212,7 +15424,7 @@ impl JpdfApp {
                                 }
                             }
                         }
-                        if was_focused && can_send && response.has_focus() {
+                        if was_focused && enter_submits && response.has_focus() {
                             send_enter = ui.input_mut(|input| {
                                 if input.key_pressed(Key::Enter) && !input.modifiers.shift {
                                     input.consume_key(Modifiers::NONE, Key::Enter);
@@ -15227,7 +15439,12 @@ impl JpdfApp {
                         let model_label_w = text_width(ui, &model_label, fonts::ui(12.5));
                         let effort_label_w =
                             show_effort.then(|| text_width(ui, &effort_label, fonts::ui(12.5)));
-                        let footer = composer_footer_layout(row_w, model_label_w, effort_label_w);
+                        let footer = composer_footer_layout_with_actions(
+                            row_w,
+                            model_label_w,
+                            effort_label_w,
+                            steerable,
+                        );
                         let (row_rect, _) = ui.allocate_exact_size(
                             vec2(row_w, COMPOSER_CONTROL_SIZE),
                             Sense::hover(),
@@ -15352,6 +15569,29 @@ impl JpdfApp {
                             }
                             history_anchor = Some(resp);
                         }
+                        if footer.stop_w > 0.0 {
+                            let rect = Rect::from_min_size(
+                                origin + vec2(footer.stop_x, 0.0),
+                                vec2(COMPOSER_CONTROL_SIZE, COMPOSER_CONTROL_SIZE),
+                            );
+                            let mut child = ui.new_child(
+                                UiBuilder::new()
+                                    .max_rect(rect)
+                                    .layout(Layout::left_to_right(Align::Center)),
+                            );
+                            if compact_action_button(
+                                &mut child,
+                                pal,
+                                Icon::Stop,
+                                "Stop",
+                                ButtonKind::Secondary,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                actions.push(Action::Stop);
+                            }
+                        }
                         if footer.send_w > 0.0 {
                             let rect = Rect::from_min_size(
                                 origin + vec2(footer.send_x, 0.0),
@@ -15363,7 +15603,20 @@ impl JpdfApp {
                                     .layout(Layout::left_to_right(Align::Center)),
                             );
                             if running {
-                                if compact_action_button(
+                                if steerable && footer.stop_w > 0.0 {
+                                    if compact_action_button(
+                                        &mut child,
+                                        pal,
+                                        Icon::Send,
+                                        "Steer response (Enter)",
+                                        ButtonKind::Primary,
+                                        can_steer,
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(Action::Send);
+                                    }
+                                } else if compact_action_button(
                                     &mut child,
                                     pal,
                                     Icon::Stop,
@@ -22975,14 +23228,26 @@ struct ComposerFooterLayout {
     effort_w: f32,
     conversation_x: f32,
     conversation_w: f32,
+    stop_x: f32,
+    stop_w: f32,
     send_x: f32,
     send_w: f32,
 }
 
+#[cfg(test)]
 fn composer_footer_layout(
     width: f32,
     model_label_w: f32,
     effort_label_w: Option<f32>,
+) -> ComposerFooterLayout {
+    composer_footer_layout_with_actions(width, model_label_w, effort_label_w, false)
+}
+
+fn composer_footer_layout_with_actions(
+    width: f32,
+    model_label_w: f32,
+    effort_label_w: Option<f32>,
+    has_stop: bool,
 ) -> ComposerFooterLayout {
     let width = width.max(0.0);
     let mut layout = ComposerFooterLayout::default();
@@ -22991,7 +23256,15 @@ fn composer_footer_layout(
     }
     layout.send_w = COMPOSER_CONTROL_SIZE;
     layout.send_x = width - COMPOSER_CONTROL_SIZE;
-    let left_end = layout.send_x - COMPOSER_SEND_GAP;
+    let mut left_end = layout.send_x - COMPOSER_SEND_GAP;
+    if has_stop {
+        let stop_x = layout.send_x - COMPOSER_CONTROL_GAP - COMPOSER_CONTROL_SIZE;
+        if stop_x >= 0.0 {
+            layout.stop_x = stop_x;
+            layout.stop_w = COMPOSER_CONTROL_SIZE;
+            left_end = stop_x - COMPOSER_SEND_GAP;
+        }
+    }
     if left_end < COMPOSER_CONTROL_SIZE {
         return layout;
     }
@@ -23027,6 +23300,24 @@ fn composer_footer_layout(
         layout.model_w = model_natural.min(remaining);
     }
     layout
+}
+
+fn steer_preview(input: &UserInput) -> String {
+    let text = input.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let source = if !text.is_empty() {
+        text
+    } else if let Some(file) = input.files.first() {
+        format!("[{}]", file.name)
+    } else if !input.images.is_empty() {
+        "[Image]".to_string()
+    } else {
+        String::new()
+    };
+    let mut preview: String = source.chars().take(72).collect();
+    if source.chars().count() > 72 {
+        preview.push('…');
+    }
+    preview
 }
 
 fn paint_composer_selector_button(
@@ -24829,6 +25120,17 @@ mod tests {
             wide.conversation_x + wide.conversation_w <= wide.send_x - COMPOSER_SEND_GAP + 0.001
         );
         assert!(wide.model_x + wide.model_w <= wide.conversation_x);
+        let running = composer_footer_layout_with_actions(744.0, 160.0, None, true);
+        assert_eq!(running.stop_w, 28.0);
+        assert_eq!(running.send_w, 28.0);
+        assert_eq!(
+            running.stop_x + running.stop_w + COMPOSER_CONTROL_GAP,
+            running.send_x
+        );
+        assert!(
+            running.conversation_x + running.conversation_w
+                <= running.stop_x - COMPOSER_SEND_GAP + 0.001
+        );
 
         // Half-split pane: the Clock button still fits and the model slot takes
         // the remaining room (truncating its label in paint).

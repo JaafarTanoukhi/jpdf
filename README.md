@@ -324,12 +324,17 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   follow-up request if it skipped the title tool), then the conversation is saved
   to history with that title (empty or failed drafts never clutter history).
   Every model call
-  is streamed and can be stopped mid-answer. The compact composer footer holds
+  is streamed and can be stopped mid-answer. While a visible turn is running you
+  can also type a follow-up and press **Enter** or the **Steer** button: it is
+  queued in the composer as a Steering chip and delivered to the model at the
+  next safe step boundary (before the next model request or after a tool batch),
+  so you can redirect a long answer or presentation without stopping it. The
+  compact composer footer holds
   the paperclip **Attach files** button, the model selector (provider / model,
   grouped by provider), the effort selector when the selected model reports
   effort levels (Auto or a provider value such as Low/High/Max, persisted per
   conversation and synced across its tabs) and a Clock **Conversations** button,
-  plus Send/Stop. The
+  plus Send/Stop (or Stop + Steer while running). The
   **Conversations** popover has a live search field over conversation titles and
   full message text (a local SQLite index, updated as messages are saved) with
   title matches ranked first and muted content snippets; rows have aligned
@@ -407,7 +412,7 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 | `Enter` / `Shift`+`Enter` / `F3` / `Shift`+`F3` | Next / previous find match (wraps around) |
 | `V` / `N` / `P` / `R` | Select / Note / Marker / Ask AI region tool |
 | `A` | Open the AI chat tab for the active book |
-| `Enter` / `Shift`+`Enter` | Send an AI message / insert a newline in the composer |
+| `Enter` / `Shift`+`Enter` | Send an AI message — or steer the running response at the next model step — / insert a newline in the composer |
 | `Up` / `Down` / `Enter` / `Esc` | Move the highlight / open the highlighted conversation / close the Conversations popover |
 | `Ctrl`+`Z` | Undo mark, zoom, navigation, layout, rotation or tab selection |
 | `Ctrl`+`Y` / `Ctrl`+`Shift`+`Z` | Redo |

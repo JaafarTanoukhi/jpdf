@@ -1021,7 +1021,10 @@ all-caps); concrete numerals for page counts.
   truncated 12 px `ui_medium` name, muted 11 px kind/size caption and 28 px X
   "Remove attachment"; PDFs extracting show `Reading "<name>"…` and disable Send
   until ready), a multiline 13 px text box ("Ask about this book", 2 rows), and
-  a compact 28 px footer row. There is no provider/plan context line. Footer
+  a compact 28 px footer row. Pending steering messages appear at the top of the
+  container as `surface_alt` chips with a muted `ui_medium` "Steering" label and
+  a truncated 72-character preview; they disappear when the agent consumes them
+  and appear as normal user bubbles in the transcript. There is no provider/plan context line. Footer
   left: 28×28
   `Paperclip` "Attach files" icon button (native multi-select dialog: All
   supported files / Images / Documents and text; disabled while a turn runs), a
@@ -1044,7 +1047,10 @@ all-caps); concrete numerals for page counts.
   (tooltip "Conversations"; opens the conversations popover above; no title
   text or chevron). Footer right: 28×28 Primary Send (signal accent,
   tooltip "Send", disabled accent_soft/faint) or Secondary Stop (tooltip "Stop")
-  while a turn runs. There is no new-chat `+` in the composer; New chat lives at
+  while a turn runs. For a visible running turn the footer reserves two right
+  slots: Secondary Stop beside a Primary Send-icon Steer button (tooltip "Steer
+  response (Enter)", disabled when the composer is empty or attachments are not
+  ready); hidden quiz turns keep a single Stop. There is no new-chat `+` in the composer; New chat lives at
   the bottom of the conversations popover. Widths adapt and
   labels truncate so narrow 840×560 windows and split panes never clip. Below
   the footer, only danger "This model doesn't accept images." appears when an

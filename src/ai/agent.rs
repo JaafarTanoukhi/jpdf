@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -24,6 +24,14 @@ pub struct UserInput {
     pub text: String,
     pub images: Vec<ImageAttachment>,
     pub files: Vec<FileAttachment>,
+}
+
+/// A message the user sends while the current turn is still running. The agent
+/// appends it to history at the next safe model-step boundary.
+#[derive(Clone, Debug)]
+pub struct SteerMessage {
+    pub id: u64,
+    pub input: UserInput,
 }
 
 pub struct AgentBackend {
@@ -55,6 +63,8 @@ pub struct AgentJob {
     pub read_only_pdf_tools: bool,
     pub history: Vec<Value>,
     pub user_input: Option<UserInput>,
+    /// Mid-turn steering inbox (visible turns only); checked at step boundaries.
+    pub steer_rx: Option<Receiver<SteerMessage>>,
     pub cancel: CancelToken,
     pub events: Sender<AgentEvent>,
     pub wake: Arc<dyn Fn() + Send + Sync>,
@@ -108,6 +118,11 @@ pub enum AgentEvent {
         conversation_id: String,
         turn_id: u64,
         title: String,
+    },
+    SteerConsumed {
+        conversation_id: String,
+        turn_id: u64,
+        steer_id: u64,
     },
     Completed {
         conversation_id: String,
@@ -386,6 +401,34 @@ fn request_fallback_title(
     tools::sanitize_generated_title(&responses::response_text(&response))
 }
 
+fn append_pending_steers(
+    steer_rx: &Option<Receiver<SteerMessage>>,
+    history: &mut Vec<Value>,
+    sink: &EventSink<'_>,
+) -> bool {
+    let Some(rx) = steer_rx else {
+        return false;
+    };
+    let mut added = false;
+    while let Ok(steer) = rx.try_recv() {
+        history.push(responses::user_input_item(
+            &steer.input.text,
+            &steer.input.images,
+            &steer.input.files,
+        ));
+        let _ = sink.send(AgentEvent::SteerConsumed {
+            conversation_id: sink.conversation_id.to_string(),
+            turn_id: sink.turn_id,
+            steer_id: steer.id,
+        });
+        added = true;
+    }
+    if added {
+        let _ = sink.history(history);
+    }
+    added
+}
+
 /// Run one user turn to completion on a background thread.
 pub fn run(job: AgentJob) {
     let AgentJob {
@@ -400,6 +443,7 @@ pub fn run(job: AgentJob) {
         read_only_pdf_tools,
         mut history,
         user_input,
+        steer_rx,
         cancel,
         events,
         wake,
@@ -452,6 +496,7 @@ pub fn run(job: AgentJob) {
             sink.cancelled();
             return;
         }
+        let _ = append_pending_steers(&steer_rx, &mut history, &sink);
         let config = match resolve_request(&backend, &session_id) {
             Ok(config) => config,
             Err(error) => {
@@ -556,6 +601,9 @@ pub fn run(job: AgentJob) {
             return;
         }
         if tool_calls.is_empty() {
+            if append_pending_steers(&steer_rx, &mut history, &sink) {
+                continue;
+            }
             if suggest_title && !title_emitted && !cancel.is_cancelled() {
                 let context = title_context
                     .as_deref()
@@ -807,6 +855,7 @@ mod tests {
                     text: "extra notes".to_string(),
                 }],
             }),
+            steer_rx: None,
             cancel,
             events: tx,
             wake: Arc::new(|| {}),
@@ -926,6 +975,7 @@ mod tests {
                 images: Vec::new(),
                 files: Vec::new(),
             }),
+            steer_rx: None,
             cancel: CancelToken::new(),
             events: tx,
             wake: Arc::new(|| {}),
@@ -961,6 +1011,95 @@ mod tests {
                 "tools must stay available on every request: {parsed}"
             );
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn steer_message_lands_between_tool_rounds() {
+        let first = sse_completed(serde_json::json!({
+            "id": "resp_steer_1",
+            "status": "completed",
+            "output": [
+                {"type": "function_call", "id": "fc_s", "call_id": "call_s", "name": "get_outline", "arguments": "{}"}
+            ]
+        }));
+        let second = sse_completed(serde_json::json!({
+            "id": "resp_steer_2",
+            "status": "completed",
+            "output": [
+                {"type": "message", "id": "msg_s", "role": "assistant", "content": [{"type": "output_text", "text": "Switched focus."}]}
+            ]
+        }));
+        let server = MockServer::start(vec![first, second]);
+        let (store, dir) = temp_store("steer");
+        let (tx, rx) = mpsc::channel();
+        let (steer_tx, steer_rx) = mpsc::channel();
+        let job = AgentJob {
+            turn_id: 10,
+            conversation_id: "conv_steer".to_string(),
+            backend: AgentBackend {
+                provider: ProviderId::OpenCodeGo,
+                model: "test-model".to_string(),
+                reasoning_effort: String::new(),
+                store,
+                chatgpt_endpoints: None,
+                go_url_override: Some(server.url.clone()),
+            },
+            session_id: "ses_test".to_string(),
+            instructions: "Be helpful.".to_string(),
+            supports_images: false,
+            suggest_title: false,
+            extra_tools: Vec::new(),
+            read_only_pdf_tools: true,
+            history: Vec::new(),
+            user_input: Some(UserInput {
+                text: "Explain the book.".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+            }),
+            steer_rx: Some(steer_rx),
+            cancel: CancelToken::new(),
+            events: tx,
+            wake: Arc::new(|| {}),
+        };
+        let worker = std::thread::spawn(move || run(job));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut consumed = None;
+        let mut completed = false;
+        while Instant::now() < deadline && !completed {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(AgentEvent::ToolRequest { reply, .. }) => {
+                    steer_tx
+                        .send(SteerMessage {
+                            id: 7,
+                            input: UserInput {
+                                text: "Focus on chapter 2 instead.".to_string(),
+                                images: Vec::new(),
+                                files: Vec::new(),
+                            },
+                        })
+                        .unwrap();
+                    reply.send(ToolReply::text("outline")).unwrap();
+                }
+                Ok(AgentEvent::SteerConsumed { steer_id, .. }) => consumed = Some(steer_id),
+                Ok(AgentEvent::Completed { .. }) => completed = true,
+                Ok(AgentEvent::Failed { message, .. }) => panic!("agent failed: {message}"),
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        worker.join().unwrap();
+        assert!(completed, "steered turn should finish");
+        assert_eq!(consumed, Some(7));
+        let bodies = server.finish();
+        assert_eq!(bodies.len(), 2);
+        let second_body: Value = serde_json::from_str(&bodies[1]).unwrap();
+        let input = second_body["input"].to_string();
+        assert!(
+            input.contains("Focus on chapter 2 instead."),
+            "steer must reach the next model request: {input}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1007,6 +1146,7 @@ mod tests {
                 images: Vec::new(),
                 files: Vec::new(),
             }),
+            steer_rx: None,
             cancel,
             events: tx,
             wake: Arc::new(|| {}),
@@ -1093,6 +1233,7 @@ mod tests {
                 images: Vec::new(),
                 files: Vec::new(),
             }),
+            steer_rx: None,
             cancel,
             events: tx,
             wake: Arc::new(|| {}),
@@ -1182,6 +1323,7 @@ mod tests {
                 images: Vec::new(),
                 files: Vec::new(),
             }),
+            steer_rx: None,
             cancel: cancel.clone(),
             events: tx,
             wake: Arc::new(|| {}),
@@ -1261,6 +1403,7 @@ mod tests {
                 images: Vec::new(),
                 files: Vec::new(),
             }),
+            steer_rx: None,
             cancel: CancelToken::new(),
             events: tx,
             wake: Arc::new(|| {}),
@@ -1356,6 +1499,7 @@ mod tests {
                 images: Vec::new(),
                 files: Vec::new(),
             }),
+            steer_rx: None,
             cancel: CancelToken::new(),
             events: tx,
             wake: Arc::new(|| {}),
