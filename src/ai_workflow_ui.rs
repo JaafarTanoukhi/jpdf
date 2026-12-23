@@ -445,17 +445,18 @@ fn question_prompt_ui(
     render_question_images(ui, ctx, textures, q, content_w, action);
 }
 
-fn choices_review_ui(ui: &mut Ui, pal: &Palette, zoom: f32, q: &QuizQuestion) {
+fn choices_review_ui(ui: &mut Ui, pal: &Palette, zoom: f32, q: &QuizQuestion) -> bool {
     if q.options.len() < 2 {
-        return;
+        return false;
     }
     let has_detail = !q.correct_options.is_empty()
         || q.option_feedback
             .iter()
             .any(|feedback| !feedback.trim().is_empty());
     if !has_detail {
-        return;
+        return false;
     }
+    let chosen = q.chosen_options();
     ui.add_space(8.0);
     ui.label(
         RichText::new("Choices")
@@ -465,15 +466,17 @@ fn choices_review_ui(ui: &mut Ui, pal: &Palette, zoom: f32, q: &QuizQuestion) {
     ui.add_space(4.0);
     for (index, option) in q.options.iter().enumerate() {
         let correct = q.correct_options.contains(&index);
+        let selected = chosen.contains(&index);
+        let (icon, color) = if correct {
+            (Icon::Check, pal.accent_text)
+        } else if selected {
+            (Icon::X, pal.danger)
+        } else {
+            (Icon::X, pal.muted)
+        };
         ui.horizontal_top(|ui| {
             let (icon_rect, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
-            paint_icon(
-                ui.painter(),
-                icon_rect,
-                if correct { Icon::Check } else { Icon::X },
-                if correct { pal.accent_text } else { pal.muted },
-                1.7,
-            );
+            paint_icon(ui.painter(), icon_rect, icon, color, 1.7);
             ui.add_space(2.0);
             ui.vertical(|ui| {
                 ai_ui::markdown_ui_scaled(ui, pal, option, zoom);
@@ -486,6 +489,7 @@ fn choices_review_ui(ui: &mut Ui, pal: &Palette, zoom: f32, q: &QuizQuestion) {
         });
         ui.add_space(4.0);
     }
+    true
 }
 
 fn review_answer_ui(
@@ -495,6 +499,12 @@ fn review_answer_ui(
     q: &QuizQuestion,
     show_explanation: bool,
 ) {
+    if !q.options.is_empty()
+        && (show_explanation || q.revealed)
+        && choices_review_ui(ui, pal, zoom, q)
+    {
+        return;
+    }
     ui.add_space(8.0);
     if q.verdict == Some(QuizVerdict::Skipped) {
         skipped_line(ui, pal);
@@ -559,7 +569,6 @@ fn review_answer_ui(
             ui.add_space(6.0);
             ai_ui::markdown_ui_scaled(ui, pal, &q.explanation, zoom);
         }
-        choices_review_ui(ui, pal, zoom, q);
     }
 }
 
@@ -648,7 +657,6 @@ pub fn quiz_attempt_card_ui(
     setup: Option<&QuizSetup>,
     input: &mut QuizInputDraft,
     textures: &mut ai_ui::ImageTextureCache,
-    prefetching: bool,
     review_open: bool,
 ) -> Option<QuizCardAction> {
     let mut action = None;
@@ -986,16 +994,9 @@ pub fn quiz_attempt_card_ui(
             }
             let checking =
                 attempt.pending && q.verdict.is_none() && q.user_answer.is_some() && !q.revealed;
-            let loading_label = if checking {
-                Some("Checking your answer")
-            } else if attempt.pending || prefetching {
-                Some("Preparing the next question")
-            } else {
-                None
-            };
-            if let Some(label) = loading_label {
+            if checking {
                 ui.add_space(6.0);
-                quiz_preparing_ui(ui, pal, ctx, label);
+                quiz_preparing_ui(ui, pal, ctx, "Checking your answer");
             }
             if !attempt.pending
                 && let Some(error) = attempt.last_error.as_deref()
@@ -1084,6 +1085,7 @@ mod tests {
                 options: vec!["G1".to_string(), "S".to_string(), "M".to_string()],
                 option_feedback: Vec::new(),
                 correct_options: Vec::new(),
+                selected_options: Vec::new(),
                 multiple: false,
                 images: Vec::new(),
                 user_answer: None,
@@ -1138,7 +1140,6 @@ mod tests {
                         &mut input,
                         &mut textures,
                         false,
-                        false,
                     ) {
                         seen.push(format!("attempt:{action:?}"));
                     }
@@ -1174,6 +1175,7 @@ mod tests {
                 "Correctly says every E is a subset.".to_string(),
             ],
             correct_options: vec![1],
+            selected_options: Vec::new(),
             multiple: false,
             images: Vec::new(),
             user_answer: None,
@@ -1220,38 +1222,36 @@ mod tests {
             }
             texts
         };
-        let mut run =
-            |attempt: &QuizAttempt, prefetching: bool, review_open: bool| -> Vec<String> {
-                let raw = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        pos2(0.0, 0.0),
-                        vec2(820.0, 1400.0),
-                    )),
-                    ..Default::default()
-                };
-                let mut output = ctx.run_ui(raw, |ui| {
-                    ui.set_width(780.0);
-                    ui.vertical(|ui| {
-                        let _ = quiz_attempt_card_ui(
-                            ui,
-                            &pal,
-                            &ctx,
-                            1.0,
-                            780.0,
-                            attempt,
-                            Some(&setup),
-                            &mut input,
-                            &mut textures,
-                            prefetching,
-                            review_open,
-                        );
-                    });
-                });
-                output.textures_delta.clear();
-                collect_texts(&output)
+        let mut run = |attempt: &QuizAttempt, review_open: bool| -> Vec<String> {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(820.0, 1400.0),
+                )),
+                ..Default::default()
             };
+            let mut output = ctx.run_ui(raw, |ui| {
+                ui.set_width(780.0);
+                ui.vertical(|ui| {
+                    let _ = quiz_attempt_card_ui(
+                        ui,
+                        &pal,
+                        &ctx,
+                        1.0,
+                        780.0,
+                        attempt,
+                        Some(&setup),
+                        &mut input,
+                        &mut textures,
+                        review_open,
+                    );
+                });
+            });
+            output.textures_delta.clear();
+            collect_texts(&output)
+        };
 
-        let texts = run(&finished, false, false);
+        let texts = run(&finished, false);
         assert!(texts.iter().any(|text| text == "View Attempt"), "{texts:?}");
         assert!(
             texts
@@ -1259,23 +1259,47 @@ mod tests {
                 .any(|text| text.contains("1 of 2 correct") && text.contains("1 skipped")),
             "{texts:?}"
         );
-        let texts = run(&finished, false, true);
+        let texts = run(&finished, true);
         assert!(texts.iter().any(|text| text == "Hide attempt"), "{texts:?}");
-        assert!(texts.iter().any(|text| text == "Skipped"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "Choices"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|text| text == "Your answer"),
+            "multiple-choice finished review shows only the choices: {texts:?}"
+        );
 
         let active = QuizAttempt {
             status: QuizAttemptStatus::Active,
-            questions: vec![local_question],
+            questions: vec![local_question.clone()],
             current: 0,
             ..finished.clone()
         };
-        let texts = run(&active, true, false);
+        let texts = run(&active, false);
         assert!(texts.iter().any(|text| text == "Skip"), "{texts:?}");
         assert!(
-            texts
+            !texts
                 .iter()
-                .any(|text| text == "Preparing the next question"),
-            "{texts:?}"
+                .any(|text| text.contains("Preparing the next question")),
+            "background next-question prep must stay silent: {texts:?}"
+        );
+
+        let mut revealed_question = local_question;
+        revealed_question.verdict = Some(QuizVerdict::Wrong);
+        revealed_question.revealed = true;
+        revealed_question.user_answer = Some("not quite".to_string());
+        revealed_question.selected_options = vec![0];
+        let revealed = QuizAttempt {
+            status: QuizAttemptStatus::Active,
+            questions: vec![revealed_question],
+            current: 0,
+            ..finished.clone()
+        };
+        let texts = run(&revealed, false);
+        assert!(texts.iter().any(|text| text == "Choices"), "{texts:?}");
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "Your answer" || text == "Answer" || text == "Not quite"),
+            "revealed multiple-choice review shows only choices: {texts:?}"
         );
 
         let mut empty = finished.clone();
@@ -1283,7 +1307,7 @@ mod tests {
         empty.questions.clear();
         empty.current = 0;
         empty.pending = true;
-        let texts = run(&empty, false, false);
+        let texts = run(&empty, false);
         assert!(
             texts
                 .iter()

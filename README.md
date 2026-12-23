@@ -258,24 +258,28 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   can replay the same deck later. The presentation tab supports normal reading
   controls (scroll, zoom, rotate, selection).
 - **`@quiz`:** the AI asks for missing scope (at least the pages or concepts to
-  cover) before creating a quiz. The setup card has a permanent **Start quiz**
-  button so you can start another endless attempt with the same title, scope
-  and instructions at any time. Each attempt is an interactive card with
-  free-text or multiple-choice answers (plus optional page/region images);
-  multiple-choice options render Markdown/LaTeX and are graded instantly using
-  the AI's per-choice feedback — right answers show a tick and move on, while
-  wrong choices immediately explain why each picked option is wrong and offer
-  **Try again**, **Show answer** or **Skip**. Free-text answers are checked by
-  the AI after you submit (with a loading indicator); wrong answers offer
-  **Try again** / **Show answer** with an optional hint, and **Skip** moves on
-  without counting the question as correct. The next question is prepared in
-  the background while you read and answer, so advancing is fast. Questions are
+  cover) before creating a quiz. When the first reply arrives the quiz card and
+  question 1 are already set up, and question 2 starts preparing in the
+  background (without any “preparing next question” indicator in the UI). The
+  setup card keeps a permanent **Start quiz** button so you can start another
+  endless attempt with the same title, scope and instructions at any time. Each
+  attempt is an interactive card with free-text or multiple-choice answers (plus
+  optional page/region images); multiple-choice options render Markdown/LaTeX
+  and are graded instantly using the AI's per-choice feedback: right answers show
+  a tick and move on, while wrong choices immediately explain why each picked
+  option is wrong and offer **Try again**, **Show answer** or **Skip**. Free-text
+  answers are checked by the AI after you submit (“Checking your answer”);
+  wrong answers offer **Try again** / **Show answer** with an optional hint, and
+  **Skip** moves on without counting the question as correct. Questions are
   grounded in the book's material, support Markdown and LaTeX, and never repeat
-  within an attempt. Footer **Previous / Next / Finish quiz** controls navigate
-  questions and finish the attempt; finished attempts collapse to a one-row
-  summary (title, score and skipped count) with **View Attempt** to expand the
-  saved review card (**Hide attempt** collapses it again), showing every
-  answer, verdict, canonical answer, explanation and choice breakdown.
+  within an attempt. Multiple-choice end reviews (after **Show answer** and in
+  finished attempts) show only the **Choices** breakdown with a red X on the
+  chosen wrong option(s), a red tick on the correct option(s) and muted X marks
+  on other wrong options; free-text reviews keep your answer, verdict and
+  canonical answer/explanation. Footer **Previous / Next / Finish quiz** controls
+  navigate questions and finish the attempt; finished attempts collapse to a
+  one-row summary (title, score and skipped count) with **View Attempt** to
+  expand the saved review card (**Hide attempt** collapses it again).
 - A native AI chat tab opens from the rail chat button, `A`, the selection bar
   **Ask AI**, or the **Ask** region tool `R` in its own side-by-side pane to the
   right of the PDF (not as a tab inside the PDF's pane); AI tabs can still be

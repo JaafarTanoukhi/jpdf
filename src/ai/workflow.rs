@@ -390,6 +390,9 @@ pub struct QuizQuestion {
     /// Correct option indices for snappy local multiple-choice grading.
     #[serde(default)]
     pub correct_options: Vec<usize>,
+    /// Option indices the user selected for a multiple-choice question.
+    #[serde(default)]
+    pub selected_options: Vec<usize>,
     #[serde(default)]
     pub multiple: bool,
     #[serde(default)]
@@ -437,6 +440,29 @@ impl QuizQuestion {
             .get(index)
             .map(String::as_str)
             .unwrap_or("")
+    }
+
+    /// Option indices the user chose. Newer attempts persist this directly;
+    /// older saved attempts fall back to matching the stored answer text.
+    pub fn chosen_options(&self) -> Vec<usize> {
+        let mut chosen: Vec<usize> = self
+            .selected_options
+            .iter()
+            .copied()
+            .filter(|index| *index < self.options.len())
+            .collect();
+        chosen.sort_unstable();
+        chosen.dedup();
+        if !chosen.is_empty() || self.options.is_empty() {
+            return chosen;
+        }
+        let Some(answer) = self.user_answer.as_deref() else {
+            return chosen;
+        };
+        if let Some(index) = self.options.iter().position(|option| option == answer) {
+            chosen.push(index);
+        }
+        chosen
     }
 
     /// Grade a multiple-choice submission locally. Returns the verdict and a
@@ -846,6 +872,7 @@ mod tests {
             options: multiple.options.clone(),
             option_feedback: multiple.option_feedback.clone(),
             correct_options: multiple.correct_options.clone(),
+            selected_options: vec![0, 2],
             multiple: true,
             images: Vec::new(),
             user_answer: None,
@@ -855,6 +882,11 @@ mod tests {
             attempts: 0,
         };
         assert!(question.has_local_grading());
+        assert_eq!(question.chosen_options(), vec![0, 2]);
+        let mut legacy = question.clone();
+        legacy.selected_options.clear();
+        legacy.user_answer = Some("B".to_string());
+        assert_eq!(legacy.chosen_options(), vec![1]);
         assert_eq!(question.grade_local(&[0, 1]).0, QuizVerdict::Correct);
         let (verdict, feedback) = question.grade_local(&[0, 2]);
         assert_eq!(verdict, QuizVerdict::Wrong);
@@ -896,6 +928,7 @@ mod tests {
             options: Vec::new(),
             option_feedback: Vec::new(),
             correct_options: Vec::new(),
+            selected_options: Vec::new(),
             multiple: false,
             images: Vec::new(),
             user_answer: None,

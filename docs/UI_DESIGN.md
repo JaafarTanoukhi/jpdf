@@ -821,7 +821,10 @@ all-caps); concrete numerals for page counts.
       Page P"), optional slide title, Markdown explanation and footer Previous
       / Next (Done on the last slide; Replay + Previous after finishing).
     - Quiz setup card: title + "Quiz", scope/instructions Markdown and the
-      always-visible Primary "Start quiz" button.
+      always-visible Primary "Start quiz" button. The first attempt and question
+      1 are created in the same `@quiz` authoring turn so they appear with the
+      first AI reply; the next question starts prefetching immediately and
+      silently.
     - Quiz attempt card: title + "Question N of M" / "Finished · N of M
       correct" (plus skipped count), Markdown question, optional 2 px-radius
       PDF images, free-text `input_bg` field (with muted "Free-text answers are
@@ -831,16 +834,21 @@ all-caps); concrete numerals for page counts.
       advances, wrong shows X + "Not quite" + per-choice feedback hint (or the
       selected option's explanation) with Secondary "Try again" / "Show
       answer" and Ghost "Skip". A small functional loading row (accent `Robot`
-      + `AcademicCap` icon with three stepping dots, 90 ms repaints) shows
-      "Checking your answer", "Preparing the next question" (while the next
-      question is prefetched or awaited) or "Preparing the first question".
-      Footer Secondary Previous / Next and Ghost "Finish quiz" (or "Finished"
-      label and Previous/Next in review). Finished attempts collapse to a
-      one-row summary card (Robot icon, title, score + skipped count,
-      Secondary "View Attempt"); expanding shows the saved review with
-      Previous/Next, a `surface_alt` "Your answer" box, verdict, canonical
-      answer, explanation, per-choice "Choices" breakdown (Check/X + option +
-      explanation) and Ghost "Hide attempt".
+      + `AcademicCap` icon with three stepping dots, 90 ms repaints) shows only
+      "Checking your answer" while free-text grading runs or "Preparing the
+      first question" while a manually started attempt waits for question 1;
+      background next-question prefetching is silent and never shows
+      "Preparing the next question". Footer Secondary Previous / Next and Ghost
+      "Finish quiz" (or "Finished" label and Previous/Next in review). Finished
+      attempts collapse to a one-row summary card (Robot icon, title, score +
+      skipped count, Secondary "View Attempt"); expanding shows the saved
+      review with Previous/Next and Ghost "Hide attempt". Free-text review shows
+      a `surface_alt` "Your answer" box, verdict, canonical answer and
+      explanation; multiple-choice end states (after "Show answer" and in
+      finished review) show only the "Choices" breakdown with each option's
+      explanation, a red (`danger`) X on chosen wrong options, a red
+      (`accent_text`) Check on correct options and a muted X on unchosen wrong
+      options.
   - Appearance: Theme segmented (System / Light / Dark) — changes apply and persist
     immediately.
   - Memory: Page cache log slider (64–2048 MB, step 16, readout box "N MB").

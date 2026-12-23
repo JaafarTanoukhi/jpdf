@@ -102,7 +102,7 @@ checkout.
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo check --all-targets          # must finish with 0 warnings
-cargo test -- --test-threads=1     # 225 tests: 209 lib + 7 engine + 6 perf + 3 real books
+cargo test -- --test-threads=1     # 226 tests: 210 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 8 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -662,52 +662,75 @@ what pages or concepts to quiz on; otherwise it asks first (the pending
 workflow state continues the mode on the user's reply). `quiz_create` creates
 a `QuizSetup` (`ai_workflow_state` kind `quiz_setup`) rendered as a setup card
 whose `Start quiz` button is always present, so the user can start another
-attempt with the same title/scope/instructions at any time. Each click creates
-a new `QuizAttempt` (kind `quiz_attempt`) with a local history marker
-`jpdf_quiz_attempt` and runs hidden AI turns that never show a Working
-bubble, focus change, scroll jump, chat bubbles or tool rows: local
-`jpdf_hidden_turn` markers and `jpdf_hidden_user` prompt items are converted to
-user messages and stripped from provider requests by `prepare_item`, skipped
-by `parse_history` until the next visible user message or workflow marker, and
-excluded from the search index. Live tools are `quiz_ask_question`
-(`prompt`, canonical `answer`, optional `explanation`, optional `options` as
-objects `{text, correct, explanation}` with `multiple`, and up to 2 page/region
-`images` rendered on the background worker via `PdfJob::RenderQuizImage` and
-stored in the attempt; legacy string options still parse but need AI grading)
-and `quiz_record_grade` (`correct` / `wrong` plus an optional wrong-answer hint;
-grading turns only grade and never ask the next question). Multiple-choice
-questions with per-option correctness/feedback are graded locally and instantly
-in the card: correct shows tick + next, wrong shows per-wrong-choice explanations
-immediately with `Try again` / `Show answer`; free-text submissions show
-"Checking your answer" while the AI grades, and the card explains that. Every
-active question supports `Skip` (records `Skipped`, never counts as correct,
-shows in review/summary, auto-advances). While the user reads/answers the current
-question, a background hidden prefetch turn (`WorkflowTurnCtx::QuizPrefetch`)
-prepares the next question into an in-memory slot without touching the saved
-attempt (`ai_quiz_tick` appends it when the current question resolves or Next is
-pressed; free-text submissions cancel an in-flight prefetch then start grading
-once the tab is idle; Finish cancels the prefetch and discards the prepared
-question silently with no effect on the attempt). After a correct answer/skip
-the card shows a small animated robot-with-academic-cap + three-dot loading row
-(`Icon::AcademicCap`, drawn with tokens, 90 ms repaint) while the next question
-is prepared; the same loading row shows subtly while prefetching and for the
-first question. Questions are endless, grounded in the conversation book's
-concepts, and prompts can use Markdown/LaTeX. The attempt card supports
+attempt with the same title/scope/instructions at any time. In the same `@quiz`
+authoring turn the model immediately calls `quiz_ask_question` once for question 1;
+the handler creates the first `QuizAttempt` (`WorkflowTurnCtx::QuizAuthor { created_quiz_id, attempt_id }`),
+and when the turn ends (`ai_commit_quiz_author_turn`) the setup marker
+`jpdf_quiz_setup` and attempt marker `jpdf_quiz_attempt` are appended together so the
+first reply already shows the quiz card and question 1; `ai_quiz_tick` starts the
+question-2 prefetch on the same frame. If the model didn't ask a question (or the
+attempt stayed empty), the orphan attempt is dropped and only the setup card is
+appended. Each later `Start quiz` click creates another `QuizAttempt` (kind
+`quiz_attempt`) with a local history marker `jpdf_quiz_attempt` and runs hidden
+AI turns that never show a Working bubble, focus change, scroll jump, chat
+bubbles or tool rows: local `jpdf_hidden_turn` markers and `jpdf_hidden_user`
+prompt items are converted to user messages and stripped from provider requests
+by `prepare_item`, skipped by `parse_history` until the next visible user message
+or workflow marker, and excluded from the search index. Live tools are
+`quiz_ask_question` (`prompt`, canonical `answer`, optional `explanation`,
+optional `options` as objects `{text, correct, explanation}` with `multiple`,
+and up to 2 page/region `images` rendered on the background worker via
+`PdfJob::RenderQuizImage` and stored in the attempt; legacy string options still
+parse but need AI grading) and `quiz_record_grade` (`correct` / `wrong` plus an
+optional wrong-answer hint; grading turns only grade and never ask the next
+question). `quiz_author_tool_specs` offers `quiz_create` plus `quiz_ask_question`
+for that first question. Multiple-choice questions with per-option
+correctness/feedback are graded locally and instantly in the card: correct shows
+tick + next, wrong shows per-wrong-choice explanations immediately with
+`Try again` / `Show answer`; free-text submissions show "Checking your answer"
+while the AI grades, and the card explains that. Every active question supports
+`Skip` (records `Skipped`, never counts as correct, shows in review/summary,
+auto-advances). While the user reads/answers the current question, a background
+hidden prefetch turn (`WorkflowTurnCtx::QuizPrefetch`) prepares the next question
+into an in-memory slot without touching the saved attempt (`ai_quiz_tick` appends
+it when the current question resolves or Next is pressed; free-text submissions
+cancel an in-flight prefetch then start grading once the tab is idle; Finish
+cancels the prefetch and discards the prepared question silently with no effect
+on the attempt). The small animated robot-with-academic-cap + three-dot loading
+row (`Icon::AcademicCap`, drawn with tokens, 90 ms repaint) shows only for
+"Checking your answer" while free-text grading runs and "Preparing the first
+question" while a manually started attempt waits for question 1; next-question
+prefetching is completely silent and there is no "Preparing the next question"
+text or indicator in the UI. A prefetch turn also never swaps the composer Send
+button to Stop or blocks Send: sending cancels the prefetch and sends once the
+tab is free (`ai_deferred_sends` / `ai_flush_deferred_sends`); model/effort
+changes ignore a prefetch and cancel it so the next prefetch uses the new
+setting. `AiTab::quiz_prefetching()` isolates those UI/action checks from
+`AiTab::running()`, while scheduling still treats a prefetch as busy. Questions
+are endless, grounded in the conversation book's concepts, and prompts can use
+Markdown/LaTeX. The attempt card supports
 free-text or multiple-choice answers (options render inline Markdown/LaTeX via
 `ai_ui::inline_markdown_job` and Unicode symbol fallback), Submit, Skip,
 Try again / Show answer, optional per-choice review explanations, and footer
 Previous / Next / Finish quiz; Next is disabled until resolved (or zero
-questions to retry). Finishing collapses the attempt in the transcript to a
-one-row summary card (title, score, skipped count when non-zero) with a
-Secondary `View Attempt` button; clicking expands the saved review card
-(Previous/Next across questions, answer, verdict, canonical answer, explanation
-and per-choice breakdown) and `Hide attempt` collapses it again (expanded state
-tracked per attempt in memory). Loading clears stale pending flags
-and returns an active ungraded submission to editable state; failed/cancelled
-grading reverts the submission and shows an inline error. Hidden turns use
-`tools::quiz_question_prompt` / `tools::quiz_grade_prompt` (+ general and
-quiz custom instructions) and the base PDF tools so the model can inspect the
-book.
+questions to retry). `QuizQuestion.selected_options` persists the chosen
+multiple-choice indices (older saved questions fall back to matching the answer).
+For multiple-choice questions the end states (after `Show answer` on the live
+card and in finished-attempt review) show only the `Choices` breakdown: each
+option with its explanation, a red (`danger`) X on the chosen wrong option(s),
+the red (`accent_text`) Check on the correct option(s) and a normal muted X on
+unchosen wrong options; the old `Your answer` / `Not quite` / hint / `Answer` /
+explanation blocks are omitted there. Free-text questions keep the
+answer/verdict/hint/answer/explanation review. Finishing collapses the attempt in
+the transcript to a one-row summary card (title, score, skipped count when
+non-zero) with a Secondary `View Attempt` button; clicking expands the saved
+review card (`Previous`/`Next` across questions plus `Hide attempt` to collapse
+it again; expanded state tracked per attempt in memory). Loading clears stale
+pending flags and returns an active ungraded submission to editable state;
+failed/cancelled grading reverts the submission and shows an inline error.
+Hidden turns use `tools::quiz_question_prompt` / `tools::quiz_grade_prompt`
+(+ general and quiz custom instructions) and the base PDF tools so the model can
+inspect the book.
 
 **Custom instructions:** Settings → AI adds a fourth row `Custom instructions`
 (caption mentions chat, presentations and quizzes; secondary `Edit` button)

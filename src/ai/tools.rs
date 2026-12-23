@@ -394,26 +394,29 @@ pub fn presentation_tool_specs() -> Vec<ToolSpec> {
 
 /// Tools offered while handling an `@quiz` authoring turn.
 pub fn quiz_author_tool_specs() -> Vec<ToolSpec> {
-    vec![ToolSpec {
-        name: QUIZ_CREATE_TOOL,
-        description: "Create the interactive quiz card in this chat once you know at least which pages or concepts to quiz on. The card gets a permanent Start quiz button; questions are asked one at a time when a quiz attempt runs. Don't call this before the scope is clear; ask the user first.",
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "title": {"type": "string", "description": "Short quiz title."},
-                "scope": {"type": "string", "description": "What the quiz covers: pages, concepts, and any user constraints such as number of questions, style or difficulty."},
-                "instructions": {"type": "string", "description": "Optional short rules for attempts of this quiz."}
-            },
-            "required": ["title", "scope"],
-            "additionalProperties": false
-        }),
-    }]
+    vec![
+        ToolSpec {
+            name: QUIZ_CREATE_TOOL,
+            description: "Create the interactive quiz card in this chat once you know at least which pages or concepts to quiz on. The first attempt starts automatically with question 1 once this turn ends, so call quiz_ask_question once for question 1 right after this succeeds. The card keeps a Start quiz button for more attempts later. Don't call this before the scope is clear; ask the user first.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Short quiz title."},
+                    "scope": {"type": "string", "description": "What the quiz covers: pages, concepts, and any user constraints such as number of questions, style or difficulty."},
+                    "instructions": {"type": "string", "description": "Optional short rules for attempts of this quiz."}
+                },
+                "required": ["title", "scope"],
+                "additionalProperties": false
+            }),
+        },
+        quiz_question_tool_spec(),
+    ]
 }
 
 fn quiz_question_tool_spec() -> ToolSpec {
     ToolSpec {
         name: QUIZ_ASK_QUESTION_TOOL,
-        description: "Show the next quiz question in the active quiz attempt. Provide the prompt, the canonical answer, and a concise explanation grounded in the book. For multiple choice, give every option as an object with text, correct and a per-choice explanation so the card can grade instantly; omit options for free-response questions. Include images (PDF page/region crops from this conversation's book) when a figure or equation must be seen.",
+        description: "Show the next quiz question in the current quiz attempt, or question 1 immediately after quiz_create in an @quiz setup turn. Provide the prompt, the canonical answer, and a concise explanation grounded in the book. For multiple choice, give every option as an object with text, correct and a per-choice explanation so the card can grade instantly; omit options for free-response questions. Include images (PDF page/region crops from this conversation's book) when a figure or equation must be seen.",
         parameters: json!({
             "type": "object",
             "properties": {
@@ -530,7 +533,7 @@ pub fn presentation_mode_prompt() -> &'static str {
 pub fn quiz_author_prompt() -> &'static str {
     "\n\n## Active workflow: @quiz\n\
      The user selected the @quiz workflow. You must know at least what pages or concepts to quiz the user on before creating a quiz. This workflow only offers read-only PDF tools and quiz tools, never viewer navigation or overlay tools. If the request doesn't make that clear, ask one short question (for example which pages or topics) and end your turn without calling tools. If the user is no longer asking for a quiz, answer them normally.\n\
-     Once the pages or concepts are clear (including any user constraints such as number of questions, question style, difficulty or focus), call quiz_create exactly once with a short title, the scope and optional instructions. Do not write quiz questions yet: the quiz appears in the chat with a Start quiz button, and questions are asked one at a time when a quiz attempt runs. After quiz_create, write at most one short confirmation sentence."
+     Once the pages or concepts are clear (including any user constraints such as number of questions, question style, difficulty or focus), call quiz_create exactly once with a short title, the scope and optional instructions. Immediately after quiz_create succeeds, call quiz_ask_question exactly once for question 1 of the automatically started first attempt, using the live quiz question format (prompt, canonical answer, concise explanation, and options objects with text, correct and per-choice explanation for multiple choice). The quiz card and question 1 appear together when your turn ends, and the next question starts preparing automatically. Never write quiz questions in chat. After quiz_ask_question succeeds, write at most one short confirmation sentence and end the turn."
 }
 
 pub fn quiz_question_prompt() -> &'static str {
@@ -630,6 +633,17 @@ mod title_tests {
         assert!(is_hidden_tool(PRESENTATION_ADD_SLIDES_TOOL));
         assert!(is_hidden_tool(QUIZ_RECORD_GRADE_TOOL));
         assert!(!is_hidden_tool("get_page_text"));
+    }
+
+    #[test]
+    fn quiz_author_offers_create_and_first_question_tools() {
+        let tools = quiz_author_tool_specs();
+        let names: Vec<&str> = tools.iter().map(|tool| tool.name).collect();
+        assert_eq!(names, vec![QUIZ_CREATE_TOOL, QUIZ_ASK_QUESTION_TOOL]);
+        let prompt = quiz_author_prompt();
+        assert!(prompt.contains("quiz_create"));
+        assert!(prompt.contains("quiz_ask_question"));
+        assert!(prompt.contains("question 1"));
     }
 
     #[test]
