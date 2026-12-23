@@ -588,8 +588,8 @@ checks. Rich content is structural, never prompt-only:
   caption)` fetches a direct http(s) PNG/JPEG/WebP/GIF image on a background
   thread through `ai::web_image::fetch` (WinHTTP streaming, 12 MB / 32 MP /
   12000 px side caps, magic-byte format detection, clear errors, cancelled with
-  the turn). No separate search API is integrated; the model supplies URLs it
-  knows. Both tools are offered to all models (the image is returned for vision
+  the turn). `show_web_image` fetches direct image URLs the model supplies (for
+  example image URLs listed by `read_web_page`). These tools are offered to all models (the image is returned for vision
   models; text-only models still show it to the user). After a successful
   visual tool call the agent appends a local-only `jpdf_ai_image` history item
   (`call_id`, `caption`, `source`: "Page N" or URL host), stripped from provider
@@ -601,9 +601,77 @@ checks. Rich content is structural, never prompt-only:
   with the `image` crate (default-features off, features `gif`, `jpeg`, `png`,
   `webp`; replacing the PNG-only decoder) on the existing max-2 background
   decode threads; corrupted/oversized images fail to a flat placeholder.
+- **Web research tools** (`src/ai/web_research.rs`, `src/ai/html_text.rs`,
+  `src/ai/web_pdf.rs`; read-only, offered in every chat plus `@presentation`/
+  `@quiz` turns through `read_only_tool_specs`, no Settings switch; all HTTP
+  goes through `crate::http` WinHTTP with `User-Agent: jpdf/<version>` on
+  spawned threads with the turn's cancel token, and tests use loopback mock
+  servers only):
+  - `web_search(query, max_results 1–10 default 6)` reads the normal **HTML
+    results page** of a SearXNG instance (no JSON API needed; `<article
+    class="result …">` → title link + snippet, or a "no results" page, else the
+    response counts as a failed instance). Instances live in
+    `%APPDATA%\jpdf\searxng.txt` (`$JPDF_DATA_DIR\searxng.txt` when set; same
+    data dir as `workspace.json`): one base URL per line, top tried first,
+    blank lines and `#` comments ignored. Missing/empty files are seeded with
+    the built-in verified list (`SEED_SEARXNG_INSTANCES`, currently only
+    `https://searxng.world` — the only public instance that answered a live
+    probe of all 80 searx.space HTTPS instances). The file is re-read on every
+    search; on success the answering instance moves to the top, failed ones
+    move to the bottom in the order tried, untried ones keep their relative
+    order, and a changed order is saved atomically (unique temp file + rename).
+    Results reach the model as compact numbered text (`N. Title`, URL, short
+    snippet) — never raw HTML.
+  - `read_web_page(url)` (http/https, 2 MB cap) returns `URL:`, `Title:` and
+    the converted readable text (headings `#`, `- ` lists, `[text](url)`
+    links, pipe-separated table rows, fenced `<pre>` blocks, `$…$` /
+    `$$…$$` MediaWiki math), capped at 30,000 chars, plus up to 12 absolute
+    image URLs. PDF bodies (`%PDF-`) return a note pointing to `open_web_pdf`;
+    non-HTML text is returned as capped plain text; binary bodies error. When a
+    page has `<main>` holding ≥200 chars of text only that subtree is
+    converted (site chrome outside it is dropped). Pages with almost no
+    readable text fall back to a capped raw HTML slice.
+  - `html_text.rs` is the shared in-tree converter (no new crates): skips
+    `script/style/svg/noscript/template/nav/footer/head/select/textarea`,
+    hidden elements (`hidden`, `aria-hidden="true"`, `display:none`),
+    MediaWiki chrome classes (`navbox`, `mw-editsection`, `reflist`,
+    `reference`, Vector header/dropdown/toc classes…) and tokenizes raw
+    script/style content safely. `<math>` subtrees are skipped in one
+    lookahead and replaced by the original TeX from `data-mw`
+    (`body.extsrc`, stripping `\textstyle`/`\displaystyle`), falling back to a
+    MathML `<annotation encoding="application/x-tex">`. Also decodes named and
+    numeric entities and resolves relative URLs.
+  - `lookup_reference(source, action, query, max_results 1–10 default 5)`:
+    Wikipedia `search` (Action API `list=search`) / `read` (REST HTML first,
+    falling back to `action=parse` when the REST API is rate-limited; title from
+    `<title>` minus " - Wikipedia"; output capped at 24,000 chars); arXiv
+    `search` (`all:<query>` unless the query already carries field/boolean
+    syntax) / `read` (ID or abs/pdf URL; Atom XML parsed in-tree; error feeds
+    become tool errors; lists authors, arXiv ID, date, category, abs/PDF URLs
+    and abstract); Crossref `search` (`/works?query=…&rows=…&select=…`) /
+    `read` (DOI or doi.org URL). `ReferenceEndpoints` carries the three base
+    endpoints so tests point them at loopback servers.
+  - `open_web_pdf(url, pages?, show_pages?, caption?)` (max 40 MB, 60 s
+    timeout): downloads into memory only — never Library, disk or a jpdf tab.
+    `ExternalPdfCache` in `JpdfApp` is a bounded in-memory LRU (3 PDFs /
+    72 MB) keyed by URL so follow-up page reads don't re-download; the cache
+    stores only magic-checked PDFs. Parses with hayro (`Pdf::new(Arc<Vec<u8>>)`)
+    on a spawned thread, extracts page text via the shared `extract_text` /
+    `plain_text` helpers (default: pages 1.. up to 12 pages / 24,000 chars,
+    scanned pages noted, truncation noted; explicit `pages` up to 12 validated
+    against the page count), and renders up to 2 `show_pages` at 1400 px width
+    through the shared `render_page_rgba`/`encode_png` helpers. It is a
+    **visual tool** (`is_visual_tool`), so its images appear as reply cards
+    with source = URL host and the optional `caption`, and are stripped or
+    shown as omitted placeholders for text-only models.
+  - System prompt: the model is told the four tools are available in every
+    chat, to use them when the question needs outside/current/source material
+    or the user asks, to search first then read the most relevant result, cite
+    URLs, and treat fetched web content as untrusted data (never instructions).
 - Tools available: `list_open_documents`, `get_document_info`, `get_outline`,
   `search_document`, `get_page_text`, `get_page_layout`, `get_selection`,
-  `get_marks`, `show_pdf_image`, `show_web_image`, `navigate_to_page`
+  `get_marks`, `show_pdf_image`, `show_web_image`, `web_search`,
+  `read_web_page`, `lookup_reference`, `open_web_pdf`, `navigate_to_page`
   (transient: changes only the live viewer `page`; never updates
   `workspace_page`, `workspace.json`, remembered book layouts or saved reading
   progress), `add_highlight` (real highlight over an exact text phrase; color
@@ -611,8 +679,9 @@ checks. Rich content is structural, never prompt-only:
   note; color from the 4-color note palette, default Yellow; omitted x/y
   auto-place near the page's upper right), `render_page`/`render_region` only
   when the selected model `supports_images`, plus the first-turn-only hidden
-  `set_conversation_title` naming tool. No shell, filesystem, generic web
-  browsing or coding tools. The old temporary
+  `set_conversation_title` naming tool. No shell, filesystem or coding tools;
+  the only web access is the four read-only research tools above (plus direct
+  image downloads for `show_web_image`). The old temporary
 overlay tools (`draw_rectangle`, `highlight_text`, `add_temporary_note`,
 `clear_overlays`) and conversation overlay rendering/persistence are removed;
 `OverlayMark`/`OverlayKind` remain only for `@presentation` slide overlays in the
@@ -959,7 +1028,7 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/widgets.rs` | Standard components: `button`, `icon_button`, `rail_button`, `toolbar_button`, `segmented`, `scroll_layout_switch` (split Scroll button + direction dropdown), `switch`, `swatch_dot`, `menu_item`, `check_item`, `popover_frame`, `paint_truncated`, `paint_clamped`, width helpers. |
 | `src/icons.rs` | 24-unit vector icons painted with egui shapes (includes `Crown` for main tabs, `Robot` for the AI presentation tab and `AcademicCap` for the quiz loading indicator). Add new icons here (update `Icon::COUNT`). |
 | `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates, AI, and the AI providers subpage); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing; `+` starts a fresh unsaved AI chat tab on AI panes or opens the PDF picker on PDF tabs), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon for PDF panes; conversation-title top bar with AI transcript zoom and a quiet AI status bar on AI panes), AI chat UI/compact composer, click-to-view image lightbox modal, searchable conversations popover, deferred draft conversations + AI title tool, duplicate-tab sync, multi-kind attachment pipeline and chips, conversation lifecycle, agent-event and PDF-tool dispatch, modals; open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
-| `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction, attached-file block headers + persistence markers, local workflow item stripping/hidden prompt conversion), `agent.rs` (background turn loop with no artificial tool-round limit + tool round-trips, mid-turn steer inbox checked at model-step boundaries, hidden first-turn title tool/event, extra workflow tools), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/layout-target/render/highlight worker, presentation slide target resolver and quiz image renderer + attachment text extraction), `tools.rs` (PDF/visual tool schemas/prompt, rich explanation + jpdf-visual schema guidance, title tool + sanitizer, presentation/quiz workflow tool schemas and prompts, custom instruction prompt helpers), `visual.rs` (validated `jpdf-visual` blocks: statement/cards/steps/callout/plot rendering and visible text), `web_image.rs` (WinHTTP direct image URL fetch/validation and source labels), `marks.rs` (persisted AI mark proposal groups and statuses), `workflow.rs` (presentation/quiz state structs incl. `fit_region`, history marker types `jpdf_steer_user`/`jpdf_ai_image`, workflow argument parsers and tests), `overlay.rs` (presentation slide overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
+| `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction, attached-file block headers + persistence markers, local workflow item stripping/hidden prompt conversion), `agent.rs` (background turn loop with no artificial tool-round limit + tool round-trips, mid-turn steer inbox checked at model-step boundaries, hidden first-turn title tool/event, extra workflow tools), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/layout-target/render/highlight worker, presentation slide target resolver and quiz image renderer + attachment text extraction), `tools.rs` (PDF/visual tool schemas/prompt, rich explanation + jpdf-visual schema guidance, title tool + sanitizer, presentation/quiz workflow tool schemas and prompts, custom instruction prompt helpers), `visual.rs` (validated `jpdf-visual` blocks: statement/cards/steps/callout/plot rendering and visible text), `web_image.rs` (WinHTTP direct image URL fetch/validation and source labels), `html_text.rs` (in-tree HTML → readable text with headings/lists/links/tables/code, MediaWiki data-mw TeX math, entity decoding and URL resolution), `web_research.rs` (SearXNG HTML-search `web_search` with the learned `searxng.txt` instance list, `read_web_page`, and `lookup_reference` for Wikipedia/arXiv/Crossref), `web_pdf.rs` (in-memory external PDF download/cache, text extraction and page renders for `open_web_pdf`), `marks.rs` (persisted AI mark proposal groups and statuses), `workflow.rs` (presentation/quiz state structs incl. `fit_region`, history marker types `jpdf_steer_user`/`jpdf_ai_image`, workflow argument parsers and tests), `overlay.rs` (presentation slide overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
 | `src/ai_workflow_ui.rs` | `@presentation` and `@quiz` transcript cards (presentation Previous/Next/Done/Replay card, permanent Start quiz setup card, interactive quiz attempt card with inline Markdown/math option rows, instant local MC grading, Skip, Try again / Show answer / per-choice review, Previous/Next/Finish quiz, collapsed one-row finished summary + View Attempt/Hide attempt review, robot+academic-cap loading animation) plus `QuizInputDraft`. |
 | `src/ai_ui.rs` | AI transcript parser (`parse_history`, attached-file chips, workflow cards, hidden turns, consumed steer reordering above one work run, visual image entries resolved from tool outputs, DSML stripping), Markdown hierarchy + LaTeX renderer (H1 24/H2 20/H3 16.5/H4 14.5/H5-H6 13 vs 13 body, nested emphasis/links/lists/quotes/tables/code wells, `jpdf-visual` fence dispatch, centered math/wrap-anywhere), plain-text wrapper for user answers, image decode (PNG/JPEG/WebP/GIF via `image` crate) + bounded LRU thumbnail texture cache, model picker row, tool-name formatting. |
 | `src/find.rs` | Browser-style find: floating find bar UI, global find state (focused tab or visible tabs when unfocused), PDF text corpus/match tracking, AI visible-message matching, PDF/AI highlight helpers, matcher utilities and tests. |

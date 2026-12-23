@@ -319,7 +319,7 @@ fn page_index(pdf: &Pdf, page: usize) -> Result<usize, String> {
     Ok(page - 1)
 }
 
-fn plain_text(page: &TextPage) -> String {
+pub(super) fn plain_text(page: &TextPage) -> String {
     if page.is_empty() {
         return String::new();
     }
@@ -720,7 +720,7 @@ fn job_extract_attachment(path: &str) -> Result<PdfAttachmentText, PdfAttachment
     extract_attachment_text_with_limits(path, MAX_ATTACHMENT_PDF_PAGES, MAX_ATTACHMENT_PDF_CHARS)
 }
 
-fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+pub(super) fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut out, width, height);
@@ -736,7 +736,7 @@ fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn render_page_rgba(
+pub(super) fn render_page_rgba(
     pdf: &Pdf,
     index: usize,
     target_scale: f32,

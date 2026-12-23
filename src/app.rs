@@ -19,6 +19,7 @@ use crate::ai::responses::{self, FileAttachment, ImageAttachment, ToolResultCont
 use crate::ai::store::{CredentialStore, ProfileStatus};
 use crate::ai::tools::{self, ToolReply};
 use crate::ai::util;
+use crate::ai::web_pdf::ExternalPdfCache;
 use crate::ai::workflow::{
     self, PendingWorkflow, PresentationDeck, PresentationProgress, PresentationSlide, QuizAttempt,
     QuizAttemptStatus, QuizQuestion, QuizSetup, QuizVerdict, WorkflowKind,
@@ -1867,6 +1868,8 @@ pub struct JpdfApp {
     ai_bg_tx: Sender<AiUiEvent>,
     ai_bg_rx: Receiver<AiUiEvent>,
     ai_pdf: PdfWorker,
+    /// Bounded in-memory cache of external PDFs opened by `open_web_pdf`.
+    ai_web_pdf_cache: ExternalPdfCache,
     ai_rename_dialog: Option<(String, String)>,
     ai_delete_dialog: Option<AiConversationRecord>,
     ai_disconnect_dialog: Option<String>,
@@ -2043,6 +2046,7 @@ impl JpdfApp {
             ai_bg_tx,
             ai_bg_rx,
             ai_pdf,
+            ai_web_pdf_cache: ExternalPdfCache::new(),
             ai_rename_dialog: None,
             ai_delete_dialog: None,
             ai_disconnect_dialog: None,
@@ -10987,6 +10991,21 @@ impl JpdfApp {
             .filter(|v| v.is_finite())
     }
 
+    fn ai_arg_usize_list(args: &serde_json::Value, key: &str) -> Vec<usize> {
+        let Some(values) = args.get(key).and_then(serde_json::Value::as_array) else {
+            return Vec::new();
+        };
+        values
+            .iter()
+            .filter_map(|value| {
+                value
+                    .as_u64()
+                    .map(|v| v as usize)
+                    .or_else(|| value.as_str().and_then(|v| v.trim().parse::<usize>().ok()))
+            })
+            .collect()
+    }
+
     fn ai_steer_message(&mut self, ctx: &egui::Context, tab_id: TabId) {
         let Some(tab) = self.ai_tabs.get(&tab_id) else {
             return;
@@ -15099,6 +15118,138 @@ impl JpdfApp {
                     let _ = reply.send(ToolReply::error(
                         "Couldn't start the image download thread.".to_string(),
                     ));
+                }
+            }
+            "web_search" => {
+                let Some(query) = Self::ai_arg_str(&arguments, "query")
+                    .map(str::trim)
+                    .filter(|query| !query.is_empty())
+                    .map(str::to_string)
+                else {
+                    let _ = reply.send(ToolReply::error("Search query is missing."));
+                    return;
+                };
+                let max_results = Self::ai_arg_usize(&arguments, "max_results").unwrap_or(6);
+                let cancel = self.ai_tabs.get(&tab_id).and_then(|tab| tab.cancel.clone());
+                let list_path = crate::storage::data_dir().join("searxng.txt");
+                let reply_tx = reply.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("jpdf-ai-web-search".to_string())
+                    .spawn(move || {
+                        let tool_reply = match crate::ai::web_research::web_search(
+                            &query,
+                            max_results,
+                            &list_path,
+                            cancel.as_ref(),
+                        ) {
+                            Ok(text) => ToolReply::text(text),
+                            Err(message) => ToolReply::error(message),
+                        };
+                        let _ = reply_tx.send(tool_reply);
+                    });
+                if spawned.is_err() {
+                    let _ = reply.send(ToolReply::error("Couldn't start the web search thread."));
+                }
+            }
+            "read_web_page" => {
+                let Some(url) = Self::ai_arg_str(&arguments, "url")
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty())
+                    .map(str::to_string)
+                else {
+                    let _ = reply.send(ToolReply::error("The page URL is missing."));
+                    return;
+                };
+                let cancel = self.ai_tabs.get(&tab_id).and_then(|tab| tab.cancel.clone());
+                let reply_tx = reply.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("jpdf-ai-web-page".to_string())
+                    .spawn(move || {
+                        let tool_reply =
+                            match crate::ai::web_research::read_web_page(&url, cancel.as_ref()) {
+                                Ok(text) => ToolReply::text(text),
+                                Err(message) => ToolReply::error(message),
+                            };
+                        let _ = reply_tx.send(tool_reply);
+                    });
+                if spawned.is_err() {
+                    let _ = reply.send(ToolReply::error("Couldn't start the web page thread."));
+                }
+            }
+            "lookup_reference" => {
+                let (Some(source), Some(action), Some(query)) = (
+                    Self::ai_arg_str(&arguments, "source").map(str::to_string),
+                    Self::ai_arg_str(&arguments, "action").map(str::to_string),
+                    Self::ai_arg_str(&arguments, "query")
+                        .map(str::trim)
+                        .filter(|query| !query.is_empty())
+                        .map(str::to_string),
+                ) else {
+                    let _ = reply.send(ToolReply::error(
+                        "source, action and query are required for lookup_reference.",
+                    ));
+                    return;
+                };
+                let max_results = Self::ai_arg_usize(&arguments, "max_results").unwrap_or(5);
+                let cancel = self.ai_tabs.get(&tab_id).and_then(|tab| tab.cancel.clone());
+                let reply_tx = reply.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("jpdf-ai-reference".to_string())
+                    .spawn(move || {
+                        let endpoints = crate::ai::web_research::ReferenceEndpoints::default();
+                        let tool_reply = match crate::ai::web_research::lookup_reference(
+                            &endpoints,
+                            &source,
+                            &action,
+                            &query,
+                            max_results,
+                            cancel.as_ref(),
+                        ) {
+                            Ok(text) => ToolReply::text(text),
+                            Err(message) => ToolReply::error(message),
+                        };
+                        let _ = reply_tx.send(tool_reply);
+                    });
+                if spawned.is_err() {
+                    let _ = reply.send(ToolReply::error(
+                        "Couldn't start the reference lookup thread.",
+                    ));
+                }
+            }
+            "open_web_pdf" => {
+                let Some(url) = Self::ai_arg_str(&arguments, "url")
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty())
+                    .map(str::to_string)
+                else {
+                    let _ = reply.send(ToolReply::error("The PDF URL is missing."));
+                    return;
+                };
+                let pages = Self::ai_arg_usize_list(&arguments, "pages");
+                let show_pages = Self::ai_arg_usize_list(&arguments, "show_pages");
+                let cancel = self.ai_tabs.get(&tab_id).and_then(|tab| tab.cancel.clone());
+                let cache = self.ai_web_pdf_cache.clone();
+                let reply_tx = reply.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("jpdf-ai-web-pdf".to_string())
+                    .spawn(move || {
+                        let request = crate::ai::web_pdf::OpenWebPdfRequest {
+                            url,
+                            pages,
+                            show_pages,
+                        };
+                        let tool_reply = match crate::ai::web_pdf::open_web_pdf(
+                            &request,
+                            &cache,
+                            cancel.as_ref(),
+                        ) {
+                            Ok(result) => ToolReply { result },
+                            Err(message) => ToolReply::error(message),
+                        };
+                        let _ = reply_tx.send(tool_reply);
+                    });
+                if spawned.is_err() {
+                    let _ = reply.send(ToolReply::error("Couldn't start the external PDF thread."));
                 }
             }
             other => {

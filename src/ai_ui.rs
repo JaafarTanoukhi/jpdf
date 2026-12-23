@@ -3834,6 +3834,10 @@ pub fn humanize_tool_name(name: &str) -> String {
         "navigate_to_page" => "Go to page".to_string(),
         "add_highlight" => "Add highlight".to_string(),
         "add_note" => "Add note".to_string(),
+        "web_search" => "Search the web".to_string(),
+        "read_web_page" => "Read web page".to_string(),
+        "lookup_reference" => "Look up reference".to_string(),
+        "open_web_pdf" => "Open web PDF".to_string(),
         other => other.replace('_', " "),
     }
 }

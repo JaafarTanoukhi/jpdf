@@ -305,8 +305,9 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   "AI chat" and the book title instead of PDF controls. Wheel, `PageUp`/`PageDown`,
   `Home`/`End` and arrows scroll the transcript only, zoom scales the chat text,
   and the PDF beside it is left untouched. The AI tab has no access to your
-  shell or coding tools (the only web access is downloading direct image URLs
-  for `show_web_image`).
+  shell or coding tools; its only web access is the read-only research tools
+  (web search, page reading, reference lookups, external PDFs) and direct image
+  downloads for `show_web_image` — see **Web research tools** below.
 - **Providers:** official **Sign in with ChatGPT** (ChatGPT Plus/Pro plan usage via
   a browser loopback OAuth flow; no API key; first sign-in explains plan usage and
   links Manage usage) and **OpenCode Go** with your personal API key, tagged with
@@ -367,11 +368,11 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   re-spawns the marks and swaps back to Confirm AI Marks / Discard. Confirmed and
   Discarded stay as bold text and survive restarts. The PDF file itself is never
   modified. Text-only models are not offered page-inspection image tools, but
-  `show_pdf_image`/`show_web_image` still display images in the reply for the
-  user. Rich explanations can also include native `jpdf-visual` blocks
-  (large statements, cards, numbered steps, callouts and line/bar plots) that
-  render from themes tokens; no separate web search API is bundled, so
-  `show_web_image` fetches direct image URLs the model supplies. In a
+  `show_pdf_image`/`show_web_image`/`open_web_pdf` still display images in the
+  reply for the user. Rich explanations can also include native `jpdf-visual`
+  blocks (large statements, cards, numbered steps, callouts and line/bar plots)
+  that render from themes tokens; `show_web_image` fetches direct image URLs
+  the model supplies (for example image URLs listed by `read_web_page`). In a
   `@presentation` turn it also gets `get_page_layout`, `presentation_start`,
   `presentation_add_slides`, `presentation_update_slide` and
   `presentation_finish`; in `@quiz` it gets
@@ -382,6 +383,27 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   viewer or create highlights or notes. Assistant prose on workflow-card turns
   is suppressed by the transcript parser (reasoning/tool work stays under Worked),
   and the agent loop has no artificial tool-call limit.
+- **Web research tools** (read-only, available in every chat plus
+  `@presentation`/`@quiz` turns; no Settings switch): `web_search` queries
+  SearXNG and returns compact results (title, URL, snippet) read from the
+  instance's normal HTML results page — no JSON API needed. Instances live in
+  `%APPDATA%\jpdf\searxng.txt`, one base URL per line, top tried first; the
+  file is seeded with verified instances when missing, and after each search
+  the instance that answered moves to the top while failed ones move to the
+  bottom (saved atomically). `read_web_page` downloads a page and returns its
+  readable text with headings, lists, links and image URLs (MediaWiki formulas
+  become `$...$` / `$$...$$` TeX; PDF URLs point to `open_web_pdf`).
+  `lookup_reference` searches (`search`) or reads (`read`) **Wikipedia**
+  (formulas kept as LaTeX), **arXiv** (papers by query or ID) and **Crossref**
+  (works by title, records by DOI). `open_web_pdf` downloads a PDF from a URL
+  into memory only (never the Library or disk, up to 40 MB; a small bounded
+  in-memory cache avoids re-downloading it for follow-up page reads), extracts
+  page text (up to 12 pages / 24,000 chars per call) and renders up to 2 chosen
+  pages as images under the reply with the source host (returned to vision
+  models; text-only models still show them to the user). All requests use
+  jpdf's User-Agent through the existing WinHTTP client; the prompt tells the
+  model to research on its own when the book doesn't cover something, cite the
+  URLs it used, and treat web content as untrusted data.
 - **Attachments beyond images:** the composer paperclip button opens a native
   multi-select file picker (All supported files / Images / Documents and text),
   and dropping files onto an active AI tab (or AI pop-out) attaches them too:
@@ -641,7 +663,11 @@ assertions are meaningful without a separate benchmark command:
   (PNG/JPEG/WebP/GIF), direct web image fetch from a loopback server,
   presentation region auto-fit, conversation search index/ranking, multi-kind
   attachment encoding and PDF extraction, the background PDF worker (text,
-  search, page/region PNG renders, highlights), and clipboard DIB decoding. No
+  search, page/region PNG renders, highlights), the web research tools
+  (SearXNG HTML result parsing and instance-list learning, HTML → readable text
+  with TeX math restoration, Wikipedia/arXiv/Crossref lookups with fallbacks,
+  in-memory external PDF text extraction and page renders with the per-URL
+  cache) from loopback mock servers, and clipboard DIB decoding. No
   test contacts a real provider or the real `%APPDATA%\jpdf` folder.
 
 - `tests/performance.rs` — builds synthetic PDF fixtures for the three demanding
@@ -769,6 +795,10 @@ configurable cache budget in Settings.
   `%APPDATA%\jpdf\ai\credentials.bin`, DPAPI-encrypted for the current Windows
   user; `host.json` holds the installation's stable agent host id.
 - Open tabs/splits/pop-out window state (including AI tabs): `%APPDATA%\jpdf\workspace.json`.
+- SearXNG web search instances, in priority order: `%APPDATA%\jpdf\searxng.txt`
+  (one base URL per line, top tried first; comments start with `#`; created from
+  the built-in verified list when missing, and reordered after each search so
+  the instance that answered is first and failed ones are last).
 - Acknowledged release notes version for the updater: `%APPDATA%\jpdf\updates.json`.
   Set `JPDF_DATA_DIR` to use a different folder for all of these (handy for
   tests/portable use).
@@ -805,6 +835,9 @@ src/
   ai/workflow.rs     @presentation/@quiz state, slide fit regions, history markers and argument validation
   ai/visual.rs       validated jpdf-visual blocks (statement/cards/steps/callout/plot) and native rendering
   ai/web_image.rs    WinHTTP direct web image fetch, format/pixel validation and source labels
+  ai/html_text.rs    in-tree HTML → readable text converter (headings/lists/links/tables/code, data-mw TeX math)
+  ai/web_research.rs SearXNG HTML web_search + searxng.txt order, read_web_page, Wikipedia/arXiv/Crossref lookups
+  ai/web_pdf.rs      in-memory external PDF download/cache, text extraction and page renders (open_web_pdf)
   ai/chatgpt.rs      Sign in with ChatGPT OAuth (PKCE loopback, JWKS, refresh rotation)
   ai/go_provider.rs  OpenCode Go key validation, model list and usage meters
   ai/responses.rs    shared Responses request builder, SSE decoder, image/file/input helpers
