@@ -251,25 +251,31 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   your workspace or reading progress). Its temporary overlays belong only to
   that tab; your tabs and marks stay untouched. The chat card shows the current
   slide's explanation with **Previous / Next / Done**: changing slides takes
-  the presentation tab exactly to the page and focus the deck intended, even
-  if you scrolled or zoomed away, and navigating from the chat while viewing
-  another tab does not steal focus back. Done closes the presentation tab,
-  restores where you were and leaves the card in the transcript with **Replay**
-  and navigation so you can replay the same deck later. The presentation tab
-  supports normal reading controls (scroll, zoom, rotate, selection).
+  the presentation tab cleanly to the deck's page, even if you scrolled or
+  zoomed away, and navigating from the chat while viewing another tab does not
+  steal focus back. Done closes the presentation tab, restores where you were
+  and leaves the card in the transcript with **Replay** and navigation so you
+  can replay the same deck later. The presentation tab supports normal reading
+  controls (scroll, zoom, rotate, selection).
 - **`@quiz`:** the AI asks for missing scope (at least the pages or concepts to
   cover) before creating a quiz. The setup card has a permanent **Start quiz**
   button so you can start another endless attempt with the same title, scope
   and instructions at any time. Each attempt is an interactive card with
-  free-text or multiple-choice answers (plus optional page/region images):
-  submit an answer and the AI grades it live; correct answers show a tick and
-  move straight to the next question, wrong answers offer **Try again** or
-  **Show answer** with an optional hint. Questions are grounded in the book's
-  material, support Markdown and LaTeX, and never repeat within an attempt.
-  Footer **Previous / Next / Finish quiz** controls navigate questions and
-  finish the attempt; finished attempts stay in the conversation as saved
-  review cards you can step through with every answer, verdict, canonical
-  answer and explanation.
+  free-text or multiple-choice answers (plus optional page/region images);
+  multiple-choice options render Markdown/LaTeX and are graded instantly using
+  the AI's per-choice feedback — right answers show a tick and move on, while
+  wrong choices immediately explain why each picked option is wrong and offer
+  **Try again**, **Show answer** or **Skip**. Free-text answers are checked by
+  the AI after you submit (with a loading indicator); wrong answers offer
+  **Try again** / **Show answer** with an optional hint, and **Skip** moves on
+  without counting the question as correct. The next question is prepared in
+  the background while you read and answer, so advancing is fast. Questions are
+  grounded in the book's material, support Markdown and LaTeX, and never repeat
+  within an attempt. Footer **Previous / Next / Finish quiz** controls navigate
+  questions and finish the attempt; finished attempts collapse to a one-row
+  summary (title, score and skipped count) with **View Attempt** to expand the
+  saved review card (**Hide attempt** collapses it again), showing every
+  answer, verdict, canonical answer, explanation and choice breakdown.
 - A native AI chat tab opens from the rail chat button, `A`, the selection bar
   **Ask AI**, or the **Ask** region tool `R` in its own side-by-side pane to the
   right of the PDF (not as a tab inside the PDF's pane); AI tabs can still be
@@ -359,7 +365,10 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 - **Chat rendering:** streaming Markdown with inline/display LaTeX math (math
   rendered as readable Unicode/rich text, display math in its own well; headings,
   lists, quotes, tables, code blocks, inline code) with plain assistant prose on
-  the chat background. Each assistant turn groups its work behind one arrow:
+  the chat background. User messages render as plain left-aligned text in their
+  bubble (Markdown/LaTeX syntax stays literal), and missing math or set symbols
+  fall back to Segoe UI Symbol when available; DeepSeek DSML tool markup is
+  stripped from assistant text and reasoning. Each assistant turn groups its work behind one arrow:
   `Working for Ns` with a ticking timer while running (collapsed shows only the
   header; expand to watch reasoning, intermediate prose and tool calls), then
   after completion the answer appears below `Worked for Ns` (expandable to the

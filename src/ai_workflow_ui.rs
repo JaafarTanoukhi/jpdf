@@ -2,6 +2,7 @@
 //! AI transcript. All painting uses the design-system tokens and widgets.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use eframe::egui::{
     self, Align, CornerRadius, Frame, Label, Layout, Margin, Response, RichText, Sense, Stroke,
@@ -15,7 +16,7 @@ use crate::ai::workflow::{
 };
 use crate::ai_ui;
 use crate::icons::{Icon, paint_icon};
-use crate::theme::{Palette, fonts};
+use crate::theme::{Palette, fonts, with_alpha};
 use crate::widgets::{ButtonKind, button};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,11 +31,13 @@ pub enum PresentationCardAction {
 pub enum QuizCardAction {
     StartQuiz,
     Submit,
+    Skip,
     TryAgain,
     ShowAnswer,
     Previous,
     Next,
     Finish,
+    ToggleReview,
     ViewImage(ImageAttachment),
 }
 
@@ -61,6 +64,16 @@ impl QuizInputDraft {
         self.question_id = question.id.clone();
         self.text.clear();
         self.selected = vec![false; question.options.len()];
+    }
+
+    pub fn selected_indices(&self, question: &QuizQuestion) -> Vec<usize> {
+        self.selected
+            .iter()
+            .enumerate()
+            .filter_map(|(index, selected)| {
+                (*selected && index < question.options.len()).then_some(index)
+            })
+            .collect()
     }
 
     pub fn answer_text(&self, question: &QuizQuestion) -> Option<String> {
@@ -131,6 +144,61 @@ fn status_line(ui: &mut Ui, pal: &Palette, icon: Icon, text: &str, danger: bool)
                 .font(fonts::ui_medium(12.5))
                 .color(if danger { pal.danger } else { pal.ink }),
         );
+    });
+}
+
+fn skipped_line(ui: &mut Ui, pal: &Palette) {
+    ui.horizontal(|ui| {
+        paint_icon(
+            ui.painter(),
+            egui::Rect::from_center_size(
+                pos2(ui.cursor().min.x + 7.0, ui.cursor().min.y + 8.0),
+                vec2(14.0, 14.0),
+            ),
+            Icon::Minus,
+            pal.muted,
+            1.7,
+        );
+        ui.add_space(20.0);
+        ui.label(
+            RichText::new("Skipped")
+                .font(fonts::ui_medium(12.5))
+                .color(pal.muted),
+        );
+    });
+}
+
+/// Small functional loading indicator: the robot with an academic cap plus
+/// three softly stepping dots while the next question is being prepared.
+fn quiz_preparing_ui(ui: &mut Ui, pal: &Palette, ctx: &egui::Context, label: &str) {
+    ctx.request_repaint_after(Duration::from_millis(90));
+    let time = ctx.input(|input| input.time) as f32;
+    ui.horizontal(|ui| {
+        let (icon_rect, _) = ui.allocate_exact_size(vec2(26.0, 22.0), Sense::hover());
+        let robot_rect = egui::Rect::from_min_size(
+            pos2(icon_rect.min.x, icon_rect.min.y + 3.0),
+            vec2(18.0, 18.0),
+        );
+        paint_icon(ui.painter(), robot_rect, Icon::Robot, pal.accent_text, 1.55);
+        let cap_rect = egui::Rect::from_center_size(
+            pos2(icon_rect.min.x + 18.0, icon_rect.min.y + 4.0),
+            vec2(12.0, 12.0),
+        );
+        paint_icon(
+            ui.painter(),
+            cap_rect,
+            Icon::AcademicCap,
+            pal.accent_text,
+            1.45,
+        );
+        ui.label(RichText::new(label).font(fonts::ui(11.5)).color(pal.muted));
+        for dot in 0..3 {
+            let phase = (time * 2.4 - dot as f32 * 0.42).rem_euclid(1.0);
+            let alpha = 0.22 + 0.78 * (0.5 - (phase - 0.5).abs()) * 2.0;
+            let (dot_rect, _) = ui.allocate_exact_size(vec2(5.0, 5.0), Sense::hover());
+            ui.painter()
+                .circle_filled(dot_rect.center(), 1.7, with_alpha(pal.muted, alpha));
+        }
     });
 }
 
@@ -290,15 +358,13 @@ pub fn quiz_setup_card_ui(
     action
 }
 
-fn option_row(ui: &mut Ui, pal: &Palette, text: &str, selected: bool) -> Response {
+fn option_row(ui: &mut Ui, pal: &Palette, text: &str, selected: bool, zoom: f32) -> Response {
     let width = ui.available_width();
     let text_w = (width - 40.0).max(60.0);
-    let job = egui::text::LayoutJob::simple(
-        text.to_string(),
-        fonts::ui(12.5),
-        if selected { pal.accent_text } else { pal.ink },
-        text_w,
-    );
+    let size = 12.5 * zoom.clamp(0.6, 2.5);
+    let color = if selected { pal.accent_text } else { pal.ink };
+    let mut job = ai_ui::inline_markdown_job(text, pal, size, size, color);
+    job.wrap.max_width = text_w;
     let galley = ui.painter().layout_job(job);
     let height = (galley.size().y + 16.0).max(34.0);
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
@@ -321,7 +387,7 @@ fn option_row(ui: &mut Ui, pal: &Palette, text: &str, selected: bool) -> Respons
         );
     }
     let box_rect =
-        egui::Rect::from_center_size(pos2(rect.min.x + 17.0, rect.min.y + 17.0), vec2(14.0, 14.0));
+        egui::Rect::from_center_size(pos2(rect.min.x + 17.0, rect.center().y), vec2(14.0, 14.0));
     if selected {
         painter.rect_filled(box_rect, CornerRadius::same(2), pal.accent);
         paint_icon(&painter, box_rect, Icon::Check, pal.on_accent, 1.7);
@@ -334,7 +400,6 @@ fn option_row(ui: &mut Ui, pal: &Palette, text: &str, selected: bool) -> Respons
         );
     }
     let text_pos = pos2(rect.min.x + 34.0, rect.center().y - galley.size().y * 0.5);
-    let color = if selected { pal.accent_text } else { pal.ink };
     painter.galley(text_pos, galley, color);
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -380,6 +445,49 @@ fn question_prompt_ui(
     render_question_images(ui, ctx, textures, q, content_w, action);
 }
 
+fn choices_review_ui(ui: &mut Ui, pal: &Palette, zoom: f32, q: &QuizQuestion) {
+    if q.options.len() < 2 {
+        return;
+    }
+    let has_detail = !q.correct_options.is_empty()
+        || q.option_feedback
+            .iter()
+            .any(|feedback| !feedback.trim().is_empty());
+    if !has_detail {
+        return;
+    }
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new("Choices")
+            .font(fonts::ui_medium(11.5))
+            .color(pal.muted),
+    );
+    ui.add_space(4.0);
+    for (index, option) in q.options.iter().enumerate() {
+        let correct = q.correct_options.contains(&index);
+        ui.horizontal_top(|ui| {
+            let (icon_rect, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
+            paint_icon(
+                ui.painter(),
+                icon_rect,
+                if correct { Icon::Check } else { Icon::X },
+                if correct { pal.accent_text } else { pal.muted },
+                1.7,
+            );
+            ui.add_space(2.0);
+            ui.vertical(|ui| {
+                ai_ui::markdown_ui_scaled(ui, pal, option, zoom);
+                let explanation = q.option_feedback_text(index).trim();
+                if !explanation.is_empty() {
+                    ui.add_space(2.0);
+                    ai_ui::markdown_ui_scaled(ui, pal, explanation, zoom * 0.92);
+                }
+            });
+        });
+        ui.add_space(4.0);
+    }
+}
+
 fn review_answer_ui(
     ui: &mut Ui,
     pal: &Palette,
@@ -388,37 +496,46 @@ fn review_answer_ui(
     show_explanation: bool,
 ) {
     ui.add_space(8.0);
-    let your_answer = q.user_answer.as_deref().unwrap_or("No answer");
-    Frame::NONE
-        .fill(pal.surface_alt)
-        .stroke(Stroke::new(1.0, pal.hairline_soft))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::same(8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new("Your answer")
-                    .font(fonts::ui_medium(11.5))
-                    .color(pal.muted),
-            );
-            ui.add_space(2.0);
-            ai_ui::markdown_ui_scaled(ui, pal, your_answer, zoom);
-        });
-    if let Some(verdict) = q.verdict {
-        ui.add_space(8.0);
-        match verdict {
-            QuizVerdict::Correct => status_line(ui, pal, Icon::Check, "Correct", false),
-            QuizVerdict::Wrong => status_line(ui, pal, Icon::X, "Not quite", true),
-        }
-        if verdict == QuizVerdict::Wrong
-            && let Some(feedback) = q
-                .feedback
-                .as_deref()
-                .map(str::trim)
-                .filter(|f| !f.is_empty())
-        {
-            ui.add_space(4.0);
-            ai_ui::markdown_ui_scaled(ui, pal, feedback, zoom);
+    if q.verdict == Some(QuizVerdict::Skipped) {
+        skipped_line(ui, pal);
+    } else {
+        let your_answer = q.user_answer.as_deref().unwrap_or("No answer");
+        Frame::NONE
+            .fill(pal.surface_alt)
+            .stroke(Stroke::new(1.0, pal.hairline_soft))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Your answer")
+                        .font(fonts::ui_medium(11.5))
+                        .color(pal.muted),
+                );
+                ui.add_space(2.0);
+                if q.options.is_empty() {
+                    ai_ui::plain_text_ui_scaled(ui, your_answer, zoom, pal.text);
+                } else {
+                    ai_ui::markdown_ui_scaled(ui, pal, your_answer, zoom);
+                }
+            });
+        if let Some(verdict) = q.verdict {
+            ui.add_space(8.0);
+            match verdict {
+                QuizVerdict::Correct => status_line(ui, pal, Icon::Check, "Correct", false),
+                QuizVerdict::Wrong => status_line(ui, pal, Icon::X, "Not quite", true),
+                QuizVerdict::Skipped => skipped_line(ui, pal),
+            }
+            if verdict == QuizVerdict::Wrong
+                && let Some(feedback) = q
+                    .feedback
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|feedback| !feedback.is_empty())
+            {
+                ui.add_space(4.0);
+                ai_ui::markdown_ui_scaled(ui, pal, feedback, zoom);
+            }
         }
     }
     if q.verdict.is_none() && q.user_answer.is_some() && !q.revealed {
@@ -442,6 +559,7 @@ fn review_answer_ui(
             ui.add_space(6.0);
             ai_ui::markdown_ui_scaled(ui, pal, &q.explanation, zoom);
         }
+        choices_review_ui(ui, pal, zoom, q);
     }
 }
 
@@ -506,13 +624,19 @@ fn quiz_footer(
             {
                 action = Some(QuizCardAction::Previous);
             }
+            if finished {
+                ui.add_space(4.0);
+                if button(ui, pal, "Hide attempt", None, ButtonKind::Ghost, true, 0.0).clicked() {
+                    action = Some(QuizCardAction::ToggleReview);
+                }
+            }
         });
     });
     action
 }
 
-/// One quiz attempt card: live question/input/footer while active, saved
-/// review after finishing.
+/// One quiz attempt card: live question/input/footer while active, compact
+/// summary row after finishing, and optional expanded saved review.
 #[allow(clippy::too_many_arguments)]
 pub fn quiz_attempt_card_ui(
     ui: &mut Ui,
@@ -524,6 +648,8 @@ pub fn quiz_attempt_card_ui(
     setup: Option<&QuizSetup>,
     input: &mut QuizInputDraft,
     textures: &mut ai_ui::ImageTextureCache,
+    prefetching: bool,
+    review_open: bool,
 ) -> Option<QuizCardAction> {
     let mut action = None;
     let finished = attempt.status == QuizAttemptStatus::Finished;
@@ -534,9 +660,61 @@ pub fn quiz_attempt_card_ui(
         .iter()
         .filter(|q| q.verdict == Some(QuizVerdict::Correct))
         .count();
+    let skipped_count = attempt
+        .questions
+        .iter()
+        .filter(|q| q.verdict == Some(QuizVerdict::Skipped))
+        .count();
+    let title = setup.map(|setup| setup.title.as_str()).unwrap_or("Quiz");
+    let finished_meta = {
+        let skipped = if skipped_count > 0 {
+            format!(" · {skipped_count} skipped")
+        } else {
+            String::new()
+        };
+        format!("Finished · {correct_count} of {total} correct{skipped}")
+    };
+    if finished && !review_open {
+        let meta = if total == 0 {
+            "Finished".to_string()
+        } else {
+            finished_meta.clone()
+        };
+        card_frame(pal).show(ui, |ui| {
+            ui.set_width((content_w - 28.0).max(160.0));
+            ui.horizontal(|ui| {
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                paint_icon(ui.painter(), icon_rect, Icon::Robot, pal.accent_text, 1.55);
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(title)
+                            .font(fonts::ui_medium(13.5))
+                            .color(pal.ink),
+                    );
+                    ui.label(RichText::new(&meta).font(fonts::ui(11.5)).color(pal.muted));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(
+                        ui,
+                        pal,
+                        "View Attempt",
+                        None,
+                        ButtonKind::Secondary,
+                        true,
+                        0.0,
+                    )
+                    .clicked()
+                    {
+                        action = Some(QuizCardAction::ToggleReview);
+                    }
+                });
+            });
+        });
+        return action;
+    }
     card_frame(pal).show(ui, |ui| {
         ui.set_width((content_w - 28.0).max(160.0));
-        let title = setup.map(|s| s.title.as_str()).unwrap_or("Quiz");
         let meta = if total == 0 {
             if finished {
                 "Finished".to_string()
@@ -544,7 +722,7 @@ pub fn quiz_attempt_card_ui(
                 "Preparing question".to_string()
             }
         } else if finished {
-            format!("Finished · {correct_count} of {total} correct")
+            finished_meta.clone()
         } else {
             format!(
                 "Question {} of {}",
@@ -557,11 +735,7 @@ pub fn quiz_attempt_card_ui(
 
         if total == 0 {
             if attempt.pending {
-                ui.label(
-                    RichText::new("Preparing the first question…")
-                        .font(fonts::ui(12.5))
-                        .color(pal.muted),
-                );
+                quiz_preparing_ui(ui, pal, ctx, "Preparing the first question");
             } else if finished {
                 ui.label(
                     RichText::new("No questions were answered in this attempt.")
@@ -610,14 +784,10 @@ pub fn quiz_attempt_card_ui(
                 Some(QuizVerdict::Correct) => {
                     ui.add_space(8.0);
                     status_line(ui, pal, Icon::Check, "Correct", false);
-                    if attempt.pending {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("Preparing the next question…")
-                                .font(fonts::ui(11.5))
-                                .color(pal.muted),
-                        );
-                    }
+                }
+                Some(QuizVerdict::Skipped) => {
+                    ui.add_space(8.0);
+                    skipped_line(ui, pal);
                 }
                 Some(QuizVerdict::Wrong) if !q.revealed => {
                     ui.add_space(8.0);
@@ -634,12 +804,21 @@ pub fn quiz_attempt_card_ui(
                                     .color(pal.muted),
                             );
                             ui.add_space(2.0);
-                            ai_ui::markdown_ui_scaled(
-                                ui,
-                                pal,
-                                q.user_answer.as_deref().unwrap_or("No answer"),
-                                zoom,
-                            );
+                            if q.options.is_empty() {
+                                ai_ui::plain_text_ui_scaled(
+                                    ui,
+                                    q.user_answer.as_deref().unwrap_or("No answer"),
+                                    zoom,
+                                    pal.text,
+                                );
+                            } else {
+                                ai_ui::markdown_ui_scaled(
+                                    ui,
+                                    pal,
+                                    q.user_answer.as_deref().unwrap_or("No answer"),
+                                    zoom,
+                                );
+                            }
                         });
                     ui.add_space(8.0);
                     status_line(ui, pal, Icon::X, "Not quite", true);
@@ -647,7 +826,7 @@ pub fn quiz_attempt_card_ui(
                         .feedback
                         .as_deref()
                         .map(str::trim)
-                        .filter(|f| !f.is_empty())
+                        .filter(|feedback| !feedback.is_empty())
                     {
                         ui.add_space(4.0);
                         ai_ui::markdown_ui_scaled(ui, pal, feedback, zoom);
@@ -681,6 +860,20 @@ pub fn quiz_attempt_card_ui(
                         {
                             action = Some(QuizCardAction::ShowAnswer);
                         }
+                        ui.add_space(6.0);
+                        if button(
+                            ui,
+                            pal,
+                            "Skip",
+                            None,
+                            ButtonKind::Ghost,
+                            !attempt.pending,
+                            0.0,
+                        )
+                        .clicked()
+                        {
+                            action = Some(QuizCardAction::Skip);
+                        }
                     });
                 }
                 Some(QuizVerdict::Wrong) => {
@@ -691,14 +884,6 @@ pub fn quiz_attempt_card_ui(
                 }
                 None if q.user_answer.is_some() => {
                     review_answer_ui(ui, pal, zoom, q, false);
-                    if attempt.pending {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("Checking your answer…")
-                                .font(fonts::ui(11.5))
-                                .color(pal.muted),
-                        );
-                    }
                 }
                 None => {
                     // Fresh question or retry after a wrong answer.
@@ -726,12 +911,22 @@ pub fn quiz_attempt_card_ui(
                                         .frame(Frame::NONE),
                                 );
                             });
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(
+                                "Free-text answers are checked by the AI after you submit.",
+                            )
+                            .font(fonts::ui(11.5))
+                            .color(pal.muted),
+                        );
                     } else {
                         let multiple = q.multiple;
                         for (option_index, option) in q.options.iter().enumerate() {
                             let selected =
                                 input.selected.get(option_index).copied().unwrap_or(false);
-                            if option_row(ui, pal, option, selected).clicked() && !attempt.pending {
+                            if option_row(ui, pal, option, selected, zoom).clicked()
+                                && !attempt.pending
+                            {
                                 if multiple {
                                     if option_index < input.selected.len() {
                                         input.selected[option_index] = !selected;
@@ -771,9 +966,36 @@ pub fn quiz_attempt_card_ui(
                             {
                                 action = Some(QuizCardAction::Submit);
                             }
+                            ui.add_space(6.0);
+                            if button(
+                                ui,
+                                pal,
+                                "Skip",
+                                None,
+                                ButtonKind::Secondary,
+                                !attempt.pending,
+                                0.0,
+                            )
+                            .clicked()
+                            {
+                                action = Some(QuizCardAction::Skip);
+                            }
                         });
                     });
                 }
+            }
+            let checking =
+                attempt.pending && q.verdict.is_none() && q.user_answer.is_some() && !q.revealed;
+            let loading_label = if checking {
+                Some("Checking your answer")
+            } else if attempt.pending || prefetching {
+                Some("Preparing the next question")
+            } else {
+                None
+            };
+            if let Some(label) = loading_label {
+                ui.add_space(6.0);
+                quiz_preparing_ui(ui, pal, ctx, label);
             }
             if !attempt.pending
                 && let Some(error) = attempt.last_error.as_deref()
@@ -860,6 +1082,8 @@ mod tests {
                 answer: "S phase".to_string(),
                 explanation: String::new(),
                 options: vec!["G1".to_string(), "S".to_string(), "M".to_string()],
+                option_feedback: Vec::new(),
+                correct_options: Vec::new(),
                 multiple: false,
                 images: Vec::new(),
                 user_answer: None,
@@ -913,6 +1137,8 @@ mod tests {
                         Some(&setup),
                         &mut input,
                         &mut textures,
+                        false,
+                        false,
                     ) {
                         seen.push(format!("attempt:{action:?}"));
                     }
@@ -922,5 +1148,147 @@ mod tests {
             assert!(seen.is_empty(), "no card should be clicked: {seen:?}");
             assert!(!output.shapes.is_empty());
         }
+    }
+
+    #[test]
+    fn quiz_attempt_summary_review_and_loading_states_render() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let pal = theme::palette(false);
+        let setup = QuizSetup {
+            id: "quiz-1".to_string(),
+            conversation_id: "conv".to_string(),
+            title: "Measures quiz".to_string(),
+            scope: "Pages 1-2".to_string(),
+            instructions: String::new(),
+            created_at: 1,
+        };
+        let local_question = QuizQuestion {
+            id: "q1".to_string(),
+            prompt: "Pick the right option for $\\varnothing \\subset X$".to_string(),
+            answer: "B".to_string(),
+            explanation: "Reasoning.".to_string(),
+            options: vec!["∅ ⊂ X".to_string(), "$\\{E \\subseteq X\\}$".to_string()],
+            option_feedback: vec![
+                "Not the right notation.".to_string(),
+                "Correctly says every E is a subset.".to_string(),
+            ],
+            correct_options: vec![1],
+            multiple: false,
+            images: Vec::new(),
+            user_answer: None,
+            verdict: None,
+            feedback: None,
+            revealed: false,
+            attempts: 0,
+        };
+        let mut skipped = local_question.clone();
+        skipped.id = "q2".to_string();
+        skipped.verdict = Some(QuizVerdict::Skipped);
+        let mut correct = local_question.clone();
+        correct.id = "q3".to_string();
+        correct.verdict = Some(QuizVerdict::Correct);
+        correct.user_answer = Some("$\\{E \\subseteq X\\}$".to_string());
+        let finished = QuizAttempt {
+            id: "attempt-1".to_string(),
+            quiz_id: "quiz-1".to_string(),
+            conversation_id: "conv".to_string(),
+            created_at: 1,
+            status: QuizAttemptStatus::Finished,
+            questions: vec![skipped, correct],
+            current: 0,
+            pending: false,
+            last_error: None,
+        };
+        let mut input = QuizInputDraft::default();
+        let mut textures = ai_ui::ImageTextureCache::default();
+        let collect_texts = |run_output: &egui::FullOutput| -> Vec<String> {
+            fn collect(shape: &egui::epaint::Shape, texts: &mut Vec<String>) {
+                match shape {
+                    egui::epaint::Shape::Text(text) => texts.push(text.galley.job.text.clone()),
+                    egui::epaint::Shape::Vec(list) => {
+                        for child in list {
+                            collect(child, texts);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut texts = Vec::new();
+            for clipped in &run_output.shapes {
+                collect(&clipped.shape, &mut texts);
+            }
+            texts
+        };
+        let mut run =
+            |attempt: &QuizAttempt, prefetching: bool, review_open: bool| -> Vec<String> {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        pos2(0.0, 0.0),
+                        vec2(820.0, 1400.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(raw, |ui| {
+                    ui.set_width(780.0);
+                    ui.vertical(|ui| {
+                        let _ = quiz_attempt_card_ui(
+                            ui,
+                            &pal,
+                            &ctx,
+                            1.0,
+                            780.0,
+                            attempt,
+                            Some(&setup),
+                            &mut input,
+                            &mut textures,
+                            prefetching,
+                            review_open,
+                        );
+                    });
+                });
+                output.textures_delta.clear();
+                collect_texts(&output)
+            };
+
+        let texts = run(&finished, false, false);
+        assert!(texts.iter().any(|text| text == "View Attempt"), "{texts:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("1 of 2 correct") && text.contains("1 skipped")),
+            "{texts:?}"
+        );
+        let texts = run(&finished, false, true);
+        assert!(texts.iter().any(|text| text == "Hide attempt"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "Skipped"), "{texts:?}");
+
+        let active = QuizAttempt {
+            status: QuizAttemptStatus::Active,
+            questions: vec![local_question],
+            current: 0,
+            ..finished.clone()
+        };
+        let texts = run(&active, true, false);
+        assert!(texts.iter().any(|text| text == "Skip"), "{texts:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "Preparing the next question"),
+            "{texts:?}"
+        );
+
+        let mut empty = finished.clone();
+        empty.status = QuizAttemptStatus::Active;
+        empty.questions.clear();
+        empty.current = 0;
+        empty.pending = true;
+        let texts = run(&empty, false, false);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "Preparing the first question"),
+            "{texts:?}"
+        );
     }
 }

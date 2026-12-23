@@ -241,6 +241,58 @@ fn dsml_tag_attr(body: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Known DeepSeek/OpenCode DSML marker variants (double/single fullwidth bar
+/// and ASCII pipes). Providers have emitted both double and single forms.
+const DSML_MARKERS: [&str; 4] = [
+    "\u{ff5c}\u{ff5c}DSML\u{ff5c}\u{ff5c}",
+    "\u{ff5c}DSML\u{ff5c}",
+    "||DSML||",
+    "|DSML|",
+];
+
+fn is_dsml_marker_prefix(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let lower = lower.strip_prefix('/').unwrap_or(&lower);
+    if lower.is_empty() {
+        return false;
+    }
+    if DSML_MARKERS
+        .iter()
+        .any(|marker| marker.to_ascii_lowercase().starts_with(lower))
+        || DSML_MARKERS
+            .iter()
+            .any(|marker| lower.starts_with(marker.to_ascii_lowercase().as_str()))
+    {
+        return true;
+    }
+    let stripped = lower.trim_start_matches(['|', '\u{ff5c}']);
+    !stripped.is_empty() && "dsml".starts_with(stripped)
+}
+
+fn contains_dsml(text: &str) -> bool {
+    text.as_bytes()
+        .windows(4)
+        .any(|window| window.eq_ignore_ascii_case(b"dsml"))
+}
+
+fn content_has_dsml(content: &Value) -> bool {
+    match content {
+        Value::String(text) => contains_dsml(text),
+        Value::Array(parts) => parts.iter().any(part_has_dsml),
+        _ => false,
+    }
+}
+
+fn part_has_dsml(part: &Value) -> bool {
+    part.get("text")
+        .and_then(Value::as_str)
+        .is_some_and(contains_dsml)
+        || part
+            .get("refusal")
+            .and_then(Value::as_str)
+            .is_some_and(contains_dsml)
+}
+
 /// Parse a DeepSeek DSML tag at byte offset `start`, returning the offset after
 /// `>`, whether it is closing, and the trimmed tag body.
 fn parse_dsml_tag(text: &str, start: usize) -> Option<(usize, bool, String)> {
@@ -249,9 +301,11 @@ fn parse_dsml_tag(text: &str, start: usize) -> Option<(usize, bool, String)> {
         Some(rest) => (true, rest),
         None => (false, after_lt),
     };
-    let marker = ["\u{ff5c}\u{ff5c}DSML\u{ff5c}\u{ff5c}", "||DSML||", "|DSML|"]
-        .iter()
-        .find(|marker| after_slash.starts_with(**marker))?;
+    let marker = DSML_MARKERS.iter().find(|marker| {
+        after_slash
+            .get(..marker.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(marker))
+    })?;
     let body_start = start + 1 + if closing { 1 } else { 0 } + marker.len();
     let rel_end = text.get(body_start..)?.find('>')?;
     let body = text[body_start..body_start + rel_end].trim().to_string();
@@ -386,6 +440,58 @@ pub fn extract_dsml_tool_calls(text: &str) -> (String, Vec<ToolCallRequest>) {
     (cleaned, calls)
 }
 
+/// Display/request-safe cleanup for assistant text: removes complete DSML
+/// tool blocks, malformed `<...DSML...>` tags and dangling partial markers
+/// (useful while streaming or for older stored transcripts).
+pub fn strip_dsml_markup(text: &str) -> String {
+    let normalized = if text.contains('\u{ff5c}') {
+        text.replace('\u{ff5c}', "|")
+    } else {
+        text.to_string()
+    };
+    if !normalized.contains('<') {
+        return normalized;
+    }
+    let (clean, _) = extract_dsml_tool_calls(&normalized);
+    let mut out = String::with_capacity(clean.len());
+    let mut cursor = 0usize;
+    let mut segment_start = 0usize;
+    while let Some(rel) = clean[cursor..].find('<') {
+        let start = cursor + rel;
+        if let Some((tag_end, _, _)) = parse_dsml_tag(&clean, start) {
+            out.push_str(&clean[segment_start..start]);
+            cursor = tag_end;
+            segment_start = tag_end;
+            continue;
+        }
+        let after = &clean[start + 1..];
+        if let Some(rel_end) = after.find(['>', '\n']) {
+            let end = start + 1 + rel_end;
+            let has_gt = clean.as_bytes().get(end) == Some(&b'>');
+            if (contains_dsml(&after[..rel_end]) && has_gt)
+                || is_dsml_marker_prefix(&after[..rel_end])
+            {
+                out.push_str(&clean[segment_start..start]);
+                cursor = end + if has_gt { 1 } else { 0 };
+                segment_start = cursor;
+                continue;
+            }
+        } else if is_dsml_marker_prefix(after) {
+            out.push_str(&clean[segment_start..start]);
+            cursor = clean.len();
+            segment_start = cursor;
+            break;
+        }
+        cursor = start + 1;
+    }
+    out.push_str(&clean[segment_start..]);
+    if out == clean {
+        clean
+    } else {
+        out.trim().to_string()
+    }
+}
+
 fn clean_dsml_from_message_item(item: &mut Value) -> (Vec<ToolCallRequest>, bool) {
     let mut calls = Vec::new();
     let mut remove = false;
@@ -393,9 +499,10 @@ fn clean_dsml_from_message_item(item: &mut Value) -> (Vec<ToolCallRequest>, bool
         return (calls, remove);
     };
     match content {
-        Value::String(text) if text.contains("DSML") => {
-            let (clean, extracted) = extract_dsml_tool_calls(text);
-            if !extracted.is_empty() {
+        Value::String(text) if contains_dsml(text) => {
+            let original = text.clone();
+            let (clean, extracted) = extract_dsml_tool_calls(&original);
+            if !extracted.is_empty() || clean != original {
                 calls.extend(extracted);
                 if clean.trim().is_empty() {
                     remove = true;
@@ -404,44 +511,36 @@ fn clean_dsml_from_message_item(item: &mut Value) -> (Vec<ToolCallRequest>, bool
                 }
             }
         }
-        Value::Array(parts) => {
-            let has_dsml = parts.iter().any(|part| {
-                part.get("text")
-                    .and_then(Value::as_str)
-                    .is_some_and(|text| text.contains("DSML"))
-            });
-            if has_dsml {
-                let old = std::mem::take(parts);
-                let mut kept = Vec::with_capacity(old.len());
-                for mut part in old {
-                    let part_type = part.get("type").and_then(Value::as_str).unwrap_or("");
-                    let key = if part_type == "refusal" {
-                        "refusal"
-                    } else {
-                        "text"
-                    };
-                    let is_text =
-                        matches!(part_type, "output_text" | "text" | "input_text" | "refusal");
-                    if is_text
-                        && let Some(text) =
-                            part.get(key).and_then(Value::as_str).map(str::to_string)
-                    {
-                        let (clean, extracted) = extract_dsml_tool_calls(&text);
-                        if !extracted.is_empty() {
-                            calls.extend(extracted);
-                            if clean.trim().is_empty() {
-                                continue;
-                            }
-                            part[key] = Value::String(clean);
-                        }
-                    }
-                    kept.push(part);
-                }
-                if kept.is_empty() {
-                    remove = true;
+        Value::Array(parts) if parts.iter().any(part_has_dsml) => {
+            let old = std::mem::take(parts);
+            let mut kept = Vec::with_capacity(old.len());
+            for mut part in old {
+                let part_type = part.get("type").and_then(Value::as_str).unwrap_or("");
+                let key = if part_type == "refusal" {
+                    "refusal"
                 } else {
-                    *parts = kept;
+                    "text"
+                };
+                let is_text =
+                    matches!(part_type, "output_text" | "text" | "input_text" | "refusal");
+                if is_text
+                    && let Some(text) = part.get(key).and_then(Value::as_str).map(str::to_string)
+                {
+                    let (clean, extracted) = extract_dsml_tool_calls(&text);
+                    if !extracted.is_empty() || clean != text {
+                        calls.extend(extracted);
+                        if clean.trim().is_empty() {
+                            continue;
+                        }
+                        part[key] = Value::String(clean);
+                    }
                 }
+                kept.push(part);
+            }
+            if kept.is_empty() {
+                remove = true;
+            } else {
+                *parts = kept;
             }
         }
         _ => {}
@@ -520,6 +619,18 @@ fn prepare_item(item: &Value, supports_images: bool, keep: &mut usize) -> Option
         }
         return None;
     }
+    let mut cleaned_item: Option<Value> = None;
+    if item.get("role").and_then(Value::as_str) == Some("assistant")
+        && item.get("content").is_some_and(content_has_dsml)
+    {
+        let mut clone = item.clone();
+        let (_, remove) = clean_dsml_from_message_item(&mut clone);
+        if remove {
+            return None;
+        }
+        cleaned_item = Some(clone);
+    }
+    let item = cleaned_item.as_ref().unwrap_or(item);
     let Value::Object(map) = item else {
         return Some(item.clone());
     };
@@ -1910,6 +2021,37 @@ mod tests {
         assert_eq!(output_items[1]["name"], "get_page_text");
         assert_eq!(output_items[2]["type"], "function_call");
         assert_ne!(output_items[1]["call_id"], output_items[2]["call_id"]);
+    }
+
+    #[test]
+    fn dsml_single_fullwidth_marker_is_extracted_and_stripped() {
+        let p = "<\u{ff5c}DSML\u{ff5c}";
+        let c = "</\u{ff5c}DSML\u{ff5c}";
+        let markup = format!(
+            "{p} calls>\n{p} invoke name=\"render_page\">\n{p} parameter name=\"page\" string=\"false\">36{c} parameter>\n{c} invoke>\n{p} invoke name=\"render_page\">\n{p} parameter name=\"page\" string=\"false\">37{c} parameter>\n{c} invoke>\n{c} calls>"
+        );
+        let (clean, calls) = extract_dsml_tool_calls(&format!("Before {markup} after"));
+        assert!(!clean.contains("DSML"));
+        assert!(!clean.contains('\u{ff5c}'));
+        assert_eq!(clean, "Before  after");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "render_page");
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0].arguments).unwrap()["page"],
+            36
+        );
+
+        let stored = format!("Checking pages.\n{markup}");
+        assert_eq!(strip_dsml_markup(&stored), "Checking pages.");
+        let partial = "Checking <\u{ff5c}DSML\u{ff5c} inv";
+        assert_eq!(strip_dsml_markup(partial), "Checking");
+        let malformed = "Before <DSML calls>unfinished";
+        let cleaned = strip_dsml_markup(malformed);
+        assert!(!cleaned.contains("DSML"));
+        assert!(cleaned.contains("Before"));
+        let lowercase =
+            "Oops <|dsml| calls>\n<|dsml| invoke name=\"x\"></|dsml| invoke>\n</|dsml| calls> ok";
+        assert_eq!(strip_dsml_markup(lowercase), "Oops  ok");
     }
 
     #[test]

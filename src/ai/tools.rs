@@ -413,7 +413,7 @@ pub fn quiz_author_tool_specs() -> Vec<ToolSpec> {
 fn quiz_question_tool_spec() -> ToolSpec {
     ToolSpec {
         name: QUIZ_ASK_QUESTION_TOOL,
-        description: "Show the next quiz question in the active quiz attempt. Provide the prompt, the canonical answer, and a concise explanation grounded in the book. Add options for multiple choice, or images (PDF page/region crops from this conversation's book) when a figure or equation must be seen.",
+        description: "Show the next quiz question in the active quiz attempt. Provide the prompt, the canonical answer, and a concise explanation grounded in the book. For multiple choice, give every option as an object with text, correct and a per-choice explanation so the card can grade instantly; omit options for free-response questions. Include images (PDF page/region crops from this conversation's book) when a figure or equation must be seen.",
         parameters: json!({
             "type": "object",
             "properties": {
@@ -422,8 +422,17 @@ fn quiz_question_tool_spec() -> ToolSpec {
                 "explanation": {"type": "string", "description": "Optional concise explanation shown after the user reveals the answer."},
                 "options": {
                     "type": "array",
-                    "description": "Optional choices for a multiple-choice question (2 to 8). Omit for free-response questions.",
-                    "items": {"type": "string"}
+                    "description": "Optional choices for a multiple-choice question (2 to 8). Each option has its exact text, whether it is correct, and a short explanation of why that choice is right or wrong. Omit for free-response questions.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "text": {"type": "string", "description": "Choice text. Markdown and LaTeX math are supported."},
+                            "correct": {"type": "boolean", "description": "True when this choice is correct."},
+                            "explanation": {"type": "string", "description": "Short explanation of why this choice is right or wrong."}
+                        },
+                        "required": ["text", "correct", "explanation"],
+                        "additionalProperties": false
+                    }
                 },
                 "multiple": {"type": "boolean", "description": "True when more than one option is correct. Defaults to false."},
                 "images": {
@@ -452,7 +461,7 @@ fn quiz_question_tool_spec() -> ToolSpec {
 fn quiz_grade_tool_spec() -> ToolSpec {
     ToolSpec {
         name: QUIZ_RECORD_GRADE_TOOL,
-        description: "Record the grade for the user's submitted answer to the current quiz question. Call with verdict \"correct\" when right (then call quiz_ask_question in the same turn for the next question), or \"wrong\" with an optional short hint when wrong (never reveal the answer; the card offers Try again and Show answer).",
+        description: "Record the grade for the user's submitted free-response answer to the current quiz question. Call with verdict \"correct\" when right, or \"wrong\" with an optional short hint when wrong (never reveal the answer; the card offers Try again and Show answer). Do not ask another question in this turn.",
         parameters: json!({
             "type": "object",
             "properties": {
@@ -472,7 +481,7 @@ pub fn quiz_question_tool_specs() -> Vec<ToolSpec> {
 
 /// Tools for a live quiz turn that grades the user's answer.
 pub fn quiz_grade_tool_specs() -> Vec<ToolSpec> {
-    vec![quiz_grade_tool_spec(), quiz_question_tool_spec()]
+    vec![quiz_grade_tool_spec()]
 }
 
 fn custom_section(heading: &str, intro: &str, text: &str) -> String {
@@ -527,13 +536,13 @@ pub fn quiz_author_prompt() -> &'static str {
 pub fn quiz_question_prompt() -> &'static str {
     "\n\n## Active workflow: @quiz (live quiz attempt)\n\
      A quiz attempt is running in the chat. Generate the next question now. You may inspect the book with the PDF tools. Questions and their answers must be grounded in the concepts and material of this conversation's book and follow the quiz scope and instructions; they don't need to exist verbatim in the book. Optimize for learning value and coverage, and never repeat a question already asked in this quiz attempt. Vary question forms when useful (short answer, numeric, multiple choice, image-based).\n\
-     Call quiz_ask_question exactly once with the prompt, the canonical answer and an optional concise explanation (plus options/multiple for multiple choice, or images from this book when a figure or equation must be seen). Do not write any chat text after the tool succeeds; end the turn."
+     Call quiz_ask_question exactly once with the prompt, the canonical answer and an optional concise explanation. For a multiple-choice question, include options as objects with `text`, `correct` (true/false) and a short `explanation` for every choice, set `multiple` to true only when more than one choice is correct, and make sure the correct answers match `multiple`. Multiple-choice questions are graded instantly from those fields; free-response questions are graded later by the model. Include images from this book when a figure or equation must be seen. Do not write any chat text after the tool succeeds; end the turn."
 }
 
 pub fn quiz_grade_prompt() -> &'static str {
     "\n\n## Active workflow: @quiz (grade an answer)\n\
-     Grade the user's submitted answer to the current quiz question. Compare it to the canonical answer and the book's material: accept equivalent wording, notation or units; numeric answers need the right value (allow reasonable rounding unless exactness was asked). Call quiz_record_grade with verdict \"correct\" or \"wrong\" (plus a short hint when wrong, never revealing the answer).\n\
-     If the answer is correct, also call quiz_ask_question once in the same turn to show a fresh next question following the live-quiz-question rules. If the answer is wrong, do not ask another question. Do not write any chat text; end the turn after the tools."
+     Grade the user's submitted free-response answer to the current quiz question. Compare it to the canonical answer and the book's material: accept equivalent wording, notation or units; numeric answers need the right value (allow reasonable rounding unless exactness was asked). Call quiz_record_grade with verdict \"correct\" or \"wrong\" (plus a short hint when wrong, never revealing the answer).\n\
+     Do not call quiz_ask_question in this turn; the next question is prepared separately. Do not write any chat text; end the turn after the tool."
 }
 
 /// First-turn-only tool that asks the model to name the conversation in the

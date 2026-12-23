@@ -261,10 +261,12 @@ Rules enforced by `theme::tests`:
   falling back to egui's bundled monospace — for keyboard shortcut hints
   (e.g. `F11`), AI code blocks and expanded tool-call JSON, never for body copy.
 - **Source**: `theme::install_fonts` registers the bundled faces with egui's
-  bundled fonts as glyph fallback; `system_font_fallback` stays `false` (no
-  fontique scan). Math symbols missing from Source Sans 3 / Ubuntu-Light use the
-  `mono` stack (Consolas, Hack) per run, and symbols absent from every app font
-  fall back to covered alternatives (`\setminus` → `\`, `\bigsqcup` → `⊔`,
+  bundled fonts as glyph fallback and appends `%WINDIR%\Fonts\seguisym.ttf`
+  (when present) to every family for math/set symbols Source Sans 3 lacks
+  (`∅`, `⊂`, `⊆`, `∈`, `∪`, …); `system_font_fallback` stays `false` (no
+  fontique scan). Math symbols missing from Source Sans 3 / Ubuntu-Light use
+  the `mono` stack (Consolas, Hack) per run, and symbols absent from every app
+  font fall back to covered alternatives (`\setminus` → `\`, `\bigsqcup` → `⊔`,
   `\mathbb{R}` → semibold `R`, `\mathcal{E}` → slanted `E`).
 
 Scale (px): 10–10.5 (kbd hints), 11.5–12 (meta/captions), 13 (body/controls),
@@ -821,14 +823,24 @@ all-caps); concrete numerals for page counts.
     - Quiz setup card: title + "Quiz", scope/instructions Markdown and the
       always-visible Primary "Start quiz" button.
     - Quiz attempt card: title + "Question N of M" / "Finished · N of M
-      correct", Markdown question, optional 2 px-radius PDF images, free-text
-      `input_bg` field or 4 px option rows with 14 px check squares (selected
-      accent-soft + check), Primary Submit; correct shows a Check + "Correct"
-      (tick only), wrong shows X + "Not quite" + hint with Secondary "Try
-      again" / "Show answer"; footer Secondary Previous / Next and Ghost
-      "Finish quiz" (or "Finished" label and Previous/Next in review). Saved
-      review shows your answer in a `surface_alt` box, verdict, canonical
-      answer and explanation.
+      correct" (plus skipped count), Markdown question, optional 2 px-radius
+      PDF images, free-text `input_bg` field (with muted "Free-text answers are
+      checked by the AI after you submit." hint) or 4 px Markdown/LaTeX option
+      rows with 14 px check squares (selected accent-soft + check), Primary
+      Submit and Secondary/Ghost Skip; correct shows a Check + "Correct" and
+      advances, wrong shows X + "Not quite" + per-choice feedback hint (or the
+      selected option's explanation) with Secondary "Try again" / "Show
+      answer" and Ghost "Skip". A small functional loading row (accent `Robot`
+      + `AcademicCap` icon with three stepping dots, 90 ms repaints) shows
+      "Checking your answer", "Preparing the next question" (while the next
+      question is prefetched or awaited) or "Preparing the first question".
+      Footer Secondary Previous / Next and Ghost "Finish quiz" (or "Finished"
+      label and Previous/Next in review). Finished attempts collapse to a
+      one-row summary card (Robot icon, title, score + skipped count,
+      Secondary "View Attempt"); expanding shows the saved review with
+      Previous/Next, a `surface_alt` "Your answer" box, verdict, canonical
+      answer, explanation, per-choice "Choices" breakdown (Check/X + option +
+      explanation) and Ghost "Hide attempt".
   - Appearance: Theme segmented (System / Light / Dark) — changes apply and persist
     immediately.
   - Memory: Page cache log slider (64–2048 MB, step 16, readout box "N MB").
@@ -891,7 +903,8 @@ all-caps); concrete numerals for page counts.
   conversation may run at a time.
   The stage is `desk` with a 780 px content column (up to 240 px side padding):
   user turns are right-aligned `surface_alt` + `hairline` cards with 4 px radius
-  and 10 px padding (text via Markdown, clickable attached-image thumbnails up
+  and 10 px padding (plain `Align::Min` left-aligned text that keeps
+  Markdown/LaTeX literal, newlines preserved, clickable attached-image thumbnails up
   to 220 × 180 that open the image lightbox, attached files as non-removable
   42 px `surface_alt` + `hairline_soft`
   chips with a 16 px `BookOpen` (PDF) / `FileText` icon, truncated 12 px

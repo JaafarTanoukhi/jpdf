@@ -275,8 +275,25 @@ pub fn install_fonts(ctx: &egui::Context) {
         Arc::new(FontData::from_static(SS3_BOLD)),
     );
 
+    // Symbol fallback for math/Greek/set notation the bundled sans lacks
+    // (e.g. ∅, ⊂). Loaded from Windows when available; never used for text
+    // that Source Sans 3 already covers.
+    let font_dir = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("Fonts");
+    let mut symbol_fallback = Vec::new();
+    if let Ok(data) = std::fs::read(font_dir.join("seguisym.ttf")) {
+        defs.font_data.insert(
+            "jpdf-segoe-symbol".into(),
+            Arc::new(FontData::from_owned(data)),
+        );
+        symbol_fallback.push("jpdf-segoe-symbol".to_string());
+    }
+
     // Body / controls (regular). Bundled egui fonts cover anything missing.
     let mut regular = vec!["jpdf-ss3-regular".to_string()];
+    regular.extend(symbol_fallback.iter().cloned());
     regular.extend(fallback.iter().cloned());
     defs.families.insert(FontFamily::Proportional, regular);
 
@@ -286,28 +303,27 @@ pub fn install_fonts(ctx: &egui::Context) {
         "jpdf-ss3-semibold".to_string(),
         "jpdf-ss3-regular".to_string(),
     ];
+    medium.extend(symbol_fallback.iter().cloned());
     medium.extend(fallback.iter().cloned());
     defs.families
         .insert(FontFamily::Name(Arc::from("jpdf-ui-medium")), medium);
 
     // Bold: wordmark and heavy emphasis.
     let mut bold = vec!["jpdf-ss3-bold".to_string(), "jpdf-ss3-semibold".to_string()];
+    bold.extend(symbol_fallback.iter().cloned());
     bold.extend(fallback.iter().cloned());
     defs.families
         .insert(FontFamily::Name(Arc::from("jpdf-ui-bold")), bold);
 
     // Shortcut hints: Consolas from %WINDIR%\Fonts when available, otherwise
     // the bundled egui monospace.
-    let font_dir = std::env::var_os("WINDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-        .join("Fonts");
     let mut mono = Vec::new();
     if let Ok(data) = std::fs::read(font_dir.join("consola.ttf")) {
         defs.font_data
             .insert("jpdf-consolas".into(), Arc::new(FontData::from_owned(data)));
         mono.push("jpdf-consolas".to_string());
     }
+    mono.extend(symbol_fallback);
     mono.extend(mono_fallback.iter().cloned());
     defs.families
         .insert(FontFamily::Name(Arc::from("jpdf-mono")), mono);

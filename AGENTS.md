@@ -102,7 +102,7 @@ checkout.
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo check --all-targets          # must finish with 0 warnings
-cargo test -- --test-threads=1     # 217 tests: 201 lib + 7 engine + 6 perf + 3 real books
+cargo test -- --test-threads=1     # 225 tests: 209 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 8 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -521,9 +521,17 @@ provider requests by `responses::prepare_input`; turns without a timing item
 collapsible `Reasoning` and
 `Tool name · Done/Failed/Running…` shapes. Assistant prose is plain on the desk
 column (no card; user turns stay right-aligned bubbles); only fenced code and
-display-math blocks are `input_bg` wells. Math in `src/ai_ui.rs` is
-dependency-free LaTeX → Unicode/rich-text runs (`\(…\)`, `$…$`, `\[…\]`, `$$…$$`, scripts, fractions,
-roots, Greek/operators). Tools are PDF-only plus the first-turn-only hidden
+display-math blocks are `input_bg` wells. User bubble text is plain text inside
+a right-aligned bubble (inner `Align::Min`, newlines preserved, long tokens wrap;
+it never interprets Markdown/LaTeX so `2*3*4` and `$5` stay literal). Assistant
+Markdown/LaTeX in `src/ai_ui.rs` is dependency-free Unicode/rich-text runs
+(`\(…\)`, `$…$`, `\[…\]`, `$$…$$`, scripts, fractions, roots, Greek/operators):
+nested bold/italic/strikethrough/links/code, escaped punctuation, intraword `*`
+left literal, indented lists, recursive blockquotes, escaped table pipes, stable
+code-scroll ids and broken long words (`break_anywhere` on prose/tables/options);
+display math is centered/wrapped; reasoning sections and tool result summaries
+render through Markdown too; raw `U+FF5C` is normalized to `|`. Optional Segoe
+UI Symbol fallback covers Unicode math symbols. Tools are PDF-only plus the first-turn-only hidden
 `set_conversation_title` naming tool:
 `list_open_documents`, `get_document_info`, `get_outline`, `search_document`,
 `get_page_text`, `get_selection`, `get_marks`, `navigate_to_page` (transient:
@@ -582,7 +590,10 @@ instructions explicitly disable tools and tool-call markup), cancelled/final-ste
 tool calls get replayable synthetic outputs, and errors persist partial text.
 DeepSeek/OpenCode Go DSML tool-call markup emitted inside assistant text is
 stripped from assistant text and converted into synthetic `function_call` items
-before the response is stored; `responses::prepare_input` keeps only the newest
+before the response is stored (`extract_dsml_tool_calls` accepts double/single
+fullwidth bar and ASCII pipe markers case-insensitively; `strip_dsml_markup`
+also sanitizes malformed/partial tags for stored/live/reasoning display without
+flashing protocol markup); `responses::prepare_input` keeps only the newest
 two images inline, replaces older images with text placeholders without cloning
 their base64 payloads, strips images for text-only models, counts file blocks as
 text, counts image parts as a small fixed size (not base64 chars) so large
@@ -633,7 +644,9 @@ the current slide's overlays through `ai_active_presentation_overlays()` (the
 only conversation-independent overlays left; other tabs of the same PDF show their
 normal marks only). The slide
 target calls `Viewer::go_to_presentation_target(page, focus)`, which
-deterministically re-centers the page/focus on every slide change; navigating
+deterministically jumps to the page cleanly (aligning page top/start in Scroll
+and showing the page in Paged) and ignores the AI focus point for scrolling so
+slide changes never shift the page off-centre; navigating
 from the chat card while another tab is active updates the presentation tab's
 pending target without stealing focus back. The transcript card shows the
 deck title, slide/page counter and the current slide's scoped explanation plus
@@ -657,19 +670,39 @@ bubble, focus change, scroll jump, chat bubbles or tool rows: local
 user messages and stripped from provider requests by `prepare_item`, skipped
 by `parse_history` until the next visible user message or workflow marker, and
 excluded from the search index. Live tools are `quiz_ask_question`
-(`prompt`, canonical `answer`, optional `explanation`, `options` + `multiple`,
-and up to 2 page/region `images` rendered on the background worker via
-`PdfJob::RenderQuizImage` and stored in the attempt) and `quiz_record_grade`
-(`correct` then the same turn must ask a fresh next question; `wrong` records
-an optional hint and stops, offering UI `Try again` / `Show answer`).
-Questions are endless, grounded in the conversation book's concepts, and
-prompts can use Markdown/LaTeX. The attempt card supports free-text or
-multiple-choice answers, Submit, tick-only correct feedback, wrong hint with
-Try again / Show answer, and footer Previous / Next / Finish quiz; Next is
-disabled until a question is resolved (or with zero questions to retry),
-Finish cancels any running hidden turn, and finished attempts remain in the
-transcript as reviewable saved cards with Previous/Next over every answer,
-verdict, canonical answer and explanation. Loading clears stale pending flags
+(`prompt`, canonical `answer`, optional `explanation`, optional `options` as
+objects `{text, correct, explanation}` with `multiple`, and up to 2 page/region
+`images` rendered on the background worker via `PdfJob::RenderQuizImage` and
+stored in the attempt; legacy string options still parse but need AI grading)
+and `quiz_record_grade` (`correct` / `wrong` plus an optional wrong-answer hint;
+grading turns only grade and never ask the next question). Multiple-choice
+questions with per-option correctness/feedback are graded locally and instantly
+in the card: correct shows tick + next, wrong shows per-wrong-choice explanations
+immediately with `Try again` / `Show answer`; free-text submissions show
+"Checking your answer" while the AI grades, and the card explains that. Every
+active question supports `Skip` (records `Skipped`, never counts as correct,
+shows in review/summary, auto-advances). While the user reads/answers the current
+question, a background hidden prefetch turn (`WorkflowTurnCtx::QuizPrefetch`)
+prepares the next question into an in-memory slot without touching the saved
+attempt (`ai_quiz_tick` appends it when the current question resolves or Next is
+pressed; free-text submissions cancel an in-flight prefetch then start grading
+once the tab is idle; Finish cancels the prefetch and discards the prepared
+question silently with no effect on the attempt). After a correct answer/skip
+the card shows a small animated robot-with-academic-cap + three-dot loading row
+(`Icon::AcademicCap`, drawn with tokens, 90 ms repaint) while the next question
+is prepared; the same loading row shows subtly while prefetching and for the
+first question. Questions are endless, grounded in the conversation book's
+concepts, and prompts can use Markdown/LaTeX. The attempt card supports
+free-text or multiple-choice answers (options render inline Markdown/LaTeX via
+`ai_ui::inline_markdown_job` and Unicode symbol fallback), Submit, Skip,
+Try again / Show answer, optional per-choice review explanations, and footer
+Previous / Next / Finish quiz; Next is disabled until resolved (or zero
+questions to retry). Finishing collapses the attempt in the transcript to a
+one-row summary card (title, score, skipped count when non-zero) with a
+Secondary `View Attempt` button; clicking expands the saved review card
+(Previous/Next across questions, answer, verdict, canonical answer, explanation
+and per-choice breakdown) and `Hide attempt` collapses it again (expanded state
+tracked per attempt in memory). Loading clears stale pending flags
 and returns an active ungraded submission to editable state; failed/cancelled
 grading reverts the submission and shows an inline error. Hidden turns use
 `tools::quiz_question_prompt` / `tools::quiz_grade_prompt` (+ general and
@@ -742,7 +775,10 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
    drawer and modal headings; `fonts::ui_bold` = Bold for the lowercase `jpdf`
    wordmark; `fonts::mono` = Consolas (from `%WINDIR%\Fonts` when present, bundled
    monospace fallback) for keyboard shortcut hints, AI code blocks and expanded
-   tool-call JSON only. No serif or italic face is
+   tool-call JSON only. Optional `%WINDIR%\Fonts\seguisym.ttf` (Segoe UI Symbol) is
+   appended as a missing-glyph fallback in every family so math/set symbols
+   (`∅ ⊂ ⊆ ∈ ∪ …`) render instead of tofu; no new bundled/system font is used for
+   text Source Sans already covers. No serif or italic face is
    shipped; no Inter, Geist, Space Grotesk, Instrument Serif, no all-caps tracked
    labels, no mono body copy. Keep `system_font_fallback: false` and never enable
    eframe's `system_fonts` feature.
@@ -787,13 +823,13 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 
 | File | Responsibility |
 | --- | --- |
-| `src/theme.rs` | `Palette` tokens, `metrics::*`, `fonts::*` (bundled Source Sans 3 + Consolas hints/code), `install_fonts`, egui `Visuals` + style, WCAG helpers and design-system tests. |
+| `src/theme.rs` | `Palette` tokens, `metrics::*`, `fonts::*` (bundled Source Sans 3 + Consolas hints/code + optional Segoe UI Symbol math fallback), `install_fonts`, egui `Visuals` + style, WCAG helpers and design-system tests. |
 | `src/widgets.rs` | Standard components: `button`, `icon_button`, `rail_button`, `toolbar_button`, `segmented`, `scroll_layout_switch` (split Scroll button + direction dropdown), `switch`, `swatch_dot`, `menu_item`, `check_item`, `popover_frame`, `paint_truncated`, `paint_clamped`, width helpers. |
-| `src/icons.rs` | 24-unit vector icons painted with egui shapes (includes `Crown` for main tabs and `Robot` for the AI presentation tab). Add new icons here (update `Icon::COUNT`). |
+| `src/icons.rs` | 24-unit vector icons painted with egui shapes (includes `Crown` for main tabs, `Robot` for the AI presentation tab and `AcademicCap` for the quiz loading indicator). Add new icons here (update `Icon::COUNT`). |
 | `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates, AI, and the AI providers subpage); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing; `+` starts a fresh unsaved AI chat tab on AI panes or opens the PDF picker on PDF tabs), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon for PDF panes; conversation-title top bar with AI transcript zoom and a quiet AI status bar on AI panes), AI chat UI/compact composer, click-to-view image lightbox modal, searchable conversations popover, deferred draft conversations + AI title tool, duplicate-tab sync, multi-kind attachment pipeline and chips, conversation lifecycle, agent-event and PDF-tool dispatch, modals; open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
 | `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction, attached-file block headers + persistence markers, local workflow item stripping/hidden prompt conversion), `agent.rs` (background turn loop + tool round-trips, hidden first-turn title tool/event, extra workflow tools + configurable tool-round limit), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/render/highlight worker, presentation slide resolver and quiz image renderer + attachment text extraction), `tools.rs` (PDF tool schemas/prompt, title tool + sanitizer, presentation/quiz workflow tool schemas and prompts, custom instruction prompt helpers), `marks.rs` (persisted AI mark proposal groups and statuses), `workflow.rs` (presentation/quiz state structs, history marker types, workflow argument parsers and tests), `overlay.rs` (presentation slide overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
-| `src/ai_workflow_ui.rs` | `@presentation` and `@quiz` transcript cards (presentation Previous/Next/Done/Replay card, permanent Start quiz setup card, interactive quiz attempt card with inputs, options, images, tick/wrong feedback, Try again / Show answer, Previous/Next/Finish quiz and finished review) plus `QuizInputDraft`. |
-| `src/ai_ui.rs` | AI transcript parser (`parse_history`, splitting attached-file blocks into chips, workflow cards and hidden turns), hand-rolled Markdown + LaTeX math renderer, background PNG decode + bounded LRU thumbnail texture cache with clickable thumbnails, model picker row, tool-name formatting. |
+| `src/ai_workflow_ui.rs` | `@presentation` and `@quiz` transcript cards (presentation Previous/Next/Done/Replay card, permanent Start quiz setup card, interactive quiz attempt card with inline Markdown/math option rows, instant local MC grading, Skip, Try again / Show answer / per-choice review, Previous/Next/Finish quiz, collapsed one-row finished summary + View Attempt/Hide attempt review, robot+academic-cap loading animation) plus `QuizInputDraft`. |
+| `src/ai_ui.rs` | AI transcript parser (`parse_history`, splitting attached-file blocks into chips, workflow cards and hidden turns, stripping DSML), inline/block Markdown + LaTeX math renderer (nested emphasis/escapes/links/code/lists/quotes/tables/centered math/wrap-anywhere), plain-text wrapper for user answers, background PNG decode + bounded LRU thumbnail texture cache with clickable thumbnails, model picker row, tool-name formatting. |
 | `src/history.rs` | Unified app undo/redo timeline: `HistoryEntry` (shared mark edits, scoped `ViewChange`s with `ViewSnapshot`s, `SelectionSnapshot` for active pane/tab/pop-out + `zoom_focus`), lazy coalescing (`close_pending`), `UndoCategories` ("Undo/Redo applies on") and pruning. |
 | `src/viewer.rs` | One view: stage painting, layout/anchor math, scroll engine, preview lookup, selection, markup tools, note popover, selection bar, scrollbars, per-view requests. |
 | `src/document.rs` | Shared per-PDF `Document` (`Rc<RefCell<Document>>`): book info, normalized marks, shared mark history routed into the app timeline via `attach_history`, shared page texture LRU, text-layer cache, failed-page sets, save state and dirty pages; unions desired render/text sets across views. |

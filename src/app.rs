@@ -538,15 +538,19 @@ fn ai_reasoning_section_ui(
     .id_salt(id_salt)
     .default_open(false)
     .show(ui, |ui| {
-        ui.add(
-            egui::Label::new(
-                RichText::new(reasoning)
-                    .font(fonts::ui(12.0 * zoom))
-                    .color(pal.muted),
-            )
-            .selectable(true)
-            .wrap(),
-        );
+        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            let reasoning = crate::ai::responses::strip_dsml_markup(reasoning);
+            let reasoning_pal = Palette {
+                text: pal.muted,
+                ink: pal.muted,
+                accent_text: pal.muted,
+                ..*pal
+            };
+            ui.scope(|ui| {
+                ui.set_width(ui.available_width());
+                ai_ui::markdown_ui_scaled(ui, &reasoning_pal, &reasoning, zoom * 0.92);
+            });
+        });
     });
     ui.add_space(4.0);
 }
@@ -580,26 +584,25 @@ fn ai_tool_call_row_ui(
         .default_open(false)
         .show(ui, |ui| {
             if !arguments.trim().is_empty() {
-                ui.label(
+                ui.add(egui::Label::new(
                     RichText::new("Arguments")
                         .font(fonts::ui_medium(11.5 * zoom))
                         .color(pal.muted),
-                );
+                ));
                 Frame::NONE
                     .fill(pal.input_bg)
                     .stroke(Stroke::new(1.0, pal.hairline_soft))
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(ai_ui::format_json_pretty(arguments))
-                                    .font(fonts::mono(11.5 * zoom))
-                                    .color(pal.text),
-                            )
-                            .selectable(true)
-                            .wrap(),
+                        let mut job = egui::text::LayoutJob::simple(
+                            ai_ui::format_json_pretty(arguments),
+                            fonts::mono(11.5 * zoom),
+                            pal.text,
+                            ui.available_width(),
                         );
+                        job.wrap.break_anywhere = true;
+                        ui.add(egui::Label::new(job).selectable(true).wrap());
                     });
                 ui.add_space(4.0);
             }
@@ -609,15 +612,16 @@ fn ai_tool_call_row_ui(
                         .font(fonts::ui_medium(11.5 * zoom))
                         .color(pal.muted),
                 );
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(summary)
-                            .font(fonts::ui(12.0 * zoom))
-                            .color(if failed { pal.danger } else { pal.text }),
-                    )
-                    .selectable(true)
-                    .wrap(),
-                );
+                ui.scope(|ui| {
+                    let summary_pal = Palette {
+                        text: if failed { pal.danger } else { pal.text },
+                        ink: if failed { pal.danger } else { pal.ink },
+                        accent_text: if failed { pal.danger } else { pal.accent_text },
+                        ..*pal
+                    };
+                    ui.set_width(ui.available_width());
+                    ai_ui::markdown_ui_scaled(ui, &summary_pal, summary, zoom * 0.92);
+                });
                 if output_images > 0 {
                     ui.label(
                         RichText::new(format!(
@@ -922,11 +926,13 @@ fn ai_live_turn_ui(
                     ("jpdf-ai-live-reasoning", tab_id, 0),
                 );
             }
-            if !live.text.trim().is_empty() {
-                ai_ui::markdown_ui_scaled(ui, pal, &live.text, zoom);
+            let live_text = crate::ai::responses::strip_dsml_markup(&live.text);
+            if !live_text.trim().is_empty() {
+                ai_ui::markdown_ui_scaled(ui, pal, &live_text, zoom);
                 ui.add_space(4.0);
             }
             for (tool_index, tool) in live.tools.iter().enumerate() {
+                let feedback = tool_feedback.get(&tool.call_id);
                 ai_tool_call_row_ui(
                     ui,
                     pal,
@@ -934,9 +940,9 @@ fn ai_live_turn_ui(
                     ("jpdf-ai-live-tool", tab_id, tool_index),
                     &tool.name,
                     &tool.arguments,
-                    None,
+                    feedback.map(|(summary, _)| summary.as_str()),
                     0,
-                    false,
+                    feedback.is_some_and(|(_, error)| *error),
                 );
             }
         });
@@ -1168,6 +1174,10 @@ enum WorkflowTurnCtx {
         question_id: String,
         graded: bool,
     },
+    QuizPrefetch {
+        attempt_id: String,
+        question_number: usize,
+    },
 }
 
 enum HiddenTurnOutcome {
@@ -1205,6 +1215,7 @@ struct PendingQuizQuestion {
     receivers: Vec<Receiver<Result<ImageAttachment, String>>>,
     images: Vec<ImageAttachment>,
     error: Option<String>,
+    prefetch: bool,
 }
 
 struct PendingAiHighlight {
@@ -1638,6 +1649,13 @@ pub struct JpdfApp {
     ai_presentation_progress: HashMap<String, PresentationProgress>,
     ai_quiz_setups: HashMap<String, QuizSetup>,
     ai_quiz_attempts: HashMap<String, QuizAttempt>,
+    /// Pre-generated next question per active attempt, kept out of the saved
+    /// attempt until the current question resolves.
+    ai_quiz_prefetched: HashMap<String, QuizQuestion>,
+    ai_quiz_prefetching: HashSet<String>,
+    ai_quiz_prefetch_errors: HashMap<String, String>,
+    /// Finished attempts whose full review card is expanded.
+    ai_quiz_review_open: HashSet<String>,
     ai_quiz_inputs: HashMap<String, QuizInputDraft>,
     ai_pending_workflows: HashMap<String, WorkflowKind>,
     ai_workflows_loaded: HashSet<String>,
@@ -1804,6 +1822,10 @@ impl JpdfApp {
             ai_presentation_progress: HashMap::new(),
             ai_quiz_setups: HashMap::new(),
             ai_quiz_attempts: HashMap::new(),
+            ai_quiz_prefetched: HashMap::new(),
+            ai_quiz_prefetching: HashSet::new(),
+            ai_quiz_prefetch_errors: HashMap::new(),
+            ai_quiz_review_open: HashSet::new(),
             ai_quiz_inputs: HashMap::new(),
             ai_pending_workflows: HashMap::new(),
             ai_workflows_loaded: HashSet::new(),
@@ -3155,7 +3177,9 @@ impl JpdfApp {
             if let Some(ctx) = tab.workflow_turn.clone()
                 && matches!(
                     ctx,
-                    WorkflowTurnCtx::QuizNext { .. } | WorkflowTurnCtx::QuizGrade { .. }
+                    WorkflowTurnCtx::QuizNext { .. }
+                        | WorkflowTurnCtx::QuizGrade { .. }
+                        | WorkflowTurnCtx::QuizPrefetch { .. }
                 )
             {
                 self.ai_finish_hidden_turn(ctx, HiddenTurnOutcome::Cancelled);
@@ -4002,6 +4026,7 @@ impl JpdfApp {
         self.ai_poll_pending_attachments();
         self.ai_poll_mark_jobs();
         self.ai_poll_workflow_jobs();
+        self.ai_quiz_tick(ctx);
         self.ai_image_textures.poll(ctx);
         if self.update_closing {
             return;
@@ -11608,6 +11633,10 @@ impl JpdfApp {
         for id in &stale_attempts {
             self.ai_quiz_attempts.remove(id);
             self.ai_quiz_inputs.remove(id);
+            self.ai_quiz_prefetched.remove(id);
+            self.ai_quiz_prefetching.remove(id);
+            self.ai_quiz_prefetch_errors.remove(id);
+            self.ai_quiz_review_open.remove(id);
         }
         if self
             .ai_active_presentation
@@ -12041,6 +12070,8 @@ impl JpdfApp {
             answer: draft.answer,
             explanation: draft.explanation,
             options: draft.options,
+            option_feedback: draft.option_feedback,
+            correct_options: draft.correct_options,
             multiple: draft.multiple,
             images,
             user_answer: None,
@@ -12048,6 +12079,24 @@ impl JpdfApp {
             feedback: None,
             revealed: false,
             attempts: 0,
+        }
+    }
+
+    fn ai_cancel_quiz_prefetch(&mut self, attempt_id: &str) {
+        self.ai_quiz_prefetching.remove(attempt_id);
+        self.ai_quiz_prefetch_errors.remove(attempt_id);
+        let tab_id = self
+            .ai_tabs
+            .iter()
+            .find(|(_, tab)| {
+                matches!(
+                    tab.workflow_turn.as_ref(),
+                    Some(WorkflowTurnCtx::QuizPrefetch { attempt_id: id, .. }) if id == attempt_id
+                )
+            })
+            .map(|(id, _)| *id);
+        if let Some(tab_id) = tab_id {
+            self.ai_stop_turn(tab_id);
         }
     }
 
@@ -12059,7 +12108,8 @@ impl JpdfApp {
                 tab.running()
                     && tab.workflow_turn.as_ref().is_some_and(|ctx| match ctx {
                         WorkflowTurnCtx::QuizNext { attempt_id: id, .. }
-                        | WorkflowTurnCtx::QuizGrade { attempt_id: id, .. } => id == attempt_id,
+                        | WorkflowTurnCtx::QuizGrade { attempt_id: id, .. }
+                        | WorkflowTurnCtx::QuizPrefetch { attempt_id: id, .. } => id == attempt_id,
                         _ => false,
                     })
             })
@@ -12067,6 +12117,23 @@ impl JpdfApp {
         if let Some(tab_id) = tab_id {
             self.ai_stop_turn(tab_id);
         }
+    }
+
+    fn ai_attempt_tab_id(&self, attempt_id: &str) -> Option<TabId> {
+        let attempt = self.ai_quiz_attempts.get(attempt_id)?;
+        self.ai_tabs
+            .iter()
+            .find(|(_, tab)| tab.conversation_id == attempt.conversation_id)
+            .map(|(id, _)| *id)
+    }
+
+    fn ai_attempt_conversation_running(&self, attempt_id: &str) -> bool {
+        let Some(attempt) = self.ai_quiz_attempts.get(attempt_id) else {
+            return false;
+        };
+        self.ai_tabs
+            .values()
+            .any(|tab| tab.conversation_id == attempt.conversation_id && tab.running())
     }
 
     fn ai_start_hidden_turn(
@@ -12203,7 +12270,7 @@ impl JpdfApp {
             .cloned();
         let context = Self::ai_quiz_context_text(setup.as_ref(), "Quiz");
         let prompt = format!(
-            "[jpdf hidden quiz request]\nGenerate question {question_number} for this quiz attempt. The user hasn't seen it yet.\n\n{context}\nQuestions already asked: {}\nNever repeat a previous question. Call quiz_ask_question exactly once with the prompt, the canonical answer and an optional concise explanation, then end the turn without writing chat text.",
+            "[jpdf hidden quiz request]\nGenerate question {question_number} for this quiz attempt. The user hasn't seen it yet.\n\n{context}\nQuestions already asked: {}\nNever repeat a previous question. Call quiz_ask_question exactly once with the prompt, the canonical answer, a concise explanation and (for multiple choice) options objects with text, correct and per-choice explanation, then end the turn without writing chat text.",
             attempt.questions.len()
         );
         let previous_question_count = attempt.questions.len();
@@ -12234,6 +12301,264 @@ impl JpdfApp {
                     self.ai_save_quiz_attempt(&updated);
                 }
                 false
+            }
+        }
+    }
+
+    /// Start a background hidden turn that prepares the next question while
+    /// the user is still reading or answering the current one. The result is
+    /// kept in `ai_quiz_prefetched` and only appended when needed.
+    fn ai_start_quiz_prefetch(
+        &mut self,
+        ctx: &egui::Context,
+        tab_id: TabId,
+        attempt_id: &str,
+    ) -> bool {
+        let Some(attempt) = self.ai_quiz_attempts.get(attempt_id).cloned() else {
+            return false;
+        };
+        if attempt.status != QuizAttemptStatus::Active
+            || self.ai_quiz_prefetched.contains_key(attempt_id)
+            || self.ai_quiz_prefetching.contains(attempt_id)
+            || self.ai_attempt_conversation_running(attempt_id)
+        {
+            return false;
+        }
+        let question_number = attempt.questions.len() + 1;
+        let setup = self
+            .ai_quiz_setups
+            .get(&attempt.quiz_id)
+            .or_else(|| {
+                self.ai_quiz_setups
+                    .values()
+                    .find(|setup| setup.id == attempt.quiz_id)
+            })
+            .cloned();
+        let context = Self::ai_quiz_context_text(setup.as_ref(), "Quiz");
+        let prompt = format!(
+            "[jpdf hidden quiz request]\nPrepare question {question_number} for this quiz attempt in the background. The user is still working on an earlier question and hasn't seen this one yet. Do not mention this request.\n\n{context}\nQuestions already asked: {}\nNever repeat a previous question. Call quiz_ask_question exactly once with the prompt, the canonical answer, a concise explanation and (for multiple choice) options objects with text, correct and per-choice explanation, then end the turn without writing chat text.",
+            attempt.questions.len()
+        );
+        let result = self.ai_start_hidden_turn(
+            ctx,
+            tab_id,
+            WorkflowTurnCtx::QuizPrefetch {
+                attempt_id: attempt_id.to_string(),
+                question_number,
+            },
+            tools::quiz_question_tool_specs(),
+            &prompt,
+            tools::quiz_question_prompt(),
+        );
+        match result {
+            Ok(()) => {
+                self.ai_quiz_prefetching.insert(attempt_id.to_string());
+                self.ai_quiz_prefetch_errors.remove(attempt_id);
+                true
+            }
+            Err(message) => {
+                self.ai_quiz_prefetch_errors
+                    .insert(attempt_id.to_string(), message);
+                false
+            }
+        }
+    }
+
+    /// Start the hidden grading turn for a submitted free-response answer once
+    /// the tab is idle (a cancelled background prefetch may still be winding
+    /// down). Reverts the submission and records an error if it cannot start.
+    fn ai_try_start_quiz_grade(&mut self, ctx: &egui::Context, attempt_id: &str) -> bool {
+        let Some(attempt) = self.ai_quiz_attempts.get(attempt_id).cloned() else {
+            return false;
+        };
+        if attempt.status != QuizAttemptStatus::Active || !attempt.pending {
+            return false;
+        }
+        let Some(question) = attempt.current_question().cloned() else {
+            return false;
+        };
+        if question.verdict.is_some() || question.revealed {
+            return false;
+        }
+        let Some(answer) = question.user_answer.clone() else {
+            return false;
+        };
+        if self.ai_attempt_conversation_running(attempt_id) {
+            return false;
+        }
+        let Some(tab_id) = self.ai_attempt_tab_id(attempt_id) else {
+            return false;
+        };
+        let setup = self
+            .ai_quiz_setups
+            .get(&attempt.quiz_id)
+            .or_else(|| {
+                self.ai_quiz_setups
+                    .values()
+                    .find(|setup| setup.id == attempt.quiz_id)
+            })
+            .cloned();
+        let context = Self::ai_quiz_context_text(setup.as_ref(), "Quiz");
+        let attempt_number = question.attempts.max(1);
+        let question_id = question.id.clone();
+        let mut options_line = String::new();
+        if !question.options.is_empty() {
+            options_line = format!(
+                "Options: {}\n",
+                question
+                    .options
+                    .iter()
+                    .map(|option| format!("\"{option}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        let prompt = format!(
+            "[jpdf hidden quiz request]\nGrade the user's free-response answer to the current quiz question.\n\n{context}\nQuestion {}: {}\n{options_line}Correct answer: {}\nExplanation: {}\nUser's answer (attempt {attempt_number}): {answer}\n\nCall quiz_record_grade now with verdict \"correct\" or \"wrong\" (plus a short hint when wrong, never revealing the answer). Do not ask another question and do not write chat text; end the turn after the tool.",
+            attempt.current + 1,
+            question.prompt,
+            question.answer,
+            if question.explanation.trim().is_empty() {
+                "(none)"
+            } else {
+                question.explanation.trim()
+            },
+        );
+        let started = self.ai_start_hidden_turn(
+            ctx,
+            tab_id,
+            WorkflowTurnCtx::QuizGrade {
+                attempt_id: attempt_id.to_string(),
+                question_id,
+                graded: false,
+            },
+            tools::quiz_grade_tool_specs(),
+            &prompt,
+            tools::quiz_grade_prompt(),
+        );
+        match started {
+            Ok(()) => true,
+            Err(message) => {
+                if let Some(stored) = self.ai_quiz_attempts.get_mut(attempt_id) {
+                    if let Some(current) = stored.current_question_mut()
+                        && current.user_answer.is_some()
+                        && current.verdict.is_none()
+                    {
+                        current.user_answer = None;
+                        current.attempts = current.attempts.saturating_sub(1);
+                    }
+                    stored.pending = false;
+                    stored.last_error = Some(message);
+                    let updated = stored.clone();
+                    self.ai_save_quiz_attempt(&updated);
+                }
+                false
+            }
+        }
+    }
+
+    /// Keep quiz attempts moving: start pending free-response grading when the
+    /// tab is free, append a ready prefetched next question after a resolved
+    /// latest question, and keep one next question prepared while the user is
+    /// still answering.
+    fn ai_quiz_tick(&mut self, ctx: &egui::Context) {
+        let active_ids: Vec<String> = self
+            .ai_quiz_attempts
+            .iter()
+            .filter(|(_, attempt)| attempt.status == QuizAttemptStatus::Active)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for attempt_id in active_ids {
+            let grade_pending = self
+                .ai_quiz_attempts
+                .get(&attempt_id)
+                .is_some_and(|attempt| {
+                    attempt.pending
+                        && attempt.current_question().is_some_and(|question| {
+                            question.user_answer.is_some()
+                                && question.verdict.is_none()
+                                && !question.revealed
+                        })
+                });
+            if grade_pending {
+                if !self.ai_attempt_conversation_running(&attempt_id) {
+                    self.ai_try_start_quiz_grade(ctx, &attempt_id);
+                }
+                continue;
+            }
+            let Some(attempt) = self.ai_quiz_attempts.get(&attempt_id).cloned() else {
+                continue;
+            };
+            if attempt.questions.is_empty() || attempt.current + 1 != attempt.questions.len() {
+                continue;
+            }
+            let Some(question) = attempt.current_question() else {
+                continue;
+            };
+            let auto_advance = matches!(
+                question.verdict,
+                Some(QuizVerdict::Correct | QuizVerdict::Skipped)
+            );
+            let waiting_next = attempt.pending
+                && (auto_advance
+                    || question.revealed
+                    || matches!(question.verdict, Some(QuizVerdict::Wrong)));
+            if auto_advance || waiting_next {
+                if let Some(next_question) = self.ai_quiz_prefetched.remove(&attempt_id) {
+                    let Some(stored) = self.ai_quiz_attempts.get_mut(&attempt_id) else {
+                        continue;
+                    };
+                    if stored.status != QuizAttemptStatus::Active {
+                        continue;
+                    }
+                    stored.questions.push(next_question);
+                    stored.current = stored.questions.len() - 1;
+                    stored.pending = false;
+                    stored.last_error = None;
+                    let updated = stored.clone();
+                    self.ai_save_quiz_attempt(&updated);
+                    self.ai_quiz_prefetch_errors.remove(&attempt_id);
+                    continue;
+                }
+                if let Some(message) = self.ai_quiz_prefetch_errors.get(&attempt_id).cloned() {
+                    let needs_update =
+                        self.ai_quiz_attempts
+                            .get(&attempt_id)
+                            .is_some_and(|stored| {
+                                stored.pending
+                                    || stored.last_error.as_deref() != Some(message.as_str())
+                            });
+                    if needs_update && let Some(stored) = self.ai_quiz_attempts.get_mut(&attempt_id)
+                    {
+                        stored.pending = false;
+                        stored.last_error = Some(message);
+                        let updated = stored.clone();
+                        self.ai_save_quiz_attempt(&updated);
+                    }
+                    continue;
+                }
+                if !attempt.pending
+                    && let Some(stored) = self.ai_quiz_attempts.get_mut(&attempt_id)
+                {
+                    stored.pending = true;
+                    let updated = stored.clone();
+                    self.ai_save_quiz_attempt(&updated);
+                }
+                if !self.ai_quiz_prefetching.contains(&attempt_id)
+                    && !self.ai_attempt_conversation_running(&attempt_id)
+                    && let Some(tab_id) = self.ai_attempt_tab_id(&attempt_id)
+                {
+                    self.ai_start_quiz_prefetch(ctx, tab_id, &attempt_id);
+                }
+                continue;
+            }
+            if !self.ai_quiz_prefetched.contains_key(&attempt_id)
+                && !self.ai_quiz_prefetching.contains(&attempt_id)
+                && !self.ai_quiz_prefetch_errors.contains_key(&attempt_id)
+                && !self.ai_attempt_conversation_running(&attempt_id)
+                && let Some(tab_id) = self.ai_attempt_tab_id(&attempt_id)
+            {
+                self.ai_start_quiz_prefetch(ctx, tab_id, &attempt_id);
             }
         }
     }
@@ -12287,20 +12612,17 @@ impl JpdfApp {
         self.ai_start_quiz_next_question(ctx, tab_id, &attempt_id);
     }
 
-    fn ai_submit_quiz_answer(&mut self, ctx: &egui::Context, tab_id: TabId, attempt_id: &str) {
+    fn ai_submit_quiz_answer(&mut self, ctx: &egui::Context, _tab_id: TabId, attempt_id: &str) {
         let Some(attempt) = self.ai_quiz_attempts.get(attempt_id).cloned() else {
             return;
         };
         if attempt.status != QuizAttemptStatus::Active || attempt.pending {
             return;
         }
-        let Some(stored_attempt) = self.ai_quiz_attempts.get(attempt_id) else {
-            return;
-        };
-        if !stored_attempt.at_last_question() {
+        if !attempt.at_last_question() {
             return;
         }
-        let Some(question) = stored_attempt.current_question().cloned() else {
+        let Some(question) = attempt.current_question().cloned() else {
             return;
         };
         if question.verdict.is_some() || question.user_answer.is_some() || question.revealed {
@@ -12312,84 +12634,56 @@ impl JpdfApp {
         let Some(answer) = input.answer_text(&question) else {
             return;
         };
-        let setup = self
-            .ai_quiz_setups
-            .get(&attempt.quiz_id)
-            .or_else(|| {
-                self.ai_quiz_setups
-                    .values()
-                    .find(|s| s.id == attempt.quiz_id)
-            })
-            .cloned();
-        let context = Self::ai_quiz_context_text(setup.as_ref(), "Quiz");
         let attempt_number = question.attempts + 1;
-        let question_id = question.id.clone();
-        let mut options_line = String::new();
-        if !question.options.is_empty() {
-            options_line = format!(
-                "Options: {}\n",
-                question
-                    .options
-                    .iter()
-                    .map(|option| format!("\"{option}\""))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
+        if question.has_local_grading() {
+            let selected: Vec<usize> = input
+                .selected
+                .iter()
+                .enumerate()
+                .filter_map(|(index, chosen)| chosen.then_some(index))
+                .collect();
+            let (verdict, feedback) = question.grade_local(&selected);
+            let updated = {
+                let Some(stored) = self.ai_quiz_attempts.get_mut(attempt_id) else {
+                    return;
+                };
+                let Some(current) = stored.current_question_mut() else {
+                    return;
+                };
+                current.user_answer = Some(answer);
+                current.verdict = Some(verdict);
+                current.feedback = feedback;
+                current.revealed = false;
+                current.attempts = attempt_number;
+                stored.pending = false;
+                stored.last_error = None;
+                stored.clone()
+            };
+            self.ai_save_quiz_attempt(&updated);
+            self.ai_quiz_tick(ctx);
+            return;
         }
-        let prompt = format!(
-            "[jpdf hidden quiz request]\nGrade the user's answer to the current quiz question.\n\n{context}\nQuestion {}: {}\n{options_line}Correct answer: {}\nExplanation: {}\nUser's answer (attempt {attempt_number}): {answer}\n\nCall quiz_record_grade now. If correct, also call quiz_ask_question for a fresh next question in the same turn; if wrong, only record the grade with an optional short hint. End the turn without writing chat text.",
-            attempt.current + 1,
-            question.prompt,
-            question.answer,
-            if question.explanation.trim().is_empty() {
-                "(none)"
-            } else {
-                question.explanation.trim()
-            },
-        );
-        {
+        // Free-response answers still need an AI grading turn. Cancel any
+        // in-flight next-question prefetch so the tab frees up for grading.
+        self.ai_cancel_quiz_prefetch(attempt_id);
+        let updated = {
             let Some(stored) = self.ai_quiz_attempts.get_mut(attempt_id) else {
                 return;
             };
-            if let Some(current) = stored.current_question_mut() {
-                current.user_answer = Some(answer);
-                current.verdict = None;
-                current.feedback = None;
-                current.revealed = false;
-                current.attempts = attempt_number;
-            }
+            let Some(current) = stored.current_question_mut() else {
+                return;
+            };
+            current.user_answer = Some(answer);
+            current.verdict = None;
+            current.feedback = None;
+            current.revealed = false;
+            current.attempts = attempt_number;
             stored.pending = true;
             stored.last_error = None;
-            let updated = stored.clone();
-            self.ai_save_quiz_attempt(&updated);
-        }
-        let started = self.ai_start_hidden_turn(
-            ctx,
-            tab_id,
-            WorkflowTurnCtx::QuizGrade {
-                attempt_id: attempt_id.to_string(),
-                question_id,
-                graded: false,
-            },
-            tools::quiz_grade_tool_specs(),
-            &prompt,
-            tools::quiz_grade_prompt(),
-        );
-        match started {
-            Ok(()) => {}
-            Err(message) => {
-                if let Some(stored) = self.ai_quiz_attempts.get_mut(attempt_id) {
-                    if let Some(current) = stored.current_question_mut() {
-                        current.user_answer = None;
-                        current.attempts = current.attempts.saturating_sub(1);
-                    }
-                    stored.pending = false;
-                    stored.last_error = Some(message);
-                    let updated = stored.clone();
-                    self.ai_save_quiz_attempt(&updated);
-                }
-            }
-        }
+            stored.clone()
+        };
+        self.ai_save_quiz_attempt(&updated);
+        self.ai_try_start_quiz_grade(ctx, attempt_id);
     }
 
     fn ai_handle_quiz_action(
@@ -12402,6 +12696,38 @@ impl JpdfApp {
         match action {
             QuizCardAction::Submit => {
                 self.ai_submit_quiz_answer(ctx, tab_id, attempt_id);
+            }
+            QuizCardAction::Skip => {
+                let updated = {
+                    let Some(attempt) = self.ai_quiz_attempts.get_mut(attempt_id) else {
+                        return;
+                    };
+                    if attempt.pending || attempt.status != QuizAttemptStatus::Active {
+                        return;
+                    }
+                    if !attempt.at_last_question() {
+                        return;
+                    }
+                    let Some(question) = attempt.current_question_mut() else {
+                        return;
+                    };
+                    if matches!(
+                        question.verdict,
+                        Some(QuizVerdict::Correct | QuizVerdict::Skipped)
+                    ) || question.revealed
+                    {
+                        return;
+                    }
+                    question.user_answer = None;
+                    question.verdict = Some(QuizVerdict::Skipped);
+                    question.feedback = None;
+                    question.revealed = false;
+                    attempt.pending = false;
+                    attempt.last_error = None;
+                    attempt.clone()
+                };
+                self.ai_save_quiz_attempt(&updated);
+                self.ai_quiz_tick(ctx);
             }
             QuizCardAction::TryAgain => {
                 let updated = {
@@ -12424,6 +12750,7 @@ impl JpdfApp {
                     attempt.last_error = None;
                     attempt.clone()
                 };
+                self.ai_quiz_prefetch_errors.remove(attempt_id);
                 self.ai_save_quiz_attempt(&updated);
                 if let Some(question) = updated.current_question() {
                     self.ai_quiz_inputs
@@ -12432,6 +12759,7 @@ impl JpdfApp {
                         input.reset_for(question);
                     }
                 }
+                self.ai_quiz_tick(ctx);
             }
             QuizCardAction::ShowAnswer => {
                 let updated = {
@@ -12470,7 +12798,9 @@ impl JpdfApp {
             QuizCardAction::Next => {
                 enum NextStep {
                     Save(QuizAttempt),
-                    Generate,
+                    AppendPrefetched,
+                    WaitForNext(QuizAttempt),
+                    GenerateFirst,
                     None,
                 }
                 let step = {
@@ -12490,19 +12820,46 @@ impl JpdfApp {
                         attempt.current += 1;
                         attempt.last_error = None;
                         NextStep::Save(attempt.clone())
+                    } else if attempt.questions.is_empty() {
+                        NextStep::GenerateFirst
                     } else if attempt
                         .current_question()
                         .is_some_and(QuizQuestion::resolved)
-                        || attempt.questions.is_empty()
                     {
-                        NextStep::Generate
+                        if self.ai_quiz_prefetched.contains_key(attempt_id) {
+                            NextStep::AppendPrefetched
+                        } else {
+                            attempt.pending = true;
+                            attempt.last_error = None;
+                            NextStep::WaitForNext(attempt.clone())
+                        }
                     } else {
                         NextStep::None
                     }
                 };
                 match step {
                     NextStep::Save(updated) => self.ai_save_quiz_attempt(&updated),
-                    NextStep::Generate => {
+                    NextStep::AppendPrefetched => {
+                        if let Some(question) = self.ai_quiz_prefetched.remove(attempt_id)
+                            && let Some(attempt) = self.ai_quiz_attempts.get_mut(attempt_id)
+                            && attempt.status == QuizAttemptStatus::Active
+                        {
+                            attempt.questions.push(question);
+                            attempt.current = attempt.questions.len() - 1;
+                            attempt.pending = false;
+                            attempt.last_error = None;
+                            let updated = attempt.clone();
+                            self.ai_save_quiz_attempt(&updated);
+                            self.ai_quiz_prefetch_errors.remove(attempt_id);
+                            self.ai_quiz_tick(ctx);
+                        }
+                    }
+                    NextStep::WaitForNext(updated) => {
+                        self.ai_quiz_prefetch_errors.remove(attempt_id);
+                        self.ai_save_quiz_attempt(&updated);
+                        self.ai_quiz_tick(ctx);
+                    }
+                    NextStep::GenerateFirst => {
                         self.ai_start_quiz_next_question(ctx, tab_id, attempt_id);
                     }
                     NextStep::None => {}
@@ -12510,6 +12867,10 @@ impl JpdfApp {
             }
             QuizCardAction::Finish => {
                 self.ai_stop_hidden_turn_for_attempt(attempt_id);
+                self.ai_quiz_prefetched.remove(attempt_id);
+                self.ai_quiz_prefetching.remove(attempt_id);
+                self.ai_quiz_prefetch_errors.remove(attempt_id);
+                self.ai_quiz_review_open.remove(attempt_id);
                 let updated = {
                     let Some(attempt) = self.ai_quiz_attempts.get_mut(attempt_id) else {
                         return;
@@ -12524,12 +12885,22 @@ impl JpdfApp {
                 };
                 self.ai_save_quiz_attempt(&updated);
             }
+            QuizCardAction::ToggleReview => {
+                if self
+                    .ai_quiz_attempts
+                    .get(attempt_id)
+                    .is_some_and(|attempt| attempt.status == QuizAttemptStatus::Finished)
+                    && !self.ai_quiz_review_open.remove(attempt_id)
+                {
+                    self.ai_quiz_review_open.insert(attempt_id.to_string());
+                }
+            }
             QuizCardAction::StartQuiz | QuizCardAction::ViewImage(_) => {}
         }
     }
 
     fn ai_finish_hidden_turn(&mut self, workflow_ctx: WorkflowTurnCtx, outcome: HiddenTurnOutcome) {
-        let attempt_id = match workflow_ctx {
+        match workflow_ctx {
             WorkflowTurnCtx::QuizNext {
                 attempt_id,
                 previous_question_count,
@@ -12562,44 +12933,84 @@ impl JpdfApp {
                 if let Some(updated) = updated {
                     self.ai_save_quiz_attempt(&updated);
                 }
-                return;
             }
-            WorkflowTurnCtx::QuizGrade { attempt_id, .. } => attempt_id,
-            WorkflowTurnCtx::Presentation { .. } | WorkflowTurnCtx::QuizAuthor { .. } => return,
-        };
-        let mut updated = None;
-        if let Some(attempt) = self.ai_quiz_attempts.get_mut(&attempt_id) {
-            attempt.pending = false;
-            if attempt.status == QuizAttemptStatus::Active {
-                let needs_revert = attempt.current_question().is_some_and(|question| {
-                    question.user_answer.is_some()
-                        && question.verdict.is_none()
-                        && !question.revealed
-                });
-                if needs_revert {
-                    if let Some(question) = attempt.current_question_mut() {
-                        question.user_answer = None;
-                        question.attempts = question.attempts.saturating_sub(1);
-                    }
-                    attempt.last_error = Some(match &outcome {
-                        HiddenTurnOutcome::Failed(message) => message.clone(),
-                        HiddenTurnOutcome::Cancelled => {
-                            "Grading was interrupted. Submit your answer again.".to_string()
-                        }
+            WorkflowTurnCtx::QuizPrefetch {
+                attempt_id,
+                question_number: _,
+            } => {
+                self.ai_quiz_prefetching.remove(&attempt_id);
+                let active = self
+                    .ai_quiz_attempts
+                    .get(&attempt_id)
+                    .is_some_and(|attempt| attempt.status == QuizAttemptStatus::Active);
+                if active {
+                    match &outcome {
                         HiddenTurnOutcome::Completed => {
-                            "The AI didn't grade that answer. Submit it again.".to_string()
+                            if !self.ai_quiz_prefetched.contains_key(&attempt_id) {
+                                self.ai_quiz_prefetch_errors.insert(
+                                    attempt_id.clone(),
+                                    "The AI didn't prepare the next question.".to_string(),
+                                );
+                            }
                         }
-                    });
-                } else if let HiddenTurnOutcome::Failed(message) = &outcome {
-                    attempt.last_error = Some(message.clone());
-                } else {
-                    attempt.last_error = None;
+                        HiddenTurnOutcome::Failed(message) => {
+                            self.ai_quiz_prefetch_errors
+                                .insert(attempt_id.clone(), message.clone());
+                        }
+                        HiddenTurnOutcome::Cancelled => {}
+                    }
                 }
             }
-            updated = Some(attempt.clone());
-        }
-        if let Some(updated) = updated {
-            self.ai_save_quiz_attempt(&updated);
+            WorkflowTurnCtx::QuizGrade {
+                attempt_id,
+                question_id,
+                graded,
+            } => {
+                if graded {
+                    // `quiz_record_grade` already recorded the verdict; a later
+                    // retry or auto-advance may already have changed pending.
+                    return;
+                }
+                let updated = if let Some(attempt) = self.ai_quiz_attempts.get_mut(&attempt_id)
+                    && attempt.status == QuizAttemptStatus::Active
+                    && attempt
+                        .current_question()
+                        .is_some_and(|question| question.id == question_id)
+                {
+                    let unanswered = attempt.current_question().is_some_and(|question| {
+                        question.user_answer.is_some()
+                            && question.verdict.is_none()
+                            && !question.revealed
+                    });
+                    if unanswered {
+                        if let Some(question) = attempt.current_question_mut() {
+                            question.user_answer = None;
+                            question.attempts = question.attempts.saturating_sub(1);
+                        }
+                        attempt.last_error = Some(match &outcome {
+                            HiddenTurnOutcome::Failed(message) => message.clone(),
+                            HiddenTurnOutcome::Cancelled => {
+                                "Grading was interrupted. Submit your answer again.".to_string()
+                            }
+                            HiddenTurnOutcome::Completed => {
+                                "The AI didn't grade that answer. Submit it again.".to_string()
+                            }
+                        });
+                    } else if let HiddenTurnOutcome::Failed(message) = &outcome {
+                        attempt.last_error = Some(message.clone());
+                    } else if !attempt.pending {
+                        attempt.last_error = None;
+                    }
+                    attempt.pending = false;
+                    Some(attempt.clone())
+                } else {
+                    None
+                };
+                if let Some(updated) = updated {
+                    self.ai_save_quiz_attempt(&updated);
+                }
+            }
+            WorkflowTurnCtx::Presentation { .. } | WorkflowTurnCtx::QuizAuthor { .. } => {}
         }
     }
 
@@ -12830,11 +13241,12 @@ impl JpdfApp {
                 continue;
             }
             let active_quiz_turn = self.ai_tabs.get(&pending.tab_id).is_some_and(|tab| {
-                tab.workflow_turn.as_ref().is_some_and(|ctx| {
-                    matches!(
-                        ctx,
-                        WorkflowTurnCtx::QuizNext { .. } | WorkflowTurnCtx::QuizGrade { .. }
-                    )
+                tab.workflow_turn.as_ref().is_some_and(|ctx| match ctx {
+                    WorkflowTurnCtx::QuizNext { .. } | WorkflowTurnCtx::QuizGrade { .. } => true,
+                    WorkflowTurnCtx::QuizPrefetch { attempt_id, .. } if pending.prefetch => {
+                        attempt_id == &pending.attempt_id
+                    }
+                    _ => false,
                 })
             });
             if !active_quiz_turn {
@@ -12848,6 +13260,27 @@ impl JpdfApp {
                 pending.draft.clone(),
                 pending.images,
             );
+            if pending.prefetch {
+                let Some(attempt) = self.ai_quiz_attempts.get(&pending.attempt_id) else {
+                    let _ = pending.reply.send(ToolReply::error(
+                        "This quiz attempt is no longer available.",
+                    ));
+                    continue;
+                };
+                if attempt.status != QuizAttemptStatus::Active {
+                    let _ = pending
+                        .reply
+                        .send(ToolReply::error("This quiz attempt is already finished."));
+                    continue;
+                }
+                self.ai_quiz_prefetched
+                    .insert(pending.attempt_id.clone(), question);
+                self.ai_quiz_prefetch_errors.remove(&pending.attempt_id);
+                let _ = pending.reply.send(ToolReply::text(
+                    "Next question prepared in the background. It stays hidden until the current question resolves; end the turn without mentioning it.",
+                ));
+                continue;
+            }
             let updated = {
                 let Some(attempt) = self.ai_quiz_attempts.get_mut(&pending.attempt_id) else {
                     let _ = pending.reply.send(ToolReply::error(
@@ -13541,18 +13974,42 @@ impl JpdfApp {
                     .ai_tabs
                     .get(&tab_id)
                     .and_then(|tab| tab.workflow_turn.clone());
-                let attempt_id = match workflow {
-                    Some(WorkflowTurnCtx::QuizNext { attempt_id, .. }) => attempt_id,
-                    Some(WorkflowTurnCtx::QuizGrade {
-                        attempt_id, graded, ..
+                let (attempt_id, prefetch) = match workflow {
+                    Some(WorkflowTurnCtx::QuizNext { attempt_id, .. }) => (attempt_id, false),
+                    Some(WorkflowTurnCtx::QuizPrefetch {
+                        attempt_id,
+                        question_number,
                     }) => {
-                        if !graded {
+                        let Some(attempt) = self.ai_quiz_attempts.get(&attempt_id) else {
                             let _ = reply.send(ToolReply::error(
-                                "Record the grade with quiz_record_grade before asking the next question.",
+                                "This quiz attempt is no longer available.",
+                            ));
+                            return;
+                        };
+                        if attempt.status != QuizAttemptStatus::Active {
+                            let _ = reply
+                                .send(ToolReply::error("This quiz attempt is already finished."));
+                            return;
+                        }
+                        if attempt.questions.len() + 1 != question_number {
+                            let _ = reply.send(ToolReply::error(
+                                "The quiz moved on; this background question is no longer needed.",
                             ));
                             return;
                         }
-                        attempt_id
+                        if self.ai_quiz_prefetched.contains_key(&attempt_id) {
+                            let _ = reply.send(ToolReply::error(
+                                "A next question is already prepared; don't ask another.",
+                            ));
+                            return;
+                        }
+                        (attempt_id, true)
+                    }
+                    Some(WorkflowTurnCtx::QuizGrade { .. }) => {
+                        let _ = reply.send(ToolReply::error(
+                            "quiz_ask_question isn't available while grading; only call quiz_record_grade.",
+                        ));
+                        return;
                     }
                     _ => {
                         let _ = reply.send(ToolReply::error(
@@ -13578,7 +14035,8 @@ impl JpdfApp {
                     let _ = reply.send(ToolReply::error("This quiz attempt is already finished."));
                     return;
                 }
-                if let Some(current) = attempt.current_question()
+                if !prefetch
+                    && let Some(current) = attempt.current_question()
                     && !current.resolved()
                 {
                     let _ = reply.send(ToolReply::error(
@@ -13595,23 +14053,31 @@ impl JpdfApp {
                 if draft.images.is_empty() {
                     let question =
                         Self::ai_quiz_question_from_draft(question_id, draft, Vec::new());
-                    let updated = {
-                        let Some(stored) = self.ai_quiz_attempts.get_mut(&attempt_id) else {
-                            let _ = reply.send(ToolReply::error(
-                                "This quiz attempt is no longer available.",
-                            ));
-                            return;
+                    if prefetch {
+                        self.ai_quiz_prefetched.insert(attempt_id.clone(), question);
+                        self.ai_quiz_prefetch_errors.remove(&attempt_id);
+                        let _ = reply.send(ToolReply::text(
+                            "Next question prepared in the background. It stays hidden until the current question resolves; end the turn without mentioning it.",
+                        ));
+                    } else {
+                        let updated = {
+                            let Some(stored) = self.ai_quiz_attempts.get_mut(&attempt_id) else {
+                                let _ = reply.send(ToolReply::error(
+                                    "This quiz attempt is no longer available.",
+                                ));
+                                return;
+                            };
+                            stored.questions.push(question);
+                            stored.current = stored.questions.len() - 1;
+                            stored.last_error = None;
+                            stored.clone()
                         };
-                        stored.questions.push(question);
-                        stored.current = stored.questions.len() - 1;
-                        stored.last_error = None;
-                        stored.clone()
-                    };
-                    self.ai_save_quiz_attempt(&updated);
-                    let _ = reply.send(ToolReply::text(format!(
-                        "Question {} is now displayed in the quiz card. Do not repeat it in chat; end the turn.",
-                        updated.questions.len()
-                    )));
+                        self.ai_save_quiz_attempt(&updated);
+                        let _ = reply.send(ToolReply::text(format!(
+                            "Question {} is now displayed in the quiz card. Do not repeat it in chat; end the turn.",
+                            updated.questions.len()
+                        )));
+                    }
                 } else {
                     let Some(book_path) =
                         self.ai_tabs.get(&tab_id).map(|tab| tab.book_path.clone())
@@ -13641,6 +14107,7 @@ impl JpdfApp {
                         receivers,
                         images: Vec::new(),
                         error: None,
+                        prefetch,
                     });
                 }
             }
@@ -13716,6 +14183,7 @@ impl JpdfApp {
                     } else {
                         None
                     };
+                    attempt.pending = false;
                     attempt.last_error = None;
                     attempt.clone()
                 };
@@ -13727,7 +14195,7 @@ impl JpdfApp {
                 }
                 self.ai_save_quiz_attempt(&updated);
                 let message = if verdict == QuizVerdict::Correct {
-                    "Grade recorded: correct. Ask the next question now in this same turn with quiz_ask_question."
+                    "Grade recorded: correct. End the turn; the next question is prepared separately."
                 } else {
                     "Grade recorded: wrong. Do not ask another question; the card shows Try again and Show answer."
                 };
@@ -14833,6 +15301,8 @@ impl JpdfApp {
                 let quiz_setups = &self.ai_quiz_setups;
                 let quiz_attempts = &mut self.ai_quiz_attempts;
                 let quiz_inputs = &mut self.ai_quiz_inputs;
+                let quiz_prefetching = &self.ai_quiz_prefetching;
+                let quiz_review_open = &self.ai_quiz_review_open;
                 let ctx = ui.ctx().clone();
                 let show_setup = !provider_ready || tab.model.is_empty();
                 let scroll_salt = ("jpdf-ai-chat", tab_id, conversation_id.as_str());
@@ -14970,6 +15440,7 @@ impl JpdfApp {
                                                     .inner_margin(Margin::same(10))
                                                     .show(ui, |ui| {
                                                         ui.set_max_width((content_w * 0.78).max(200.0));
+                                                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
                                                         if !images.is_empty() {
                                                             ui.horizontal_wrapped(|ui| {
                                                                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
@@ -15013,8 +15484,14 @@ impl JpdfApp {
                                                             }
                                                         }
                                                         if !text.is_empty() {
-                                                            ai_ui::markdown_ui_scaled(ui, pal, text, zoom);
+                                                            ai_ui::plain_text_ui_scaled(
+                                                                ui,
+                                                                text,
+                                                                zoom,
+                                                                pal.text,
+                                                            );
                                                         }
+                                                        });
                                                     });
                                             });
                                             ui.add_space(8.0);
@@ -15090,6 +15567,8 @@ impl JpdfApp {
                                                         setup,
                                                         input,
                                                         textures,
+                                                        quiz_prefetching.contains(attempt_id),
+                                                        quiz_review_open.contains(attempt_id),
                                                     )
                                                 {
                                                     match card_action {

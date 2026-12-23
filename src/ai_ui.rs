@@ -280,6 +280,7 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
                 }
             }
             let reasoning = chunks.join("\n");
+            let reasoning = crate::ai::responses::strip_dsml_markup(&reasoning);
             if reasoning.trim().is_empty() {
                 continue;
             }
@@ -300,6 +301,7 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
                 continue;
             }
             let (text, _) = text_from_content(item.get("content").unwrap_or(&Value::Null));
+            let text = crate::ai::responses::strip_dsml_markup(&text);
             if text.trim().is_empty() {
                 continue;
             }
@@ -384,6 +386,7 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
             }
             Some("assistant") => {
                 let (text, _) = text_from_content(item.get("content").unwrap_or(&Value::Null));
+                let text = crate::ai::responses::strip_dsml_markup(&text);
                 if !text.trim().is_empty() {
                     if let Some((_, existing_text)) = assistant_run.as_mut() {
                         if !existing_text.is_empty() {
@@ -632,21 +635,6 @@ fn format_bytes(bytes: usize) -> String {
 // Minimal Markdown rendering
 // ---------------------------------------------------------------------------
 
-fn find_single_star(text: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    for (index, byte) in bytes.iter().enumerate() {
-        if *byte != b'*' {
-            continue;
-        }
-        let prev_star = index > 0 && bytes[index - 1] == b'*';
-        let next_star = index + 1 < bytes.len() && bytes[index + 1] == b'*';
-        if !prev_star && !next_star {
-            return Some(index);
-        }
-    }
-    None
-}
-
 // ---------------------------------------------------------------------------
 // LaTeX math rendering (dependency-free)
 // ---------------------------------------------------------------------------
@@ -801,6 +789,9 @@ fn char_needs_mono(ch: char) -> bool {
 
 fn command_symbol(name: &str) -> Option<SymbolDef> {
     Some(match name {
+        // Misc symbols commonly emitted in explanations.
+        "therefore" => SymbolDef::op_mono("\u{2234}"),
+        "because" => SymbolDef::op_mono("\u{2235}"),
         // Greek
         "alpha" => SymbolDef::operand("α"),
         "beta" => SymbolDef::operand("β"),
@@ -1448,6 +1439,8 @@ fn negate_symbol(text: &str) -> Option<SymbolDef> {
         "≅" => SymbolDef::op_mono("≇"),
         "<" => SymbolDef::op_mono("≮"),
         ">" => SymbolDef::op_mono("≯"),
+        "≤" => SymbolDef::op_mono("≰"),
+        "≥" => SymbolDef::op_mono("≱"),
         _ => return None,
     })
 }
@@ -2052,7 +2045,11 @@ impl MathParser {
             }
             "begin" => {
                 if let Some(env) = self.parse_raw_group() {
-                    match env.trim() {
+                    let env = env.trim().to_string();
+                    if env == "array" {
+                        let _ = self.parse_raw_group();
+                    }
+                    match env.as_str() {
                         "pmatrix" => b.push_symbol(AtomKind::Open, "(", false, false, false, false),
                         "bmatrix" => b.push_symbol(AtomKind::Open, "[", false, false, false, false),
                         "Bmatrix" => b.push_symbol(AtomKind::Open, "{", false, false, false, false),
@@ -2137,6 +2134,19 @@ impl MathParser {
                     runs.extend(arg);
                     b.push_atomic(AtomKind::Operand, merge_math_runs(runs));
                 }
+            }
+            "xrightarrow" | "xleftarrow" | "xRightarrow" | "xLeftarrow" => {
+                let _ = self.parse_optional_bracket_math();
+                let label = self.parse_argument();
+                let arrow = match name.as_str() {
+                    "xrightarrow" => "→",
+                    "xleftarrow" => "←",
+                    "xRightarrow" => "⇒",
+                    _ => "⇐",
+                };
+                let mut runs = vec![MathRun::plain(arrow)];
+                runs.extend(label);
+                b.push_atomic(AtomKind::Operand, merge_math_runs(runs));
             }
             "cr" => {
                 if self.display {
@@ -2224,46 +2234,18 @@ fn math_block_ui(ui: &mut Ui, pal: &Palette, latex: &str, scale: f32) {
         .corner_radius(egui::CornerRadius::same(4))
         .inner_margin(egui::Margin::same(pad))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            let width = ui.available_width();
+            ui.set_width(width);
             let mut job = egui::text::LayoutJob::default();
             append_math_runs(&mut job, &runs, 15.0 * scale, pal.text, true);
             job.halign = egui::Align::Center;
-            ui.add(egui::Label::new(job).selectable(true).wrap());
+            job.wrap.max_width = width;
+            job.wrap.break_anywhere = true;
+            ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(job).selectable(true).wrap());
+            });
         });
     ui.add_space(6.0 * scale);
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MathDelim {
-    Paren,
-    Bracket,
-    Dollar,
-    DoubleDollar,
-}
-
-impl MathDelim {
-    fn open_len(self) -> usize {
-        match self {
-            Self::Dollar => 1,
-            _ => 2,
-        }
-    }
-
-    fn close_len(self) -> usize {
-        match self {
-            Self::Dollar => 1,
-            _ => 2,
-        }
-    }
-
-    fn find_close(self, after: &str) -> Option<usize> {
-        match self {
-            Self::Paren => after.find("\\)"),
-            Self::Bracket => after.find("\\]"),
-            Self::DoubleDollar => after.find("$$"),
-            Self::Dollar => find_dollar_close(after),
-        }
-    }
 }
 
 fn find_dollar_close(after: &str) -> Option<usize> {
@@ -2285,51 +2267,6 @@ fn find_dollar_close(after: &str) -> Option<usize> {
             return None;
         }
         prev = Some(ch);
-    }
-    None
-}
-
-fn find_math_open(text: &str) -> Option<(usize, MathDelim)> {
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\\' => {
-                if index + 1 < bytes.len() {
-                    match bytes[index + 1] {
-                        b'(' => return Some((index, MathDelim::Paren)),
-                        b'[' => return Some((index, MathDelim::Bracket)),
-                        _ => {
-                            let ch = text[index + 1..].chars().next().unwrap();
-                            index += 1 + ch.len_utf8();
-                            continue;
-                        }
-                    }
-                }
-                index += 1;
-            }
-            b'$' => {
-                if text[index..].starts_with("$$") {
-                    return Some((index, MathDelim::DoubleDollar));
-                }
-                let next = text[index + 1..].chars().next();
-                if next.is_some_and(|c| !c.is_whitespace() && c != '$') {
-                    return Some((index, MathDelim::Dollar));
-                }
-                index += 1;
-            }
-            b'`' => {
-                if let Some(end) = text[index + 1..].find('`') {
-                    index = index + 1 + end + 1;
-                } else {
-                    index += 1;
-                }
-            }
-            _ => {
-                let ch = text[index..].chars().next().unwrap();
-                index += ch.len_utf8();
-            }
-        }
     }
     None
 }
@@ -2429,33 +2366,333 @@ fn collect_display_math<'a, I: Iterator<Item = &'a str>>(
     (content, None)
 }
 
-fn append_text_with_math(
-    job: &mut egui::text::LayoutJob,
-    text: &str,
-    text_format: &TextFormat,
-    math_size: f32,
+#[derive(Clone)]
+struct InlineStyle {
+    font_id: FontId,
+    strong_font: FontId,
+    mono_font: FontId,
     color: Color32,
-) {
-    let mut rest = text;
-    while !rest.is_empty() {
-        let Some((index, delim)) = find_math_open(rest) else {
-            job.append(rest, 0.0, text_format.clone());
-            break;
-        };
-        if index > 0 {
-            job.append(&rest[..index], 0.0, text_format.clone());
-        }
-        let after = &rest[index + delim.open_len()..];
-        if let Some(end) = delim.find_close(after) {
-            let runs = parse_math(&after[..end], false);
-            append_math_runs(job, &runs, math_size, color, false);
-            rest = &after[end + delim.close_len()..];
-        } else {
-            let lit_end = index + delim.open_len();
-            job.append(&rest[index..lit_end], 0.0, text_format.clone());
-            rest = &rest[lit_end..];
+    link_color: Color32,
+    code_color: Color32,
+    code_bg: Color32,
+    code_stroke: Color32,
+    italics: bool,
+    underline: bool,
+    strikethrough: bool,
+}
+
+impl InlineStyle {
+    fn format(&self) -> TextFormat {
+        TextFormat {
+            font_id: self.font_id.clone(),
+            color: self.color,
+            italics: self.italics,
+            underline: if self.underline {
+                egui::Stroke::new(1.0, self.color)
+            } else {
+                egui::Stroke::NONE
+            },
+            strikethrough: if self.strikethrough {
+                egui::Stroke::new(1.0, self.color)
+            } else {
+                egui::Stroke::NONE
+            },
+            ..Default::default()
         }
     }
+
+    fn code_format(&self) -> TextFormat {
+        TextFormat {
+            font_id: self.mono_font.clone(),
+            color: self.code_color,
+            background: self.code_bg,
+            background_margin: egui::Margin::symmetric(4, 1),
+            background_corner_radius: egui::CornerRadius::same(4),
+            background_stroke: egui::Stroke::new(1.0, self.code_stroke),
+            ..Default::default()
+        }
+    }
+}
+
+fn char_at(text: &str, index: usize) -> Option<char> {
+    text.get(index..)?.chars().next()
+}
+
+fn char_before(text: &str, index: usize) -> Option<char> {
+    text.get(..index)?.chars().next_back()
+}
+
+fn is_markdown_escapable(ch: char) -> bool {
+    ch.is_ascii_punctuation()
+}
+
+fn with_italic(style: &InlineStyle) -> InlineStyle {
+    let mut next = style.clone();
+    next.italics = true;
+    next
+}
+
+fn with_bold(style: &InlineStyle) -> InlineStyle {
+    let mut next = style.clone();
+    next.font_id = style.strong_font.clone();
+    next
+}
+
+fn find_unescaped(text: &str, from: usize, marker: &str) -> Option<usize> {
+    let mut i = from;
+    while i + marker.len() <= text.len() {
+        if text.as_bytes()[i] == b'\\'
+            && let Some(ch) = char_at(text, i + 1)
+        {
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+        if text[i..].starts_with(marker) {
+            return Some(i);
+        }
+        i += char_at(text, i).map(char::len_utf8).unwrap_or(1);
+    }
+    None
+}
+
+fn find_single_star_close(text: &str, from: usize) -> Option<usize> {
+    let mut i = from;
+    while i < text.len() {
+        let ch = char_at(text, i)?;
+        if ch == '\\' {
+            if let Some(next) = char_at(text, i + 1) {
+                i += 1 + next.len_utf8();
+                continue;
+            }
+        } else if ch == '*' {
+            if text[i..].starts_with("**") {
+                i += 2;
+                continue;
+            }
+            let prev_ok = char_before(text, i).is_some_and(|c| !c.is_whitespace());
+            let next_ok = char_at(text, i + 1).is_none_or(|c| !c.is_alphanumeric());
+            if prev_ok && next_ok {
+                return Some(i);
+            }
+        }
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn resolve_math_at(text: &str, start: usize) -> Option<(usize, Vec<MathRun>, bool)> {
+    let rest = &text[start..];
+    let (open_len, close, display) = if rest.starts_with("\\(") {
+        (2, "\\)", false)
+    } else if rest.starts_with("\\[") {
+        (2, "\\]", true)
+    } else if rest.starts_with("$$") {
+        (2, "$$", true)
+    } else if let Some(after) = rest.strip_prefix('$') {
+        let next = char_at(rest, 1)?;
+        if next.is_whitespace() || next == '$' {
+            return None;
+        }
+        let end = find_dollar_close(after)?;
+        let content = &after[..end];
+        if content.trim().is_empty() {
+            return None;
+        }
+        return Some((start + 1 + end + 1, parse_math(content, false), false));
+    } else {
+        return None;
+    };
+    let after = &rest[open_len..];
+    let end = after.find(close)?;
+    let content = &after[..end];
+    if content.trim().is_empty() {
+        return None;
+    }
+    Some((
+        start + open_len + end + close.len(),
+        parse_math(content, display),
+        display,
+    ))
+}
+
+fn append_inline_markdown(job: &mut egui::text::LayoutJob, text: &str, style: &InlineStyle) {
+    let mut plain = String::new();
+    let mut i = 0usize;
+    let flush = |job: &mut egui::text::LayoutJob, plain: &mut String| {
+        if !plain.is_empty() {
+            job.append(plain, 0.0, style.format());
+            plain.clear();
+        }
+    };
+    while i < text.len() {
+        let ch = char_at(text, i).unwrap_or('\0');
+        if let Some((next, runs, display)) = resolve_math_at(text, i) {
+            flush(job, &mut plain);
+            append_math_runs(job, &runs, style.font_id.size, style.color, display);
+            i = next;
+            continue;
+        }
+        match ch {
+            '\\' => {
+                if let Some(next) = char_at(text, i + 1)
+                    && is_markdown_escapable(next)
+                {
+                    flush(job, &mut plain);
+                    job.append(&text[i + 1..i + 1 + next.len_utf8()], 0.0, style.format());
+                    i += 1 + next.len_utf8();
+                    continue;
+                }
+                plain.push(ch);
+                i += ch.len_utf8();
+            }
+            '`' => {
+                let ticks = text[i..].bytes().take_while(|byte| *byte == b'`').count();
+                let marker = &text[i..i + ticks];
+                if let Some(end) = find_unescaped(text, i + ticks, marker) {
+                    let inner = &text[i + ticks..end];
+                    flush(job, &mut plain);
+                    job.append(inner, 0.0, style.code_format());
+                    i = end + ticks;
+                    continue;
+                }
+                plain.push(ch);
+                i += ch.len_utf8();
+            }
+            '*' => {
+                if text[i..].starts_with("***")
+                    && let Some(end) = find_unescaped(text, i + 3, "***")
+                    && !text[i + 3..end].trim().is_empty()
+                {
+                    flush(job, &mut plain);
+                    let mut strong_italic = with_bold(&with_italic(style));
+                    strong_italic.strong_font = style.strong_font.clone();
+                    append_inline_markdown(job, &text[i + 3..end], &strong_italic);
+                    i = end + 3;
+                    continue;
+                }
+                if text[i..].starts_with("**")
+                    && char_at(text, i + 2).is_some_and(|c| !c.is_whitespace())
+                    && let Some(end) = find_unescaped(text, i + 2, "**")
+                    && !text[i + 2..end].trim().is_empty()
+                {
+                    flush(job, &mut plain);
+                    append_inline_markdown(job, &text[i + 2..end], &with_bold(style));
+                    i = end + 2;
+                    continue;
+                }
+                let flush_ok = char_at(text, i + 1).is_some_and(|c| !c.is_whitespace())
+                    && char_before(text, i).is_none_or(|c| !c.is_alphanumeric());
+                if flush_ok
+                    && let Some(end) = find_single_star_close(text, i + 1)
+                    && !text[i + 1..end].trim().is_empty()
+                {
+                    flush(job, &mut plain);
+                    append_inline_markdown(job, &text[i + 1..end], &with_italic(style));
+                    i = end + 1;
+                    continue;
+                }
+                plain.push(ch);
+                i += ch.len_utf8();
+            }
+            '_' => {
+                if text[i..].starts_with("__")
+                    && char_at(text, i + 2).is_some_and(|c| !c.is_whitespace())
+                    && char_before(text, i).is_none_or(|c| !c.is_alphanumeric())
+                    && let Some(end) = find_unescaped(text, i + 2, "__")
+                    && !text[i + 2..end].trim().is_empty()
+                {
+                    flush(job, &mut plain);
+                    append_inline_markdown(job, &text[i + 2..end], &with_bold(style));
+                    i = end + 2;
+                    continue;
+                }
+                let single_ok = char_at(text, i + 1).is_some_and(|c| !c.is_whitespace())
+                    && char_before(text, i).is_none_or(|c| !c.is_alphanumeric());
+                if single_ok
+                    && let Some(end) = find_unescaped(text, i + 1, "_")
+                    && char_before(text, end).is_some_and(|c| !c.is_whitespace())
+                    && char_at(text, end + 1).is_none_or(|c| !c.is_alphanumeric())
+                    && !text[i + 1..end].trim().is_empty()
+                {
+                    flush(job, &mut plain);
+                    append_inline_markdown(job, &text[i + 1..end], &with_italic(style));
+                    i = end + 1;
+                    continue;
+                }
+                plain.push(ch);
+                i += ch.len_utf8();
+            }
+            '~' if text[i..].starts_with("~~") => {
+                if let Some(end) = find_unescaped(text, i + 2, "~~")
+                    && !text[i + 2..end].trim().is_empty()
+                {
+                    flush(job, &mut plain);
+                    let mut struck = style.clone();
+                    struck.strikethrough = true;
+                    append_inline_markdown(job, &text[i + 2..end], &struck);
+                    i = end + 2;
+                    continue;
+                }
+                plain.push(ch);
+                i += ch.len_utf8();
+            }
+            '!' if text[i..].starts_with("![") => {
+                if let Some(label_end) = text[i + 2..].find("](")
+                    && let Some(url_end) = text[i + 2 + label_end + 2..].find(')')
+                {
+                    let alt = &text[i + 2..i + 2 + label_end];
+                    flush(job, &mut plain);
+                    let mut image_style = style.clone();
+                    image_style.italics = true;
+                    image_style.color = style.link_color;
+                    append_inline_markdown(job, alt, &image_style);
+                    i = i + 2 + label_end + 2 + url_end + 1;
+                    continue;
+                }
+                plain.push(ch);
+                i += ch.len_utf8();
+            }
+            '[' => {
+                if let Some(label_end) = text[i + 1..].find("](")
+                    && let Some(url_end) = text[i + 1 + label_end + 2..].find(')')
+                {
+                    let label = &text[i + 1..i + 1 + label_end];
+                    flush(job, &mut plain);
+                    let mut link_style = style.clone();
+                    link_style.underline = true;
+                    link_style.color = style.link_color;
+                    append_inline_markdown(job, label, &link_style);
+                    i = i + 1 + label_end + 2 + url_end + 1;
+                    continue;
+                }
+                plain.push(ch);
+                i += ch.len_utf8();
+            }
+            '<' if text[i..].starts_with("<http://") || text[i..].starts_with("<https://") => {
+                if let Some(end) = text[i + 1..].find('>') {
+                    flush(job, &mut plain);
+                    let mut link_style = style.clone();
+                    link_style.underline = true;
+                    link_style.color = style.link_color;
+                    link_style.font_id = style.font_id.clone();
+                    job.append(&text[i + 1..i + 1 + end], 0.0, link_style.format());
+                    i = i + 1 + end + 1;
+                    continue;
+                }
+                plain.push(ch);
+                i += ch.len_utf8();
+            }
+            '\u{ff5c}' => {
+                plain.push('|');
+                i += ch.len_utf8();
+            }
+            _ => {
+                plain.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    flush(job, &mut plain);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2464,108 +2701,34 @@ fn inline_layout_job(
     base_font: FontId,
     strong_font: FontId,
     color: Color32,
+    link_color: Color32,
     code_color: Color32,
     code_bg: Color32,
     code_stroke: Color32,
     mono_font: FontId,
 ) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
-    let base_size = base_font.size;
-    let base_format = || TextFormat {
-        font_id: base_font.clone(),
-        color,
-        ..Default::default()
+    let normalized;
+    let text = if text.contains('\u{ff5c}') {
+        normalized = text.replace('\u{ff5c}', "|");
+        normalized.as_str()
+    } else {
+        text
     };
-    let mut rest = text;
-    while !rest.is_empty() {
-        let bold = rest.find("**");
-        let code = rest.find('`');
-        let italic = find_single_star(rest);
-        let math = find_math_open(rest);
-        let mut next: Option<(&str, usize, Option<MathDelim>)> = None;
-        for (kind, candidate) in [("**", bold), ("`", code), ("*", italic)] {
-            if let Some(index) = candidate
-                && next.as_ref().is_none_or(|(_, best, _)| index < *best)
-            {
-                next = Some((kind, index, None));
-            }
-        }
-        if let Some((index, delim)) = math
-            && next.as_ref().is_none_or(|(_, best, _)| index < *best)
-        {
-            next = Some(("math", index, Some(delim)));
-        }
-        let Some((kind, index, delim)) = next else {
-            job.append(rest, 0.0, base_format());
-            break;
-        };
-        if index > 0 {
-            job.append(&rest[..index], 0.0, base_format());
-        }
-        if kind == "`" {
-            let after = &rest[index + 1..];
-            if let Some(end) = after.find('`') {
-                job.append(
-                    &after[..end],
-                    0.0,
-                    TextFormat {
-                        font_id: mono_font.clone(),
-                        color: code_color,
-                        background: code_bg,
-                        background_margin: egui::Margin::symmetric(4, 1),
-                        background_corner_radius: egui::CornerRadius::same(4),
-                        background_stroke: egui::Stroke::new(1.0, code_stroke),
-                        ..Default::default()
-                    },
-                );
-                rest = &after[end + 1..];
-            } else {
-                job.append("`", 0.0, base_format());
-                rest = after;
-            }
-        } else if kind == "**" {
-            let after = &rest[index + 2..];
-            if let Some(end) = after.find("**") {
-                let strong_format = TextFormat {
-                    font_id: strong_font.clone(),
-                    color,
-                    ..Default::default()
-                };
-                append_text_with_math(
-                    &mut job,
-                    &after[..end],
-                    &strong_format,
-                    strong_font.size,
-                    color,
-                );
-                rest = &after[end + 2..];
-            } else {
-                job.append("**", 0.0, base_format());
-                rest = after;
-            }
-        } else if kind == "*" {
-            let after = &rest[index + 1..];
-            if let Some(end) = find_single_star(after) {
-                append_text_with_math(&mut job, &after[..end], &base_format(), base_size, color);
-                rest = &after[end + 1..];
-            } else {
-                job.append("*", 0.0, base_format());
-                rest = after;
-            }
-        } else {
-            let delim = delim.unwrap_or(MathDelim::Dollar);
-            let after = &rest[index + delim.open_len()..];
-            if let Some(end) = delim.find_close(after) {
-                let runs = parse_math(&after[..end], false);
-                append_math_runs(&mut job, &runs, base_size, color, false);
-                rest = &after[end + delim.close_len()..];
-            } else {
-                let lit_end = index + delim.open_len();
-                job.append(&rest[index..lit_end], 0.0, base_format());
-                rest = &rest[lit_end..];
-            }
-        }
-    }
+    let mut job = egui::text::LayoutJob::default();
+    let style = InlineStyle {
+        font_id: base_font,
+        strong_font,
+        mono_font,
+        color,
+        link_color,
+        code_color,
+        code_bg,
+        code_stroke,
+        italics: false,
+        underline: false,
+        strikethrough: false,
+    };
+    append_inline_markdown(&mut job, text, &style);
     job
 }
 
@@ -2581,16 +2744,67 @@ fn inline_label_fonts(
     if text.trim().is_empty() {
         return;
     }
-    let job = inline_layout_job(
+    let mut job = inline_layout_job(
         text,
         base_font,
         strong_font,
         color,
+        pal.accent_text,
         pal.ink,
         pal.input_bg,
         pal.hairline_soft,
         theme::fonts::mono((size - 1.0).max(8.0)),
     );
+    job.wrap.break_anywhere = true;
+    ui.add(egui::Label::new(job).selectable(true).wrap());
+}
+
+/// Build a wrapped inline Markdown/LaTeX text layout job (used by quiz
+/// options so bold, inline code, math and Unicode symbols render correctly).
+pub fn inline_markdown_job(
+    text: &str,
+    pal: &Palette,
+    base_size: f32,
+    strong_size: f32,
+    color: Color32,
+) -> egui::text::LayoutJob {
+    let mut job = inline_layout_job(
+        text,
+        theme::fonts::ui(base_size),
+        theme::fonts::ui_medium(strong_size),
+        color,
+        pal.accent_text,
+        pal.ink,
+        pal.input_bg,
+        pal.hairline_soft,
+        theme::fonts::mono((base_size - 1.0).max(8.0)),
+    );
+    job.wrap.break_anywhere = true;
+    job
+}
+
+/// Render user-typed text without interpreting Markdown syntax, preserving
+/// newlines and wrapping long unbroken words.
+pub fn plain_text_ui_scaled(ui: &mut Ui, text: &str, scale: f32, color: Color32) {
+    let scale = if scale.is_finite() {
+        scale.clamp(0.5, 3.0)
+    } else {
+        1.0
+    };
+    let normalized;
+    let text = if text.contains('\u{ff5c}') {
+        normalized = text.replace('\u{ff5c}', "|");
+        normalized.as_str()
+    } else {
+        text
+    };
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_string(),
+        theme::fonts::ui(13.0 * scale),
+        color,
+        f32::INFINITY,
+    );
+    job.wrap.break_anywhere = true;
     ui.add(egui::Label::new(job).selectable(true).wrap());
 }
 
@@ -2627,11 +2841,13 @@ fn ordered_list_item(line: &str) -> Option<(&str, &str)> {
         .bytes()
         .take_while(|byte| byte.is_ascii_digit())
         .count();
-    if digits == 0 || digits > 3 {
+    if digits == 0 {
         return None;
     }
     let rest = line.get(digits..)?;
-    let content = rest.strip_prefix(". ")?;
+    let content = rest
+        .strip_prefix(". ")
+        .or_else(|| rest.strip_prefix(") "))?;
     Some((&line[..digits], content))
 }
 
@@ -2640,12 +2856,26 @@ fn table_cells(line: &str) -> Vec<String> {
     if let Some(rest) = text.strip_prefix('|') {
         text = rest;
     }
-    if let Some(rest) = text.strip_suffix('|') {
+    if let Some(rest) = text.strip_suffix('|')
+        && !text.ends_with("\\|")
+    {
         text = rest;
     }
-    text.split('|')
-        .map(|cell| cell.trim().to_string())
-        .collect()
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'|') {
+            current.push(chars.next().unwrap_or('|'));
+        } else if ch == '|' {
+            cells.push(current.trim().to_string());
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    cells.push(current.trim().to_string());
+    cells
 }
 
 fn is_table_separator(line: &str) -> bool {
@@ -2661,11 +2891,12 @@ fn is_block_start(line: &str) -> bool {
     let trimmed = line.trim();
     trimmed.is_empty()
         || trimmed.starts_with("```")
+        || trimmed.starts_with("~~~")
         || trimmed.starts_with('#')
         || trimmed.starts_with("- ")
         || trimmed.starts_with("* ")
+        || trimmed.starts_with("+ ")
         || trimmed.starts_with('>')
-        || trimmed.contains('|')
         || is_horizontal_rule(trimmed)
         || ordered_list_item(trimmed).is_some()
         || find_display_math(trimmed).is_some()
@@ -2747,20 +2978,40 @@ pub fn markdown_ui_scaled(ui: &mut Ui, pal: &Palette, text: &str, scale: f32) {
     } else {
         1.0
     };
+    let normalized;
+    let text = if text.contains('\u{ff5c}') {
+        normalized = text.replace('\u{ff5c}', "|");
+        normalized.as_str()
+    } else {
+        text
+    };
     let body = 13.0 * scale;
     let mut lines = text.lines().peekable();
     while let Some(line) = lines.next() {
         let trimmed = line.trim_end();
-        if trimmed.trim_start().starts_with("```") {
+        let fence = if trimmed.trim_start().starts_with("```") {
+            Some("```")
+        } else if trimmed.trim_start().starts_with("~~~") {
+            Some("~~~")
+        } else {
+            None
+        };
+        if let Some(fence) = fence {
             let mut code_lines = Vec::new();
             for next in lines.by_ref() {
-                if next.trim_start().starts_with("```") {
+                if next.trim_start().starts_with(fence) {
                     break;
                 }
                 code_lines.push(next);
             }
             let code = code_lines.join("\n");
             let pad = (10.0 * scale).round().clamp(2.0, 80.0) as i8;
+            let code_hash = {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                code.hash(&mut hasher);
+                hasher.finish()
+            };
             egui::Frame::NONE
                 .fill(pal.input_bg)
                 .stroke(egui::Stroke::new(1.0, pal.hairline_soft))
@@ -2769,7 +3020,7 @@ pub fn markdown_ui_scaled(ui: &mut Ui, pal: &Palette, text: &str, scale: f32) {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     egui::ScrollArea::horizontal()
-                        .id_salt(("jpdf-ai-code", code.len(), code.as_ptr() as usize))
+                        .id_salt(("jpdf-ai-code", code_hash, code.len()))
                         .show(ui, |ui| {
                             ui.add(
                                 egui::Label::new(
@@ -2785,6 +3036,8 @@ pub fn markdown_ui_scaled(ui: &mut Ui, pal: &Palette, text: &str, scale: f32) {
             ui.add_space(6.0 * scale);
             continue;
         }
+        let indent_len = trimmed.len() - trimmed.trim_start().len();
+        let indent_level = (indent_len / 2).min(4);
         let stripped = trimmed.trim_start();
         if stripped.is_empty() {
             ui.add_space(4.0 * scale);
@@ -2792,10 +3045,14 @@ pub fn markdown_ui_scaled(ui: &mut Ui, pal: &Palette, text: &str, scale: f32) {
         }
         let heading_level = stripped.chars().take_while(|ch| *ch == '#').count();
         if heading_level > 0
-            && heading_level <= 4
+            && heading_level <= 6
             && stripped.chars().nth(heading_level) == Some(' ')
         {
-            let content = stripped[heading_level + 1..].trim();
+            let mut content = stripped[heading_level + 1..].trim();
+            let without_hashes = content.trim_end_matches('#');
+            if without_hashes.len() < content.len() && without_hashes.ends_with(' ') {
+                content = without_hashes.trim_end();
+            }
             let size = match heading_level {
                 1 => 17.0,
                 2 => 15.5,
@@ -2826,7 +3083,7 @@ pub fn markdown_ui_scaled(ui: &mut Ui, pal: &Palette, text: &str, scale: f32) {
         {
             let header = table_cells(stripped);
             let separator = table_cells(next.trim());
-            if !header.is_empty() && header.len() == separator.len() && header.len() <= 8 {
+            if !header.is_empty() && header.len() == separator.len() {
                 lines.next();
                 let mut rows = Vec::new();
                 while let Some(next) = lines.peek() {
@@ -2843,20 +3100,29 @@ pub fn markdown_ui_scaled(ui: &mut Ui, pal: &Palette, text: &str, scale: f32) {
             }
         }
         if let Some(rest) = stripped.strip_prefix('>') {
-            let mut quote = vec![rest.trim().to_string()];
-            while let Some(next) = lines.peek() {
-                let candidate = next.trim();
-                let Some(rest) = candidate.strip_prefix('>') else {
-                    break;
+            let mut quote_lines = Vec::new();
+            let mut first = true;
+            loop {
+                let current = if first {
+                    first = false;
+                    rest
+                } else {
+                    let Some(next) = lines.peek() else {
+                        break;
+                    };
+                    let candidate = next.trim_start();
+                    let Some(rest) = candidate.strip_prefix('>') else {
+                        break;
+                    };
+                    rest
                 };
-                quote.push(rest.trim().to_string());
-                lines.next();
+                let piece = current.strip_prefix(' ').unwrap_or(current).trim_end();
+                quote_lines.push(piece.to_string());
+                if !first {
+                    lines.next();
+                }
             }
-            let content = quote
-                .into_iter()
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ");
+            let content = quote_lines.join("\n");
             let pad_y = (2.0 * scale).round().clamp(0.0, 20.0) as i8;
             let pad_x = (10.0 * scale).round().clamp(0.0, 60.0) as i8;
             let frame = egui::Frame::NONE
@@ -2867,7 +3133,13 @@ pub fn markdown_ui_scaled(ui: &mut Ui, pal: &Palette, text: &str, scale: f32) {
                     bottom: pad_y,
                 })
                 .show(ui, |ui| {
-                    inline_label(ui, pal, &content, body, body, pal.muted);
+                    let reasoning_pal = Palette {
+                        text: pal.muted,
+                        ink: pal.muted,
+                        accent_text: pal.accent_text,
+                        ..*pal
+                    };
+                    markdown_ui_scaled(ui, &reasoning_pal, &content, scale);
                 });
             let rect = frame.response.rect;
             let bar_w = (2.0 * scale).max(1.0);
@@ -2886,9 +3158,10 @@ pub fn markdown_ui_scaled(ui: &mut Ui, pal: &Palette, text: &str, scale: f32) {
         if let Some(rest) = stripped
             .strip_prefix("- ")
             .or_else(|| stripped.strip_prefix("* "))
+            .or_else(|| stripped.strip_prefix("+ "))
         {
-            ui.horizontal(|ui| {
-                ui.add_space(6.0 * scale);
+            ui.horizontal_top(|ui| {
+                ui.add_space((6.0 + indent_level as f32 * 14.0) * scale);
                 ui.label(
                     RichText::new("\u{2022}")
                         .font(theme::fonts::ui(body))
@@ -2899,8 +3172,8 @@ pub fn markdown_ui_scaled(ui: &mut Ui, pal: &Palette, text: &str, scale: f32) {
             continue;
         }
         if let Some((number, rest)) = ordered_list_item(stripped) {
-            ui.horizontal(|ui| {
-                ui.add_space(6.0 * scale);
+            ui.horizontal_top(|ui| {
+                ui.add_space((6.0 + indent_level as f32 * 14.0) * scale);
                 let box_size = (18.0 * scale).max(10.0);
                 ui.add_sized(
                     [box_size, box_size],
@@ -2944,14 +3217,13 @@ pub fn markdown_ui_scaled(ui: &mut Ui, pal: &Palette, text: &str, scale: f32) {
         }
         let mut paragraph = vec![stripped.to_string()];
         while let Some(next) = lines.peek() {
-            let next_trimmed = next.trim();
-            if is_block_start(next_trimmed) {
+            if is_block_start(next) {
                 break;
             }
-            paragraph.push(next_trimmed.to_string());
+            paragraph.push(next.trim_start().to_string());
             lines.next();
         }
-        inline_label(ui, pal, &paragraph.join(" "), body, body, pal.text);
+        inline_label(ui, pal, &paragraph.join("\n"), body, body, pal.text);
         ui.add_space(4.0 * scale);
     }
 }
@@ -3166,6 +3438,7 @@ mod tests {
             fonts::ui(13.0),
             fonts::ui_medium(13.0),
             pal.text,
+            pal.accent_text,
             pal.ink,
             pal.input_bg,
             pal.hairline_soft,
@@ -3198,12 +3471,55 @@ mod tests {
             fonts::ui(13.0),
             fonts::ui_medium(13.0),
             pal.text,
+            pal.accent_text,
             pal.ink,
             pal.input_bg,
             pal.hairline_soft,
             fonts::mono(12.0),
         );
         assert_eq!(job.text, "It costs $5 and $10 for x² (2 * 3), then y.");
+    }
+
+    #[test]
+    fn inline_markdown_handles_emphasis_escapes_and_math_symbols() {
+        let pal = theme::palette(false);
+        let job = inline_markdown_job(
+            "2*3*4 and 4*5, *real italic*, **bold *nested* bold**, \\*literal\\*, `a*b`, ∅ ⊂ X, [docs](https://example.com), ~~gone~~, $\\varnothing \\subseteq X$",
+            &pal,
+            13.0,
+            13.0,
+            pal.text,
+        );
+        let text = &job.text;
+        assert!(text.contains("2*3*4 and 4*5"), "{text}");
+        assert!(text.contains("real italic"), "{text}");
+        assert!(text.contains("bold nested bold"), "{text}");
+        assert!(text.contains("*literal*"), "{text}");
+        assert!(text.contains("a*b"), "{text}");
+        assert!(text.contains("∅ ⊂ X"), "{text}");
+        assert!(text.contains("docs"), "{text}");
+        assert!(!text.contains("https://example.com"), "{text}");
+        assert!(text.contains("gone"), "{text}");
+        assert!(
+            job.sections
+                .iter()
+                .filter(|section| section.format.italics)
+                .count()
+                >= 2,
+            "italic formatting must be applied, not stripped: {text}"
+        );
+        assert!(
+            job.sections
+                .iter()
+                .any(|section| section.format.strikethrough != egui::Stroke::NONE),
+            "strikethrough missing"
+        );
+        assert!(
+            job.sections
+                .iter()
+                .any(|section| section.format.color == pal.accent_text),
+            "link should use the accent text token"
+        );
     }
 
     #[test]

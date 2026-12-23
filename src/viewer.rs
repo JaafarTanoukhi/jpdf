@@ -796,11 +796,10 @@ impl Viewer {
         }
     }
 
-    /// Navigate an AI presentation view to a slide's page and focus point.
-    /// Each call re-applies the target deterministically, so going back to an
-    /// earlier slide returns to the place the deck intended even after the
-    /// user scrolled or zoomed elsewhere.
-    pub fn go_to_presentation_target(&mut self, page: usize, focus: Option<NormPoint>) {
+    /// Navigate an AI presentation view to a slide's page. Each call
+    /// re-applies the page target deterministically and shows the page cleanly
+    /// (the slide's focus point never scrolls the page off-centre).
+    pub fn go_to_presentation_target(&mut self, page: usize, _focus: Option<NormPoint>) {
         let target = page.clamp(1, self.page_count.max(1));
         self.page = target;
         self.workspace_page = target;
@@ -814,7 +813,7 @@ impl Viewer {
             self.pending_reveal = None;
         } else {
             self.pending_jump = Some(target);
-            self.pending_reveal = focus.map(|point| (target, point.x, point.y));
+            self.pending_reveal = None;
         }
         self.view_dirty = true;
     }
@@ -3218,12 +3217,10 @@ fn paint_ai_overlays(
                     StrokeKind::Inside,
                 );
                 if let Some(label) = label.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
-                    let galley = painter.layout_job(LayoutJob::simple(
-                        label.to_string(),
-                        fonts::ui_medium(11.5),
-                        pal.ink,
-                        260.0,
-                    ));
+                    let mut job =
+                        crate::ai_ui::inline_markdown_job(label, pal, 11.5, 11.5, pal.ink);
+                    job.wrap.max_width = 260.0;
+                    let galley = painter.layout_job(job);
                     let size = galley.size();
                     let chip_size = vec2(size.x + 12.0, size.y + 8.0);
                     let mut origin = pos2(screen.min.x, screen.min.y - chip_size.y - 3.0);
@@ -3258,7 +3255,8 @@ fn paint_ai_overlays(
             }
             OverlayKind::Note { point, text } => {
                 let origin = natural_to_screen(geom, *point);
-                let job = LayoutJob::simple(text.clone(), fonts::ui(12.0), pal.ink, 212.0);
+                let mut job = crate::ai_ui::inline_markdown_job(text, pal, 12.0, 12.0, pal.ink);
+                job.wrap.max_width = 212.0;
                 let galley = painter.layout_job(job);
                 let content = galley.size();
                 let size = vec2((content.x + 20.0).max(96.0), content.y + 20.0);
@@ -4108,6 +4106,21 @@ mod tests {
         viewer.go_to_page(3);
         assert_eq!(viewer.workspace_page, 3);
         assert!(viewer.take_progress_dirty());
+    }
+
+    #[test]
+    fn presentation_navigation_lands_on_page_without_focus_reveal_offset() {
+        let mut viewer = test_viewer(5);
+        viewer.zoom = ZoomMode::Height;
+        viewer.go_to_presentation_target(3, Some(crate::model::NormPoint { x: 0.51, y: 0.72 }));
+        assert_eq!(viewer.page, 3);
+        assert_eq!(viewer.workspace_page, 3);
+        assert_eq!(viewer.pending_jump, Some(3));
+        assert!(
+            viewer.pending_reveal.is_none(),
+            "slide focus must not scroll the page off-centre"
+        );
+        assert!(viewer.take_view_dirty());
     }
 
     #[test]

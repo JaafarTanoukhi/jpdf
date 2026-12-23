@@ -371,6 +371,7 @@ pub enum QuizAttemptStatus {
 pub enum QuizVerdict {
     Correct,
     Wrong,
+    Skipped,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -382,6 +383,13 @@ pub struct QuizQuestion {
     pub explanation: String,
     #[serde(default)]
     pub options: Vec<String>,
+    /// Per-option explanations (aligned with `options`); empty for older
+    /// saved questions or legacy string-only options.
+    #[serde(default)]
+    pub option_feedback: Vec<String>,
+    /// Correct option indices for snappy local multiple-choice grading.
+    #[serde(default)]
+    pub correct_options: Vec<usize>,
     #[serde(default)]
     pub multiple: bool,
     #[serde(default)]
@@ -399,14 +407,79 @@ pub struct QuizQuestion {
 }
 
 impl QuizQuestion {
-    /// True once the user answered correctly or revealed the answer.
+    /// True once the user answered correctly, skipped, or revealed the answer.
     pub fn resolved(&self) -> bool {
-        self.verdict == Some(QuizVerdict::Correct) || self.revealed
+        matches!(
+            self.verdict,
+            Some(QuizVerdict::Correct | QuizVerdict::Skipped)
+        ) || self.revealed
     }
 
     /// True when the question was shown and has not been resolved or tried yet.
     pub fn awaiting_first_answer(&self) -> bool {
         self.user_answer.is_none() && self.verdict.is_none() && !self.revealed
+    }
+
+    /// Multiple-choice questions whose options carry correctness data can be
+    /// graded locally without another AI turn.
+    pub fn has_local_grading(&self) -> bool {
+        !self.options.is_empty()
+            && !self.correct_options.is_empty()
+            && self
+                .correct_options
+                .iter()
+                .all(|index| *index < self.options.len())
+            && (self.multiple || self.correct_options.len() == 1)
+    }
+
+    pub fn option_feedback_text(&self, index: usize) -> &str {
+        self.option_feedback
+            .get(index)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    /// Grade a multiple-choice submission locally. Returns the verdict and a
+    /// compact hint built from the selected wrong options' explanations.
+    pub fn grade_local(&self, selected: &[usize]) -> (QuizVerdict, Option<String>) {
+        let mut picked: Vec<usize> = selected
+            .iter()
+            .copied()
+            .filter(|index| *index < self.options.len())
+            .collect();
+        picked.sort_unstable();
+        picked.dedup();
+        let mut correct = self.correct_options.clone();
+        correct.sort_unstable();
+        correct.dedup();
+        if picked == correct {
+            return (QuizVerdict::Correct, None);
+        }
+        let mut lines = Vec::new();
+        for index in picked {
+            if correct.contains(&index) {
+                continue;
+            }
+            let option = self
+                .options
+                .get(index)
+                .map(String::as_str)
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let explanation = self.option_feedback_text(index).trim();
+            if explanation.is_empty() {
+                lines.push(format!("- {option} isn't correct."));
+            } else {
+                lines.push(format!("- {option}: {explanation}"));
+            }
+        }
+        if lines.is_empty() {
+            lines.push("Not every correct choice was selected.".to_string());
+        }
+        let feedback = Some(lines.join("\n"));
+        (QuizVerdict::Wrong, feedback)
     }
 }
 
@@ -476,6 +549,8 @@ pub struct QuizQuestionDraft {
     pub answer: String,
     pub explanation: String,
     pub options: Vec<String>,
+    pub option_feedback: Vec<String>,
+    pub correct_options: Vec<usize>,
     pub multiple: bool,
     pub images: Vec<QuizImageInput>,
 }
@@ -485,6 +560,7 @@ pub const MAX_QUIZ_IMAGES: usize = 2;
 pub const MAX_QUIZ_QUESTION_CHARS: usize = 4_000;
 pub const MAX_QUIZ_ANSWER_CHARS: usize = 2_000;
 pub const MAX_QUIZ_EXPLANATION_CHARS: usize = 4_000;
+pub const MAX_QUIZ_OPTION_EXPLANATION_CHARS: usize = 1_000;
 
 /// Validate a `quiz_ask_question` tool call.
 pub fn parse_quiz_question(args: &Value) -> Result<QuizQuestionDraft, String> {
@@ -506,28 +582,101 @@ pub fn parse_quiz_question(args: &Value) -> Result<QuizQuestionDraft, String> {
         .chars()
         .take(MAX_QUIZ_EXPLANATION_CHARS)
         .collect::<String>();
+    let multiple = args
+        .get("multiple")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut options = Vec::new();
+    let mut option_feedback = Vec::new();
+    let mut correct_options = Vec::new();
+    let mut object_options = false;
+    let mut string_options = false;
     if let Some(items) = args.get("options").and_then(Value::as_array) {
         if items.len() > MAX_QUIZ_OPTIONS {
             return Err(format!("At most {MAX_QUIZ_OPTIONS} options are allowed."));
         }
         for item in items {
-            let Some(option) = item.as_str().map(str::trim).filter(|text| !text.is_empty()) else {
-                return Err("Every option must be a non-empty string.".to_string());
-            };
-            if options.iter().any(|existing: &String| existing == option) {
-                return Err(format!("Duplicate option \"{option}\"."));
+            if let Some(text) = item.as_str() {
+                if object_options {
+                    return Err(
+                        "Options must be all strings or all objects with text/correct.".to_string(),
+                    );
+                }
+                string_options = true;
+                let option = text.trim();
+                if option.is_empty() {
+                    return Err("Every option must be a non-empty string.".to_string());
+                }
+                if options.iter().any(|existing: &String| existing == option) {
+                    return Err(format!("Duplicate option \"{option}\"."));
+                }
+                options.push(option.to_string());
+                option_feedback.push(String::new());
+            } else if let Some(object) = item.as_object() {
+                if string_options {
+                    return Err(
+                        "Options must be all strings or all objects with text/correct.".to_string(),
+                    );
+                }
+                object_options = true;
+                let Some(option) = object
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                else {
+                    return Err("Every option object needs a non-empty \"text\".".to_string());
+                };
+                if options.iter().any(|existing: &String| existing == option) {
+                    return Err(format!("Duplicate option \"{option}\"."));
+                }
+                let Some(correct) = object.get("correct").and_then(Value::as_bool) else {
+                    return Err(format!("Option \"{option}\" needs a boolean \"correct\"."));
+                };
+                let explanation: String = object
+                    .get("explanation")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .chars()
+                    .take(MAX_QUIZ_OPTION_EXPLANATION_CHARS)
+                    .collect();
+                options.push(option.to_string());
+                option_feedback.push(explanation);
+                if correct {
+                    correct_options.push(options.len() - 1);
+                }
+            } else {
+                return Err(
+                    "Every option must be a string or an object with \"text\" and \"correct\"."
+                        .to_string(),
+                );
             }
-            options.push(option.to_string());
         }
         if options.len() == 1 {
             return Err("Multiple-choice questions need at least 2 options.".to_string());
         }
+        if object_options {
+            if correct_options.is_empty() {
+                return Err(
+                    "Multiple-choice options need at least one option with \"correct\": true."
+                        .to_string(),
+                );
+            }
+            if multiple && correct_options.len() < 2 {
+                return Err(
+                    "\"multiple\": true needs at least two options with \"correct\": true."
+                        .to_string(),
+                );
+            }
+            if !multiple && correct_options.len() != 1 {
+                return Err(
+                    "Mark exactly one option correct, or set \"multiple\": true for multiple correct answers."
+                        .to_string(),
+                );
+            }
+        }
     }
-    let multiple = args
-        .get("multiple")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     if multiple && options.is_empty() {
         return Err("\"multiple\" requires an options array.".to_string());
     }
@@ -557,6 +706,8 @@ pub fn parse_quiz_question(args: &Value) -> Result<QuizQuestionDraft, String> {
         answer: answer.chars().take(MAX_QUIZ_ANSWER_CHARS).collect(),
         explanation,
         options,
+        option_feedback,
+        correct_options,
         multiple,
         images,
     })
@@ -650,6 +801,64 @@ mod tests {
         assert!(parse_quiz_question(&dup).is_err());
         let no_answer = json!({"prompt": "Q"});
         assert!(parse_quiz_question(&no_answer).is_err());
+
+        let object_args = json!({
+            "prompt": "Pick the prime",
+            "answer": "7",
+            "options": [
+                {"text": "4", "correct": false, "explanation": "4 is composite."},
+                {"text": "7", "correct": true, "explanation": "7 has no divisors."},
+                {"text": "9", "correct": false, "explanation": "9 = 3 x 3."}
+            ]
+        });
+        let draft = parse_quiz_question(&object_args).unwrap();
+        assert_eq!(draft.options, vec!["4", "7", "9"]);
+        assert_eq!(draft.correct_options, vec![1]);
+        assert_eq!(draft.option_feedback[0], "4 is composite.");
+        assert_eq!(draft.option_feedback[1], "7 has no divisors.");
+        let wrong_multiple = json!({
+            "prompt": "Q",
+            "answer": "A",
+            "multiple": true,
+            "options": [
+                {"text": "A", "correct": true},
+                {"text": "B", "correct": false}
+            ]
+        });
+        assert!(parse_quiz_question(&wrong_multiple).is_err());
+        let multiple_args = json!({
+            "prompt": "Choose both",
+            "answer": "A and B",
+            "multiple": true,
+            "options": [
+                {"text": "A", "correct": true, "explanation": "A is right."},
+                {"text": "B", "correct": true, "explanation": "B is right."},
+                {"text": "C", "correct": false, "explanation": "C is wrong."}
+            ]
+        });
+        let multiple = parse_quiz_question(&multiple_args).unwrap();
+        assert_eq!(multiple.correct_options, vec![0, 1]);
+        let question = QuizQuestion {
+            id: "q-local".to_string(),
+            prompt: "Choose both".to_string(),
+            answer: "A and B".to_string(),
+            explanation: String::new(),
+            options: multiple.options.clone(),
+            option_feedback: multiple.option_feedback.clone(),
+            correct_options: multiple.correct_options.clone(),
+            multiple: true,
+            images: Vec::new(),
+            user_answer: None,
+            verdict: None,
+            feedback: None,
+            revealed: false,
+            attempts: 0,
+        };
+        assert!(question.has_local_grading());
+        assert_eq!(question.grade_local(&[0, 1]).0, QuizVerdict::Correct);
+        let (verdict, feedback) = question.grade_local(&[0, 2]);
+        assert_eq!(verdict, QuizVerdict::Wrong);
+        assert!(feedback.unwrap().contains("C is wrong."));
     }
 
     #[test]
@@ -685,6 +894,8 @@ mod tests {
             answer: "A".to_string(),
             explanation: String::new(),
             options: Vec::new(),
+            option_feedback: Vec::new(),
+            correct_options: Vec::new(),
             multiple: false,
             images: Vec::new(),
             user_answer: None,
@@ -695,5 +906,8 @@ mod tests {
         };
         assert!(q.awaiting_first_answer());
         assert!(!q.resolved());
+        let mut skipped = q.clone();
+        skipped.verdict = Some(QuizVerdict::Skipped);
+        assert!(skipped.resolved());
     }
 }

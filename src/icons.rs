@@ -62,11 +62,13 @@ pub enum Icon {
     FileText,
     /// AI presentation tab badge and workflow cards.
     Robot,
+    /// Quiz loading indicator and exam cards.
+    AcademicCap,
 }
 
 impl Icon {
     /// Total number of icons (keeps exhaustive matches honest in tests).
-    pub const COUNT: usize = 53;
+    pub const COUNT: usize = 54;
 }
 
 /// Paint a wider bookmark outline with a numeric count centered inside it
@@ -526,6 +528,25 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
             seg(8.8, 16.1, 15.2, 16.1);
             seg(4.4, 11.6, 2.6, 11.6);
             seg(19.6, 11.6, 21.4, 11.6);
+        }
+        Icon::AcademicCap => {
+            // Mortarboard diamond, cap underside and tassel.
+            line(vec![
+                p(12.0, 4.0),
+                p(21.3, 8.1),
+                p(12.0, 12.2),
+                p(2.7, 8.1),
+                p(12.0, 4.0),
+            ]);
+            line(vec![
+                p(7.7, 10.0),
+                p(7.7, 15.4),
+                p(12.0, 17.4),
+                p(16.3, 15.4),
+                p(16.3, 10.0),
+            ]);
+            seg(20.2, 8.7, 20.2, 15.3);
+            painter.circle_filled(p(20.2, 16.2), 1.05 * k, color);
         }
     }
 }
