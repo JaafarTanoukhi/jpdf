@@ -404,6 +404,23 @@ all-caps); concrete numerals for page counts.
   Undo/redo is the unified app history: mark edits (add, move, recolour, edit,
   delete, bookmarks) plus zoom, explicit navigation/mark jumps, layout, rotation
   and tab selection (see the interaction rules below).
+- **Find bar** (`find_bar_ui`): floating `popover_frame` (6 px radius, popover
+  shadow) centered horizontally at the top of the workspace (below the pane tab
+  strip), 366 px wide: 30 px `input_bg` search field (1 px `accent` when focused,
+  `hairline_soft` otherwise, `Search` icon, 13 px `ink` text, placeholder "Find
+  in page"/"Find in chat"/"Find"), 58 px centered muted 11.5 px counter
+  (`current/total`, `Searching`, `No results`), 30 px `icon_button`s Previous
+  (`ChevronUp`, "Previous match (Shift+Enter)"), Next (`ChevronDown`, "Next
+  match (Enter)") disabled without matches, and Close (`X`, "Close find (Esc)").
+  One global query; targets the focused tab, or visible pane tabs when no tab
+  is focused (pop-out scoped); focusing a tab in another window moves the bar
+  there. PDF matches: all matches filled with `accent` alpha 0.24 dark / 0.17
+  light, current match alpha 0.46 / 0.35 plus 1.5 px `accent` outline; scrolling
+  reveals the match and page changes update reading progress (no undo entry).
+  AI tabs highlight matching runs in user bubbles / assistant final prose with
+  `accent_soft` background (normal) or `accent` + `on_accent` (current) and
+  scroll the transcript to the current message; reasoning, tool rows, collapsed
+  work and workflow cards are not searched.
 - **Selection bar** (Select tool): once a drag selection is released, a compact
   `popover_frame` (6 px radius) floats centred above the selection (below it when there is no
   room): 5 highlighter colour dots + hairline divider + Copy. Choosing a dot commits

@@ -257,6 +257,156 @@ impl TextPage {
         }
         Some(TextSelection { text, rects })
     }
+
+    /// Lowercased, whitespace-collapsed text used for document search, with
+    /// the same gap/line spacing rules as [`Self::selection`].
+    fn search_chars_and_glyphs(&self) -> (Vec<char>, Vec<usize>) {
+        let mut chars: Vec<char> = Vec::new();
+        let mut glyphs: Vec<usize> = Vec::new();
+        let mut last_space = true;
+        let mut prev: Option<&TextGlyph> = None;
+        let mut prev_visible: Option<&TextGlyph> = None;
+
+        for (index, glyph) in self.glyphs.iter().enumerate() {
+            let glyph_text = self.glyph_text(index);
+            let rect = glyph.rect();
+            let line_tol = prev_visible
+                .map(|p| 0.45 * p.em.max(glyph.em).max(1.0))
+                .unwrap_or(0.0);
+            let line_break = prev_visible.is_some_and(|p| {
+                (glyph.baseline_y - p.baseline_y).abs() > line_tol
+                    || rect.is_some_and(|r| {
+                        p.rect().is_some_and(|pr| {
+                            let gap = (r.x0 - pr.x1).max(pr.x0 - r.x1);
+                            gap > 6.0 * p.em.max(glyph.em).max(1.0)
+                        })
+                    })
+            });
+
+            if let Some(p) = prev {
+                if line_break && prev_visible.is_some() {
+                    push_search_space(&mut chars, &mut glyphs, index, &mut last_space);
+                } else if let (Some(pr), Some(gr)) = (p.rect(), rect) {
+                    let gap = (gr.x0 - pr.x1).max(pr.x0 - gr.x1);
+                    let em = p.em.min(glyph.em).max(1.0);
+                    if gap > 0.25 * em
+                        && !glyph_text.chars().next().is_some_and(char::is_whitespace)
+                    {
+                        push_search_space(&mut chars, &mut glyphs, index, &mut last_space);
+                    }
+                }
+            }
+            for ch in glyph_text.chars() {
+                if ch.is_whitespace() {
+                    push_search_space(&mut chars, &mut glyphs, index, &mut last_space);
+                } else {
+                    for lower in ch.to_lowercase() {
+                        chars.push(lower);
+                        glyphs.push(index);
+                        last_space = false;
+                    }
+                }
+            }
+            if rect.is_some() {
+                prev_visible = Some(glyph);
+            }
+            prev = Some(glyph);
+        }
+        while chars.last() == Some(&' ') {
+            chars.pop();
+            glyphs.pop();
+        }
+        (chars, glyphs)
+    }
+
+    /// Normalized searchable text of the page (see [`normalize_search_text`]).
+    pub fn search_text(&self) -> String {
+        let (chars, _) = self.search_chars_and_glyphs();
+        chars.into_iter().collect()
+    }
+
+    /// All non-overlapping case-insensitive matches of `query` on the page,
+    /// each as the natural-page rectangles to highlight.
+    pub fn search_matches(&self, query: &str) -> Vec<Vec<PageRect>> {
+        let needle_string = normalize_search_text(query);
+        if needle_string.is_empty() {
+            return Vec::new();
+        }
+        let needle: Vec<char> = needle_string.chars().collect();
+        let (haystack, glyph_map) = self.search_chars_and_glyphs();
+        let mut matches = Vec::new();
+        let mut index = 0;
+        while index + needle.len() <= haystack.len() {
+            if haystack[index..index + needle.len()] == needle[..] {
+                let a = glyph_map[index];
+                let b = glyph_map[index + needle.len() - 1];
+                if let Some(selection) = self.selection(a.min(b), a.max(b))
+                    && !selection.rects.is_empty()
+                {
+                    matches.push(selection.rects);
+                }
+                index += needle.len();
+            } else {
+                index += 1;
+            }
+        }
+        matches
+    }
+}
+
+fn push_search_space(
+    chars: &mut Vec<char>,
+    glyphs: &mut Vec<usize>,
+    glyph_index: usize,
+    last_space: &mut bool,
+) {
+    if !chars.is_empty() && !*last_space {
+        chars.push(' ');
+        glyphs.push(glyph_index);
+        *last_space = true;
+    }
+}
+
+/// Lowercase `text` and collapse whitespace runs to single spaces (leading and
+/// trailing spaces removed). Used for PDF/chat find queries and texts.
+pub fn normalize_search_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last_space = true;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+            last_space = false;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Count non-overlapping matches of an already-normalized `needle` inside an
+/// already-normalized `haystack`.
+pub fn count_search_matches(haystack: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    let mut count = 0;
+    let mut offset = 0;
+    while offset <= haystack.len() {
+        let Some(found) = haystack[offset..].find(needle) else {
+            break;
+        };
+        count += 1;
+        offset += found + needle.len();
+    }
+    count
 }
 
 /// Extract the text layer of page `page_index` (0-based).
@@ -574,5 +724,29 @@ mod tests {
         );
         assert_eq!(page.nearest_glyph(2.0, 15.0, 5.0), None);
         assert_eq!(page.nearest_glyph(12.0, 15.0, 5.0), Some(1));
+    }
+
+    #[test]
+    fn search_text_and_matches_follow_selection_spacing() {
+        let page = page_with(
+            vec![
+                glyph("Open", 10.0, 10.0, 32.0, 22.0, 20.0, 12.0),
+                glyph("under", 38.0, 10.0, 66.0, 22.0, 20.0, 12.0),
+                glyph("closed", 10.0, 40.0, 52.0, 52.0, 50.0, 12.0),
+            ],
+            100.0,
+            100.0,
+        );
+        let text = page.search_text();
+        assert_eq!(text, "open under closed");
+        let selection = page.selection(0, 2).unwrap();
+        assert_eq!(super::normalize_search_text(&selection.text), text);
+        let matches = page.search_matches("under CLOSED");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].len(), 2);
+        assert_eq!(page.search_matches("open under").len(), 1);
+        assert!(page.search_matches("missing").is_empty());
+        assert_eq!(super::count_search_matches(&text, "o"), 2);
+        assert_eq!(super::count_search_matches(&text, "closed"), 1);
     }
 }

@@ -102,7 +102,7 @@ checkout.
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo check --all-targets          # must finish with 0 warnings
-cargo test -- --test-threads=1     # 226 tests: 210 lib + 7 engine + 6 perf + 3 real books
+cargo test -- --test-threads=1     # 233 tests: 217 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 8 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -346,6 +346,20 @@ One in-memory `Document` per open PDF holds the marks, mark-history routing
 into the app timeline, page texture LRU, text-layer cache and failed-page sets
 shared by all tabs/panes/pop-out windows showing it; opening the same PDF again
 reuses it without re-reading or re-parsing.
+
+- **Find (`Ctrl`+`F`):** a browser-style find bar centered at the top of the
+  workspace. It is global across tabs and applies the query only to the focused
+  tab; when no tab is focused it applies to the visible tabs like zoom focus.
+  Switching focus to another tab or pop-out moves the bar there and searches
+  that tab with the same query. In PDFs it searches the whole document
+  (background text extraction) with all matches highlighted and the current
+  match outlined and scrolled into view; in AI tabs it searches only visible
+  chat messages (user bubbles and assistant final prose, not reasoning, tool
+  rows or cards). `Enter` / `Shift`+`Enter` (or `F3` / `Shift`+`F3`) step with
+  wrap-around, and `Esc` or the close button clears highlights (reopening keeps
+  the query selected). Match counter shows `current/total`, `Searching` while
+  PDF text is still being extracted, or `No results`. Not recorded in undo/redo
+  history.
 
 **AI assistant (PDF-scoped, subscription auth only):** a native harness inside jpdf
 (no OpenCode CLI/Desktop and no Codex CLI dependency, no API-key-only design).
@@ -853,6 +867,7 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction, attached-file block headers + persistence markers, local workflow item stripping/hidden prompt conversion), `agent.rs` (background turn loop + tool round-trips, hidden first-turn title tool/event, extra workflow tools + configurable tool-round limit), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/render/highlight worker, presentation slide resolver and quiz image renderer + attachment text extraction), `tools.rs` (PDF tool schemas/prompt, title tool + sanitizer, presentation/quiz workflow tool schemas and prompts, custom instruction prompt helpers), `marks.rs` (persisted AI mark proposal groups and statuses), `workflow.rs` (presentation/quiz state structs, history marker types, workflow argument parsers and tests), `overlay.rs` (presentation slide overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
 | `src/ai_workflow_ui.rs` | `@presentation` and `@quiz` transcript cards (presentation Previous/Next/Done/Replay card, permanent Start quiz setup card, interactive quiz attempt card with inline Markdown/math option rows, instant local MC grading, Skip, Try again / Show answer / per-choice review, Previous/Next/Finish quiz, collapsed one-row finished summary + View Attempt/Hide attempt review, robot+academic-cap loading animation) plus `QuizInputDraft`. |
 | `src/ai_ui.rs` | AI transcript parser (`parse_history`, splitting attached-file blocks into chips, workflow cards and hidden turns, stripping DSML), inline/block Markdown + LaTeX math renderer (nested emphasis/escapes/links/code/lists/quotes/tables/centered math/wrap-anywhere), plain-text wrapper for user answers, background PNG decode + bounded LRU thumbnail texture cache with clickable thumbnails, model picker row, tool-name formatting. |
+| `src/find.rs` | Browser-style find: floating find bar UI, global find state (focused tab or visible tabs when unfocused), PDF text corpus/match tracking, AI visible-message matching, PDF/AI highlight helpers, matcher utilities and tests. |
 | `src/history.rs` | Unified app undo/redo timeline: `HistoryEntry` (shared mark edits, scoped `ViewChange`s with `ViewSnapshot`s, `SelectionSnapshot` for active pane/tab/pop-out + `zoom_focus`), lazy coalescing (`close_pending`), `UndoCategories` ("Undo/Redo applies on") and pruning. |
 | `src/viewer.rs` | One view: stage painting, layout/anchor math, scroll engine, preview lookup, selection, markup tools, note popover, selection bar, scrollbars, per-view requests. |
 | `src/document.rs` | Shared per-PDF `Document` (`Rc<RefCell<Document>>`): book info, normalized marks, shared mark history routed into the app timeline via `attach_history`, shared page texture LRU, text-layer cache, failed-page sets, save state and dirty pages; unions desired render/text sets across views. |
@@ -1625,5 +1640,5 @@ Keep the behaviour contract intact:
    note popover, selection bar, menus.
 
 If a shortcut is documented in README, it must be implemented in
-`JpdfApp::handle_shortcuts` (tool keys V/N/P, `Ctrl`+`Z`/`Ctrl`+`Y` undo/redo, `Ctrl`+`O`, `Ctrl`+`C`,
-`Ctrl`+`0`, `Ctrl`+`+`/`-`, arrows, PageUp/PageDown, Home/End, F11, Esc).
+`JpdfApp::handle_shortcuts` (tool keys V/N/P, `Ctrl`+`Z`/`Ctrl`+`Y` undo/redo, `Ctrl`+`O`,
+`Ctrl`+`C`, `Ctrl`+`F` find, `F3`/`Shift`+`F3`, `Ctrl`+`0`, `Ctrl`+`+`/`-`, arrows, PageUp/PageDown, Home/End, F11, Esc).

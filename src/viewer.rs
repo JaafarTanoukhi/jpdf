@@ -9,7 +9,7 @@
 use crate::ai::overlay::{OverlayKind, OverlayMark};
 use crate::document::Document;
 pub use crate::document::SaveStatus;
-use crate::engine::text::{PageRect, TextSelection};
+use crate::engine::text::{PageRect, TextPage, TextSelection};
 use crate::engine::{DocumentInfo, PageInfo, RenderKey, render_target};
 use crate::icons::{Icon, paint_icon};
 use crate::model::{
@@ -346,6 +346,12 @@ pub struct Viewer {
     /// is dropped so rapid page skipping can't build a render backlog.
     desired_pages: HashSet<RenderKey>,
     desired_text_pages: HashSet<usize>,
+
+    // Find overlay (global query, applied to this tab by the app).
+    find_query: String,
+    find_current: Option<(usize, usize)>,
+    find_reveal: Option<(usize, usize)>,
+    find_cache: HashMap<usize, (usize, Vec<Vec<PageRect>>)>,
 }
 
 impl Viewer {
@@ -421,6 +427,10 @@ impl Viewer {
             view_dirty: true,
             desired_pages: HashSet::new(),
             desired_text_pages: HashSet::new(),
+            find_query: String::new(),
+            find_current: None,
+            find_reveal: None,
+            find_cache: HashMap::new(),
         }
     }
 
@@ -599,6 +609,38 @@ impl Viewer {
         self.clear_selection();
         self.note_draft = None;
         self.popover_rect = None;
+    }
+
+    /// Set the active find query and current match for this view. Passing an
+    /// empty query or `None` clears highlights.
+    pub fn set_find(&mut self, query: &str, current: Option<(usize, usize)>) {
+        if self.find_query != query {
+            self.find_query.clear();
+            self.find_query.push_str(query);
+            self.find_reveal = None;
+            self.find_cache.clear();
+        }
+        self.find_current = current;
+    }
+
+    pub fn clear_find(&mut self) {
+        if !self.find_query.is_empty() {
+            self.find_query.clear();
+            self.find_cache.clear();
+        }
+        self.find_current = None;
+        self.find_reveal = None;
+    }
+
+    /// Reveal one match on a 0-based page (`local` is the occurrence index on
+    /// that page). Jumps to the page when needed and scrolls to the match.
+    pub fn reveal_find_match(&mut self, page0: usize, local: usize) {
+        let target = (page0 + 1).clamp(1, self.page_count.max(1));
+        if self.page != target {
+            self.go_to_page(target);
+        }
+        self.find_reveal = Some((page0, local));
+        self.view_dirty = true;
     }
 
     // ---------------------------------------------------------------------
@@ -1610,6 +1652,78 @@ impl Viewer {
             }
         }
 
+        if let Some((page0, local)) = self.find_reveal {
+            let resolved = if page0 < self.page_count {
+                let (page_w, page_h) = {
+                    let natural = &self.info.pages[page0];
+                    (natural.width.max(1.0), natural.height.max(1.0))
+                };
+                let doc = doc_rc.borrow();
+                doc.text_page(page0).map(|text_page| {
+                    let matches = cached_find_matches(
+                        &mut self.find_cache,
+                        page0,
+                        &self.find_query,
+                        text_page,
+                    );
+                    matches.get(local).and_then(|rects| {
+                        let union = rects.iter().copied().reduce(PageRect::union)?;
+                        Some((
+                            (union.x0 + union.x1) * 0.5 / page_w,
+                            (union.y0 + union.y1) * 0.5 / page_h,
+                        ))
+                    })
+                })
+            } else {
+                Some(None)
+            };
+            if let Some(center) = resolved {
+                // Either the page text is still being extracted (retry next
+                // frame) or the match was located (scroll it into view).
+                self.find_reveal = None;
+                if let Some((natural_x, natural_y)) = center
+                    && let Some(geom) = layout.geom(page0).cloned()
+                {
+                    let shown = rotate_point(
+                        NormPoint {
+                            x: natural_x,
+                            y: natural_y,
+                        },
+                        geom.rot,
+                    );
+                    if horizontal_scroll {
+                        let content_x = geom.rect.min.x - stage.min.x + self.scroll.x;
+                        let ns_x = (content_x - stage.width() * 0.3
+                            + shown.x.clamp(0.0, 1.0) * geom.rect.width())
+                        .clamp(0.0, layout.max_scroll.x);
+                        if (ns_x - self.scroll.x).abs() > 0.01 {
+                            self.scroll.x = ns_x;
+                            layout = self.compute_layout(stage, self.scroll);
+                        }
+                        if layout.max_scroll.y > 0.5 {
+                            let content_y = geom.rect.min.y - stage.min.y + self.scroll.y;
+                            let ns_y = (content_y - stage.height() * 0.3
+                                + shown.y.clamp(0.0, 1.0) * geom.rect.height())
+                            .clamp(0.0, layout.max_scroll.y);
+                            if (ns_y - self.scroll.y).abs() > 0.01 {
+                                self.scroll.y = ns_y;
+                                layout = self.compute_layout(stage, self.scroll);
+                            }
+                        }
+                    } else {
+                        let content_y = geom.rect.min.y - stage.min.y + self.scroll.y;
+                        let ns_y = (content_y - stage.height() * 0.3
+                            + shown.y.clamp(0.0, 1.0) * geom.rect.height())
+                        .clamp(0.0, layout.max_scroll.y);
+                        if (ns_y - self.scroll.y).abs() > 0.01 {
+                            self.scroll.y = ns_y;
+                            layout = self.compute_layout(stage, self.scroll);
+                        }
+                    }
+                }
+            }
+        }
+
         // ---- Inputs ----
         let pointer = ui.input(|i| i.pointer.latest_pos());
         let bar_block = self
@@ -1796,6 +1910,7 @@ impl Viewer {
         // ---- Scheduling + page painting ----
         let visible: Vec<PageGeom> = layout.visible(stage, OVERSCAN_FRACTION).cloned().collect();
         let zoom_settling = self.zoom_settling_until.is_some();
+        let find_active = !self.find_query.is_empty();
         let focus_point = stage.center();
         let mut requested_pages: Vec<(RenderKey, f32, i64)> = Vec::new();
         let mut text_requests: Vec<(usize, i64)> = Vec::new();
@@ -1814,7 +1929,7 @@ impl Viewer {
                 };
                 let on_screen = geom.rect.intersects(stage);
                 self.desired_pages.insert(key);
-                if on_screen && self.tool == Tool::Select {
+                if on_screen && (self.tool == Tool::Select || find_active) {
                     self.desired_text_pages.insert(geom.page);
                 }
                 page_keys.push((geom.page, key));
@@ -1836,7 +1951,7 @@ impl Viewer {
                 }
                 let page = geom.page;
                 if on_screen
-                    && self.tool == Tool::Select
+                    && (self.tool == Tool::Select || find_active)
                     && !doc.has_text_page(page)
                     && !doc.text_is_requested(page)
                     && !doc.text_failed(page)
@@ -1899,6 +2014,44 @@ impl Viewer {
                 }
                 if doc.has_bookmark(geom.page + 1) {
                     paint_page_bookmark_badge(&painter, pal, geom);
+                }
+            }
+        }
+        // Find highlights (all matches, current one stronger with an outline).
+        if !self.find_query.is_empty() {
+            let doc = doc_rc.borrow();
+            for geom in &visible {
+                let page0 = geom.page;
+                let Some(text_page) = doc.text_page(page0) else {
+                    continue;
+                };
+                let matches =
+                    cached_find_matches(&mut self.find_cache, page0, &self.find_query, text_page);
+                for (index, rects) in matches.iter().enumerate() {
+                    let current = self.find_current == Some((page0, index));
+                    for rect in rects {
+                        let screen = natural_rect_to_screen(geom, *rect, &self.info.pages[page0]);
+                        let alpha = if current {
+                            if pal.dark { 0.46 } else { 0.35 }
+                        } else if pal.dark {
+                            0.24
+                        } else {
+                            0.17
+                        };
+                        painter.rect_filled(
+                            screen,
+                            CornerRadius::same(1),
+                            with_alpha(pal.accent, alpha),
+                        );
+                        if current {
+                            painter.rect_stroke(
+                                screen,
+                                CornerRadius::same(1),
+                                Stroke::new(1.5, pal.accent),
+                                StrokeKind::Inside,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -3367,6 +3520,21 @@ fn norm_rect_to_screen(geom: &PageGeom, rect: NormRect) -> Rect {
     )
 }
 
+fn cached_find_matches<'a>(
+    cache: &'a mut HashMap<usize, (usize, Vec<Vec<PageRect>>)>,
+    page0: usize,
+    query: &str,
+    text_page: &Arc<TextPage>,
+) -> &'a Vec<Vec<PageRect>> {
+    let ptr = Arc::as_ptr(text_page) as usize;
+    let entry = cache.entry(page0).or_insert_with(|| (ptr, Vec::new()));
+    if entry.0 != ptr {
+        entry.0 = ptr;
+        entry.1 = text_page.search_matches(query);
+    }
+    &entry.1
+}
+
 /// Screen rect of a selection/highlight rectangle given in natural page points.
 fn natural_rect_to_screen(geom: &PageGeom, rect: PageRect, natural: &PageInfo) -> Rect {
     norm_rect_to_screen(
@@ -4121,6 +4289,25 @@ mod tests {
             "slide focus must not scroll the page off-centre"
         );
         assert!(viewer.take_view_dirty());
+    }
+
+    #[test]
+    fn reveal_find_match_jumps_to_the_page_and_queues_reveal() {
+        let mut viewer = test_viewer(5);
+        viewer.reveal_find_match(2, 1);
+        assert_eq!(viewer.page, 3);
+        assert_eq!(viewer.workspace_page, 3);
+        assert_eq!(viewer.pending_jump, Some(3));
+        assert_eq!(viewer.find_reveal, Some((2, 1)));
+        viewer.set_find("needle", Some((2, 1)));
+        assert_eq!(viewer.find_query, "needle");
+        assert_eq!(viewer.find_current, Some((2, 1)));
+        viewer.set_find("other", Some((2, 0)));
+        assert!(viewer.find_reveal.is_none());
+        assert!(viewer.find_cache.is_empty());
+        viewer.clear_find();
+        assert!(viewer.find_query.is_empty());
+        assert!(viewer.find_current.is_none());
     }
 
     #[test]

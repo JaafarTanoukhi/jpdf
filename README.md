@@ -388,6 +388,8 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 | Keys | Action |
 | --- | --- |
 | `Ctrl`+`O` | Open a PDF in a new tab |
+| `Ctrl`+`F` | Find in the focused tab (or visible tabs when no tab is focused); works in PDFs and AI chat tabs |
+| `Enter` / `Shift`+`Enter` / `F3` / `Shift`+`F3` | Next / previous find match (wraps around) |
 | `V` / `N` / `P` / `R` | Select / Note / Marker / Ask AI region tool |
 | `A` | Open the AI chat tab for the active book |
 | `Enter` / `Shift`+`Enter` | Send an AI message / insert a newline in the composer |
@@ -402,7 +404,7 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 | `←` / `→` | Previous / next page (Pages layout) |
 | `Home` / `End` | First / last page |
 | `F11` | Toggle full screen |
-| `Esc` | Cancel page field, close popover, clear selection, exit full screen |
+| `Esc` | Cancel page field, close popovers/find bar, clear selection, exit full screen |
 
 Mouse: `Ctrl`+wheel zooms, left-button drag pans from empty page/desk space in
 Select tool (text selection and other tools win), middle-button drag pans, wheel

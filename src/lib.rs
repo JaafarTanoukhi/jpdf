@@ -11,6 +11,7 @@ pub mod app;
 pub mod covers;
 pub mod document;
 pub mod engine;
+pub mod find;
 pub mod history;
 pub mod http;
 pub mod icon;

@@ -25,6 +25,10 @@ use crate::ai_workflow_ui::{self, PresentationCardAction, QuizCardAction, QuizIn
 use crate::covers::CoverLoader;
 use crate::document::Document;
 use crate::engine::{self, RenderManager, RenderResult};
+use crate::find::{
+    AiFindPaint, AiTabCache, FindHintKind, FindMatchRef, FindState, FindWindow, PdfCorpus,
+    ai_visible_texts, find_bar_ui,
+};
 use crate::history::{
     History, HistoryEntry, HistoryHandle, SelectionSnapshot, UndoCategories, UndoCategory,
     ViewChange,
@@ -786,6 +790,8 @@ fn ai_assistant_turn_ui(
     mark_proposals: &[AiMarkProposal],
     mark_spawned: &HashSet<String>,
     mark_actions: &mut Vec<(String, AiMarkProposalButton)>,
+    find: Option<&AiFindPaint>,
+    find_reveal_entry: Option<usize>,
 ) {
     if start >= end {
         return;
@@ -855,10 +861,24 @@ fn ai_assistant_turn_ui(
     if let Some(index) = final_index
         && let ChatEntry::Assistant { text, .. } = &entries[index]
     {
-        ui.scope(|ui| {
+        let query = find
+            .map(|paint| paint.query.as_str())
+            .filter(|query| !query.trim().is_empty());
+        let current_local = find
+            .and_then(|paint| paint.current)
+            .filter(|(entry, _)| *entry == index)
+            .map(|(_, local)| local);
+        let response = ui.scope(|ui| {
             ui.set_width(content_w);
-            ai_ui::markdown_ui_scaled(ui, pal, text, zoom);
+            if let Some(query) = query {
+                ai_ui::markdown_ui_scaled_find(ui, pal, text, zoom, query, current_local);
+            } else {
+                ai_ui::markdown_ui_scaled(ui, pal, text, zoom);
+            }
         });
+        if find_reveal_entry == Some(index) {
+            ui.scroll_to_rect(response.response.rect, Some(Align::Center));
+        }
     }
     let mut call_ids: HashSet<&str> = HashSet::new();
     for entry in &entries[start..end] {
@@ -1711,6 +1731,9 @@ pub struct JpdfApp {
     /// Clicking empty space / the document clears this; with no focused tab,
     /// zoom actions apply to every open tab.
     zoom_focus: Option<TabId>,
+    /// Global find bar (Ctrl+F); applies to the focused tab or visible tabs
+    /// when no tab is focused.
+    find: FindState,
     /// Unified app undo/redo timeline (marks, scoped view actions, selection).
     history: HistoryHandle,
     /// Whether the Settings "Undo/Redo applies on" popover is open.
@@ -1875,6 +1898,7 @@ impl JpdfApp {
             window_title: "jpdf".to_string(),
             tab_drag: None,
             zoom_focus: None,
+            find: FindState::default(),
             settings_undo_open: false,
             scroll_menu_open: false,
             popout_ui: HashMap::new(),
@@ -3601,7 +3625,21 @@ impl JpdfApp {
                     let Some(doc) = self.doc_rc_by_generation(generation) else {
                         continue;
                     };
+                    let failed = result.is_err();
                     doc.borrow_mut().on_text_extracted(page, result);
+                    if failed {
+                        let changed = self
+                            .find
+                            .corpora
+                            .get_mut(&generation)
+                            .is_some_and(|corpus| corpus.mark_failed(page));
+                        if changed {
+                            self.find_rebuild_matches();
+                            ctx.request_repaint();
+                        }
+                    } else if self.find_capture_page(generation, page) {
+                        ctx.request_repaint();
+                    }
                 }
             }
         }
@@ -3620,7 +3658,8 @@ impl JpdfApp {
 
     /// Push this frame's desired sets + requests to the engine across all open
     /// documents (each document is the union of every visible view showing it).
-    fn dispatch_requests(&mut self) {
+    fn dispatch_requests(&mut self, ctx: &egui::Context) {
+        let (find_requests, find_dirty) = self.find_prepare_text_requests();
         let mut pages: HashSet<(u64, engine::RenderKey)> = HashSet::new();
         let mut texts: HashSet<(u64, usize)> = HashSet::new();
         for doc in self.documents.values() {
@@ -3660,6 +3699,12 @@ impl JpdfApp {
                     }
                 }
             }
+        }
+        for (generation, page, priority) in find_requests {
+            self.engine.request_text_for(generation, page, priority);
+        }
+        if find_dirty {
+            ctx.request_repaint();
         }
     }
 
@@ -4056,6 +4101,7 @@ impl JpdfApp {
         self.ai_poll_workflow_jobs();
         self.ai_flush_deferred_sends(ctx);
         self.ai_quiz_tick(ctx);
+        self.find_sync(ctx);
         self.ai_image_textures.poll(ctx);
         if self.update_closing {
             return;
@@ -4574,6 +4620,22 @@ impl JpdfApp {
             return;
         }
         let wants_keyboard = ctx.egui_wants_keyboard_input();
+        let workspace_visible = !self.show_library && !self.workspace.is_empty();
+        if workspace_visible
+            && ctx.input_mut(|i| {
+                i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F))
+            })
+        {
+            self.find.open_for(FindWindow::Main);
+            return;
+        }
+        if self.find.open && workspace_visible {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F3)) {
+                self.find.prev_match();
+            } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F3)) {
+                self.find.next_match();
+            }
+        }
         if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::O)))
         {
             self.open_dialog(ctx);
@@ -4588,6 +4650,8 @@ impl JpdfApp {
             } else if self.open_menu.is_some() {
                 // The popup closes itself on Escape; keep our state in sync.
                 self.open_menu = None;
+            } else if self.find.open {
+                self.find.close();
             } else if !self.bookmark_drag {
                 let workspace_visible = !self.show_library && !self.workspace.is_empty();
                 if !workspace_visible {
@@ -8129,6 +8193,25 @@ impl JpdfApp {
     fn workspace_ui(&mut self, ui: &mut Ui, pal: &Palette, blocked: &[Rect]) -> Option<AppCmd> {
         let ctx = ui.ctx().clone();
         let rect = ui.max_rect();
+        let mut blocked_rects = blocked.to_vec();
+        if self.find.open
+            && self.find.window == FindWindow::Main
+            && self.update_dialog.is_none()
+            && !self.ai_modal_open()
+            && !self.ai_image_lightbox_in_main()
+            && self.library_dialog.is_none()
+            && self.tab_picker.is_none()
+            && let Some(find_rect) = find_bar_ui(
+                &ctx,
+                pal,
+                &mut self.find,
+                rect,
+                metrics::TABSTRIP_HEIGHT + 8.0,
+            )
+        {
+            blocked_rects.push(find_rect);
+        }
+        let blocked = blocked_rects.as_slice();
         let layout = self.workspace.layout(rect, metrics::SPLIT_GAP);
         let zoom_input = if self.ai_image_lightbox_in_main() {
             1.0
@@ -8298,6 +8381,24 @@ impl JpdfApp {
                     child.set_clip_rect(stage_rect);
                     self.ai_stage_ui(&mut child, pal, active_tab_id, None);
                 } else if let Some(tab) = self.tabs.get_mut(&active_tab_id) {
+                    let find_query = if self.find.is_target(active_tab_id) {
+                        self.find.query.clone()
+                    } else {
+                        String::new()
+                    };
+                    let find_current = self.find.current_for_tab(active_tab_id);
+                    let pdf_reveal = self
+                        .find
+                        .reveal
+                        .clone()
+                        .filter(|reveal| reveal.tab == active_tab_id);
+                    if pdf_reveal.is_some() {
+                        self.find.reveal = None;
+                    }
+                    tab.viewer.set_find(&find_query, find_current);
+                    if let Some(reveal) = pdf_reveal {
+                        tab.viewer.reveal_find_match(reveal.unit, reveal.local);
+                    }
                     let before_zoom = tab.viewer.zoom;
                     let before_view = (allow_local_zoom && (zoom_input - 1.0).abs() > 0.0005)
                         .then(|| tab.viewer.view_snapshot());
@@ -8566,6 +8667,7 @@ impl JpdfApp {
             tab_drag,
             zoom_focus,
             history,
+            find,
             ..
         } = self;
         let history = history.clone();
@@ -8745,11 +8847,24 @@ impl JpdfApp {
             });
 
         // Keyboard handling for the focused pop-out window.
+        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F)))
+        {
+            find.open_for(FindWindow::Popout(popout.id));
+        }
+        if find.open {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F3)) {
+                find.prev_match();
+            } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F3)) {
+                find.next_match();
+            }
+        }
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             if pui.page_input.is_some() {
                 pui.page_input = None;
             } else if pui.open_menu.is_some() {
                 pui.open_menu = None;
+            } else if find.open {
+                find.close();
             } else if pui.fullscreen {
                 pui.fullscreen = false;
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
@@ -9004,10 +9119,18 @@ impl JpdfApp {
             .frame(Frame::NONE.fill(pal.desk).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
                 let stage_rect = ui.max_rect();
+                let mut find_blocked: Vec<Rect> = Vec::new();
+                if find.open
+                    && find.window == FindWindow::Popout(popout.id)
+                    && let Some(rect) = find_bar_ui(&ctx, pal, find, stage_rect, 8.0)
+                {
+                    find_blocked.push(rect);
+                }
+                let blocked = find_blocked.as_slice();
                 if ui.input(|i| i.pointer.any_pressed())
-                    && ui
-                        .input(|i| i.pointer.latest_pos())
-                        .is_some_and(|pos| stage_rect.contains(pos))
+                    && ui.input(|i| i.pointer.latest_pos()).is_some_and(|pos| {
+                        stage_rect.contains(pos) && !blocked.iter().any(|rect| rect.contains(pos))
+                    })
                 {
                     let before = *zoom_focus;
                     *zoom_focus = popout.active;
@@ -9018,6 +9141,20 @@ impl JpdfApp {
                 if let Some(tab_id) = popout.active
                     && let Some(tab) = tabs.get_mut(&tab_id)
                 {
+                    let find_query = if find.is_target(tab_id) {
+                        find.query.clone()
+                    } else {
+                        String::new()
+                    };
+                    let find_current = find.current_for_tab(tab_id);
+                    let pdf_reveal = find.reveal.clone().filter(|reveal| reveal.tab == tab_id);
+                    if pdf_reveal.is_some() {
+                        find.reveal = None;
+                    }
+                    tab.viewer.set_find(&find_query, find_current);
+                    if let Some(reveal) = pdf_reveal {
+                        tab.viewer.reveal_find_match(reveal.unit, reveal.local);
+                    }
                     if selection_interaction && !structural_change {
                         let after = SelectionSnapshot::capture(
                             workspace,
@@ -9033,7 +9170,7 @@ impl JpdfApp {
                     let before_zoom = tab.viewer.zoom;
                     let before_view = (allow && (zoom_input - 1.0).abs() > 0.0005)
                         .then(|| tab.viewer.view_snapshot());
-                    let handled = tab.viewer.stage_ui(ui, pal, &[], allow, &[]);
+                    let handled = tab.viewer.stage_ui(ui, pal, blocked, allow, &[]);
                     if allow
                         && let Some(before_view) = before_view
                         && tab.viewer.zoom != before_zoom
@@ -9252,6 +9389,23 @@ impl JpdfApp {
             self.ai_attach_files_to_tab(active, &dropped);
         }
         if !lightbox_open
+            && ctx.input_mut(|i| {
+                i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F))
+            })
+        {
+            self.find.open_for(FindWindow::Popout(popout.id));
+        }
+        if !lightbox_open && self.find.open {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F3)) {
+                self.find.prev_match();
+            } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F3)) {
+                self.find.next_match();
+            }
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.find.close();
+            }
+        }
+        if !lightbox_open
             && let Some(cmd) = JpdfApp::consume_ai_scroll_shortcuts(&ctx)
             && let Some(tab) = self.ai_tabs.get_mut(&active)
         {
@@ -9260,6 +9414,9 @@ impl JpdfApp {
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(pal.desk).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
+                if self.find.open && self.find.window == FindWindow::Popout(popout.id) {
+                    let _ = find_bar_ui(&ctx, pal, &mut self.find, ui.max_rect(), 8.0);
+                }
                 let zoom_input = if lightbox_open {
                     1.0
                 } else {
@@ -14598,6 +14755,7 @@ impl JpdfApp {
         window_popout: Option<PopoutId>,
     ) {
         self.ai_ensure_loaded(ui.ctx());
+        let find_paint = self.find.ai_paint(tab_id);
         let Some(snapshot) = self.ai_tabs.get(&tab_id) else {
             ui.allocate_space(ui.available_size());
             return;
@@ -15513,6 +15671,12 @@ impl JpdfApp {
                     .id_salt(scroll_salt)
                     .auto_shrink([false, false])
                     .stick_to_bottom(true);
+                if find_paint
+                    .as_ref()
+                    .is_some_and(|paint| paint.reveal_entry.is_some())
+                {
+                    chat_scroll = chat_scroll.stick_to_bottom(false);
+                }
                 let pending_scroll = tab.scroll_command.take();
                 let viewport_h = ui.available_height().max(1.0);
                 let max_scroll = tab.scroll_max.max(0.0);
@@ -15634,8 +15798,21 @@ impl JpdfApp {
                                 while index < live_start {
                                     match &tab.entries[index] {
                                         ChatEntry::User { text, images, files } => {
+                                            let query = find_paint
+                                                .as_ref()
+                                                .map(|paint| paint.query.as_str())
+                                                .filter(|query| !query.trim().is_empty());
+                                            let current_local = find_paint
+                                                .as_ref()
+                                                .and_then(|paint| paint.current)
+                                                .filter(|(entry, _)| *entry == index)
+                                                .map(|(_, local)| local);
+                                            let reveal_here = find_paint
+                                                .as_ref()
+                                                .is_some_and(|paint| paint.reveal_entry == Some(index));
+                                            let mut bubble_rect = Rect::NOTHING;
                                             ui.with_layout(Layout::top_down(Align::Max), |ui| {
-                                                Frame::NONE
+                                                let bubble = Frame::NONE
                                                     .fill(pal.surface_alt)
                                                     .stroke(Stroke::new(1.0, pal.hairline))
                                                     .corner_radius(CornerRadius::same(4))
@@ -15643,59 +15820,87 @@ impl JpdfApp {
                                                     .show(ui, |ui| {
                                                         ui.set_max_width((content_w * 0.78).max(200.0));
                                                         ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                                                        if !images.is_empty() {
-                                                            ui.horizontal_wrapped(|ui| {
-                                                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                                                                for image in images {
-                                                                    if ai_ui::paint_image_thumbnail(
-                                                                        ui, &ctx, textures, image,
-                                                                        220.0, 180.0,
-                                                                    ) {
-                                                                        actions.push(
-                                                                            Action::ViewImage(image.clone()),
+                                                            if !images.is_empty() {
+                                                                ui.horizontal_wrapped(|ui| {
+                                                                    ui.spacing_mut().item_spacing =
+                                                                        vec2(6.0, 6.0);
+                                                                    for image in images {
+                                                                        if ai_ui::paint_image_thumbnail(
+                                                                            ui, &ctx, textures, image,
+                                                                            220.0, 180.0,
+                                                                        ) {
+                                                                            actions.push(
+                                                                                Action::ViewImage(
+                                                                                    image.clone(),
+                                                                                ),
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                });
+                                                                if !text.is_empty() || !files.is_empty() {
+                                                                    ui.add_space(4.0);
+                                                                }
+                                                            }
+                                                            if !files.is_empty() {
+                                                                ui.horizontal_wrapped(|ui| {
+                                                                    ui.spacing_mut().item_spacing =
+                                                                        vec2(6.0, 6.0);
+                                                                    for (file_index, file) in
+                                                                        files.iter().enumerate()
+                                                                    {
+                                                                        let icon = if file.kind == "PDF" {
+                                                                            Icon::BookOpen
+                                                                        } else {
+                                                                            Icon::FileText
+                                                                        };
+                                                                        let caption = format!(
+                                                                            "{} · {}",
+                                                                            file.kind, file.detail
+                                                                        );
+                                                                        let _ = ui.push_id(
+                                                                            (
+                                                                                "jpdf-ai-user-file",
+                                                                                index,
+                                                                                file_index,
+                                                                            ),
+                                                                            |ui| {
+                                                                                attachment_chip_ui(
+                                                                                    ui, pal,
+                                                                                    &file.name,
+                                                                                    &caption, icon,
+                                                                                    None,
+                                                                                );
+                                                                            },
                                                                         );
                                                                     }
+                                                                });
+                                                                if !text.is_empty() {
+                                                                    ui.add_space(4.0);
                                                                 }
-                                                            });
-                                                            if !text.is_empty() || !files.is_empty() {
-                                                                ui.add_space(4.0);
                                                             }
-                                                        }
-                                                        if !files.is_empty() {
-                                                            ui.horizontal_wrapped(|ui| {
-                                                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                                                                for (file_index, file) in files.iter().enumerate() {
-                                                                    let icon = if file.kind == "PDF" {
-                                                                        Icon::BookOpen
-                                                                    } else {
-                                                                        Icon::FileText
-                                                                    };
-                                                                    let caption = format!("{} · {}", file.kind, file.detail);
-                                                                    let _ = ui.push_id(
-                                                                        ("jpdf-ai-user-file", index, file_index),
-                                                                        |ui| {
-                                                                            attachment_chip_ui(
-                                                                                ui, pal, &file.name, &caption, icon, None,
-                                                                            );
-                                                                        },
+                                                            if !text.is_empty() {
+                                                                if let Some(query) = query {
+                                                                    ai_ui::plain_text_ui_scaled_find(
+                                                                        ui, pal, text, zoom,
+                                                                        pal.text, query,
+                                                                        current_local,
+                                                                    );
+                                                                } else {
+                                                                    ai_ui::plain_text_ui_scaled(
+                                                                        ui, text, zoom, pal.text,
                                                                     );
                                                                 }
-                                                            });
-                                                            if !text.is_empty() {
-                                                                ui.add_space(4.0);
                                                             }
-                                                        }
-                                                        if !text.is_empty() {
-                                                            ai_ui::plain_text_ui_scaled(
-                                                                ui,
-                                                                text,
-                                                                zoom,
-                                                                pal.text,
-                                                            );
-                                                        }
                                                         });
                                                     });
+                                                bubble_rect = bubble.response.rect;
                                             });
+                                            if reveal_here {
+                                                ui.scroll_to_rect(
+                                                    bubble_rect,
+                                                    Some(Align::Center),
+                                                );
+                                            }
                                             ui.add_space(8.0);
                                             index += 1;
                                         }
@@ -15823,6 +16028,10 @@ impl JpdfApp {
                                                     mark_proposals,
                                                     mark_spawned,
                                                     &mut mark_actions,
+                                                    find_paint.as_ref(),
+                                                    find_paint
+                                                        .as_ref()
+                                                        .and_then(|paint| paint.reveal_entry),
                                                 );
                                             }
                                         }
@@ -15979,6 +16188,12 @@ impl JpdfApp {
                     self.ai_handle_quiz_action(&ctx, tab_id, &attempt_id, card_action);
                 }
             }
+        }
+        if find_paint
+            .as_ref()
+            .is_some_and(|paint| paint.reveal_entry.is_some())
+        {
+            self.find.ai_reveal.remove(&tab_id);
         }
     }
 
@@ -17800,6 +18015,356 @@ impl JpdfApp {
     }
 }
 
+impl JpdfApp {
+    // ---------------------------------------------------------------------
+    // Find in page / chat (Ctrl+F)
+    // ---------------------------------------------------------------------
+
+    fn find_target_tabs(&self) -> Vec<TabId> {
+        let focused = match self.find.window {
+            FindWindow::Main => main_action_focus(&self.workspace, self.zoom_focus),
+            FindWindow::Popout(id) => self
+                .workspace
+                .popout(id)
+                .and_then(|popout| popout_action_focus(popout, self.zoom_focus)),
+        };
+        let mut ids = if let Some(id) = focused {
+            vec![id]
+        } else {
+            match self.find.window {
+                FindWindow::Main => self.workspace.visible_tabs(),
+                FindWindow::Popout(id) => self
+                    .workspace
+                    .popout(id)
+                    .map(popout_visible_tabs)
+                    .unwrap_or_default(),
+            }
+        };
+        ids.retain(|id| self.tabs.contains_key(id) || self.ai_tabs.contains_key(id));
+        ids.dedup();
+        ids
+    }
+
+    fn find_sync(&mut self, _ctx: &egui::Context) {
+        if !self.find.open {
+            return;
+        }
+        if self.show_library || self.workspace.is_empty() {
+            self.find.close();
+            return;
+        }
+        if let FindWindow::Popout(id) = self.find.window
+            && self.workspace.popout(id).is_none()
+        {
+            self.find.close();
+            return;
+        }
+        if let Some(focus) = self.zoom_focus {
+            let focused_window = if self.workspace.pane_for_tab(focus).is_some() {
+                Some(FindWindow::Main)
+            } else {
+                self.workspace
+                    .popouts
+                    .iter()
+                    .find(|popout| popout.tabs.contains(&focus))
+                    .map(|popout| FindWindow::Popout(popout.id))
+            };
+            if let Some(window) = focused_window
+                && window != self.find.window
+            {
+                self.find.window = window;
+                self.find.current_ref = None;
+                self.find.current = 0;
+                self.find.reveal = None;
+                self.find.ai_reveal.clear();
+            }
+        }
+
+        let targets = self.find_target_tabs();
+        let targets_changed = targets != self.find.targets;
+        self.find.targets = targets.clone();
+        let all_ai = !targets.is_empty() && targets.iter().all(|id| self.ai_tabs.contains_key(id));
+        let all_pdf = !targets.is_empty() && targets.iter().all(|id| self.tabs.contains_key(id));
+        self.find.target_hint = if all_ai {
+            FindHintKind::Chat
+        } else if all_pdf {
+            FindHintKind::Page
+        } else {
+            FindHintKind::Neutral
+        };
+
+        let normalized_query = crate::engine::text::normalize_search_text(&self.find.query);
+        let query_changed = normalized_query != self.find.normalized_query;
+        if query_changed {
+            self.find.normalized_query = normalized_query.clone();
+        }
+        if targets_changed || query_changed {
+            self.find.current_ref = None;
+            self.find.current = 0;
+            self.find.reveal = None;
+            self.find.ai_reveal.clear();
+        }
+
+        let open_generations: HashSet<u64> = self
+            .documents
+            .values()
+            .map(|doc| doc.borrow().generation)
+            .collect();
+        self.find
+            .corpora
+            .retain(|generation, _| open_generations.contains(generation));
+        let open_ai_tabs: HashSet<TabId> = self.ai_tabs.keys().copied().collect();
+        self.find
+            .ai_cache
+            .retain(|tab, _| open_ai_tabs.contains(tab));
+        self.find
+            .ai_reveal
+            .retain(|tab, _| open_ai_tabs.contains(tab));
+
+        if query_changed {
+            for corpus in self.find.corpora.values_mut() {
+                corpus.recalc(&normalized_query);
+            }
+        }
+
+        let mut model_dirty = targets_changed || query_changed;
+
+        if !normalized_query.is_empty() {
+            for &tab_id in &targets {
+                let Some(tab) = self.ai_tabs.get(&tab_id) else {
+                    continue;
+                };
+                let entries_ptr = Arc::as_ptr(&tab.entries) as usize;
+                let has_live = tab.live.is_some();
+                let needs_texts = self
+                    .find
+                    .ai_cache
+                    .get(&tab_id)
+                    .is_none_or(|cache| !cache.same_source(entries_ptr, has_live));
+                if needs_texts {
+                    let texts = ai_visible_texts(&tab.entries, has_live);
+                    let mut cache = AiTabCache::new(entries_ptr, has_live, texts);
+                    cache.set_query(&normalized_query);
+                    self.find.ai_cache.insert(tab_id, cache);
+                    model_dirty = true;
+                } else if let Some(cache) = self.find.ai_cache.get_mut(&tab_id)
+                    && cache.set_query(&normalized_query)
+                {
+                    model_dirty = true;
+                }
+            }
+        }
+
+        let mut captures: Vec<(u64, usize, String)> = Vec::new();
+        let mut failed: Vec<(u64, usize)> = Vec::new();
+        for &tab_id in &targets {
+            let Some(tab) = self.tabs.get(&tab_id) else {
+                continue;
+            };
+            if normalized_query.is_empty() {
+                continue;
+            }
+            let doc_rc = tab.doc.clone();
+            let (generation, page_count) = {
+                let doc = doc_rc.borrow();
+                (doc.generation, doc.info.pages.len())
+            };
+            let needs_scan = {
+                let corpus = self
+                    .find
+                    .corpora
+                    .entry(generation)
+                    .or_insert_with(|| PdfCorpus::new(generation, page_count));
+                if corpus.pages.len() != page_count {
+                    *corpus = PdfCorpus::new(generation, page_count);
+                }
+                if corpus.scanned_cached {
+                    false
+                } else {
+                    corpus.scanned_cached = true;
+                    true
+                }
+            };
+            if needs_scan {
+                let doc = doc_rc.borrow();
+                if let Some(corpus) = self.find.corpora.get(&generation) {
+                    for page in 0..page_count {
+                        if !corpus.pages[page].is_missing() {
+                            continue;
+                        }
+                        if let Some(text_page) = doc.text_page(page) {
+                            captures.push((generation, page, text_page.search_text()));
+                        } else if doc.text_failed(page) {
+                            failed.push((generation, page));
+                        }
+                    }
+                }
+            }
+        }
+        for (generation, page, text) in captures {
+            if let Some(corpus) = self.find.corpora.get_mut(&generation)
+                && corpus.capture(page, text, &normalized_query)
+            {
+                model_dirty = true;
+            }
+        }
+        for (generation, page) in failed {
+            if let Some(corpus) = self.find.corpora.get_mut(&generation)
+                && corpus.mark_failed(page)
+            {
+                model_dirty = true;
+            }
+        }
+
+        if model_dirty {
+            self.find_rebuild_matches();
+        } else if self.find.current_ref.is_none() && !self.find.matches.is_empty() {
+            self.find.fix_current();
+        }
+
+        let mut searching = false;
+        if !normalized_query.is_empty() {
+            for &tab_id in &targets {
+                if let Some(tab) = self.tabs.get(&tab_id) {
+                    let generation = tab.doc.borrow().generation;
+                    if self
+                        .find
+                        .corpora
+                        .get(&generation)
+                        .is_some_and(PdfCorpus::has_pending)
+                    {
+                        searching = true;
+                        break;
+                    }
+                }
+            }
+        }
+        self.find.searching = searching;
+
+        if let Some(reveal) = self.find.reveal.clone()
+            && self.ai_tabs.contains_key(&reveal.tab)
+        {
+            self.find.ai_reveal.insert(reveal.tab, reveal.unit);
+            self.find.reveal = None;
+        }
+    }
+
+    fn find_rebuild_matches(&mut self) {
+        let mut matches = Vec::new();
+        if !self.find.normalized_query.is_empty() {
+            for tab_id in self.find.targets.clone() {
+                if let Some(tab) = self.tabs.get(&tab_id) {
+                    let generation = tab.doc.borrow().generation;
+                    if let Some(corpus) = self.find.corpora.get(&generation) {
+                        for (page, slot) in corpus.pages.iter().enumerate() {
+                            for local in 0..slot.match_count {
+                                matches.push(FindMatchRef {
+                                    tab: tab_id,
+                                    unit: page,
+                                    local,
+                                });
+                            }
+                        }
+                    }
+                } else if let Some(cache) = self.find.ai_cache.get(&tab_id) {
+                    for &(entry, count) in &cache.counts {
+                        for local in 0..count {
+                            matches.push(FindMatchRef {
+                                tab: tab_id,
+                                unit: entry,
+                                local,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        self.find.matches = matches;
+        self.find.fix_current();
+    }
+
+    /// Add the pages targeted PDF tabs still need to their desired text sets
+    /// and return engine text requests for missing pages.
+    fn find_prepare_text_requests(&mut self) -> (Vec<(u64, usize, i64)>, bool) {
+        if !self.find.open || self.find.normalized_query.is_empty() {
+            return (Vec::new(), false);
+        }
+        let mut requests = Vec::new();
+        let normalized_query = self.find.normalized_query.clone();
+        let targets = self.find.targets.clone();
+        let mut dirty = false;
+        for tab_id in targets {
+            let Some(tab) = self.tabs.get(&tab_id) else {
+                continue;
+            };
+            let doc_rc = tab.doc.clone();
+            let generation = doc_rc.borrow().generation;
+            let mut doc = doc_rc.borrow_mut();
+            let page_count = doc.info.pages.len();
+            let Some(corpus) = self.find.corpora.get_mut(&generation) else {
+                continue;
+            };
+            if corpus.pages.len() != page_count {
+                continue;
+            }
+            for page in 0..page_count {
+                let slot = &mut corpus.pages[page];
+                if slot.text.is_some() || slot.failed {
+                    continue;
+                }
+                if let Some(text_page) = doc.text_page(page) {
+                    let text = text_page.search_text();
+                    slot.match_count =
+                        crate::engine::text::count_search_matches(&text, &normalized_query);
+                    slot.text = Some(text);
+                    dirty = true;
+                    continue;
+                }
+                if doc.text_failed(page) {
+                    slot.failed = true;
+                    dirty = true;
+                    continue;
+                }
+                doc.desired_text_pages.insert(page);
+                if !doc.text_is_requested(page) {
+                    doc.mark_text_requested(page);
+                    requests.push((generation, page, 5000 + page as i64));
+                }
+            }
+        }
+        if dirty {
+            self.find_rebuild_matches();
+        }
+        (requests, dirty)
+    }
+
+    fn find_capture_page(&mut self, generation: u64, page: usize) -> bool {
+        if !self.find.open || self.find.normalized_query.is_empty() {
+            return false;
+        }
+        if !self.find.corpora.contains_key(&generation) {
+            return false;
+        }
+        let Some(doc) = self.doc_rc_by_generation(generation) else {
+            return false;
+        };
+        let text = doc.borrow().text_page(page).map(|page| page.search_text());
+        let Some(text) = text else {
+            return false;
+        };
+        let query = self.find.normalized_query.clone();
+        let changed = self
+            .find
+            .corpora
+            .get_mut(&generation)
+            .is_some_and(|corpus| corpus.capture(page, text, &query));
+        if changed {
+            self.find_rebuild_matches();
+        }
+        changed
+    }
+}
+
 impl eframe::App for JpdfApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -18054,7 +18619,7 @@ impl eframe::App for JpdfApp {
         self.update_dialog_ui(&ctx, &pal);
         self.ai_modals_ui(&ctx, &pal);
 
-        self.dispatch_requests();
+        self.dispatch_requests(&ctx);
         self.sync_data();
         self.sync_covers();
         self.sync_window_title(&ctx);
@@ -25098,6 +25663,8 @@ mod tests {
                         proposals,
                         spawned,
                         &mut actions,
+                        None,
+                        None,
                     );
                 });
             });

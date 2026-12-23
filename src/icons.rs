@@ -43,6 +43,7 @@ pub enum Icon {
     Gear,
     Bookmark,
     ChevronDown,
+    ChevronUp,
     ArrowUpRight,
     Undo,
     Redo,
@@ -68,7 +69,7 @@ pub enum Icon {
 
 impl Icon {
     /// Total number of icons (keeps exhaustive matches honest in tests).
-    pub const COUNT: usize = 54;
+    pub const COUNT: usize = 55;
 }
 
 /// Paint a wider bookmark outline with a numeric count centered inside it
@@ -390,6 +391,7 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
             p(6.5, 4.2),
         ]),
         Icon::ChevronDown => line(vec![p(6.0, 9.5), p(12.0, 15.5), p(18.0, 9.5)]),
+        Icon::ChevronUp => line(vec![p(6.0, 14.5), p(12.0, 8.5), p(18.0, 14.5)]),
         Icon::ArrowUpRight => {
             seg(6.5, 17.5, 17.0, 7.0);
             line(vec![p(9.5, 7.0), p(17.0, 7.0), p(17.0, 14.5)]);

@@ -17,6 +17,7 @@ use crate::ai::workflow::{
     HIDDEN_TURN_ITEM_TYPE, HIDDEN_USER_ITEM_TYPE, PRESENTATION_ITEM_TYPE, PresentationDeck,
     QUIZ_ATTEMPT_ITEM_TYPE, QUIZ_SETUP_ITEM_TYPE,
 };
+use crate::find::byte_matches;
 use crate::icons::{Icon, paint_icon};
 use crate::theme::{self, Palette, fonts};
 use crate::widgets::paint_truncated;
@@ -2222,7 +2223,115 @@ fn append_math_runs(
     }
 }
 
-fn math_block_ui(ui: &mut Ui, pal: &Palette, latex: &str, scale: f32) {
+/// Mutable occurrence counter for find-in-chat highlighting while rendering
+/// one visible message.
+pub struct SearchHighlight<'a> {
+    pub query: &'a str,
+    pub current: Option<usize>,
+    pub seen: usize,
+}
+
+impl<'a> SearchHighlight<'a> {
+    pub fn new(query: &'a str, current: Option<usize>) -> Self {
+        Self {
+            query,
+            current,
+            seen: 0,
+        }
+    }
+}
+
+const BLOCK_SEPARATOR: char = '\u{FFFC}';
+
+/// Split `job.sections` at the match byte ranges and paint match backgrounds.
+fn apply_search_highlight(
+    job: &mut egui::text::LayoutJob,
+    search: &mut SearchHighlight<'_>,
+    pal: &Palette,
+) {
+    if search.query.trim().is_empty() {
+        return;
+    }
+    let ranges = byte_matches(&job.text, search.query);
+    if ranges.is_empty() {
+        return;
+    }
+    let mut styles = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        let current = search.current == Some(search.seen);
+        search.seen += 1;
+        styles.push((start, end, current));
+    }
+    let mut sections = Vec::with_capacity(job.sections.len() + styles.len() * 2);
+    for section in &job.sections {
+        let sec_start = section.byte_range.start.0;
+        let sec_end = section.byte_range.end.0;
+        let mut cursor = sec_start;
+        let mut first = true;
+        let push = |sections: &mut Vec<egui::text::LayoutSection>,
+                    range: std::ops::Range<usize>,
+                    format: TextFormat,
+                    first: &mut bool,
+                    section: &egui::text::LayoutSection| {
+            if range.is_empty() {
+                return;
+            }
+            let mut piece = egui::text::LayoutSection::new(
+                egui::epaint::text::ByteIndex(range.start)
+                    ..egui::epaint::text::ByteIndex(range.end),
+                format,
+            );
+            if *first {
+                piece.leading_space = section.leading_space;
+                piece.wrap_indent = section.wrap_indent;
+                *first = false;
+            }
+            sections.push(piece);
+        };
+        for &(match_start, match_end, current) in &styles {
+            if match_end <= sec_start || match_start >= sec_end {
+                continue;
+            }
+            let start = match_start.max(sec_start).min(sec_end);
+            let end = match_end.min(sec_end).max(start);
+            if start > cursor {
+                push(
+                    &mut sections,
+                    cursor..start,
+                    section.format.clone(),
+                    &mut first,
+                    section,
+                );
+            }
+            if end > start {
+                let mut format = section.format.clone();
+                format.background = if current { pal.accent } else { pal.accent_soft };
+                format.color = if current { pal.on_accent } else { pal.ink };
+                format.background_corner_radius = CornerRadius::same(2);
+                push(&mut sections, start..end, format, &mut first, section);
+            }
+            cursor = cursor.max(end);
+        }
+        if cursor < sec_end {
+            push(
+                &mut sections,
+                cursor..sec_end,
+                section.format.clone(),
+                &mut first,
+                section,
+            );
+        }
+    }
+    job.sections = sections;
+}
+
+fn math_block_ui_search(
+    ui: &mut Ui,
+    pal: &Palette,
+    latex: &str,
+    scale: f32,
+    search: Option<&mut SearchHighlight<'_>>,
+) {
     let runs = parse_math(latex, true);
     if runs.is_empty() {
         return;
@@ -2238,6 +2347,9 @@ fn math_block_ui(ui: &mut Ui, pal: &Palette, latex: &str, scale: f32) {
             ui.set_width(width);
             let mut job = egui::text::LayoutJob::default();
             append_math_runs(&mut job, &runs, 15.0 * scale, pal.text, true);
+            if let Some(search) = search {
+                apply_search_highlight(&mut job, search, pal);
+            }
             job.halign = egui::Align::Center;
             job.wrap.max_width = width;
             job.wrap.break_anywhere = true;
@@ -2732,7 +2844,8 @@ fn inline_layout_job(
     job
 }
 
-fn inline_label_fonts(
+#[allow(clippy::too_many_arguments)]
+fn inline_label_fonts_search(
     ui: &mut Ui,
     pal: &Palette,
     text: &str,
@@ -2740,6 +2853,7 @@ fn inline_label_fonts(
     strong_font: FontId,
     size: f32,
     color: Color32,
+    search: Option<&mut SearchHighlight<'_>>,
 ) {
     if text.trim().is_empty() {
         return;
@@ -2756,6 +2870,9 @@ fn inline_label_fonts(
         theme::fonts::mono((size - 1.0).max(8.0)),
     );
     job.wrap.break_anywhere = true;
+    if let Some(search) = search {
+        apply_search_highlight(&mut job, search, pal);
+    }
     ui.add(egui::Label::new(job).selectable(true).wrap());
 }
 
@@ -2808,15 +2925,49 @@ pub fn plain_text_ui_scaled(ui: &mut Ui, text: &str, scale: f32, color: Color32)
     ui.add(egui::Label::new(job).selectable(true).wrap());
 }
 
-fn inline_label(
+pub fn plain_text_ui_scaled_find(
+    ui: &mut Ui,
+    pal: &Palette,
+    text: &str,
+    scale: f32,
+    color: Color32,
+    query: &str,
+    current: Option<usize>,
+) {
+    let scale = if scale.is_finite() {
+        scale.clamp(0.5, 3.0)
+    } else {
+        1.0
+    };
+    let normalized;
+    let text = if text.contains('\u{ff5c}') {
+        normalized = text.replace('\u{ff5c}', "|");
+        normalized.as_str()
+    } else {
+        text
+    };
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_string(),
+        theme::fonts::ui(13.0 * scale),
+        color,
+        f32::INFINITY,
+    );
+    let mut search = SearchHighlight::new(query, current);
+    apply_search_highlight(&mut job, &mut search, pal);
+    job.wrap.break_anywhere = true;
+    ui.add(egui::Label::new(job).selectable(true).wrap());
+}
+
+fn inline_label_search(
     ui: &mut Ui,
     pal: &Palette,
     text: &str,
     size: f32,
     strong_size: f32,
     color: Color32,
+    search: Option<&mut SearchHighlight<'_>>,
 ) {
-    inline_label_fonts(
+    inline_label_fonts_search(
         ui,
         pal,
         text,
@@ -2824,6 +2975,7 @@ fn inline_label(
         theme::fonts::ui_medium(strong_size),
         size,
         color,
+        search,
     );
 }
 
@@ -2911,7 +3063,14 @@ fn hairline_ui(ui: &mut Ui, color: Color32) {
     );
 }
 
-fn table_ui(ui: &mut Ui, pal: &Palette, header: &[String], rows: &[Vec<String>], scale: f32) {
+fn table_ui(
+    ui: &mut Ui,
+    pal: &Palette,
+    header: &[String],
+    rows: &[Vec<String>],
+    scale: f32,
+    mut search: Option<&mut SearchHighlight<'_>>,
+) {
     let cols = header
         .len()
         .max(rows.iter().map(Vec::len).max().unwrap_or(0));
@@ -2922,7 +3081,7 @@ fn table_ui(ui: &mut Ui, pal: &Palette, header: &[String], rows: &[Vec<String>],
     let gap = 4.0 * scale;
     let pad = 10.0 * scale;
     let col_w = (ui.available_width() / cols as f32).max(24.0);
-    let render_row = |ui: &mut Ui, cells: &[String], is_header: bool| {
+    let mut render_row = |ui: &mut Ui, cells: &[String], is_header: bool| {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             for col in 0..cols {
@@ -2935,7 +3094,7 @@ fn table_ui(ui: &mut Ui, pal: &Palette, header: &[String], rows: &[Vec<String>],
                         ui.set_min_width(cell_w);
                         ui.set_max_width(cell_w);
                         if is_header {
-                            inline_label_fonts(
+                            inline_label_fonts_search(
                                 ui,
                                 pal,
                                 cell,
@@ -2943,9 +3102,18 @@ fn table_ui(ui: &mut Ui, pal: &Palette, header: &[String], rows: &[Vec<String>],
                                 fonts::ui_medium(size),
                                 size,
                                 pal.ink,
+                                search.as_deref_mut(),
                             );
                         } else {
-                            inline_label(ui, pal, cell, size, size, pal.text);
+                            inline_label_search(
+                                ui,
+                                pal,
+                                cell,
+                                size,
+                                size,
+                                pal.text,
+                                search.as_deref_mut(),
+                            );
                         }
                     },
                 );
@@ -2973,6 +3141,29 @@ pub fn markdown_ui(ui: &mut Ui, pal: &Palette, text: &str) {
 
 /// Markdown renderer scaled for AI transcript zoom.
 pub fn markdown_ui_scaled(ui: &mut Ui, pal: &Palette, text: &str, scale: f32) {
+    markdown_ui_scaled_inner(ui, pal, text, scale, None);
+}
+
+/// Model Markdown renderer with find highlighting for a visible AI message.
+pub fn markdown_ui_scaled_find(
+    ui: &mut Ui,
+    pal: &Palette,
+    text: &str,
+    scale: f32,
+    query: &str,
+    current: Option<usize>,
+) {
+    let mut search = SearchHighlight::new(query, current);
+    markdown_ui_scaled_inner(ui, pal, text, scale, Some(&mut search));
+}
+
+fn markdown_ui_scaled_inner(
+    ui: &mut Ui,
+    pal: &Palette,
+    text: &str,
+    scale: f32,
+    mut search: Option<&mut SearchHighlight<'_>>,
+) {
     let scale = if scale.is_finite() {
         scale.clamp(0.5, 3.0)
     } else {
@@ -3022,14 +3213,20 @@ pub fn markdown_ui_scaled(ui: &mut Ui, pal: &Palette, text: &str, scale: f32) {
                     egui::ScrollArea::horizontal()
                         .id_salt(("jpdf-ai-code", code_hash, code.len()))
                         .show(ui, |ui| {
+                            let mut job = egui::text::LayoutJob::simple(
+                                code.clone(),
+                                theme::fonts::mono(12.0 * scale),
+                                pal.text,
+                                f32::INFINITY,
+                            );
+                            if let Some(search) = search.as_deref_mut() {
+                                apply_search_highlight(&mut job, search, pal);
+                            }
+                            job.wrap.max_width = f32::INFINITY;
                             ui.add(
-                                egui::Label::new(
-                                    RichText::new(code)
-                                        .font(theme::fonts::mono(12.0 * scale))
-                                        .color(pal.text),
-                                )
-                                .selectable(true)
-                                .wrap_mode(egui::TextWrapMode::Extend),
+                                egui::Label::new(job)
+                                    .selectable(true)
+                                    .wrap_mode(egui::TextWrapMode::Extend),
                             );
                         });
                 });
@@ -3059,7 +3256,7 @@ pub fn markdown_ui_scaled(ui: &mut Ui, pal: &Palette, text: &str, scale: f32) {
                 3 => 14.0,
                 _ => 13.5,
             } * scale;
-            inline_label_fonts(
+            inline_label_fonts_search(
                 ui,
                 pal,
                 content,
@@ -3067,6 +3264,7 @@ pub fn markdown_ui_scaled(ui: &mut Ui, pal: &Palette, text: &str, scale: f32) {
                 fonts::ui_medium(size),
                 size,
                 pal.ink,
+                search.as_deref_mut(),
             );
             ui.add_space(2.0 * scale);
             continue;
@@ -3094,7 +3292,7 @@ pub fn markdown_ui_scaled(ui: &mut Ui, pal: &Palette, text: &str, scale: f32) {
                     rows.push(table_cells(candidate));
                     lines.next();
                 }
-                table_ui(ui, pal, &header, &rows, scale);
+                table_ui(ui, pal, &header, &rows, scale, search.as_deref_mut());
                 ui.add_space(2.0 * scale);
                 continue;
             }
@@ -3139,7 +3337,13 @@ pub fn markdown_ui_scaled(ui: &mut Ui, pal: &Palette, text: &str, scale: f32) {
                         accent_text: pal.accent_text,
                         ..*pal
                     };
-                    markdown_ui_scaled(ui, &reasoning_pal, &content, scale);
+                    markdown_ui_scaled_inner(
+                        ui,
+                        &reasoning_pal,
+                        &content,
+                        scale,
+                        search.as_deref_mut(),
+                    );
                 });
             let rect = frame.response.rect;
             let bar_w = (2.0 * scale).max(1.0);
@@ -3167,7 +3371,7 @@ pub fn markdown_ui_scaled(ui: &mut Ui, pal: &Palette, text: &str, scale: f32) {
                         .font(theme::fonts::ui(body))
                         .color(pal.muted),
                 );
-                inline_label(ui, pal, rest, body, body, pal.text);
+                inline_label_search(ui, pal, rest, body, body, pal.text, search.as_deref_mut());
             });
             continue;
         }
@@ -3183,7 +3387,7 @@ pub fn markdown_ui_scaled(ui: &mut Ui, pal: &Palette, text: &str, scale: f32) {
                             .color(pal.muted),
                     ),
                 );
-                inline_label(ui, pal, rest, body, body, pal.text);
+                inline_label_search(ui, pal, rest, body, body, pal.text, search.as_deref_mut());
             });
             continue;
         }
@@ -3193,20 +3397,36 @@ pub fn markdown_ui_scaled(ui: &mut Ui, pal: &Palette, text: &str, scale: f32) {
                 let Some((open_index, delim)) = find_display_math(&segment) else {
                     let prose = segment.trim();
                     if !prose.is_empty() {
-                        inline_label(ui, pal, prose, body, body, pal.text);
+                        inline_label_search(
+                            ui,
+                            pal,
+                            prose,
+                            body,
+                            body,
+                            pal.text,
+                            search.as_deref_mut(),
+                        );
                         ui.add_space(4.0 * scale);
                     }
                     break;
                 };
                 let prefix = segment[..open_index].trim();
                 if !prefix.is_empty() {
-                    inline_label(ui, pal, prefix, body, body, pal.text);
+                    inline_label_search(
+                        ui,
+                        pal,
+                        prefix,
+                        body,
+                        body,
+                        pal.text,
+                        search.as_deref_mut(),
+                    );
                     ui.add_space(4.0 * scale);
                 }
                 let (content, trailing) =
                     collect_display_math(&segment, open_index, delim, &mut lines);
                 if !content.trim().is_empty() {
-                    math_block_ui(ui, pal, &content, scale);
+                    math_block_ui_search(ui, pal, &content, scale, search.as_deref_mut());
                 }
                 match trailing {
                     Some(next) => segment = next,
@@ -3223,9 +3443,201 @@ pub fn markdown_ui_scaled(ui: &mut Ui, pal: &Palette, text: &str, scale: f32) {
             paragraph.push(next.trim_start().to_string());
             lines.next();
         }
-        inline_label(ui, pal, &paragraph.join("\n"), body, body, pal.text);
+        inline_label_search(
+            ui,
+            pal,
+            &paragraph.join("\n"),
+            body,
+            body,
+            pal.text,
+            search.as_deref_mut(),
+        );
         ui.add_space(4.0 * scale);
     }
+}
+
+/// Visible text of one inline Markdown run (after emphasis, code and LaTeX
+/// conversion), matching the text placed in the rendered [`LayoutJob`].
+fn inline_visible_text(text: &str) -> String {
+    inline_layout_job(
+        text,
+        fonts::ui(13.0),
+        fonts::ui_medium(13.0),
+        Color32::BLACK,
+        Color32::BLACK,
+        Color32::BLACK,
+        Color32::BLACK,
+        Color32::BLACK,
+        fonts::mono(12.0),
+    )
+    .text
+}
+
+fn push_visible_block(out: &mut String, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    out.push_str(text);
+    out.push(BLOCK_SEPARATOR);
+}
+
+/// Plain visible text of a rendered Markdown message (headings, paragraphs,
+/// lists, quotes, tables, code blocks and math), with block separators so a
+/// find match never spans two separately laid-out blocks. Used to count chat
+/// matches without rendering.
+pub fn markdown_visible_text(text: &str) -> String {
+    let normalized;
+    let text = if text.contains('\u{ff5c}') {
+        normalized = text.replace('\u{ff5c}', "|");
+        normalized.as_str()
+    } else {
+        text
+    };
+    let mut out = String::new();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim_end();
+        let fence = if trimmed.trim_start().starts_with("```") {
+            Some("```")
+        } else if trimmed.trim_start().starts_with("~~~") {
+            Some("~~~")
+        } else {
+            None
+        };
+        if let Some(fence) = fence {
+            let mut code_lines = Vec::new();
+            for next in lines.by_ref() {
+                if next.trim_start().starts_with(fence) {
+                    break;
+                }
+                code_lines.push(next);
+            }
+            push_visible_block(&mut out, &code_lines.join("\n"));
+            continue;
+        }
+        let stripped = trimmed.trim_start();
+        if stripped.is_empty() {
+            continue;
+        }
+        let heading_level = stripped.chars().take_while(|ch| *ch == '#').count();
+        if heading_level > 0
+            && heading_level <= 6
+            && stripped.chars().nth(heading_level) == Some(' ')
+        {
+            let mut content = stripped[heading_level + 1..].trim();
+            let without_hashes = content.trim_end_matches('#');
+            if without_hashes.len() < content.len() && without_hashes.ends_with(' ') {
+                content = without_hashes.trim_end();
+            }
+            push_visible_block(&mut out, &inline_visible_text(content));
+            continue;
+        }
+        if is_horizontal_rule(stripped) {
+            continue;
+        }
+        if stripped.contains('|')
+            && let Some(next) = lines.peek()
+            && is_table_separator(next.trim())
+        {
+            let header = table_cells(stripped);
+            let separator = table_cells(next.trim());
+            if !header.is_empty() && header.len() == separator.len() {
+                lines.next();
+                let mut rows = Vec::new();
+                while let Some(next) = lines.peek() {
+                    let candidate = next.trim();
+                    if candidate.is_empty() || !candidate.contains('|') {
+                        break;
+                    }
+                    rows.push(table_cells(candidate));
+                    lines.next();
+                }
+                for cell in header.iter().chain(rows.iter().flatten()) {
+                    push_visible_block(&mut out, &inline_visible_text(cell));
+                }
+                continue;
+            }
+        }
+        if let Some(rest) = stripped.strip_prefix('>') {
+            let mut quote_lines = Vec::new();
+            let mut first = true;
+            loop {
+                let current = if first {
+                    first = false;
+                    rest
+                } else {
+                    let Some(next) = lines.peek() else {
+                        break;
+                    };
+                    let candidate = next.trim_start();
+                    let Some(rest) = candidate.strip_prefix('>') else {
+                        break;
+                    };
+                    rest
+                };
+                let piece = current.strip_prefix(' ').unwrap_or(current).trim_end();
+                quote_lines.push(piece.to_string());
+                if !first {
+                    lines.next();
+                }
+            }
+            let content = markdown_visible_text(&quote_lines.join("\n"));
+            if !content.is_empty() {
+                out.push_str(&content);
+                out.push(BLOCK_SEPARATOR);
+            }
+            continue;
+        }
+        if let Some(rest) = stripped
+            .strip_prefix("- ")
+            .or_else(|| stripped.strip_prefix("* "))
+            .or_else(|| stripped.strip_prefix("+ "))
+        {
+            push_visible_block(&mut out, &inline_visible_text(rest));
+            continue;
+        }
+        if let Some((_, rest)) = ordered_list_item(stripped) {
+            push_visible_block(&mut out, &inline_visible_text(rest));
+            continue;
+        }
+        if find_display_math(stripped).is_some() {
+            let mut segment = stripped.to_string();
+            loop {
+                let Some((open_index, delim)) = find_display_math(&segment) else {
+                    let prose = segment.trim();
+                    if !prose.is_empty() {
+                        push_visible_block(&mut out, &inline_visible_text(prose));
+                    }
+                    break;
+                };
+                let prefix = segment[..open_index].trim();
+                if !prefix.is_empty() {
+                    push_visible_block(&mut out, &inline_visible_text(prefix));
+                }
+                let (content, trailing) =
+                    collect_display_math(&segment, open_index, delim, &mut lines);
+                if !content.trim().is_empty() {
+                    let runs = parse_math(&content, true);
+                    push_visible_block(&mut out, &runs_text(&runs));
+                }
+                match trailing {
+                    Some(next) => segment = next,
+                    None => break,
+                }
+            }
+            continue;
+        }
+        let mut paragraph = vec![stripped.to_string()];
+        while let Some(next) = lines.peek() {
+            if is_block_start(next) {
+                break;
+            }
+            paragraph.push(next.trim_start().to_string());
+            lines.next();
+        }
+        push_visible_block(&mut out, &inline_visible_text(&paragraph.join("\n")));
+    }
+    out
 }
 
 pub fn format_json_pretty(text: &str) -> String {
@@ -3519,6 +3931,71 @@ mod tests {
                 .iter()
                 .any(|section| section.format.color == pal.accent_text),
             "link should use the accent text token"
+        );
+    }
+
+    #[test]
+    fn markdown_visible_text_matches_highlighted_rendering() {
+        let text = "## Heading **bold**\n\nHello *world* with $x^2$ and `code`.\n\n- one item\n\n> quoted angle\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n```\nlet x = 1;\n```\n\n$$\n\\alpha + \\beta\n$$";
+        let visible = markdown_visible_text(text);
+        assert!(visible.contains("Heading bold"), "{visible}");
+        assert!(
+            visible.contains("Hello world with x² and code."),
+            "{visible}"
+        );
+        assert!(visible.contains("one item"), "{visible}");
+        assert!(visible.contains("quoted angle"), "{visible}");
+        assert!(visible.contains("let x = 1;"), "{visible}");
+        assert!(visible.contains("α + β"), "{visible}");
+        assert!(!visible.contains("**"), "{visible}");
+        assert_eq!(crate::find::count_matches(&visible, "world"), 1);
+        assert_eq!(crate::find::count_matches(&visible, "angle"), 1);
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let pal = theme::palette(false);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(700.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| {
+            ui.set_width(680.0);
+            markdown_ui_scaled_find(
+                ui,
+                &pal,
+                "Hello **bold world** and another world.",
+                1.0,
+                "world",
+                Some(0),
+            );
+        });
+        let mut backgrounds = Vec::new();
+        fn collect_bg(shape: &egui::epaint::Shape, out: &mut Vec<Color32>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => {
+                    for section in &text.galley.job.sections {
+                        out.push(section.format.background);
+                    }
+                }
+                egui::epaint::Shape::Vec(list) => {
+                    for child in list {
+                        collect_bg(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &output.shapes {
+            collect_bg(&clipped.shape, &mut backgrounds);
+        }
+        output.textures_delta.clear();
+        assert!(backgrounds.contains(&pal.accent), "current match highlight");
+        assert!(
+            backgrounds.contains(&pal.accent_soft),
+            "other match highlight"
         );
     }
 
