@@ -970,14 +970,27 @@ all-caps); concrete numerals for page counts.
   are collapsible rows (`Tool name · Done/Failed/Running…`, danger header on
   errors) whose body shows pretty JSON `mono` arguments and the result summary
   (or "Waiting for the tool result…"). Markdown: 13 px body, `ui_medium`
-  headings, plain lists/block quotes/tables (2 px `hairline` quote rule, table
-  row hairlines); only fenced code blocks and display math blocks are `input_bg`
+  heading hierarchy H1 24 / H2 20 / H3 16.5 / H4 14.5 / H5 13.5 / H6 13 px
+  (H5/H6 muted), extra space before/after headings (H1 10+6, H2 8+4, H3 6+3,
+  H4-6 4+2), 6 px paragraph spacing and 2 px list spacing; plain lists, block
+  quotes (2 px `hairline` rule) and tables (hairline row rules); only fenced code blocks and display math blocks are `input_bg`
   wells with a 1 px `hairline_soft` border, 4 px radius and 10 px padding (`mono`
   12 px for code, centered 15 px math for `\[…\]` / `$$…$$`), inline code chips
   (`input_bg`, 1 px `hairline_soft`, 4 px radius), inline math (`\(…\)` /
   `$…$`) in the surrounding 13 px UI font with raised/lowered scripts and `mono`
   fallback glyphs for symbols Source Sans 3 lacks; links are `accent_text`.
-  Live turns stream into the expanded `Working for Ns` contents (intermediate
+  Assistant replies may include validated `jpdf-visual` blocks rendered with the
+  same tokens: `statement` (large 22-30 px semibold takeaway in a flat
+  `surface_alt` 4 px panel + `hairline_soft`), `cards` (1-3 muted tag / 14.5 px
+  title / 12.5 px body columns, up to 12 items), `steps` (numbered `accent_soft`
+  badges + cards, horizontal when 3 fit), `callout` (flat panel with full
+  Markdown body) and `plot` (line/bar chart in a flat panel, `hairline_soft`
+  grid, `accent`/`ink`/`muted` series, 10 px muted axis ticks, legend swatches).
+  Invalid visual JSON falls back to a normal code block. Visual tool images
+  (`show_pdf_image`, `show_web_image`) render under the final answer as flat
+  `surface_alt` 4 px cards with `hairline_soft` border, clickable image (up to
+  620 px wide / 420 px tall scaled), 12.5 px `ui_medium` ink caption and 11 px
+  muted source line; multiple images stack vertically. Live turns stream into the expanded `Working for Ns` contents (intermediate
   Markdown body, reasoning, tool arguments and running/done tool rows) while the
   collapsed header shows only the arrow, `Working` and its timer. Transcript zoom
   (60%–250% per AI tab) scales all of these chat fonts and their Markdown vitals
@@ -1021,10 +1034,13 @@ all-caps); concrete numerals for page counts.
   truncated 12 px `ui_medium` name, muted 11 px kind/size caption and 28 px X
   "Remove attachment"; PDFs extracting show `Reading "<name>"…` and disable Send
   until ready), a multiline 13 px text box ("Ask about this book", 2 rows), and
-  a compact 28 px footer row. Pending steering messages appear at the top of the
-  container as `surface_alt` chips with a muted `ui_medium` "Steering" label and
-  a truncated 72-character preview; they disappear when the agent consumes them
-  and appear as normal user bubbles in the transcript. There is no provider/plan context line. Footer
+  a compact 28 px footer row. Accepted steering messages appear below the
+  Working/Worked section in the transcript as the user's right-aligned
+  `surface_alt` bubble with a small `surface` + `hairline` "Queued" badge
+  overlapping its top edge; when the agent consumes them they move above the
+  single Working/Worked section as normal user bubbles (with `jpdf_steer_user`
+  markers keeping the turn's work in one log). The composer no longer shows
+  pending-steer chips. There is no provider/plan context line. Footer
   left: 28×28
   `Paperclip` "Attach files" icon button (native multi-select dialog: All
   supported files / Images / Documents and text; disabled while a turn runs), a
@@ -1062,15 +1078,16 @@ all-caps); concrete numerals for page counts.
   usage" Ghost); rename/delete conversations use 430 px modals with 24 px
   padding, 6 px radius, `popover_shadow`. No pills, gradients, spinners or
   entrance animations.
-  - **AI image lightbox**: clicking a decodable PNG image thumbnail (transcript
-    user turn or composer attachment chip) opens a foreground `egui::Modal` over
+  - **AI image lightbox**: clicking a decodable PNG/JPEG/WebP/GIF image thumbnail
+    (transcript user turn, assistant reply image card, or composer attachment
+    chip) opens a foreground `egui::Modal` over
     `pal.scrim` (`ai_image_lightbox_ui`, tracked per window/tab) showing the
     image fitted inside the current window with 32 px padding and capped at its
     native display size, 4 px radius + 1 px `hairline`. Content wraps the image
     tightly: clicking the image itself does nothing; clicking the dimmed backdrop
     outside it or pressing Esc closes. While open it blocks stage/PDF pointer
     input and keyboard/wheel shortcuts in that window; AI pop-out windows render
-    it in the pop-out viewport. Undecodable/non-PNG thumbnails keep their flat
+    it in the pop-out viewport. Undecodable or unsupported images keep their flat
     placeholder and are not clickable.
 - **AI presentation overlays & Ask tool**: `@presentation` slide overlays are the
   only temporary overlays left; they are painted on the robot presentation tab's

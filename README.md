@@ -257,9 +257,11 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   your workspace or reading progress). Its temporary overlays belong only to
   that tab; your tabs and marks stay untouched. The chat card shows the current
   slide's explanation with **Previous / Next / Done**: changing slides takes
-  the presentation tab cleanly to the deck's page, even if you scrolled or
-  zoomed away, and navigating from the chat while viewing another tab does not
-  steal focus back. Done closes the presentation tab, restores where you were
+  the presentation tab to the deck's page, automatically zooms/pans to the
+  slide's highlighted region with about 5% extra breathing room and centers it
+  (fitting the whole page when the region spans most of the page), even if you
+  scrolled or zoomed away, and navigating from the chat while viewing another
+  tab does not steal focus back. Done closes the presentation tab, restores where you were
   and leaves the card in the transcript with **Replay** and navigation so you
   can replay the same deck later. The presentation tab supports normal reading
   controls (scroll, zoom, rotate, selection).
@@ -291,6 +293,8 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   navigate questions and finish the attempt; finished attempts collapse to a
   one-row summary (title, score and skipped count) with **View Attempt** to
   expand the saved review card (**Hide attempt** collapses it again).
+- The assistant answers the user's question first, then can teach richly with
+  structured headings, worked reasoning, analogies, examples and visuals.
 - A native AI chat tab opens from the rail chat button, `A`, the selection bar
   **Ask AI**, or the **Ask** region tool `R` in its own side-by-side pane to the
   right of the PDF (not as a tab inside the PDF's pane); AI tabs can still be
@@ -301,7 +305,8 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   "AI chat" and the book title instead of PDF controls. Wheel, `PageUp`/`PageDown`,
   `Home`/`End` and arrows scroll the transcript only, zoom scales the chat text,
   and the PDF beside it is left untouched. The AI tab has no access to your
-  shell, files or coding tools.
+  shell or coding tools (the only web access is downloading direct image URLs
+  for `show_web_image`).
 - **Providers:** official **Sign in with ChatGPT** (ChatGPT Plus/Pro plan usage via
   a browser loopback OAuth flow; no API key; first sign-in explains plan usage and
   links Manage usage) and **OpenCode Go** with your personal API key, tagged with
@@ -325,10 +330,14 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   to history with that title (empty or failed drafts never clutter history).
   Every model call
   is streamed and can be stopped mid-answer. While a visible turn is running you
-  can also type a follow-up and press **Enter** or the **Steer** button: it is
-  queued in the composer as a Steering chip and delivered to the model at the
-  next safe step boundary (before the next model request or after a tool batch),
-  so you can redirect a long answer or presentation without stopping it. The
+  can also type a follow-up and press **Enter** or the **Steer** button: it
+  appears under the working section as your queued message bubble with a
+  **Queued** badge, then is delivered to the model at the next safe step
+  boundary (before the next model request or after a tool batch) and moves
+  above the single Working/Worked section as a normal user message, so you can
+  redirect a long answer or presentation without stopping it. Selecting
+  `@presentation` or `@quiz` in a steering message switches the running turn
+  into that workflow exactly like a normal send. The
   compact composer footer holds
   the paperclip **Attach files** button, the model selector (provider / model,
   grouped by provider), the effort selector when the selected model reports
@@ -346,7 +355,9 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 - **PDF tools:** the model can list open books, read document info and the outline,
   search the book, extract page text, read your current text selection and saved
   marks, render pages or zoomed regions (vision models only), navigate the viewer
-  without saving progress, and create **real saved highlights and sticky notes** —
+  without saving progress, show page/figure crops and direct web images inside
+  the reply (`show_pdf_image` / `show_web_image`, PNG/JPEG/WebP/GIF up to 12 MB),
+  and create **real saved highlights and sticky notes** —
   only when you explicitly ask (never proactively). It picks from the existing
   palettes with Yellow as the default, and a note without coordinates is placed
   near the page's upper right. New AI marks appear immediately in the viewer and
@@ -355,7 +366,12 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   after a restart without deciding, the row shows **View changes** instead, which
   re-spawns the marks and swaps back to Confirm AI Marks / Discard. Confirmed and
   Discarded stay as bold text and survive restarts. The PDF file itself is never
-  modified. Text-only models are not offered image tools. In a
+  modified. Text-only models are not offered page-inspection image tools, but
+  `show_pdf_image`/`show_web_image` still display images in the reply for the
+  user. Rich explanations can also include native `jpdf-visual` blocks
+  (large statements, cards, numbered steps, callouts and line/bar plots) that
+  render from themes tokens; no separate web search API is bundled, so
+  `show_web_image` fetches direct image URLs the model supplies. In a
   `@presentation` turn it also gets `get_page_layout`, `presentation_start`,
   `presentation_add_slides`, `presentation_update_slide` and
   `presentation_finish`; in `@quiz` it gets
@@ -387,9 +403,12 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   (`Ctrl`+`V` in the composer), use the composer paperclip, or drop files onto the
   AI tab.
 - **Chat rendering:** streaming Markdown with inline/display LaTeX math (math
-  rendered as readable Unicode/rich text, display math in its own well; headings,
+  rendered as readable Unicode/rich text, display math in its own well; a clear
+  heading hierarchy (24/20/16.5/14.5 px semibold headings over 13 px body),
   lists, quotes, tables, code blocks, inline code) with plain assistant prose on
-  the chat background. User messages render as plain left-aligned text in their
+  the chat background. Assistant replies can include native `jpdf-visual` cards,
+  large typography, steps, callouts and plots, and images from the PDF or direct
+  web URLs appear under the answer as clickable cards (JPEG/WebP/GIF/PNG). User messages render as plain left-aligned text in their
   bubble (Markdown/LaTeX syntax stays literal), and missing math or set symbols
   fall back to Segoe UI Symbol when available; DeepSeek DSML tool markup is
   stripped from assistant text and reasoning. Each assistant turn groups its work behind one arrow:
@@ -616,10 +635,14 @@ assertions are meaningful without a separate benchmark command:
   checks, DPAPI/credential storage, Go usage parsing, Responses request shapes and
   SSE decoding, the agent tool loop and cancellation with mock providers, context
   trimming/image omitting, the hand-rolled Markdown + LaTeX math renderer,
-  conversation search index/ranking, multi-kind attachment encoding and
-  PDF extraction, the background PDF worker (text, search, page/region PNG renders,
-  highlights), and clipboard DIB decoding. No test contacts a real provider or the
-  real `%APPDATA%\jpdf` folder.
+  heading hierarchy and `jpdf-visual` blocks (statement/cards/steps/callout/plot
+  validation, rendering in both themes, visible text), steering workflow
+  switching and transcript reordering, visual image markers and image decoding
+  (PNG/JPEG/WebP/GIF), direct web image fetch from a loopback server,
+  presentation region auto-fit, conversation search index/ranking, multi-kind
+  attachment encoding and PDF extraction, the background PDF worker (text,
+  search, page/region PNG renders, highlights), and clipboard DIB decoding. No
+  test contacts a real provider or the real `%APPDATA%\jpdf` folder.
 
 - `tests/performance.rs` — builds synthetic PDF fixtures for the three demanding
   page types (dense two-column text, math/graph-heavy vector pages, photo/figure
@@ -778,8 +801,10 @@ src/
   http.rs            WinHTTP client (TLS, proxy, redirects, POST, SSE streaming) without crates
   sha256.rs          small SHA-256 for update verification and OAuth PKCE
   ai/mod.rs          native AI harness module root (no OpenCode/Codex dependency)
-  ai/agent.rs        background agent turn loop: streaming, tools, cancel, errors, workflow tools
-  ai/workflow.rs     @presentation/@quiz state, history markers and argument validation
+  ai/agent.rs        background agent turn loop: streaming, tools, cancel, errors, workflow tools, steer inbox
+  ai/workflow.rs     @presentation/@quiz state, slide fit regions, history markers and argument validation
+  ai/visual.rs       validated jpdf-visual blocks (statement/cards/steps/callout/plot) and native rendering
+  ai/web_image.rs    WinHTTP direct web image fetch, format/pixel validation and source labels
   ai/chatgpt.rs      Sign in with ChatGPT OAuth (PKCE loopback, JWKS, refresh rotation)
   ai/go_provider.rs  OpenCode Go key validation, model list and usage meters
   ai/responses.rs    shared Responses request builder, SSE decoder, image/file/input helpers
@@ -787,10 +812,10 @@ src/
   ai/store.rs        DPAPI-encrypted credential store and install host id
   ai/clipboard.rs    Win32 clipboard image reader (PNG / DIB → PNG) for pasting
   ai/pdf_worker.rs   background PDF text/search/render/highlight worker, slide resolver, quiz image renderer
-  ai/tools.rs        PDF + workflow tool schemas, system/workflow prompts and tool reply types
+  ai/tools.rs        PDF/visual + workflow tool schemas, rich explanation prompts, title tool and reply types
   ai/marks.rs        persisted AI mark proposal groups, statuses and review UI types
   ai/overlay.rs      @presentation slide overlay marks (robot tab only)
-  ai_ui.rs           chat history parser (attachments, workflow cards, hidden turns), Markdown + LaTeX math renderer and image thumbnail cache
+  ai_ui.rs           chat history parser (attachments, workflow cards, steers, visual images), Markdown hierarchy + LaTeX + jpdf-visual rendering, image decode/cache
   ai_workflow_ui.rs  presentation and quiz cards in the AI transcript
   engine/mod.rs      document probing, render worker pool, job queue
   engine/text.rs     text-layer extraction through hayro's Device interface

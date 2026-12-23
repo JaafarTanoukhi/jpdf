@@ -21,6 +21,7 @@ eframe = { version = "0.38.1", default-features = false, features = [
 ] }
 egui = "0.38.1"
 hayro = "0.10.0"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 png = "0.18"
 rfd = "0.18.0"
 rusqlite = { version = "0.44.0", features = ["bundled"] }

@@ -1043,16 +1043,27 @@ fn resolve_one_slide(
     let layout = layout.as_ref();
     let mut overlays = Vec::new();
     let mut focus_rect: Option<NormRect> = None;
+    let mut content_rect: Option<NormRect> = None;
+    let mut include_content = |rect: NormRect| {
+        content_rect = Some(match content_rect {
+            Some(existing) => existing.union(rect),
+            None => rect,
+        });
+    };
     if let Some(target) = &input.focus {
         let layout = layout.expect("layout for focus target");
-        focus_rect = Some(layout.target_rect(target)?);
+        let rect = layout.target_rect(target)?;
+        focus_rect = Some(rect);
+        include_content(rect);
     }
     for highlight in &input.highlights {
         let layout = layout.expect("layout for highlight targets");
         let rects = layout.target_rects(&highlight.targets)?;
+        let union = union_rects(rects.iter().copied());
         if focus_rect.is_none() {
-            focus_rect = Some(union_rects(rects.iter().copied()));
+            focus_rect = Some(union);
         }
+        include_content(union);
         overlays.push(OverlayMark {
             page: input.page,
             kind: OverlayKind::Highlight { rects },
@@ -1062,6 +1073,7 @@ fn resolve_one_slide(
         if focus_rect.is_none() {
             focus_rect = Some(rectangle.rect);
         }
+        include_content(rectangle.rect);
         overlays.push(OverlayMark {
             page: input.page,
             kind: OverlayKind::Rectangle {
@@ -1098,6 +1110,7 @@ fn resolve_one_slide(
         page: input.page,
         overlays,
         focus,
+        fit_region: content_rect,
     })
 }
 
@@ -1602,7 +1615,14 @@ mod tests {
             OverlayKind::Highlight { rects } => assert_eq!(rects, &line_rect),
             other => panic!("unexpected second overlay {other:?}"),
         }
+        assert!(
+            first
+                .fit_region
+                .is_some_and(|rect| rect.w > 0.5 && rect.h > 0.1),
+            "slides carry the union of their highlights/rectangles for auto-fit"
+        );
         let second = results[1].as_ref().unwrap();
+        assert_eq!(second.fit_region, Some(line_rect[0]));
         let focus = second.focus.unwrap();
         let expected = line_rect[0];
         assert!((focus.x - (expected.x + expected.w * 0.5)).abs() < 0.0001);

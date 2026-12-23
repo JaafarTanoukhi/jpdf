@@ -1043,6 +1043,7 @@ mod tests {
                     page: 12,
                     overlays: Vec::new(),
                     focus: None,
+                    fit_region: None,
                 },
                 PresentationSlide {
                     title: None,
@@ -1050,6 +1051,7 @@ mod tests {
                     page: 13,
                     overlays: Vec::new(),
                     focus: None,
+                    fit_region: None,
                 },
             ],
             created_at: 1,

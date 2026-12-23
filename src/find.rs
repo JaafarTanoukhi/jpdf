@@ -345,19 +345,28 @@ pub fn ai_visible_texts(entries: &[ChatEntry], has_live: bool) -> Vec<(usize, St
                 }
                 index += 1;
             }
-            ChatEntry::Assistant { .. } | ChatEntry::ToolCall { .. } => {
+            ChatEntry::Assistant { .. } | ChatEntry::ToolCall { .. } | ChatEntry::Image { .. } => {
+                let start = index;
                 while index < limit
                     && matches!(
                         entries[index],
-                        ChatEntry::Assistant { .. } | ChatEntry::ToolCall { .. }
+                        ChatEntry::Assistant { .. }
+                            | ChatEntry::ToolCall { .. }
+                            | ChatEntry::Image { .. }
                     )
                 {
                     index += 1;
                 }
-                let last = index - 1;
-                if let ChatEntry::Assistant { text, .. } = &entries[last]
-                    && !text.trim().is_empty()
-                {
+                let last =
+                    (start..index)
+                        .rev()
+                        .find_map(|entry_index| match &entries[entry_index] {
+                            ChatEntry::Assistant { text, .. } if !text.trim().is_empty() => {
+                                Some((entry_index, text))
+                            }
+                            _ => None,
+                        });
+                if let Some((last, text)) = last {
                     let visible = crate::ai_ui::markdown_visible_text(text);
                     let normalized = normalize_search_text(&visible);
                     if !normalized.is_empty() {

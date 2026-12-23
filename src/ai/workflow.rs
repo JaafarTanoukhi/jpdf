@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::overlay::OverlayMark;
+use super::overlay::{OverlayKind, OverlayMark};
 use super::responses::ImageAttachment;
 use crate::model::{NormPoint, NormRect, clamp_to_page};
 
@@ -15,6 +15,15 @@ pub const QUIZ_SETUP_ITEM_TYPE: &str = "jpdf_quiz_setup";
 pub const QUIZ_ATTEMPT_ITEM_TYPE: &str = "jpdf_quiz_attempt";
 pub const HIDDEN_TURN_ITEM_TYPE: &str = "jpdf_hidden_turn";
 pub const HIDDEN_USER_ITEM_TYPE: &str = "jpdf_hidden_user";
+/// Local marker before a mid-turn steer user item; the following normal user
+/// item is still sent to the provider in chronological order, but the transcript
+/// shows it above the single Working/Worked block for the turn.
+pub const STEER_USER_ITEM_TYPE: &str = "jpdf_steer_user";
+/// Local-only transcript marker recording that a visual tool produced images
+/// for the current assistant turn. The image data stays in the preceding
+/// `function_call_output`; this marker carries `call_id`, `caption` and
+/// `source` so the transcript can display it without duplicating base64 data.
+pub const AI_IMAGE_ITEM_TYPE: &str = "jpdf_ai_image";
 
 pub fn is_local_workflow_item_type(item_type: Option<&str>) -> bool {
     matches!(
@@ -25,6 +34,8 @@ pub fn is_local_workflow_item_type(item_type: Option<&str>) -> bool {
                 | QUIZ_ATTEMPT_ITEM_TYPE
                 | HIDDEN_TURN_ITEM_TYPE
                 | HIDDEN_USER_ITEM_TYPE
+                | STEER_USER_ITEM_TYPE
+                | AI_IMAGE_ITEM_TYPE
         )
     )
 }
@@ -89,6 +100,30 @@ pub struct PresentationSlide {
     pub overlays: Vec<OverlayMark>,
     #[serde(default)]
     pub focus: Option<NormPoint>,
+    /// Union of the slide's highlighted/framed rectangles, used to auto-fit
+    /// the presentation viewer to the region under discussion.
+    #[serde(default)]
+    pub fit_region: Option<NormRect>,
+}
+
+impl PresentationSlide {
+    /// Region to fit when this slide is shown. Older saved slides derive it
+    /// from their overlays.
+    pub fn fit_rect(&self) -> Option<NormRect> {
+        if self.fit_region.is_some() {
+            return self.fit_region;
+        }
+        let mut rects = self
+            .overlays
+            .iter()
+            .flat_map(|overlay| match &overlay.kind {
+                OverlayKind::Highlight { rects } => rects.clone(),
+                OverlayKind::Rectangle { rect, .. } => vec![*rect],
+                OverlayKind::Note { .. } => Vec::new(),
+            });
+        let first = rects.next()?;
+        Some(rects.fold(first, NormRect::union))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -136,6 +171,21 @@ pub fn hidden_turn_history_item() -> Value {
 
 pub fn hidden_user_history_item(text: &str) -> Value {
     json!({ "type": HIDDEN_USER_ITEM_TYPE, "content": text })
+}
+
+pub fn steer_user_history_item() -> Value {
+    json!({ "type": STEER_USER_ITEM_TYPE })
+}
+
+pub fn ai_image_history_item(call_id: &str, caption: Option<&str>, source: Option<&str>) -> Value {
+    let mut item = json!({ "type": AI_IMAGE_ITEM_TYPE, "call_id": call_id });
+    if let Some(caption) = caption.map(str::trim).filter(|caption| !caption.is_empty()) {
+        item["caption"] = Value::String(caption.to_string());
+    }
+    if let Some(source) = source.map(str::trim).filter(|source| !source.is_empty()) {
+        item["source"] = Value::String(source.to_string());
+    }
+    item
 }
 
 // ---------------------------------------------------------------------------

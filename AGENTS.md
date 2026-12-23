@@ -102,7 +102,7 @@ checkout.
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo check --all-targets          # must finish with 0 warnings
-cargo test -- --test-threads=1     # 238 tests: 222 lib + 7 engine + 6 perf + 3 real books
+cargo test -- --test-threads=1     # 254 tests: 238 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 8 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -437,15 +437,24 @@ footer row with a paperclip `Attach files` button, a model selector
 Clock `Conversations` icon button (opens the searchable conversations popover;
 no title text or chevron), and a 28×28 Primary Send / Secondary Stop action on
 the right. While a visible turn runs the footer keeps Stop and shows Steer
-(Primary Send icon, tooltip "Steer response (Enter)") beside it; accepted
-steers show as compact `surface_alt` "Steering" chips inside the composer until
-the agent appends them to history. `AgentJob.steer_rx` is a channel into the
-running normal turn; `agent::run` drains it before every model request and
-after a no-tool response before completing (never in the middle of a tool-call
-batch), appends each as a normal user input item, emits `SteerConsumed` +
-`HistoryUpdated`, and continues the same turn. Hidden quiz turns get no steer
-channel; `Stop` clears the turn, and any unconsumed steer is restored to the
-composer with a toast instead of being lost. There is no provider/plan context line under the composer; only the
+(Primary Send icon, tooltip "Steer response (Enter)") beside it. A sent steer
+appears in the transcript under the working block as a right-aligned
+`surface_alt` user bubble with a small `surface` "Queued" badge overlapping its
+top edge. `AgentJob.steer_rx` is a channel into the running normal turn;
+`agent::run` drains it before every model request and after a no-tool response
+before completing (never in the middle of a tool-call batch), appends a
+local-only `jpdf_steer_user` marker plus the normal user input, emits
+`SteerConsumed` (with the optional workflow kind) + `HistoryUpdated`, and
+continues the same turn. `parse_history` inserts each consumed steer user entry
+above the turn's assistant/tool entries so it moves above the single
+Working/Worked section and the work log stays one block (never multiple
+Worked/Working sections for the same turn). A sent steer carrying a selected
+`@presentation` or `@quiz` mention switches the running turn's instructions,
+tool set (`AgentWorkflows`) and `tab.workflow_turn` exactly like a normal
+workflow send, and explicit workflow steering clears pending workflow state.
+Hidden quiz turns get no steer channel; `Stop` clears the turn, and any
+unconsumed steer is restored to the composer with a toast instead of being
+lost. There is no provider/plan context line under the composer; only the
 danger "This model doesn't accept images." warning appears below it when an
 image is attached to a text-only model.
 
@@ -470,15 +479,16 @@ model first."; changing Default model clears an effort the new model does not
 report, and the stored default effort seeds new drafts only when the draft's
 model matches the selected Default model and reports it.
 
-AI image thumbnails (decoded PNGs in transcript user turns or composer chips)
-are clickable: they open a foreground `egui::Modal` over `pal.scrim` showing the
-image fitted to the current window with a 32 px margin (never upscaled, 4 px
-radius + 1 px `hairline`). PNG decoding runs on background worker threads (max
-2 at a time) and the finished image is uploaded on a later frame; `ImageTextureCache`
-is a bounded LRU (24 textures). The modal content wraps the image tightly so clicking
+AI image thumbnails (decoded PNG/JPEG/WebP/GIF images in transcript user turns,
+assistant visual replies or composer chips) are clickable: they open a
+foreground `egui::Modal` over `pal.scrim` showing the image fitted to the
+current window with a 32 px margin (never upscaled, 4 px radius + 1 px
+`hairline`). Image decoding (`image` crate with width/height/allocation limits)
+runs on background worker threads (max 2 at a time) and the finished image is
+uploaded on a later frame; `ImageTextureCache` is a bounded LRU (24 textures). The modal content wraps the image tightly so clicking
 the image itself does nothing while clicking outside or pressing Esc closes it;
 it blocks stage input and shortcuts in that window and works in AI pop-outs too.
-Non-PNG/undecodable attachments keep their flat placeholder and are not clickable.
+Undecodable attachments keep their flat placeholder and are not clickable.
 
 Conversations are deferred drafts until the AI replies: a new AI chat lives only
 in memory (`AiTab.saved = false`, generated conversation id + session id) and is
@@ -554,17 +564,55 @@ left literal, indented lists, recursive blockquotes, escaped table pipes, stable
 code-scroll ids and broken long words (`break_anywhere` on prose/tables/options);
 display math is centered/wrapped; reasoning sections and tool result summaries
 render through Markdown too; raw `U+FF5C` is normalized to `|`. Optional Segoe
-UI Symbol fallback covers Unicode math symbols. Tools are PDF-only plus the first-turn-only hidden
-`set_conversation_title` naming tool:
-`list_open_documents`, `get_document_info`, `get_outline`, `search_document`,
-`get_page_text`, `get_page_layout`, `get_selection`, `get_marks`, `navigate_to_page` (transient:
-changes only the live viewer `page`; never updates `workspace_page`,
-`workspace.json`, remembered book layouts or saved reading progress), `add_highlight`
-(real highlight over an exact text phrase; color from the 5-color highlight palette,
-default Yellow), `add_note` (real sticky note; color from the 4-color note palette,
-default Yellow; omitted x/y auto-place near the page's upper right), plus
-`render_page`/`render_region` only when the selected model
-`supports_images`. No shell, filesystem, web or coding tools. The old temporary
+UI Symbol fallback covers Unicode math symbols. Markdown headings expose a real
+hierarchy (`ui_medium` H1 24, H2 20, H3 16.5, H4 14.5, H5 13.5, H6 13 px against
+13 px body, all scaled by transcript zoom; H5/H6 muted; extra space before/after
+headings, 6 px paragraph spacing and 2 px list spacing), guarded by rendering
+tests.
+
+**Rich explanations, visuals and images (AI):** the system prompt tells the
+model to answer the user's question directly first, then teach richly with clear
+headings, examples, step-by-step reasoning, analogies, pitfalls and short
+checks. Rich content is structural, never prompt-only:
+- `jpdf-visual` fenced blocks contain validated JSON (`src/ai/visual.rs`:
+  `parse_visual_block`/`render_visual_block`). Kinds: `statement` (large
+  typography takeaway), `cards` (1-3 columns, up to 12 tag/title/body cards),
+  `steps` (up to 8 numbered flow cards, horizontal when 3 fit), `callout`
+  (tinted panel with full Markdown body) and `plot` (line/bar chart up to 4
+  series x 200 finite points with axes, ticks, grid and legend). Visual text
+  supports inline Markdown/LaTeX; all colours/fonts use palette/font tokens,
+  no new tokens; invalid/unknown JSON falls back to a normal code block; find's
+  `markdown_visible_text` includes visual text via `visual::visible_text`.
+- `show_pdf_image` (page + optional x/y/width/height crop, caption, max_width)
+  renders a page or figure crop through `PdfWorker`; `show_web_image(url,
+  caption)` fetches a direct http(s) PNG/JPEG/WebP/GIF image on a background
+  thread through `ai::web_image::fetch` (WinHTTP streaming, 12 MB / 32 MP /
+  12000 px side caps, magic-byte format detection, clear errors, cancelled with
+  the turn). No separate search API is integrated; the model supplies URLs it
+  knows. Both tools are offered to all models (the image is returned for vision
+  models; text-only models still show it to the user). After a successful
+  visual tool call the agent appends a local-only `jpdf_ai_image` history item
+  (`call_id`, `caption`, `source`: "Page N" or URL host), stripped from provider
+  requests by `prepare_input` via `is_local_workflow_item_type`. `parse_history`
+  resolves its image data from the preceding `function_call_output` (no base64
+  duplication in history) and attaches `ChatEntry::Image` to the turn; the UI
+  renders the image card (clickable lightbox) under the assistant's final answer
+  with caption/source labels. `ImageAttachment` now decodes PNG/JPEG/WebP/GIF
+  with the `image` crate (default-features off, features `gif`, `jpeg`, `png`,
+  `webp`; replacing the PNG-only decoder) on the existing max-2 background
+  decode threads; corrupted/oversized images fail to a flat placeholder.
+- Tools available: `list_open_documents`, `get_document_info`, `get_outline`,
+  `search_document`, `get_page_text`, `get_page_layout`, `get_selection`,
+  `get_marks`, `show_pdf_image`, `show_web_image`, `navigate_to_page`
+  (transient: changes only the live viewer `page`; never updates
+  `workspace_page`, `workspace.json`, remembered book layouts or saved reading
+  progress), `add_highlight` (real highlight over an exact text phrase; color
+  from the 5-color highlight palette, default Yellow), `add_note` (real sticky
+  note; color from the 4-color note palette, default Yellow; omitted x/y
+  auto-place near the page's upper right), `render_page`/`render_region` only
+  when the selected model `supports_images`, plus the first-turn-only hidden
+  `set_conversation_title` naming tool. No shell, filesystem, generic web
+  browsing or coding tools. The old temporary
 overlay tools (`draw_rectangle`, `highlight_text`, `add_temporary_note`,
 `clear_overlays`) and conversation overlay rendering/persistence are removed;
 `OverlayMark`/`OverlayKind` remain only for `@presentation` slide overlays in the
@@ -681,13 +729,18 @@ never becomes the document's main/progress-writing tab, never overwrites saved
 reading progress, views or `workspace.json` / `book_layouts`, and renders only
 the current slide's overlays through `ai_active_presentation_overlays()` (the
 only conversation-independent overlays left; other tabs of the same PDF show their
-normal marks only). The slide
-target calls `Viewer::go_to_presentation_target(page, focus)`, which
-deterministically jumps to the page cleanly (aligning page top/start in Scroll
-and showing the page in Paged) and ignores the AI focus point for scrolling so
-slide changes never shift the page off-centre; navigating
-from the chat card while another tab is active updates the presentation tab's
-pending target without stealing focus back. The transcript card shows the
+normal marks only). Each `PresentationSlide` persists `fit_region`: the union of the slide's
+explicit focus target and its resolved highlight/rectangle rectangles
+(`resolve_one_slide` in `pdf_worker.rs`). The slide target calls
+`Viewer::go_to_presentation_target(page, fit_rect)`. It jumps to the page and
+queues a presentation fit; once the stage size is known,
+`apply_presentation_fit` sets `ZoomMode::Custom` to fit the padded region
+(2.5% extra breathing room per side, ~5% total zoom-out) and centers it in the
+stage (works in Scroll and Paged), and fits the whole page instead when the
+padded region spans most of the page (>=92% in both axes or >=78% area). Slide
+changes never apply a focus reveal offset; navigating from the chat card while
+another tab is active updates the presentation tab's pending target without
+stealing focus back. The transcript card shows the
 deck title, slide/page counter and the current slide's scoped explanation plus
 Previous / Next / Done (Replay after finishing); per-deck progress (`slide`,
 `done`) lives in `ai_workflow_state` and survives restarts. Done closes the
@@ -906,9 +959,9 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/widgets.rs` | Standard components: `button`, `icon_button`, `rail_button`, `toolbar_button`, `segmented`, `scroll_layout_switch` (split Scroll button + direction dropdown), `switch`, `swatch_dot`, `menu_item`, `check_item`, `popover_frame`, `paint_truncated`, `paint_clamped`, width helpers. |
 | `src/icons.rs` | 24-unit vector icons painted with egui shapes (includes `Crown` for main tabs, `Robot` for the AI presentation tab and `AcademicCap` for the quiz loading indicator). Add new icons here (update `Icon::COUNT`). |
 | `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates, AI, and the AI providers subpage); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing; `+` starts a fresh unsaved AI chat tab on AI panes or opens the PDF picker on PDF tabs), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon for PDF panes; conversation-title top bar with AI transcript zoom and a quiet AI status bar on AI panes), AI chat UI/compact composer, click-to-view image lightbox modal, searchable conversations popover, deferred draft conversations + AI title tool, duplicate-tab sync, multi-kind attachment pipeline and chips, conversation lifecycle, agent-event and PDF-tool dispatch, modals; open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
-| `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction, attached-file block headers + persistence markers, local workflow item stripping/hidden prompt conversion), `agent.rs` (background turn loop with no artificial tool-round limit + tool round-trips, mid-turn steer inbox checked at model-step boundaries, hidden first-turn title tool/event, extra workflow tools), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/layout-target/render/highlight worker, presentation slide target resolver and quiz image renderer + attachment text extraction), `tools.rs` (PDF tool schemas/prompt, title tool + sanitizer, presentation/quiz workflow tool schemas and prompts, custom instruction prompt helpers), `marks.rs` (persisted AI mark proposal groups and statuses), `workflow.rs` (presentation/quiz state structs, history marker types, workflow argument parsers and tests), `overlay.rs` (presentation slide overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
+| `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction, attached-file block headers + persistence markers, local workflow item stripping/hidden prompt conversion), `agent.rs` (background turn loop with no artificial tool-round limit + tool round-trips, mid-turn steer inbox checked at model-step boundaries, hidden first-turn title tool/event, extra workflow tools), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/layout-target/render/highlight worker, presentation slide target resolver and quiz image renderer + attachment text extraction), `tools.rs` (PDF/visual tool schemas/prompt, rich explanation + jpdf-visual schema guidance, title tool + sanitizer, presentation/quiz workflow tool schemas and prompts, custom instruction prompt helpers), `visual.rs` (validated `jpdf-visual` blocks: statement/cards/steps/callout/plot rendering and visible text), `web_image.rs` (WinHTTP direct image URL fetch/validation and source labels), `marks.rs` (persisted AI mark proposal groups and statuses), `workflow.rs` (presentation/quiz state structs incl. `fit_region`, history marker types `jpdf_steer_user`/`jpdf_ai_image`, workflow argument parsers and tests), `overlay.rs` (presentation slide overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
 | `src/ai_workflow_ui.rs` | `@presentation` and `@quiz` transcript cards (presentation Previous/Next/Done/Replay card, permanent Start quiz setup card, interactive quiz attempt card with inline Markdown/math option rows, instant local MC grading, Skip, Try again / Show answer / per-choice review, Previous/Next/Finish quiz, collapsed one-row finished summary + View Attempt/Hide attempt review, robot+academic-cap loading animation) plus `QuizInputDraft`. |
-| `src/ai_ui.rs` | AI transcript parser (`parse_history`, splitting attached-file blocks into chips, workflow cards and hidden turns, structurally suppressing assistant prose on workflow-card turns while keeping reasoning/tool work logs, stripping DSML), inline/block Markdown + LaTeX math renderer (nested emphasis/escapes/links/code/lists/quotes/tables/centered math/wrap-anywhere), plain-text wrapper for user answers, background PNG decode + bounded LRU thumbnail texture cache with clickable thumbnails, model picker row, tool-name formatting. |
+| `src/ai_ui.rs` | AI transcript parser (`parse_history`, attached-file chips, workflow cards, hidden turns, consumed steer reordering above one work run, visual image entries resolved from tool outputs, DSML stripping), Markdown hierarchy + LaTeX renderer (H1 24/H2 20/H3 16.5/H4 14.5/H5-H6 13 vs 13 body, nested emphasis/links/lists/quotes/tables/code wells, `jpdf-visual` fence dispatch, centered math/wrap-anywhere), plain-text wrapper for user answers, image decode (PNG/JPEG/WebP/GIF via `image` crate) + bounded LRU thumbnail texture cache, model picker row, tool-name formatting. |
 | `src/find.rs` | Browser-style find: floating find bar UI, global find state (focused tab or visible tabs when unfocused), PDF text corpus/match tracking, AI visible-message matching, PDF/AI highlight helpers, matcher utilities and tests. |
 | `src/history.rs` | Unified app undo/redo timeline: `HistoryEntry` (shared mark edits, scoped `ViewChange`s with `ViewSnapshot`s, `SelectionSnapshot` for active pane/tab/pop-out + `zoom_focus`), lazy coalescing (`close_pending`), `UndoCategories` ("Undo/Redo applies on") and pruning. |
 | `src/viewer.rs` | One view: stage painting, layout/anchor math, scroll engine, preview lookup, selection, markup tools, note popover, selection bar, scrollbars, per-view requests. |
@@ -1412,13 +1465,16 @@ Previous memory work is load-bearing; keep it intact:
   interactions; `on_exit` always flushes synchronously). Book progress saving
   (`sync_data`) still writes immediately when a viewer marks a change and saves
   `workspace_page` (never the transient AI `page`).
-- AI image PNG decoding runs on background threads (max 2 concurrent) and finished
+- AI image decoding (PNG/JPEG/WebP/GIF via the `image` crate with dimension and
+  allocation limits) runs on background threads (max 2 concurrent) and finished
   textures upload on the next UI frame; `ImageTextureCache` keeps 24 entries.
   Duplicate AI tabs of the same conversation share `Arc<Vec<Value>>` history and
   `Arc<Vec<ChatEntry>>` parsed entries (parsed once per history update/restore).
-- **AI harness footprint:** no new runtime crates (WinHTTP streaming, in-tree
-  SHA-256, existing `png`/`serde_json`, Windows CNG `bcrypt.dll`, DPAPI `crypt32.dll`,
-  `user32.dll` clipboard reads). Agent turns run on a spawned thread; PDF tool work
+- **AI harness footprint:** one approved new runtime crate, `image = "0.25"`
+  with `default-features = false` and only `gif`, `jpeg`, `png`, `webp` to decode
+  user/web/assistant images (~1 MB release growth); everything else stays on
+  existing crates (WinHTTP streaming, in-tree SHA-256, existing `png`/`serde_json`,
+  Windows CNG `bcrypt.dll`, DPAPI `crypt32.dll`, `user32.dll` clipboard reads). Agent turns run on a spawned thread; PDF tool work
   runs on one `PdfWorker` thread which caches the parsed `Pdf` for the current
   path (reloaded when file metadata changes) plus up to 8 extracted text pages
   for the duration of a turn, and clears that cache via `PdfJob::ClearCache`
@@ -1427,10 +1483,10 @@ Previous memory work is load-bearing; keep it intact:
   count as a small fixed size, not base64 chars) while SQLite keeps the full
   transcript. Never keep rendered tool images/PDFs alive in extra
   caches beyond the transcript/store.
-- Release binary budget: keep `jpdf.exe` around 19.5 MB (17.1 MB before AI + ~2.4 MB
-  for the native AI harness UI/agent code and strings), `jpdf-cli` around 6.5 MB. Do
-  not add runtime dependencies, eframe/egui features, fonts or colours without a
-  measured reason.
+- Release binary budget: keep `jpdf.exe` around 20.6 MB (19.67 MB before the image
+  crate/web visuals + ~1 MB for JPEG/WebP/GIF decoding), `jpdf-cli` around 6.2 MB. Do
+  not add other runtime dependencies, eframe/egui features, fonts or colours
+  without a measured reason.
   The updater uses only system WinHTTP + an in-tree SHA-256 (no HTTP/TLS crates).
   `winresource` is a Windows-only **build** dependency (never linked into the app);
   `build.rs` must keep degrading to a warning if the Windows SDK resource compiler

@@ -123,6 +123,38 @@ pub fn tool_specs(supports_images: bool) -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "show_pdf_image",
+            description: "Show a page or figure crop from the PDF inside your reply. The image is displayed to the user with your answer and also returned to you when the selected model accepts images. Use it for diagrams, figures, photos, tables, maps or equations that the user should see. Omit the region to show the whole page. Call get_page_layout first for exact text boxes; for figures estimate a generous region from a rendered page.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "page": page_property(),
+                    "x": json!({"type": "number", "description": "Optional left edge as a fraction (0 to 1) of the page width. Provide all four region values or omit all four."}),
+                    "y": json!({"type": "number", "description": "Optional top edge as a fraction (0 to 1) of the page height."}),
+                    "width": json!({"type": "number", "description": "Optional width as a fraction (0 to 1) of the page width."}),
+                    "height": json!({"type": "number", "description": "Optional height as a fraction (0 to 1) of the page height."}),
+                    "caption": {"type": "string", "description": "Optional short caption shown under the image."},
+                    "max_width": {"type": "integer", "description": "Optional image width in pixels (600 to 2048). Defaults to 1200."},
+                    "document": doc_property()
+                },
+                "required": ["page"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "show_web_image",
+            description: "Download a direct image URL (PNG, JPEG, WebP or GIF, up to 12 MB) and show it inside your reply. The image is displayed with your answer and also returned to you when the selected model accepts images. Use it for real-world photos, maps, portraits, historical images or diagrams that genuinely help the explanation. Use only a direct image URL you are confident resolves to an image; do not invent URLs. Write a short caption explaining why it matters.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Direct http(s) URL of a PNG, JPEG, WebP or GIF image."},
+                    "caption": {"type": "string", "description": "Optional short caption shown under the image."}
+                },
+                "required": ["url"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
             name: "get_selection",
             description: "Read the text the user currently has selected in the PDF viewer, with its page number.",
             parameters: json!({"type": "object", "properties": {}, "additionalProperties": false}),
@@ -228,7 +260,7 @@ pub fn system_prompt(book_title: &str, images_supported: bool) -> String {
     } else {
         "The selected model cannot accept images, so use get_page_text and search_document to read pages. If a page's text layer is garbled or incomplete, say so instead of guessing."
     };
-    format!(
+    let mut prompt = format!(
         "You are the AI reading assistant inside the jpdf PDF reader.\n\
          The user is reading \"{book_title}\". You have tools to inspect the open PDFs, read text, look at rendered pages, search the book, and - only when the user explicitly asks - navigate the viewer or create highlights and notes that wait for the user's confirmation.\n\n\
          How to work:\n\
@@ -238,9 +270,25 @@ pub fn system_prompt(book_title: &str, images_supported: bool) -> String {
          - Respect the user's PDF and saved marks: do NOT navigate the viewer and do NOT add highlights or notes unless the user explicitly asks for that specific action in their message. Never call navigate_to_page, add_highlight or add_note proactively or from implied intent. Call navigate_to_page only when the user explicitly asks you to go to, jump to, show or navigate to a page or place. Call add_highlight only when the user explicitly asks you to highlight or mark text. Call add_note only when the user explicitly asks you to add, leave or save a note. If a request is ambiguous, explain or ask first instead of changing the viewer or marks.\n\
          - navigate_to_page only scrolls the live viewer to a page and never changes saved reading progress. add_highlight and add_note create real highlights and sticky notes that appear immediately in the viewer and Marks drawer, with Confirm AI Marks / Discard buttons in the reply; they are saved only after the user confirms them. The PDF file itself is never modified.\n\
          - If the user attached a cropped region, it is a rectangle they drew on a page; use its page and region information and call render_region if you need a clearer or wider look.\n\
-         - Be precise and concise. If something cannot be determined from the PDF, say so. Never claim you changed the viewer or saved marks unless the tool call succeeded, and remember highlights and notes are saved only after the user clicks Confirm AI Marks."
-    )
+         - Be precise. Answer the user's question directly in the opening paragraph, then explain richly when they ask for understanding: use Markdown headings for real structure, concrete examples, step-by-step reasoning, analogies, common pitfalls and short checks for understanding. If something cannot be determined from the PDF, say so. Never claim you changed the viewer or saved marks unless the tool call succeeded, and remember highlights and notes are saved only after the user clicks Confirm AI Marks."
+    );
+    prompt.push_str(RICH_EXPLANATION_GUIDANCE);
+    prompt
 }
+
+/// Shared style and native visual schema instructions added to the chat system
+/// prompt. Kept in one place so tests can verify the schema matches the renderer.
+pub const RICH_EXPLANATION_GUIDANCE: &str = r#"
+
+Rich explanations and visuals:
+- Show real images inside your reply when they help: call show_pdf_image for figures, diagrams, photos or equations from the PDF (use get_page_layout for exact text boxes, or omit the region for the whole page), and show_web_image for a direct image URL of a relevant map, portrait, photograph or diagram. Images render under your answer with the caption you provide. Only show an image when it genuinely helps the explanation, not as decoration.
+- For generated diagrams, charts, structures, cards or large typographic takeaways, include a fenced code block whose language is jpdf-visual and whose body is one JSON object with a "kind" field. jpdf renders it natively; never show the JSON as ordinary prose or wrap it in a second fence. Supported kinds:
+  {"kind":"statement","label":"optional label","text":"large takeaway","detail":"optional supporting line"}
+  {"kind":"cards","title":"optional title","columns":2,"items":[{"tag":"optional tag","title":"Card title","body":"Short body"}]} (1-3 columns, up to 12 cards)
+  {"kind":"steps","title":"optional title","items":[{"title":"Step title","body":"Short body"}]} (up to 8 steps, in order)
+  {"kind":"callout","label":"optional label","title":"optional title","body":"Markdown text"} (highlighted note)
+  {"kind":"plot","title":"optional title","x_label":"x axis","y_label":"y axis","chart":"line","x":[0,1,2],"series":[{"name":"Series","values":[0,1,4]}]} (chart is line or bar; up to 4 series, 200 points each, equal lengths)
+- Visual text supports inline Markdown and LaTeX math; callout body supports full Markdown. Keep card/step text concise. Use at most 2-3 visuals in one answer, when they clarify structure, data or flow; ordinary prose stays normal Markdown."#;
 
 pub const TITLE_TOOL_NAME: &str = "set_conversation_title";
 pub const MAX_GENERATED_TITLE_CHARS: usize = 60;
@@ -264,6 +312,33 @@ pub fn is_viewer_mutating_tool(name: &str) -> bool {
 /// to show the Confirm AI Marks / Discard action row for the turn.
 pub fn is_mark_creation_tool(name: &str) -> bool {
     matches!(name, "add_highlight" | "add_note")
+}
+
+/// Tools whose image result is shown directly in the assistant's reply.
+pub fn is_visual_tool(name: &str) -> bool {
+    matches!(name, "show_pdf_image" | "show_web_image")
+}
+
+/// Caption and source label recorded for a visual tool's transcript image.
+pub fn visual_image_metadata(name: &str, arguments: &Value) -> (Option<String>, Option<String>) {
+    let caption = arguments
+        .get("caption")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|caption| !caption.is_empty())
+        .map(|caption| caption.chars().take(300).collect::<String>());
+    let source = if name == "show_pdf_image" {
+        arguments
+            .get("page")
+            .and_then(Value::as_u64)
+            .map(|page| format!("Page {page}"))
+    } else {
+        arguments
+            .get("url")
+            .and_then(Value::as_str)
+            .map(super::web_image::source_label)
+    };
+    (caption, source)
 }
 
 /// Read-only subset of the PDF tools for workflow/quiz turns.
@@ -664,9 +739,21 @@ mod title_tests {
         assert!(!all_names.contains(&"highlight_text"));
         assert!(!all_names.contains(&"add_temporary_note"));
         assert!(!all_names.contains(&"clear_overlays"));
+        assert!(names.contains(&"show_pdf_image"));
+        assert!(names.contains(&"show_web_image"));
+        let without_images: Vec<&str> = tool_specs(false).iter().map(|tool| tool.name).collect();
+        assert!(without_images.contains(&"show_pdf_image"));
+        assert!(without_images.contains(&"show_web_image"));
+        assert!(is_visual_tool("show_pdf_image"));
+        assert!(is_visual_tool("show_web_image"));
+        assert!(!is_visual_tool("render_page"));
         let prompt = system_prompt("Book", true);
         assert!(prompt.contains("explicitly asks"));
         assert!(!prompt.contains("temporary overlay"));
+        assert!(prompt.contains("jpdf-visual"));
+        assert!(prompt.contains("show_pdf_image"));
+        assert!(prompt.contains("show_web_image"));
+        assert!(prompt.contains("Answer the user's question directly"));
         assert!(is_mark_creation_tool("add_highlight"));
         assert!(is_mark_creation_tool("add_note"));
         assert!(!is_mark_creation_tool("navigate_to_page"));

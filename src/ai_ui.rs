@@ -14,8 +14,8 @@ use serde_json::Value;
 
 use crate::ai::responses::{FileAttachmentHeader, ImageAttachment, parse_file_attachment_header};
 use crate::ai::workflow::{
-    HIDDEN_TURN_ITEM_TYPE, HIDDEN_USER_ITEM_TYPE, PRESENTATION_ITEM_TYPE, PresentationDeck,
-    QUIZ_ATTEMPT_ITEM_TYPE, QUIZ_SETUP_ITEM_TYPE,
+    AI_IMAGE_ITEM_TYPE, HIDDEN_TURN_ITEM_TYPE, HIDDEN_USER_ITEM_TYPE, PRESENTATION_ITEM_TYPE,
+    PresentationDeck, QUIZ_ATTEMPT_ITEM_TYPE, QUIZ_SETUP_ITEM_TYPE, STEER_USER_ITEM_TYPE,
 };
 use crate::find::byte_matches;
 use crate::icons::{Icon, paint_icon};
@@ -49,6 +49,12 @@ pub enum ChatEntry {
     QuizSetup { quiz_id: String },
     /// One saved `@quiz` attempt (live or finished).
     QuizAttempt { quiz_id: String, attempt_id: String },
+    /// An image shown by the assistant through a visual tool.
+    Image {
+        image: ImageAttachment,
+        caption: Option<String>,
+        source: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -106,8 +112,7 @@ pub fn text_from_content(content: &Value) -> (String, Vec<ImageAttachment>) {
                     }
                     Some("input_image") => {
                         if let Some(url) = part.get("image_url").and_then(Value::as_str)
-                            && let Some(image) =
-                                ImageAttachment::from_data_url("Attached image", url)
+                            && let Some(image) = ImageAttachment::from_data_url("Image", url)
                         {
                             images.push(image);
                         }
@@ -180,6 +185,14 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
     let mut last_assistant_index: Option<usize> = None;
     let mut hidden_turn = false;
     let mut turn_entry_start = 0usize;
+    let mut steer_insert_index = 0usize;
+    let mut pending_steer_user = false;
+    let visual_calls: HashSet<&str> = history
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some(AI_IMAGE_ITEM_TYPE))
+        .filter_map(|item| item.get("call_id").and_then(Value::as_str))
+        .collect();
+    let mut visual_images: HashMap<String, Vec<ImageAttachment>> = HashMap::new();
 
     fn suppress_workflow_prose(entries: &mut [ChatEntry]) {
         for entry in entries {
@@ -221,6 +234,10 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
             continue;
         }
         if item_type == Some(HIDDEN_USER_ITEM_TYPE) {
+            continue;
+        }
+        if item_type == Some(STEER_USER_ITEM_TYPE) {
+            pending_steer_user = true;
             continue;
         }
         if item_type == Some(PRESENTATION_ITEM_TYPE) {
@@ -269,6 +286,28 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
             } else {
                 continue;
             }
+        }
+        if item_type == Some(AI_IMAGE_ITEM_TYPE) {
+            if let Some(call_id) = item.get("call_id").and_then(Value::as_str)
+                && let Some(images) = visual_images.remove(call_id)
+            {
+                let caption = item
+                    .get("caption")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let source = item
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                for image in images {
+                    entries.push(ChatEntry::Image {
+                        image,
+                        caption: caption.clone(),
+                        source: source.clone(),
+                    });
+                }
+            }
+            continue;
         }
         if item_type == Some("additional_tools") {
             continue;
@@ -374,6 +413,10 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
                 .unwrap_or("")
                 .to_string();
             let (text, images) = text_from_content(item.get("output").unwrap_or(&Value::Null));
+            let image_count = images.len();
+            if visual_calls.contains(call_id.as_str()) && !images.is_empty() {
+                visual_images.insert(call_id.clone(), images);
+            }
             let is_error = text.starts_with("Error:");
             let text = text.strip_prefix("Error: ").unwrap_or(&text).to_string();
             if let Some(index) = tool_index.get(&call_id).copied()
@@ -385,7 +428,7 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
                 }) = entries.get_mut(index)
             {
                 *output_text = Some(text);
-                *output_images = images.len();
+                *output_images = image_count;
                 *entry_error = is_error;
             }
             continue;
@@ -393,16 +436,37 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
         match item.get("role").and_then(Value::as_str) {
             Some("user") => {
                 flush_assistant(&mut entries, &mut assistant_run, &mut last_assistant_index);
-                last_assistant_index = None;
+                let steer_user = std::mem::take(&mut pending_steer_user);
+                if !steer_user {
+                    last_assistant_index = None;
+                }
                 let (text, images, files) =
                     user_content_from_content(item.get("content").unwrap_or(&Value::Null));
                 if !text.trim().is_empty() || !images.is_empty() || !files.is_empty() {
-                    entries.push(ChatEntry::User {
+                    let user = ChatEntry::User {
                         text,
                         images,
                         files,
-                    });
-                    turn_entry_start = entries.len();
+                    };
+                    if steer_user {
+                        let insert_at = steer_insert_index.min(entries.len());
+                        entries.insert(insert_at, user);
+                        for index in tool_index.values_mut() {
+                            if *index >= insert_at {
+                                *index += 1;
+                            }
+                        }
+                        if let Some(last) = last_assistant_index
+                            && last >= insert_at
+                        {
+                            last_assistant_index = Some(last + 1);
+                        }
+                        steer_insert_index = insert_at + 1;
+                    } else {
+                        entries.push(user);
+                        steer_insert_index = entries.len();
+                        turn_entry_start = entries.len();
+                    }
                 }
             }
             Some("assistant") => {
@@ -487,7 +551,7 @@ impl ImageTextureCache {
             match std::thread::Builder::new()
                 .name("jpdf-ai-image".to_string())
                 .spawn(move || {
-                    let decoded = decode_png_image(&image);
+                    let decoded = decode_image(&image);
                     let _ = tx.send((key, decoded));
                     wake.request_repaint();
                 }) {
@@ -535,49 +599,38 @@ fn texture_name(hash: u64) -> String {
     )
 }
 
-fn decode_png_image(image: &ImageAttachment) -> Option<egui::ColorImage> {
-    if image.media_type != "image/png" {
-        return None;
-    }
+fn decode_image(image: &ImageAttachment) -> Option<egui::ColorImage> {
     let bytes = crate::ai::util::base64_decode(&image.base64).ok()?;
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
-    let mut reader = decoder.read_info().ok()?;
-    let dimensions = reader.info();
-    if dimensions.width as u64 * dimensions.height as u64 > 32_000_000 {
+    if bytes.len() > 48 * 1024 * 1024 {
         return None;
     }
-    let mut buffer = vec![0u8; reader.output_buffer_size()?];
-    let info = reader.next_frame(&mut buffer).ok()?;
-    let data = &buffer[..info.buffer_size()];
-    let width = info.width as usize;
-    let height = info.height as usize;
-    let color = match info.color_type {
-        png::ColorType::Rgba => egui::ColorImage::from_rgba_unmultiplied([width, height], data),
-        png::ColorType::Rgb => {
-            let mut rgba = Vec::with_capacity(width * height * 4);
-            for pixel in data.chunks_exact(3) {
-                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
-            }
-            egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba)
-        }
-        png::ColorType::Grayscale => {
-            let mut rgba = Vec::with_capacity(width * height * 4);
-            for value in data {
-                rgba.extend_from_slice(&[*value, *value, *value, 255]);
-            }
-            egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba)
-        }
-        png::ColorType::GrayscaleAlpha => {
-            let mut rgba = Vec::with_capacity(width * height * 4);
-            for pixel in data.chunks_exact(2) {
-                rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
-            }
-            egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba)
-        }
-        png::ColorType::Indexed => return None,
-    };
-    Some(color)
+    let format = image::guess_format(&bytes).ok()?;
+    if !matches!(
+        format,
+        image::ImageFormat::Png
+            | image::ImageFormat::Jpeg
+            | image::ImageFormat::WebP
+            | image::ImageFormat::Gif
+    ) {
+        return None;
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(12_000);
+    limits.max_image_height = Some(12_000);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format);
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?;
+    let width = decoded.width() as usize;
+    let height = decoded.height() as usize;
+    if width == 0 || height == 0 || width as u64 * height as u64 > 32_000_000 {
+        return None;
+    }
+    let rgba = decoded.into_rgba8();
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [width, height],
+        rgba.as_raw(),
+    ))
 }
 
 pub fn image_pending(cache: &ImageTextureCache, image: &ImageAttachment) -> bool {
@@ -2865,7 +2918,7 @@ fn inline_layout_job(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn inline_label_fonts_search(
+pub(crate) fn inline_label_fonts_search(
     ui: &mut Ui,
     pal: &Palette,
     text: &str,
@@ -2978,7 +3031,7 @@ pub fn plain_text_ui_scaled_find(
     ui.add(egui::Label::new(job).selectable(true).wrap());
 }
 
-fn inline_label_search(
+pub(crate) fn inline_label_search(
     ui: &mut Ui,
     pal: &Palette,
     text: &str,
@@ -3177,7 +3230,7 @@ pub fn markdown_ui_scaled_find(
     markdown_ui_scaled_inner(ui, pal, text, scale, Some(&mut search));
 }
 
-fn markdown_ui_scaled_inner(
+pub(crate) fn markdown_ui_scaled_inner(
     ui: &mut Ui,
     pal: &Palette,
     text: &str,
@@ -3197,17 +3250,20 @@ fn markdown_ui_scaled_inner(
         text
     };
     let body = 13.0 * scale;
+    let mut emitted = false;
     let mut lines = text.lines().peekable();
     while let Some(line) = lines.next() {
         let trimmed = line.trim_end();
-        let fence = if trimmed.trim_start().starts_with("```") {
-            Some("```")
-        } else if trimmed.trim_start().starts_with("~~~") {
-            Some("~~~")
-        } else {
-            None
-        };
-        if let Some(fence) = fence {
+        let fence_start = trimmed.trim_start();
+        let fence = fence_start
+            .strip_prefix("```")
+            .map(|rest| ("```", rest.trim()))
+            .or_else(|| {
+                fence_start
+                    .strip_prefix("~~~")
+                    .map(|rest| ("~~~", rest.trim()))
+            });
+        if let Some((fence, info)) = fence {
             let mut code_lines = Vec::new();
             for next in lines.by_ref() {
                 if next.trim_start().starts_with(fence) {
@@ -3216,6 +3272,19 @@ fn markdown_ui_scaled_inner(
                 code_lines.push(next);
             }
             let code = code_lines.join("\n");
+            if info.eq_ignore_ascii_case("jpdf-visual")
+                && let Ok(block) = crate::ai::visual::parse_visual_block(&code)
+            {
+                crate::ai::visual::render_visual_block(
+                    ui,
+                    pal,
+                    &block,
+                    scale,
+                    search.as_deref_mut(),
+                );
+                emitted = true;
+                continue;
+            }
             let pad = (10.0 * scale).round().clamp(2.0, 80.0) as i8;
             let code_hash = {
                 use std::hash::{Hash, Hasher};
@@ -3251,6 +3320,7 @@ fn markdown_ui_scaled_inner(
                         });
                 });
             ui.add_space(6.0 * scale);
+            emitted = true;
             continue;
         }
         let indent_len = trimmed.len() - trimmed.trim_start().len();
@@ -3270,12 +3340,23 @@ fn markdown_ui_scaled_inner(
             if without_hashes.len() < content.len() && without_hashes.ends_with(' ') {
                 content = without_hashes.trim_end();
             }
-            let size = match heading_level {
-                1 => 17.0,
-                2 => 15.5,
-                3 => 14.0,
-                _ => 13.5,
-            } * scale;
+            let (size, before, after) = match heading_level {
+                1 => (24.0, 10.0, 6.0),
+                2 => (20.0, 8.0, 4.0),
+                3 => (16.5, 6.0, 3.0),
+                4 => (14.5, 4.0, 2.0),
+                5 => (13.5, 4.0, 2.0),
+                _ => (13.0, 4.0, 2.0),
+            };
+            if emitted {
+                ui.add_space(before * scale);
+            }
+            let size = size * scale;
+            let color = if heading_level >= 5 {
+                pal.muted
+            } else {
+                pal.ink
+            };
             inline_label_fonts_search(
                 ui,
                 pal,
@@ -3283,16 +3364,18 @@ fn markdown_ui_scaled_inner(
                 fonts::ui_medium(size),
                 fonts::ui_medium(size),
                 size,
-                pal.ink,
+                color,
                 search.as_deref_mut(),
             );
-            ui.add_space(2.0 * scale);
+            ui.add_space(after * scale);
+            emitted = true;
             continue;
         }
         if is_horizontal_rule(stripped) {
             ui.add_space(4.0 * scale);
             hairline_ui(ui, pal.hairline);
             ui.add_space(6.0 * scale);
+            emitted = true;
             continue;
         }
         if stripped.contains('|')
@@ -3314,6 +3397,7 @@ fn markdown_ui_scaled_inner(
                 }
                 table_ui(ui, pal, &header, &rows, scale, search.as_deref_mut());
                 ui.add_space(2.0 * scale);
+                emitted = true;
                 continue;
             }
         }
@@ -3377,6 +3461,7 @@ fn markdown_ui_scaled_inner(
                 pal.hairline,
             );
             ui.add_space(4.0 * scale);
+            emitted = true;
             continue;
         }
         if let Some(rest) = stripped
@@ -3393,6 +3478,8 @@ fn markdown_ui_scaled_inner(
                 );
                 inline_label_search(ui, pal, rest, body, body, pal.text, search.as_deref_mut());
             });
+            ui.add_space(2.0 * scale);
+            emitted = true;
             continue;
         }
         if let Some((number, rest)) = ordered_list_item(stripped) {
@@ -3409,6 +3496,8 @@ fn markdown_ui_scaled_inner(
                 );
                 inline_label_search(ui, pal, rest, body, body, pal.text, search.as_deref_mut());
             });
+            ui.add_space(2.0 * scale);
+            emitted = true;
             continue;
         }
         if find_display_math(stripped).is_some() {
@@ -3427,6 +3516,7 @@ fn markdown_ui_scaled_inner(
                             search.as_deref_mut(),
                         );
                         ui.add_space(4.0 * scale);
+                        emitted = true;
                     }
                     break;
                 };
@@ -3442,11 +3532,13 @@ fn markdown_ui_scaled_inner(
                         search.as_deref_mut(),
                     );
                     ui.add_space(4.0 * scale);
+                    emitted = true;
                 }
                 let (content, trailing) =
                     collect_display_math(&segment, open_index, delim, &mut lines);
                 if !content.trim().is_empty() {
                     math_block_ui_search(ui, pal, &content, scale, search.as_deref_mut());
+                    emitted = true;
                 }
                 match trailing {
                     Some(next) => segment = next,
@@ -3472,13 +3564,14 @@ fn markdown_ui_scaled_inner(
             pal.text,
             search.as_deref_mut(),
         );
-        ui.add_space(4.0 * scale);
+        ui.add_space(6.0 * scale);
+        emitted = true;
     }
 }
 
 /// Visible text of one inline Markdown run (after emphasis, code and LaTeX
 /// conversion), matching the text placed in the rendered [`LayoutJob`].
-fn inline_visible_text(text: &str) -> String {
+pub(crate) fn inline_visible_text(text: &str) -> String {
     inline_layout_job(
         text,
         fonts::ui(13.0),
@@ -3517,14 +3610,16 @@ pub fn markdown_visible_text(text: &str) -> String {
     let mut lines = text.lines().peekable();
     while let Some(line) = lines.next() {
         let trimmed = line.trim_end();
-        let fence = if trimmed.trim_start().starts_with("```") {
-            Some("```")
-        } else if trimmed.trim_start().starts_with("~~~") {
-            Some("~~~")
-        } else {
-            None
-        };
-        if let Some(fence) = fence {
+        let fence_start = trimmed.trim_start();
+        let fence = fence_start
+            .strip_prefix("```")
+            .map(|rest| ("```", rest.trim()))
+            .or_else(|| {
+                fence_start
+                    .strip_prefix("~~~")
+                    .map(|rest| ("~~~", rest.trim()))
+            });
+        if let Some((fence, info)) = fence {
             let mut code_lines = Vec::new();
             for next in lines.by_ref() {
                 if next.trim_start().starts_with(fence) {
@@ -3532,7 +3627,14 @@ pub fn markdown_visible_text(text: &str) -> String {
                 }
                 code_lines.push(next);
             }
-            push_visible_block(&mut out, &code_lines.join("\n"));
+            let code = code_lines.join("\n");
+            if info.eq_ignore_ascii_case("jpdf-visual")
+                && let Ok(block) = crate::ai::visual::parse_visual_block(&code)
+            {
+                push_visible_block(&mut out, &crate::ai::visual::visible_text(&block));
+            } else {
+                push_visible_block(&mut out, &code);
+            }
             continue;
         }
         let stripped = trimmed.trim_start();
@@ -3733,6 +3835,16 @@ pub fn humanize_tool_name(name: &str) -> String {
         "add_highlight" => "Add highlight".to_string(),
         "add_note" => "Add note".to_string(),
         other => other.replace('_', " "),
+    }
+}
+
+impl ChatEntry {
+    #[cfg(test)]
+    fn clone_user_text(&self) -> Option<String> {
+        match self {
+            ChatEntry::User { text, .. } => Some(text.clone()),
+            _ => None,
+        }
     }
 }
 
@@ -4292,6 +4404,7 @@ mod tests {
                 page: 3,
                 overlays: Vec::new(),
                 focus: None,
+                fit_region: None,
             }],
             created_at: 1,
         };
@@ -4409,7 +4522,187 @@ mod tests {
         output.textures_delta.clear();
         assert!(fonts.contains(&fonts::ui(19.5)), "{fonts:?}");
         assert!(fonts.contains(&fonts::ui_medium(19.5)), "{fonts:?}");
-        assert!(fonts.contains(&fonts::ui_medium(25.5)), "{fonts:?}");
+        assert!(fonts.contains(&fonts::ui_medium(36.0)), "{fonts:?}");
         assert!(fonts.contains(&fonts::mono(18.0)), "{fonts:?}");
+    }
+
+    #[test]
+    fn markdown_headings_expose_real_size_hierarchy() {
+        fn collect_fonts(shape: &egui::epaint::Shape, out: &mut Vec<egui::FontId>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => {
+                    for section in &text.galley.job.sections {
+                        out.push(section.format.font_id.clone());
+                    }
+                }
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect_fonts(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let pal = theme::palette(false);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(780.0, 1600.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.set_width(780.0);
+            markdown_ui_scaled(
+                ui,
+                &pal,
+                "# One\n\n## Two\n\n### Three\n\n#### Four\n\nBody.",
+                1.0,
+            );
+        });
+        let mut fonts = Vec::new();
+        for clipped in &output.shapes {
+            collect_fonts(&clipped.shape, &mut fonts);
+        }
+        output.textures_delta.clear();
+        assert!(fonts.contains(&fonts::ui_medium(24.0)), "{fonts:?}");
+        assert!(fonts.contains(&fonts::ui_medium(20.0)), "{fonts:?}");
+        assert!(fonts.contains(&fonts::ui_medium(16.5)), "{fonts:?}");
+        assert!(fonts.contains(&fonts::ui_medium(14.5)), "{fonts:?}");
+        assert!(fonts.contains(&fonts::ui(13.0)), "{fonts:?}");
+    }
+
+    #[test]
+    fn markdown_renders_jpdf_visual_blocks_and_visible_text() {
+        let markdown = "## Diagram\n\n```jpdf-visual\n{\"kind\":\"cards\",\"title\":\"Parts\",\"items\":[{\"title\":\"Alpha\",\"body\":\"First *part*\"}]}\n```\n\nAfter.";
+        let visible = markdown_visible_text(markdown);
+        assert!(visible.contains("Diagram"), "{visible}");
+        assert!(visible.contains("Parts"), "{visible}");
+        assert!(visible.contains("Alpha"), "{visible}");
+        assert!(visible.contains("First part"), "{visible}");
+        assert!(visible.contains("After."), "{visible}");
+        assert!(!visible.contains("\"kind\""), "{visible}");
+        let pal = theme::palette(false);
+        let (rendered, _) = render_markdown_full(&pal, markdown);
+        assert!(rendered.contains("Diagram"), "{rendered}");
+        assert!(rendered.contains("Parts"), "{rendered}");
+        assert!(rendered.contains("Alpha"), "{rendered}");
+        assert!(!rendered.contains("\"kind\""), "{rendered}");
+
+        let invalid = "```jpdf-visual\n{\"kind\":\"nope\"}\n```";
+        let visible = markdown_visible_text(invalid);
+        assert!(visible.contains("\"kind\""), "{visible}");
+        let (rendered, _) = render_markdown_full(&pal, invalid);
+        assert!(rendered.contains("nope"), "{rendered}");
+    }
+
+    #[test]
+    fn parse_history_places_consumed_steer_above_the_work_run() {
+        let history = vec![
+            serde_json::json!({"role": "user", "content": "Explain."}),
+            serde_json::json!({"role": "assistant", "content": "First thought."}),
+            serde_json::json!({
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "get_outline",
+                "arguments": "{}"
+            }),
+            serde_json::json!({
+                "type": "function_call_output",
+                "call_id": "call_1",
+                "output": "outline"
+            }),
+            crate::ai::workflow::steer_user_history_item(),
+            serde_json::json!({"role": "user", "content": "Focus on chapter 2."}),
+            serde_json::json!({"role": "assistant", "content": "Final answer."}),
+            crate::ai::responses::turn_timing_item(7000),
+        ];
+        let entries = parse_history(&history);
+        assert_eq!(entries.len(), 5, "{entries:?}");
+        assert_eq!(entries[0].clone_user_text().as_deref(), Some("Explain."));
+        assert_eq!(
+            entries[1].clone_user_text().as_deref(),
+            Some("Focus on chapter 2."),
+            "the consumed steer sits above the turn's work"
+        );
+        assert!(matches!(
+            &entries[2],
+            ChatEntry::Assistant { text, .. } if text == "First thought."
+        ));
+        assert!(matches!(&entries[3], ChatEntry::ToolCall { .. }));
+        assert!(matches!(
+            &entries[4],
+            ChatEntry::Assistant {
+                text,
+                duration_ms,
+                ..
+            } if text == "Final answer." && *duration_ms == Some(7000)
+        ));
+    }
+
+    #[test]
+    fn parse_history_turns_visual_tool_images_into_transcript_entries() {
+        let history = vec![
+            serde_json::json!({"role": "user", "content": "Show the figure."}),
+            serde_json::json!({
+                "type": "function_call",
+                "call_id": "call_img",
+                "name": "show_pdf_image",
+                "arguments": "{\"page\":4,\"caption\":\"A figure\"}"
+            }),
+            serde_json::json!({
+                "type": "function_call_output",
+                "call_id": "call_img",
+                "output": [
+                    {"type": "input_text", "text": "Rendered page 4."},
+                    {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}
+                ]
+            }),
+            crate::ai::workflow::ai_image_history_item(
+                "call_img",
+                Some("A figure"),
+                Some("Page 4"),
+            ),
+            serde_json::json!({"role": "assistant", "content": "Here is the figure."}),
+        ];
+        let entries = parse_history(&history);
+        let image = entries
+            .iter()
+            .find_map(|entry| match entry {
+                ChatEntry::Image {
+                    image,
+                    caption,
+                    source,
+                } => Some((image, caption, source)),
+                _ => None,
+            })
+            .expect("visual image entry");
+        assert_eq!(image.0.media_type, "image/png");
+        assert_eq!(image.0.base64, "iVBORw0KGgo=");
+        assert_eq!(image.1.as_deref(), Some("A figure"));
+        assert_eq!(image.2.as_deref(), Some("Page 4"));
+        assert!(entries.iter().any(|entry| {
+            matches!(entry, ChatEntry::ToolCall { output_images, .. } if *output_images == 1)
+        }));
+        assert!(
+            entries
+                .iter()
+                .any(|entry| matches!(entry, ChatEntry::Assistant { text, .. } if text == "Here is the figure."))
+        );
+    }
+
+    #[test]
+    fn decode_image_supports_non_png_formats() {
+        let gif = ImageAttachment::new(
+            "pixel.gif",
+            "image/gif",
+            "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+        );
+        let decoded = decode_image(&gif).expect("gif decodes");
+        assert_eq!(decoded.resolution(), [1, 1]);
+        let unknown = ImageAttachment::new("file.bin", "image/tiff", "AAAA");
+        assert!(decode_image(&unknown).is_none());
     }
 }

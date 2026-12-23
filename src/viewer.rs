@@ -300,6 +300,8 @@ pub struct Viewer {
     pending_anchor: Option<Anchor>,
     pending_jump: Option<usize>,
     pending_reveal: Option<(usize, f32, f32)>,
+    /// Pending presentation fit: page index and normalized highlight region.
+    pending_presentation_fit: Option<(usize, Option<NormRect>)>,
     /// Pages-layout wheel/swipe accumulator (in wheel notches).
     page_wheel_accum: f32,
     zoom_settling_until: Option<Instant>,
@@ -393,6 +395,7 @@ impl Viewer {
                 None
             },
             pending_reveal: None,
+            pending_presentation_fit: None,
             page_wheel_accum: 0.0,
             zoom_settling_until: None,
             last_stage: Rect::NOTHING,
@@ -676,6 +679,7 @@ impl Viewer {
         self.pending_anchor = snapshot.pending_anchor;
         self.pending_jump = snapshot.pending_jump;
         self.pending_reveal = snapshot.pending_reveal;
+        self.pending_presentation_fit = None;
         self.last_scale = snapshot.last_scale;
         self.zoom_settling_until = None;
         self.pan_drag = None;
@@ -838,25 +842,76 @@ impl Viewer {
         }
     }
 
-    /// Navigate an AI presentation view to a slide's page. Each call
-    /// re-applies the page target deterministically and shows the page cleanly
-    /// (the slide's focus point never scrolls the page off-centre).
-    pub fn go_to_presentation_target(&mut self, page: usize, _focus: Option<NormPoint>) {
+    /// Navigate an AI presentation view to a slide's page and fit its highlight
+    /// region conservatively, with a 5% extra margin (or the whole page when the
+    /// region spans most of it). Re-applied deterministically on each change.
+    pub fn go_to_presentation_target(&mut self, page: usize, region: Option<NormRect>) {
         let target = page.clamp(1, self.page_count.max(1));
         self.page = target;
         self.workspace_page = target;
         self.transient_navigation = false;
         self.focus = None;
         self.pending_anchor = None;
+        self.pending_jump = None;
+        self.pending_reveal = None;
         self.page_wheel_accum = 0.0;
-        if self.layout == LayoutMode::Paged {
-            self.scroll = Vec2::ZERO;
-            self.pending_jump = None;
-            self.pending_reveal = None;
+        self.pending_presentation_fit = Some((target, region));
+        self.view_dirty = true;
+    }
+
+    fn apply_presentation_fit(&mut self, stage: Rect, page: usize, region: Option<NormRect>) {
+        let Some(page_index) = page.checked_sub(1).filter(|index| *index < self.page_count) else {
+            return;
+        };
+        let natural = self.info.pages[page_index];
+        let swaps = self.rotation.swapped();
+        let (dw, dh) = natural.displayed(swaps);
+        let region = region
+            .map(|rect| {
+                let rotated = rotate_rect(rect, self.rotation);
+                // Conservative fit: add 5% breathing room around the region
+                // (2.5% per side), clamped to the page.
+                let pad_x = rotated.w * 0.025;
+                let pad_y = rotated.h * 0.025;
+                let x = (rotated.x - pad_x).max(0.0);
+                let y = (rotated.y - pad_y).max(0.0);
+                let right = (rotated.right() + pad_x).min(1.0);
+                let bottom = (rotated.bottom() + pad_y).min(1.0);
+                NormRect::new(x, y, right - x, bottom - y)
+            })
+            .unwrap_or(NormRect::new(0.0, 0.0, 1.0, 1.0));
+        // A region spanning most of the page fits the whole page instead of
+        // cropping just outside its bounds.
+        let region = if region.w >= 0.92 && region.h >= 0.92 || region.w * region.h >= 0.78 {
+            NormRect::new(0.0, 0.0, 1.0, 1.0)
         } else {
-            self.pending_jump = Some(target);
-            self.pending_reveal = None;
+            region
+        };
+        let target_w = (region.w * dw).max(1.0);
+        let target_h = (region.h * dh).max(1.0);
+        let avail_w = (stage.width() - SCROLLBAR_GUTTER - 2.0 * PAGE_PAD).max(64.0);
+        let avail_h = (stage.height() - 2.0 * PAGE_PAD).max(64.0);
+        let fit = (avail_w / target_w).min(avail_h / target_h);
+        let scale = clamp_scale(fit);
+        self.zoom = ZoomMode::Custom(scale);
+        self.last_scale = scale;
+        self.zoom_settling_until = None;
+        self.layout_cache_key = None;
+        let trial = self.compute_layout(stage, Vec2::ZERO);
+        if let Some(geom) = trial.geom(page_index) {
+            let target = pos2(
+                geom.rect.min.x + (region.x + region.w * 0.5) * geom.rect.width(),
+                geom.rect.min.y + (region.y + region.h * 0.5) * geom.rect.height(),
+            );
+            let delta = target - stage.center();
+            self.scroll = vec2(
+                delta.x.clamp(0.0, trial.max_scroll.x),
+                delta.y.clamp(0.0, trial.max_scroll.y),
+            );
         }
+        self.pending_anchor = None;
+        self.pending_jump = None;
+        self.pending_reveal = None;
         self.view_dirty = true;
     }
 
@@ -1553,6 +1608,9 @@ impl Viewer {
             self.desired_pages.clear();
             self.desired_text_pages.clear();
             return false;
+        }
+        if let Some((page, region)) = self.pending_presentation_fit.take() {
+            self.apply_presentation_fit(stage, page, region);
         }
         let ppp = ctx.pixels_per_point();
 
@@ -4280,15 +4338,60 @@ mod tests {
     fn presentation_navigation_lands_on_page_without_focus_reveal_offset() {
         let mut viewer = test_viewer(5);
         viewer.zoom = ZoomMode::Height;
-        viewer.go_to_presentation_target(3, Some(crate::model::NormPoint { x: 0.51, y: 0.72 }));
+        viewer.go_to_presentation_target(3, Some(crate::model::NormRect::new(0.2, 0.2, 0.4, 0.2)));
         assert_eq!(viewer.page, 3);
         assert_eq!(viewer.workspace_page, 3);
-        assert_eq!(viewer.pending_jump, Some(3));
-        assert!(
-            viewer.pending_reveal.is_none(),
-            "slide focus must not scroll the page off-centre"
+        assert_eq!(viewer.pending_jump, None);
+        assert!(viewer.pending_reveal.is_none());
+        assert_eq!(
+            viewer.pending_presentation_fit,
+            Some((3, Some(crate::model::NormRect::new(0.2, 0.2, 0.4, 0.2))))
         );
         assert!(viewer.take_view_dirty());
+    }
+
+    #[test]
+    fn presentation_fit_zooms_to_the_region_and_centers_it() {
+        let mut viewer = test_viewer(5);
+        let stage = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 800.0));
+        let region = crate::model::NormRect::new(0.2, 0.1, 0.5, 0.2);
+        viewer.apply_presentation_fit(stage, 3, Some(region));
+        let ZoomMode::Custom(scale) = viewer.zoom else {
+            panic!("presentation fit should set a custom zoom");
+        };
+        // 5% padded region is 0.525 x 0.21 of the 612x792 page; width limits.
+        let expected_scale: f32 = (946.0_f32 / (0.525 * 612.0)).min(760.0 / (0.21 * 792.0));
+        assert!(
+            (scale - expected_scale).abs() < 0.02,
+            "{scale} vs {expected_scale}"
+        );
+        let layout = viewer.compute_layout(stage, viewer.scroll);
+        let geom = layout.geom(2).expect("page 3 geometry");
+        let target = pos2(
+            geom.rect.min.x + (region.x + region.w * 0.5) * geom.rect.width(),
+            geom.rect.min.y + (region.y + region.h * 0.5) * geom.rect.height(),
+        );
+        let delta = target - stage.center();
+        assert!(delta.length() < 3.0, "target not centered: {delta:?}");
+    }
+
+    #[test]
+    fn presentation_fit_uses_the_whole_page_for_a_page_spanning_region() {
+        let mut viewer = test_viewer(5);
+        let stage = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 800.0));
+        viewer.apply_presentation_fit(
+            stage,
+            3,
+            Some(crate::model::NormRect::new(0.02, 0.02, 0.94, 0.94)),
+        );
+        let ZoomMode::Custom(scale) = viewer.zoom else {
+            panic!("presentation fit should set a custom zoom");
+        };
+        let whole_page: f32 = (946.0_f32 / 612.0).min(760.0 / 792.0);
+        assert!(
+            (scale - whole_page).abs() < 0.02,
+            "{scale} vs whole page {whole_page}"
+        );
     }
 
     #[test]

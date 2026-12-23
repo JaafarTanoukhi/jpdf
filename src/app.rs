@@ -5,14 +5,17 @@
 //! Every colour, font, radius and measurement comes from `crate::theme` and
 //! `crate::widgets`; see `docs/UI_DESIGN.md` before adding or changing UI.
 
-use crate::ai::agent::{self, AgentBackend, AgentEvent, AgentJob, SteerMessage, UserInput};
+use crate::ai::agent::{
+    self, AgentBackend, AgentEvent, AgentJob, AgentWorkflows, SteerMessage, UserInput,
+    WorkflowSetup,
+};
 use crate::ai::chatgpt;
 use crate::ai::go_provider::{self, GoUsage};
 use crate::ai::marks::{AiMarkProposal, AiMarkProposalItem, AiMarkStatus};
 use crate::ai::models::{ModelInfo, ModelSelection, ProviderId};
 use crate::ai::overlay::OverlayMark;
 use crate::ai::pdf_worker::{PdfAttachmentError, PdfAttachmentText, PdfJob, PdfWorker};
-use crate::ai::responses::{self, FileAttachment, ImageAttachment};
+use crate::ai::responses::{self, FileAttachment, ImageAttachment, ToolResultContent};
 use crate::ai::store::{CredentialStore, ProfileStatus};
 use crate::ai::tools::{self, ToolReply};
 use crate::ai::util;
@@ -705,7 +708,77 @@ fn ai_work_entry_ui(
         ChatEntry::User { .. }
         | ChatEntry::Presentation(_)
         | ChatEntry::QuizSetup { .. }
-        | ChatEntry::QuizAttempt { .. } => {}
+        | ChatEntry::QuizAttempt { .. }
+        | ChatEntry::Image { .. } => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ai_images_ui(
+    ui: &mut Ui,
+    pal: &Palette,
+    zoom: f32,
+    entries: &[ChatEntry],
+    start: usize,
+    end: usize,
+    textures: &mut ai_ui::ImageTextureCache,
+    image_actions: &mut Vec<ImageAttachment>,
+) {
+    let ctx = ui.ctx().clone();
+    for entry in &entries[start..end] {
+        let ChatEntry::Image {
+            image,
+            caption,
+            source,
+        } = entry
+        else {
+            continue;
+        };
+        let card_w = ui.available_width().min(620.0);
+        let inner_w = (card_w - 18.0).max(100.0);
+        ui.add_space(8.0);
+        Frame::NONE
+            .fill(pal.surface_alt)
+            .stroke(Stroke::new(1.0, pal.hairline_soft))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_width(inner_w);
+                if ai_ui::paint_image_thumbnail(
+                    ui,
+                    &ctx,
+                    textures,
+                    image,
+                    inner_w,
+                    420.0 * zoom.max(1.0),
+                ) {
+                    image_actions.push(image.clone());
+                }
+                if let Some(caption) = caption.as_deref().filter(|text| !text.trim().is_empty()) {
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(caption)
+                                .font(fonts::ui_medium(12.5 * zoom))
+                                .color(pal.ink),
+                        )
+                        .wrap(),
+                    );
+                }
+                if let Some(source) = source.as_deref().filter(|text| !text.trim().is_empty()) {
+                    if caption.is_none() {
+                        ui.add_space(6.0);
+                    } else {
+                        ui.add_space(2.0);
+                    }
+                    ui.label(
+                        RichText::new(source)
+                            .font(fonts::ui(11.0 * zoom))
+                            .color(pal.muted),
+                    );
+                }
+            });
+        ui.add_space(4.0);
     }
 }
 
@@ -790,6 +863,8 @@ fn ai_assistant_turn_ui(
     mark_proposals: &[AiMarkProposal],
     mark_spawned: &HashSet<String>,
     mark_actions: &mut Vec<(String, AiMarkProposalButton)>,
+    textures: &mut ai_ui::ImageTextureCache,
+    image_actions: &mut Vec<ImageAttachment>,
     find: Option<&AiFindPaint>,
     find_reveal_entry: Option<usize>,
 ) {
@@ -823,7 +898,8 @@ fn ai_assistant_turn_ui(
                 ChatEntry::User { .. }
                 | ChatEntry::Presentation(_)
                 | ChatEntry::QuizSetup { .. }
-                | ChatEntry::QuizAttempt { .. } => false,
+                | ChatEntry::QuizAttempt { .. }
+                | ChatEntry::Image { .. } => false,
             }
         });
     if duration_ms.is_some() || has_work {
@@ -880,6 +956,7 @@ fn ai_assistant_turn_ui(
             ui.scroll_to_rect(response.response.rect, Some(Align::Center));
         }
     }
+    ai_images_ui(ui, pal, zoom, entries, start, end, textures, image_actions);
     let mut call_ids: HashSet<&str> = HashSet::new();
     for entry in &entries[start..end] {
         if let ChatEntry::ToolCall { call_id, .. } = entry {
@@ -908,6 +985,73 @@ fn ai_assistant_turn_ui(
             }
         }
     }
+    ui.add_space(8.0);
+}
+
+fn ai_queued_steer_ui(ui: &mut Ui, pal: &Palette, zoom: f32, content_w: f32, input: &UserInput) {
+    ui.add_space(8.0);
+    ui.with_layout(Layout::top_down(Align::Max), |ui| {
+        let bubble = Frame::NONE
+            .fill(pal.surface_alt)
+            .stroke(Stroke::new(1.0, pal.hairline))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_max_width((content_w * 0.78).max(200.0));
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    let text = input.text.trim();
+                    if !text.is_empty() {
+                        ai_ui::plain_text_ui_scaled(ui, text, zoom, pal.text);
+                    }
+                    if !input.images.is_empty() {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} image{}",
+                                input.images.len(),
+                                if input.images.len() == 1 { "" } else { "s" }
+                            ))
+                            .font(fonts::ui(11.5 * zoom))
+                            .color(pal.muted),
+                        );
+                    }
+                    if !input.files.is_empty() {
+                        let names = input
+                            .files
+                            .iter()
+                            .map(|file| file.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        ui.label(
+                            RichText::new(names)
+                                .font(fonts::ui(11.5 * zoom))
+                                .color(pal.muted),
+                        );
+                    }
+                });
+            });
+        let rect = bubble.response.rect;
+        let label = "Queued";
+        let galley = ui.painter().layout_no_wrap(
+            label.to_string(),
+            fonts::ui_medium(10.5 * zoom),
+            pal.muted,
+        );
+        let pad = vec2(6.0, 2.0);
+        let size = galley.size() + pad * 2.0;
+        let badge = Rect::from_min_size(
+            pos2(rect.max.x - size.x - 6.0, rect.min.y - size.y * 0.5),
+            size,
+        );
+        let painter = ui.painter().with_clip_rect(ui.clip_rect());
+        painter.rect_filled(badge, CornerRadius::same(4), pal.surface);
+        painter.rect_stroke(
+            badge.shrink(0.5),
+            CornerRadius::same(4),
+            Stroke::new(1.0, pal.hairline),
+            StrokeKind::Inside,
+        );
+        painter.galley(badge.min + pad, galley, pal.muted);
+    });
     ui.add_space(8.0);
 }
 
@@ -10879,6 +11023,11 @@ impl JpdfApp {
             }
             return;
         }
+        let conversation_id = tab.conversation_id.clone();
+        let explicit_mode = tab
+            .mention
+            .filter(|mention| mention_boundary_ok(&tab.composer_text, *mention))
+            .map(|mention| mention.kind);
         let images = tab.composer_images.clone();
         let files: Vec<FileAttachment> = tab
             .composer_files
@@ -10895,6 +11044,7 @@ impl JpdfApp {
                 images,
                 files,
             },
+            workflow: explicit_mode,
         };
         let sent = self
             .ai_tabs
@@ -10917,6 +11067,9 @@ impl JpdfApp {
             .is_some();
         if sent {
             self.ai_next_steer_id += 1;
+            if explicit_mode.is_some() {
+                self.ai_set_pending_workflow(&conversation_id, None);
+            }
             ctx.request_repaint();
         } else {
             self.set_toast(
@@ -11081,6 +11234,48 @@ impl JpdfApp {
         instructions.push_str(&tools::general_custom_instructions_prompt(
             &self.settings.ai_custom_instructions,
         ));
+        let base_instructions = instructions.clone();
+        let title_suffix = if suggest_title {
+            format!("\n\n{}", tools::title_instruction())
+        } else {
+            String::new()
+        };
+        let switch_presentation_instructions = format!(
+            "{base_instructions}{}{}{}{}",
+            tools::presentation_mode_prompt(),
+            pending_draft
+                .as_ref()
+                .map(|draft| tools::presentation_resume_prompt(&draft.title, draft.slides.len()))
+                .unwrap_or_default(),
+            tools::presentation_custom_instructions_prompt(
+                &self.settings.ai_presentation_instructions,
+            ),
+            title_suffix
+        );
+        let switch_quiz_instructions = format!(
+            "{base_instructions}{}{}{}",
+            tools::quiz_author_prompt(),
+            tools::quiz_custom_instructions_prompt(&self.settings.ai_quiz_instructions),
+            title_suffix
+        );
+        let workflow_tools = |extra: Vec<tools::ToolSpec>| -> Vec<tools::ToolSpec> {
+            let mut specs = tools::read_only_tool_specs(supports_images);
+            specs.extend(extra);
+            if suggest_title {
+                specs.push(tools::title_tool_spec());
+            }
+            specs
+        };
+        let workflows = AgentWorkflows {
+            presentation: WorkflowSetup {
+                instructions: switch_presentation_instructions,
+                tools: workflow_tools(tools::presentation_tool_specs()),
+            },
+            quiz: WorkflowSetup {
+                instructions: switch_quiz_instructions,
+                tools: workflow_tools(tools::quiz_author_tool_specs()),
+            },
+        };
         let mut extra_tools: Vec<tools::ToolSpec> = Vec::new();
         match workflow_mode {
             Some(WorkflowKind::Presentation) => {
@@ -11106,8 +11301,7 @@ impl JpdfApp {
             None => {}
         }
         if suggest_title {
-            instructions.push_str("\n\n");
-            instructions.push_str(tools::title_instruction());
+            instructions.push_str(&title_suffix);
         }
         let wake_ctx = ctx.clone();
         let job = AgentJob {
@@ -11134,6 +11328,7 @@ impl JpdfApp {
                 files,
             }),
             steer_rx: Some(steer_rx),
+            workflows: Some(workflows),
             cancel,
             events: self.ai_tx.clone(),
             wake: Arc::new(move || wake_ctx.request_repaint()),
@@ -11539,11 +11734,32 @@ impl JpdfApp {
                 conversation_id,
                 turn_id,
                 steer_id,
+                workflow,
             } => {
+                let presentation_draft = self.ai_presentation_drafts.get(&conversation_id).cloned();
                 for tab in self.ai_tabs.values_mut().filter(|tab| {
                     tab.conversation_id == conversation_id && tab.active_turn_id == Some(turn_id)
                 }) {
                     tab.pending_steers.retain(|steer| steer.id != steer_id);
+                    if let Some(kind) = workflow {
+                        let same = matches!(
+                            (&tab.workflow_turn, kind),
+                            (
+                                Some(WorkflowTurnCtx::Presentation { .. }),
+                                WorkflowKind::Presentation
+                            ) | (Some(WorkflowTurnCtx::QuizAuthor { .. }), WorkflowKind::Quiz)
+                        );
+                        if !same {
+                            tab.workflow_turn = Some(match kind {
+                                WorkflowKind::Presentation => WorkflowTurnCtx::Presentation {
+                                    draft: presentation_draft.clone(),
+                                },
+                                WorkflowKind::Quiz => WorkflowTurnCtx::QuizAuthor {
+                                    created_quiz_id: None,
+                                },
+                            });
+                        }
+                    }
                 }
             }
             AgentEvent::TitleSuggested {
@@ -12308,7 +12524,7 @@ impl JpdfApp {
         if let Some(tab_id) = reuse_tab {
             if let Some(tab) = self.tabs.get_mut(&tab_id) {
                 tab.viewer
-                    .go_to_presentation_target(slide.page, slide.focus);
+                    .go_to_presentation_target(slide.page, slide.fit_rect());
             }
             return;
         }
@@ -12336,7 +12552,7 @@ impl JpdfApp {
             initial_page: slide.page.max(1),
         };
         let mut viewer = Viewer::new(doc_rc, config);
-        viewer.go_to_presentation_target(slide.page, slide.focus);
+        viewer.go_to_presentation_target(slide.page, slide.fit_rect());
         let doc = viewer.doc.clone();
         let tab_id = self.next_tab_id;
         self.next_tab_id += 1;
@@ -12685,6 +12901,7 @@ impl JpdfApp {
             history: (*history).clone(),
             user_input: None,
             steer_rx: None,
+            workflows: None,
             cancel,
             events: self.ai_tx.clone(),
             wake: Arc::new(move || wake_ctx.request_repaint()),
@@ -13921,7 +14138,7 @@ impl JpdfApp {
                 });
             }
             "get_outline" | "search_document" | "get_page_text" | "get_page_layout"
-            | "render_page" | "render_region" => {
+            | "render_page" | "render_region" | "show_pdf_image" => {
                 let resolved = self.ai_resolve_document(&book_path, &book_title, &arguments);
                 let (path, _title, _pages, _open) = match resolved {
                     Ok(value) => value,
@@ -14002,6 +14219,44 @@ impl JpdfApp {
                             max_width,
                             reply,
                         })
+                    }
+                    "show_pdf_image" => {
+                        let Some(page) = Self::ai_arg_usize(&arguments, "page") else {
+                            let _ = reply.send(ToolReply::error("Page number is missing."));
+                            return;
+                        };
+                        let max_width =
+                            Self::ai_arg_usize(&arguments, "max_width").map(|v| v as u32);
+                        let has_region = ["x", "y", "width", "height"]
+                            .iter()
+                            .any(|key| arguments.get(*key).is_some_and(|value| !value.is_null()));
+                        if has_region {
+                            let (Some(x), Some(y), Some(width), Some(height)) = (
+                                Self::ai_arg_f32(&arguments, "x"),
+                                Self::ai_arg_f32(&arguments, "y"),
+                                Self::ai_arg_f32(&arguments, "width"),
+                                Self::ai_arg_f32(&arguments, "height"),
+                            ) else {
+                                let _ = reply.send(ToolReply::error(
+                                    "Provide all four region values x, y, width and height, or omit them to show the whole page.",
+                                ));
+                                return;
+                            };
+                            Some(PdfJob::RenderRegion {
+                                path,
+                                page,
+                                rect: NormRect::new(x, y, width, height),
+                                max_width,
+                                reply,
+                            })
+                        } else {
+                            Some(PdfJob::RenderPage {
+                                path,
+                                page,
+                                max_width,
+                                reply,
+                            })
+                        }
                     }
                     _ => None,
                 };
@@ -14808,6 +15063,44 @@ impl JpdfApp {
                 };
                 let _ = reply.send(ToolReply::text(message));
             }
+            "show_web_image" => {
+                let Some(url) = Self::ai_arg_str(&arguments, "url")
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty())
+                else {
+                    let _ = reply.send(ToolReply::error("The image URL is missing."));
+                    return;
+                };
+                let url = url.to_string();
+                let cancel = self.ai_tabs.get(&tab_id).and_then(|tab| tab.cancel.clone());
+                let reply_tx = reply.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("jpdf-ai-web-image".to_string())
+                    .spawn(move || {
+                        let tool_reply = match crate::ai::web_image::fetch(&url, cancel.as_ref()) {
+                            Ok(fetched) => ToolReply {
+                                result: ToolResultContent {
+                                    text: format!(
+                                        "Shown a {} x {} {} image from {}. The image is displayed in your reply for the user.",
+                                        fetched.width,
+                                        fetched.height,
+                                        fetched.format,
+                                        crate::ai::web_image::source_label(&url)
+                                    ),
+                                    images: vec![fetched.image],
+                                    is_error: false,
+                                },
+                            },
+                            Err(message) => ToolReply::error(message),
+                        };
+                        let _ = reply_tx.send(tool_reply);
+                    });
+                if spawned.is_err() {
+                    let _ = reply.send(ToolReply::error(
+                        "Couldn't start the image download thread.".to_string(),
+                    ));
+                }
+            }
             other => {
                 let _ = reply.send(ToolReply::error(format!("Unknown tool \"{other}\".")));
             }
@@ -15062,6 +15355,7 @@ impl JpdfApp {
             QuizStep(String, QuizCardAction),
         }
         let mut actions: Vec<Action> = Vec::new();
+        let mut ai_view_images: Vec<ImageAttachment> = Vec::new();
         let mut mark_actions: Vec<(String, AiMarkProposalButton)> = Vec::new();
 
         let composer_side = ((ui.available_width() - 780.0) * 0.5).clamp(16.0, 240.0) as i8;
@@ -15175,34 +15469,6 @@ impl JpdfApp {
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
-                        if !tab.pending_steers.is_empty() {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                                for steer in &tab.pending_steers {
-                                    Frame::NONE
-                                        .fill(pal.surface_alt)
-                                        .stroke(Stroke::new(1.0, pal.hairline_soft))
-                                        .corner_radius(CornerRadius::same(4))
-                                        .inner_margin(Margin::symmetric(8, 4))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 6.0;
-                                                ui.label(
-                                                    RichText::new("Steering")
-                                                        .font(fonts::ui_medium(11.0))
-                                                        .color(pal.muted),
-                                                );
-                                                ui.label(
-                                                    RichText::new(steer_preview(&steer.input))
-                                                        .font(fonts::ui(12.0))
-                                                        .color(pal.text),
-                                                );
-                                            });
-                                        });
-                                }
-                            });
-                            ui.add_space(6.0);
-                        }
                         if !tab.composer_images.is_empty()
                             || !tab.composer_files.is_empty()
                             || tab.pending_region.is_some()
@@ -16332,6 +16598,7 @@ impl JpdfApp {
                                                     tab.entries[index],
                                                     ChatEntry::Assistant { .. }
                                                         | ChatEntry::ToolCall { .. }
+                                                        | ChatEntry::Image { .. }
                                                 )
                                             {
                                                 index += 1;
@@ -16352,6 +16619,8 @@ impl JpdfApp {
                                                     mark_proposals,
                                                     mark_spawned,
                                                     &mut mark_actions,
+                                                    textures,
+                                                    &mut ai_view_images,
                                                     find_paint.as_ref(),
                                                     find_paint
                                                         .as_ref()
@@ -16372,6 +16641,9 @@ impl JpdfApp {
                                         live,
                                         &tab.tool_feedback,
                                     );
+                                }
+                                for steer in &tab.pending_steers {
+                                    ai_queued_steer_ui(ui, pal, zoom, content_w, &steer.input);
                                 }
                                 if let Some(error) = &tab.error {
                                     let usage_limit = tab.error_usage_limit;
@@ -16445,6 +16717,9 @@ impl JpdfApp {
             });
 
         let ctx = ui.ctx().clone();
+        for image in ai_view_images {
+            actions.push(Action::ViewImage(image));
+        }
         for (group_id, button) in mark_actions {
             self.ai_handle_mark_proposal_action(&group_id, button);
         }
@@ -23302,24 +23577,6 @@ fn composer_footer_layout_with_actions(
     layout
 }
 
-fn steer_preview(input: &UserInput) -> String {
-    let text = input.text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let source = if !text.is_empty() {
-        text
-    } else if let Some(file) = input.files.first() {
-        format!("[{}]", file.name)
-    } else if !input.images.is_empty() {
-        "[Image]".to_string()
-    } else {
-        String::new()
-    };
-    let mut preview: String = source.chars().take(72).collect();
-    if source.chars().count() > 72 {
-        preview.push('…');
-    }
-    preview
-}
-
 fn paint_composer_selector_button(
     ui: &Ui,
     pal: &Palette,
@@ -24073,6 +24330,7 @@ mod tests {
                 page: 7,
                 overlays: Vec::new(),
                 focus: None,
+                fit_region: None,
             }],
         };
         let raw = serde_json::to_string(&draft).unwrap();
@@ -26056,6 +26314,8 @@ mod tests {
                         proposals,
                         spawned,
                         &mut actions,
+                        &mut ai_ui::ImageTextureCache::default(),
+                        &mut Vec::new(),
                         None,
                         None,
                     );
@@ -26098,5 +26358,54 @@ mod tests {
         let (_, texts) = run(&other_tool, std::slice::from_ref(&proposal), &spawned);
         assert!(!texts.iter().any(|text| text == "Confirm AI Marks"));
         assert!(!texts.iter().any(|text| text == "View changes"));
+    }
+
+    #[test]
+    fn queued_steer_bubble_renders_text_and_badge() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let pal = crate::theme::palette(false);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(800.0, 500.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.set_width(700.0);
+            ai_queued_steer_ui(
+                ui,
+                &pal,
+                1.0,
+                700.0,
+                &UserInput {
+                    text: "Focus on chapter 2.".to_string(),
+                    images: Vec::new(),
+                    files: Vec::new(),
+                },
+            );
+        });
+        fn collect(shape: &egui::epaint::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => texts.push(text.galley.job.text.clone()),
+                egui::epaint::Shape::Vec(list) => {
+                    for child in list {
+                        collect(child, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut texts);
+        }
+        output.textures_delta.clear();
+        assert!(
+            texts.iter().any(|text| text == "Focus on chapter 2."),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "Queued"), "{texts:?}");
     }
 }

@@ -17,6 +17,7 @@ use super::responses::{
 };
 use super::store::CredentialStore;
 use super::tools::{self, ToolReply, ToolSpec};
+use super::workflow::WorkflowKind;
 use crate::http::CancelToken;
 
 #[derive(Clone, Debug)]
@@ -32,6 +33,22 @@ pub struct UserInput {
 pub struct SteerMessage {
     pub id: u64,
     pub input: UserInput,
+    /// Explicit workflow mention selected when the steer was sent.
+    pub workflow: Option<WorkflowKind>,
+}
+
+/// Complete model runtime configuration for a workflow mode, used when a
+/// mid-turn steer switches the active turn into `@presentation` or `@quiz`.
+#[derive(Clone)]
+pub struct WorkflowSetup {
+    pub instructions: String,
+    pub tools: Vec<ToolSpec>,
+}
+
+#[derive(Clone)]
+pub struct AgentWorkflows {
+    pub presentation: WorkflowSetup,
+    pub quiz: WorkflowSetup,
 }
 
 pub struct AgentBackend {
@@ -65,6 +82,8 @@ pub struct AgentJob {
     pub user_input: Option<UserInput>,
     /// Mid-turn steering inbox (visible turns only); checked at step boundaries.
     pub steer_rx: Option<Receiver<SteerMessage>>,
+    /// Runtime configurations a steering mention can switch to.
+    pub workflows: Option<AgentWorkflows>,
     pub cancel: CancelToken,
     pub events: Sender<AgentEvent>,
     pub wake: Arc<dyn Fn() + Send + Sync>,
@@ -123,6 +142,7 @@ pub enum AgentEvent {
         conversation_id: String,
         turn_id: u64,
         steer_id: u64,
+        workflow: Option<WorkflowKind>,
     },
     Completed {
         conversation_id: String,
@@ -405,12 +425,28 @@ fn append_pending_steers(
     steer_rx: &Option<Receiver<SteerMessage>>,
     history: &mut Vec<Value>,
     sink: &EventSink<'_>,
+    instructions: &mut String,
+    tool_specs: &mut Vec<ToolSpec>,
+    available: &mut HashSet<&'static str>,
+    workflows: Option<&AgentWorkflows>,
 ) -> bool {
     let Some(rx) = steer_rx else {
         return false;
     };
     let mut added = false;
     while let Ok(steer) = rx.try_recv() {
+        if let Some(kind) = steer.workflow
+            && let Some(workflows) = workflows
+        {
+            let setup = match kind {
+                WorkflowKind::Presentation => &workflows.presentation,
+                WorkflowKind::Quiz => &workflows.quiz,
+            };
+            *instructions = setup.instructions.clone();
+            *tool_specs = setup.tools.clone();
+            *available = tool_specs.iter().map(|tool| tool.name).collect();
+        }
+        history.push(super::workflow::steer_user_history_item());
         history.push(responses::user_input_item(
             &steer.input.text,
             &steer.input.images,
@@ -420,6 +456,7 @@ fn append_pending_steers(
             conversation_id: sink.conversation_id.to_string(),
             turn_id: sink.turn_id,
             steer_id: steer.id,
+            workflow: steer.workflow,
         });
         added = true;
     }
@@ -436,7 +473,7 @@ pub fn run(job: AgentJob) {
         conversation_id,
         backend,
         session_id,
-        instructions,
+        mut instructions,
         supports_images,
         suggest_title,
         extra_tools,
@@ -444,6 +481,7 @@ pub fn run(job: AgentJob) {
         mut history,
         user_input,
         steer_rx,
+        workflows,
         cancel,
         events,
         wake,
@@ -488,7 +526,7 @@ pub fn run(job: AgentJob) {
     if suggest_title {
         tool_specs.push(tools::title_tool_spec());
     }
-    let available: HashSet<&'static str> = tool_specs.iter().map(|tool| tool.name).collect();
+    let mut available: HashSet<&'static str> = tool_specs.iter().map(|tool| tool.name).collect();
     let mut title_emitted = false;
 
     loop {
@@ -496,7 +534,15 @@ pub fn run(job: AgentJob) {
             sink.cancelled();
             return;
         }
-        let _ = append_pending_steers(&steer_rx, &mut history, &sink);
+        let _ = append_pending_steers(
+            &steer_rx,
+            &mut history,
+            &sink,
+            &mut instructions,
+            &mut tool_specs,
+            &mut available,
+            workflows.as_ref(),
+        );
         let config = match resolve_request(&backend, &session_id) {
             Ok(config) => config,
             Err(error) => {
@@ -601,7 +647,15 @@ pub fn run(job: AgentJob) {
             return;
         }
         if tool_calls.is_empty() {
-            if append_pending_steers(&steer_rx, &mut history, &sink) {
+            if append_pending_steers(
+                &steer_rx,
+                &mut history,
+                &sink,
+                &mut instructions,
+                &mut tool_specs,
+                &mut available,
+                workflows.as_ref(),
+            ) {
                 continue;
             }
             if suggest_title && !title_emitted && !cancel.is_cancelled() {
@@ -664,6 +718,18 @@ pub fn run(job: AgentJob) {
                 &call.call_id,
                 &reply.result,
             ));
+            if tools::is_visual_tool(&call.name)
+                && !reply.result.is_error
+                && !reply.result.images.is_empty()
+            {
+                let arguments: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+                let (caption, source) = tools::visual_image_metadata(&call.name, &arguments);
+                history.push(super::workflow::ai_image_history_item(
+                    &call.call_id,
+                    caption.as_deref(),
+                    source.as_deref(),
+                ));
+            }
             // If cancel arrived while the tool was running, answer the remaining calls too.
             if cancel.is_cancelled() {
                 cancelled_during_tools = true;
@@ -856,6 +922,7 @@ mod tests {
                 }],
             }),
             steer_rx: None,
+            workflows: None,
             cancel,
             events: tx,
             wake: Arc::new(|| {}),
@@ -976,6 +1043,7 @@ mod tests {
                 files: Vec::new(),
             }),
             steer_rx: None,
+            workflows: None,
             cancel: CancelToken::new(),
             events: tx,
             wake: Arc::new(|| {}),
@@ -1058,6 +1126,7 @@ mod tests {
                 files: Vec::new(),
             }),
             steer_rx: Some(steer_rx),
+            workflows: None,
             cancel: CancelToken::new(),
             events: tx,
             wake: Arc::new(|| {}),
@@ -1077,6 +1146,7 @@ mod tests {
                                 images: Vec::new(),
                                 files: Vec::new(),
                             },
+                            workflow: None,
                         })
                         .unwrap();
                     reply.send(ToolReply::text("outline")).unwrap();
@@ -1147,6 +1217,7 @@ mod tests {
                 files: Vec::new(),
             }),
             steer_rx: None,
+            workflows: None,
             cancel,
             events: tx,
             wake: Arc::new(|| {}),
@@ -1234,6 +1305,7 @@ mod tests {
                 files: Vec::new(),
             }),
             steer_rx: None,
+            workflows: None,
             cancel,
             events: tx,
             wake: Arc::new(|| {}),
@@ -1324,6 +1396,7 @@ mod tests {
                 files: Vec::new(),
             }),
             steer_rx: None,
+            workflows: None,
             cancel: cancel.clone(),
             events: tx,
             wake: Arc::new(|| {}),
@@ -1404,6 +1477,7 @@ mod tests {
                 files: Vec::new(),
             }),
             steer_rx: None,
+            workflows: None,
             cancel: CancelToken::new(),
             events: tx,
             wake: Arc::new(|| {}),
@@ -1500,6 +1574,7 @@ mod tests {
                 files: Vec::new(),
             }),
             steer_rx: None,
+            workflows: None,
             cancel: CancelToken::new(),
             events: tx,
             wake: Arc::new(|| {}),
@@ -1550,5 +1625,237 @@ mod tests {
         assert!(without_images.contains("get_page_text"));
         assert!(!without_images.contains("render_page"));
         assert!(!without_images.contains("render_region"));
+    }
+
+    #[test]
+    fn steer_workflow_mention_switches_instructions_and_tools() {
+        let first = sse_completed(serde_json::json!({
+            "id": "resp_w1",
+            "status": "completed",
+            "output": [
+                {"type": "function_call", "id": "fc_w", "call_id": "call_w", "name": "get_outline", "arguments": "{}"}
+            ]
+        }));
+        let second = sse_completed(serde_json::json!({
+            "id": "resp_w2",
+            "status": "completed",
+            "output": [
+                {"type": "message", "id": "msg_w", "role": "assistant", "content": [{"type": "output_text", "text": "Switched into presentation mode."}]}
+            ]
+        }));
+        let server = MockServer::start(vec![first, second]);
+        let (store, dir) = temp_store("steer-workflow");
+        let (tx, rx) = mpsc::channel();
+        let (steer_tx, steer_rx) = mpsc::channel();
+        let mut presentation_tools = tools::read_only_tool_specs(false);
+        presentation_tools.extend(tools::presentation_tool_specs());
+        let mut quiz_tools = tools::read_only_tool_specs(false);
+        quiz_tools.extend(tools::quiz_author_tool_specs());
+        let workflows = AgentWorkflows {
+            presentation: WorkflowSetup {
+                instructions: "PRESENTATION MODE INSTRUCTIONS".to_string(),
+                tools: presentation_tools,
+            },
+            quiz: WorkflowSetup {
+                instructions: "QUIZ MODE INSTRUCTIONS".to_string(),
+                tools: quiz_tools,
+            },
+        };
+        let job = AgentJob {
+            turn_id: 11,
+            conversation_id: "conv_workflow_steer".to_string(),
+            backend: AgentBackend {
+                provider: ProviderId::OpenCodeGo,
+                model: "test-model".to_string(),
+                reasoning_effort: String::new(),
+                store,
+                chatgpt_endpoints: None,
+                go_url_override: Some(server.url.clone()),
+            },
+            session_id: "ses_test".to_string(),
+            instructions: "BASE INSTRUCTIONS".to_string(),
+            supports_images: false,
+            suggest_title: false,
+            extra_tools: Vec::new(),
+            read_only_pdf_tools: true,
+            history: Vec::new(),
+            user_input: Some(UserInput {
+                text: "Explain the book.".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+            }),
+            steer_rx: Some(steer_rx),
+            workflows: Some(workflows),
+            cancel: CancelToken::new(),
+            events: tx,
+            wake: Arc::new(|| {}),
+        };
+        let worker = std::thread::spawn(move || run(job));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut consumed = None;
+        let mut completed = false;
+        let mut last_history = Vec::new();
+        while Instant::now() < deadline && !completed {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(AgentEvent::ToolRequest { reply, .. }) => {
+                    steer_tx
+                        .send(SteerMessage {
+                            id: 9,
+                            input: UserInput {
+                                text: "@presentation make slides".to_string(),
+                                images: Vec::new(),
+                                files: Vec::new(),
+                            },
+                            workflow: Some(WorkflowKind::Presentation),
+                        })
+                        .unwrap();
+                    reply.send(ToolReply::text("outline")).unwrap();
+                }
+                Ok(AgentEvent::SteerConsumed {
+                    steer_id, workflow, ..
+                }) => consumed = Some((steer_id, workflow)),
+                Ok(AgentEvent::HistoryUpdated { history, .. }) => last_history = history,
+                Ok(AgentEvent::Completed { .. }) => completed = true,
+                Ok(AgentEvent::Failed { message, .. }) => panic!("agent failed: {message}"),
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        worker.join().unwrap();
+        assert!(completed, "steered workflow turn should finish");
+        assert_eq!(consumed, Some((9, Some(WorkflowKind::Presentation))));
+        assert!(
+            last_history
+                .iter()
+                .any(|item| item.get("type").and_then(Value::as_str)
+                    == Some(crate::ai::workflow::STEER_USER_ITEM_TYPE)),
+            "history: {last_history:?}"
+        );
+        let bodies = server.finish();
+        assert_eq!(bodies.len(), 2);
+        let first_body: Value = serde_json::from_str(&bodies[0]).unwrap();
+        let first_tools = first_body["tools"].to_string();
+        assert!(!first_tools.contains("presentation_start"), "{first_tools}");
+        let second_body: Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert_eq!(
+            second_body["instructions"],
+            "PRESENTATION MODE INSTRUCTIONS"
+        );
+        let second_tools = second_body["tools"].to_string();
+        assert!(
+            second_tools.contains("presentation_start"),
+            "{second_tools}"
+        );
+        assert!(
+            second_body["input"]
+                .to_string()
+                .contains("@presentation make slides")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn visual_tool_appends_local_image_marker_and_strips_it_from_provider_input() {
+        let first = sse_completed(serde_json::json!({
+            "id": "resp_v1",
+            "status": "completed",
+            "output": [
+                {"type": "function_call", "id": "fc_v", "call_id": "call_img", "name": "show_pdf_image", "arguments": "{\"page\":5,\"caption\":\"A figure\"}"}
+            ]
+        }));
+        let second = sse_completed(serde_json::json!({
+            "id": "resp_v2",
+            "status": "completed",
+            "output": [
+                {"type": "message", "id": "msg_v", "role": "assistant", "content": [{"type": "output_text", "text": "Here is the figure."}]}
+            ]
+        }));
+        let server = MockServer::start(vec![first, second]);
+        let (store, dir) = temp_store("visual-marker");
+        let (tx, rx) = mpsc::channel();
+        let job = AgentJob {
+            turn_id: 12,
+            conversation_id: "conv_visual".to_string(),
+            backend: AgentBackend {
+                provider: ProviderId::OpenCodeGo,
+                model: "test-model".to_string(),
+                reasoning_effort: String::new(),
+                store,
+                chatgpt_endpoints: None,
+                go_url_override: Some(server.url.clone()),
+            },
+            session_id: "ses_test".to_string(),
+            instructions: "Be helpful.".to_string(),
+            supports_images: true,
+            suggest_title: false,
+            extra_tools: Vec::new(),
+            read_only_pdf_tools: false,
+            history: Vec::new(),
+            user_input: Some(UserInput {
+                text: "Show the figure on page 5.".to_string(),
+                images: Vec::new(),
+                files: Vec::new(),
+            }),
+            steer_rx: None,
+            workflows: None,
+            cancel: CancelToken::new(),
+            events: tx,
+            wake: Arc::new(|| {}),
+        };
+        let worker = std::thread::spawn(move || run(job));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut completed = false;
+        let mut last_history = Vec::new();
+        while Instant::now() < deadline && !completed {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(AgentEvent::ToolRequest { reply, .. }) => {
+                    reply
+                        .send(ToolReply {
+                            result: responses::ToolResultContent {
+                                text: "Rendered page 5.".to_string(),
+                                images: vec![responses::ImageAttachment::new(
+                                    "page-5.png",
+                                    "image/png",
+                                    "iVBORw0KGgo=",
+                                )],
+                                is_error: false,
+                            },
+                        })
+                        .unwrap();
+                }
+                Ok(AgentEvent::HistoryUpdated { history, .. }) => last_history = history,
+                Ok(AgentEvent::Completed { .. }) => completed = true,
+                Ok(AgentEvent::Failed { message, .. }) => panic!("agent failed: {message}"),
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        worker.join().unwrap();
+        assert!(completed);
+        let marker = last_history
+            .iter()
+            .find(|item| {
+                item.get("type").and_then(Value::as_str)
+                    == Some(crate::ai::workflow::AI_IMAGE_ITEM_TYPE)
+            })
+            .expect("visual marker in history");
+        assert_eq!(marker["call_id"], "call_img");
+        assert_eq!(marker["caption"], "A figure");
+        assert_eq!(marker["source"], "Page 5");
+        assert!(last_history.iter().any(|item| {
+            item.get("type").and_then(Value::as_str) == Some("function_call_output")
+                && item["output"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(|part| part["type"] == "input_image"))
+        }));
+        let bodies = server.finish();
+        assert_eq!(bodies.len(), 2);
+        let second_body: Value = serde_json::from_str(&bodies[1]).unwrap();
+        let input = second_body["input"].to_string();
+        assert!(!input.contains("jpdf_ai_image"), "{input}");
+        assert!(input.contains("function_call_output"), "{input}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

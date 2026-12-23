@@ -2199,4 +2199,24 @@ mod tests {
         );
         assert_eq!(output["output"], "Error: Page 99 is out of range.");
     }
+
+    #[test]
+    fn prepare_input_strips_ai_image_markers() {
+        let history = vec![
+            user_input_item("Show page 2", &[], &[]),
+            crate::ai::workflow::ai_image_history_item(
+                "call_img",
+                Some("A figure"),
+                Some("Page 2"),
+            ),
+        ];
+        let prepared = prepare_input(&history, true);
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(prepared[0]["content"], "Show page 2");
+        assert!(
+            !prepared
+                .iter()
+                .any(|item| item["type"] == crate::ai::workflow::AI_IMAGE_ITEM_TYPE)
+        );
+    }
 }
