@@ -1224,6 +1224,8 @@ struct PendingPresentationBatch {
     tab_id: TabId,
     reply: Sender<ToolReply>,
     receiver: Receiver<Vec<Result<PresentationSlide, String>>>,
+    /// `None` appends slides; `Some(index)` replaces that 0-based slide.
+    replace_index: Option<usize>,
 }
 
 struct PendingQuizQuestion {
@@ -13482,37 +13484,71 @@ impl JpdfApp {
                         ));
                         continue;
                     };
+                    let replace_index = pending.replace_index;
                     let mut errors = Vec::new();
                     let mut slides = Vec::new();
                     for (offset, result) in results.into_iter().enumerate() {
                         match result {
                             Ok(slide) => slides.push(slide),
-                            Err(message) => errors
-                                .push(format!("Slide {}: {message}", current_len + offset + 1)),
+                            Err(message) => {
+                                let slide_number = replace_index
+                                    .map(|index| index + 1)
+                                    .unwrap_or(current_len + offset + 1);
+                                errors.push(format!("Slide {slide_number}: {message}"));
+                            }
                         }
                     }
                     let mut saved_draft = None;
                     if !errors.is_empty() {
+                        let prefix = if replace_index.is_some() {
+                            "Slide was not updated. Fix it and call presentation_update_slide again:"
+                        } else {
+                            "Slides were not added. Fix these and call presentation_add_slides again:"
+                        };
                         let _ = pending.reply.send(ToolReply::error(format!(
-                            "Slides were not added. Fix these and call presentation_add_slides again:\n- {}",
+                            "{prefix}\n- {}",
                             errors.join("\n- ")
                         )));
                     } else if let Some(tab) = self.ai_tabs.get_mut(&pending.tab_id)
                         && let Some(WorkflowTurnCtx::Presentation { draft: Some(draft) }) =
                             tab.workflow_turn.as_mut()
                     {
-                        let first = draft.slides.len() + 1;
-                        let last = first + slides.len() - 1;
-                        draft.slides.extend(slides);
-                        saved_draft = Some((tab.conversation_id.clone(), draft.clone()));
-                        let range = if first == last {
-                            format!("slide {first}")
+                        let outcome = if let Some(replace_index) = replace_index {
+                            if let Some(slot) = draft.slides.get_mut(replace_index)
+                                && let Some(slide) = slides.into_iter().next()
+                            {
+                                *slot = slide;
+                                Ok(format!(
+                                    "Updated slide {} (total {} slides).",
+                                    replace_index + 1,
+                                    draft.slides.len()
+                                ))
+                            } else {
+                                Err("The slide number is out of range.".to_string())
+                            }
                         } else {
-                            format!("slides {first}-{last}")
+                            let first = draft.slides.len() + 1;
+                            let last = first + slides.len() - 1;
+                            draft.slides.extend(slides);
+                            let range = if first == last {
+                                format!("slide {first}")
+                            } else {
+                                format!("slides {first}-{last}")
+                            };
+                            Ok(format!(
+                                "Added {range} (total {} slides).",
+                                draft.slides.len()
+                            ))
                         };
-                        let summary =
-                            format!("Added {range} (total {} slides).", draft.slides.len());
-                        let _ = pending.reply.send(ToolReply::text(summary));
+                        match outcome {
+                            Ok(summary) => {
+                                saved_draft = Some((tab.conversation_id.clone(), draft.clone()));
+                                let _ = pending.reply.send(ToolReply::text(summary));
+                            }
+                            Err(message) => {
+                                let _ = pending.reply.send(ToolReply::error(message));
+                            }
+                        }
                     } else {
                         let _ = pending.reply.send(ToolReply::error(
                             "The presentation draft is no longer active.",
@@ -13708,8 +13744,8 @@ impl JpdfApp {
                     Err(message) => ToolReply::error(message),
                 });
             }
-            "get_outline" | "search_document" | "get_page_text" | "render_page"
-            | "render_region" => {
+            "get_outline" | "search_document" | "get_page_text" | "get_page_layout"
+            | "render_page" | "render_region" => {
                 let resolved = self.ai_resolve_document(&book_path, &book_title, &arguments);
                 let (path, _title, _pages, _open) = match resolved {
                     Ok(value) => value,
@@ -13743,6 +13779,13 @@ impl JpdfApp {
                             return;
                         };
                         Some(PdfJob::PageText { path, page, reply })
+                    }
+                    "get_page_layout" => {
+                        let Some(page) = Self::ai_arg_usize(&arguments, "page") else {
+                            let _ = reply.send(ToolReply::error("Page number is missing."));
+                            return;
+                        };
+                        Some(PdfJob::PageLayout { path, page, reply })
                     }
                     "render_page" => {
                         let Some(page) = Self::ai_arg_usize(&arguments, "page") else {
@@ -14210,6 +14253,60 @@ impl JpdfApp {
                         tab_id,
                         reply,
                         receiver: rx,
+                        replace_index: None,
+                    });
+            }
+            "presentation_update_slide" => {
+                let (document_path, slide_count) = {
+                    let Some(tab) = self.ai_tabs.get(&tab_id) else {
+                        let _ =
+                            reply.send(ToolReply::error("The AI conversation is no longer open."));
+                        return;
+                    };
+                    match &tab.workflow_turn {
+                        Some(WorkflowTurnCtx::Presentation { draft: Some(draft) }) => {
+                            (draft.document_path.clone(), draft.slides.len())
+                        }
+                        Some(WorkflowTurnCtx::Presentation { draft: None }) => {
+                            let _ = reply.send(ToolReply::error(
+                                "Call presentation_start before updating slides.",
+                            ));
+                            return;
+                        }
+                        _ => {
+                            let _ = reply.send(ToolReply::error(
+                                "presentation_update_slide is only available in a @presentation turn.",
+                            ));
+                            return;
+                        }
+                    }
+                };
+                let (slide_number, slide) = match workflow::parse_presentation_update(&arguments) {
+                    Ok(value) => value,
+                    Err(message) => {
+                        let _ = reply.send(ToolReply::error(message));
+                        return;
+                    }
+                };
+                if slide_number > slide_count {
+                    let _ = reply.send(ToolReply::error(format!(
+                        "Slide {slide_number} is out of range (the draft has {slide_count} slide{}).",
+                        if slide_count == 1 { "" } else { "s" }
+                    )));
+                    return;
+                }
+                let (tx, rx) = mpsc::channel();
+                self.ai_pdf.request(PdfJob::ResolveSlides {
+                    path: document_path,
+                    slides: vec![slide],
+                    reply: tx,
+                });
+                self.ai_pending_slide_batches
+                    .push(PendingPresentationBatch {
+                        tab_id,
+                        reply,
+                        receiver: rx,
+                        replace_index: Some(slide_number - 1),
                     });
             }
             "presentation_finish" => {

@@ -839,9 +839,11 @@ all-caps); concrete numerals for page counts.
     - Presentation card: deck title, "Slide N of M · Page P" (or "Finished ·
       Page P"), optional slide title, Markdown explanation and footer Previous
       / Next (Done on the last slide; Replay + Previous after finishing).
+      Text highlights and focus are resolved from exact `get_page_layout`
+      block/line IDs; freeform rectangles are only for non-text regions.
       In-progress presentation drafts are persisted after every accepted slide
-      batch and resumed on the next message after a failed/cancelled turn or
-      restart.
+      batch or `presentation_update_slide` replacement and resumed on the next
+      message after a failed/cancelled turn or restart.
     - Quiz setup card: title + "Quiz", scope/instructions Markdown and the
       always-visible Primary "Start quiz" button. The backend creates the first
       attempt when the authoring turn ends and starts question 1 as a hidden

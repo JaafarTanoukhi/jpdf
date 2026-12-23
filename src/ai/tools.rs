@@ -104,7 +104,17 @@ pub fn tool_specs(supports_images: bool) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "get_page_text",
-            description: "Extract the text layer of a page. Prefer this for text-only models or when you only need wording; use render_page or render_region when layout, equations or diagrams matter.",
+            description: "Extract the text layer of a page. Prefer this for text-only models or when you only need wording; use render_page or render_region when layout, equations or diagrams matter, and get_page_layout when you need exact block/line boxes for presentation targets.",
+            parameters: json!({
+                "type": "object",
+                "properties": {"page": page_property(), "document": doc_property()},
+                "required": ["page"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "get_page_layout",
+            description: "Return a page's text blocks and lines with stable target IDs (p<page>:bN for blocks, p<page>:lN for lines), exact normalized bounding boxes (x, y, width, height) and text. Use these IDs for presentation highlights and focus instead of estimating coordinates from rendered images.",
             parameters: json!({
                 "type": "object",
                 "properties": {"page": page_property(), "document": doc_property()},
@@ -237,6 +247,7 @@ pub const MAX_GENERATED_TITLE_CHARS: usize = 60;
 
 pub const PRESENTATION_START_TOOL: &str = "presentation_start";
 pub const PRESENTATION_ADD_SLIDES_TOOL: &str = "presentation_add_slides";
+pub const PRESENTATION_UPDATE_SLIDE_TOOL: &str = "presentation_update_slide";
 pub const PRESENTATION_FINISH_TOOL: &str = "presentation_finish";
 pub const QUIZ_CREATE_TOOL: &str = "quiz_create";
 pub const QUIZ_ASK_QUESTION_TOOL: &str = "quiz_ask_question";
@@ -269,6 +280,7 @@ pub fn is_hidden_tool(name: &str) -> bool {
         name,
         PRESENTATION_START_TOOL
             | PRESENTATION_ADD_SLIDES_TOOL
+            | PRESENTATION_UPDATE_SLIDE_TOOL
             | PRESENTATION_FINISH_TOOL
             | QUIZ_CREATE_TOOL
             | QUIZ_ASK_QUESTION_TOOL
@@ -276,17 +288,94 @@ pub fn is_hidden_tool(name: &str) -> bool {
     )
 }
 
-fn slide_rect_schema(description: &str) -> Value {
+pub fn presentation_slide_schema(include_slide_number: bool) -> Value {
+    let mut properties = serde_json::Map::new();
+    if include_slide_number {
+        properties.insert(
+            "slide".to_string(),
+            json!({"type": "integer", "description": "1-based slide number to replace."}),
+        );
+    }
+    properties.insert(
+        "title".to_string(),
+        json!({"type": "string", "description": "Optional short slide heading."}),
+    );
+    properties.insert(
+        "explanation".to_string(),
+        json!({"type": "string", "description": "The scoped chat explanation for this slide. Markdown and LaTeX math are supported."}),
+    );
+    properties.insert(
+        "page".to_string(),
+        json!({"type": "integer", "description": "1-based page number to show."}),
+    );
+    properties.insert(
+        "focus".to_string(),
+        json!({"type": "string", "description": "Optional block or line ID from get_page_layout to center on (defaults to the first highlight or rectangle)."}),
+    );
+    properties.insert(
+        "highlights".to_string(),
+        json!({
+            "type": "array",
+            "description": "Text highlights. Each item lists block/line IDs returned by get_page_layout for this slide's page, e.g. {\"targets\":[\"p53:b2\"]} or {\"targets\":[\"p53:l8\",\"p53:l9\"]}. Block IDs highlight every line in the block.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "targets": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string", "description": "A p<page>:bN block ID or p<page>:lN line ID from get_page_layout."}
+                    }
+                },
+                "required": ["targets"],
+                "additionalProperties": false
+            }
+        }),
+    );
+    properties.insert(
+        "rectangles".to_string(),
+        json!({
+            "type": "array",
+            "description": "Optional freeform framed regions for equations, figures or diagrams that are not plain text.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "number", "description": "Left edge as a fraction (0 to 1) of the page width."},
+                    "y": {"type": "number", "description": "Top edge as a fraction (0 to 1) of the page height."},
+                    "width": {"type": "number", "description": "Width as a fraction (0 to 1) of the page width."},
+                    "height": {"type": "number", "description": "Height as a fraction (0 to 1) of the page height."},
+                    "label": {"type": "string", "description": "Optional short label shown with the rectangle."}
+                },
+                "required": ["x", "y", "width", "height"],
+                "additionalProperties": false
+            }
+        }),
+    );
+    properties.insert(
+        "notes".to_string(),
+        json!({
+            "type": "array",
+            "description": "Short temporary note cards on this page. Without x/y they are placed beside the first highlight.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Short note text."},
+                    "x": {"type": "number", "description": "Optional left position as a fraction (0 to 1) of the page width."},
+                    "y": {"type": "number", "description": "Optional top position as a fraction (0 to 1) of the page height."}
+                },
+                "required": ["text"],
+                "additionalProperties": false
+            }
+        }),
+    );
+    let required = if include_slide_number {
+        json!(["slide", "explanation", "page"])
+    } else {
+        json!(["explanation", "page"])
+    };
     json!({
         "type": "object",
-        "description": description,
-        "properties": {
-            "x": {"type": "number", "description": "Left edge as a fraction (0 to 1) of the page width."},
-            "y": {"type": "number", "description": "Top edge as a fraction (0 to 1) of the page height."},
-            "width": {"type": "number", "description": "Width as a fraction (0 to 1) of the page width."},
-            "height": {"type": "number", "description": "Height as a fraction (0 to 1) of the page height."}
-        },
-        "required": ["x", "y", "width", "height"],
+        "properties": properties,
+        "required": required,
         "additionalProperties": false
     })
 }
@@ -296,7 +385,7 @@ pub fn presentation_tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: PRESENTATION_START_TOOL,
-            description: "Start building an AI presentation. The deck plays back as guided slides: each slide opens its page in a temporary AI tab with overlays while its explanation appears in the chat. Call this first, add slides 1-3 at a time with presentation_add_slides, then call presentation_finish.",
+            description: "Start building an AI presentation. The deck plays back as guided slides: each slide opens its page in a temporary AI tab with overlays while its explanation appears in the chat. Call this first, inspect pages with get_page_layout, add slides with presentation_add_slides, then call presentation_finish.",
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -309,7 +398,7 @@ pub fn presentation_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: PRESENTATION_ADD_SLIDES_TOOL,
-            description: "Append 1 to 4 slides to the presentation draft. Prefer batches of 1-3 slides. Each slide shows one page of the chosen PDF with highlights/rectangles/notes and its explanation in the chat. Each slide replaces the previous slide's overlays.",
+            description: "Append 1 to 4 slides to the presentation draft. Prefer batches of 1-3 slides. Highlights and focus must use block/line IDs returned by get_page_layout for the slide's page; use rectangles only for non-text regions like figures or equations. Each slide shows one page of the chosen PDF with overlays and its explanation in the chat. Each slide replaces the previous slide's overlays.",
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -318,67 +407,17 @@ pub fn presentation_tool_specs() -> Vec<ToolSpec> {
                         "description": "Slides to append, in order (1 to 4 per call).",
                         "minItems": 1,
                         "maxItems": 4,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "title": {"type": "string", "description": "Optional short slide heading."},
-                                "explanation": {"type": "string", "description": "The scoped chat explanation for this slide. Markdown and LaTeX math are supported."},
-                                "page": {"type": "integer", "description": "1-based page number to show."},
-                                "focus": slide_rect_schema("Optional region to center the viewer on when this slide opens (defaults to the first highlight or rectangle)."),
-                                "highlights": {
-                                    "type": "array",
-                                    "description": "Temporary highlights on this page. Use either an exact text phrase from the page (text) or a rectangle (x, y, width, height as fractions of the page).",
-                                    "items": {
-                                        "type": "object",
-                                        "properties": {
-                                            "text": {"type": "string", "description": "Exact text phrase on the page to highlight."},
-                                            "x": {"type": "number", "description": "Left edge as a fraction (0 to 1) of the page width."},
-                                            "y": {"type": "number", "description": "Top edge as a fraction (0 to 1) of the page height."},
-                                            "width": {"type": "number", "description": "Width as a fraction (0 to 1) of the page width."},
-                                            "height": {"type": "number", "description": "Height as a fraction (0 to 1) of the page height."}
-                                        },
-                                        "additionalProperties": false
-                                    }
-                                },
-                                "rectangles": {
-                                    "type": "array",
-                                    "description": "Optional framed regions (equations, figures, diagrams).",
-                                    "items": {
-                                        "type": "object",
-                                        "properties": {
-                                            "x": {"type": "number", "description": "Left edge as a fraction (0 to 1) of the page width."},
-                                            "y": {"type": "number", "description": "Top edge as a fraction (0 to 1) of the page height."},
-                                            "width": {"type": "number", "description": "Width as a fraction (0 to 1) of the page width."},
-                                            "height": {"type": "number", "description": "Height as a fraction (0 to 1) of the page height."},
-                                            "label": {"type": "string", "description": "Optional short label shown with the rectangle."}
-                                        },
-                                        "required": ["x", "y", "width", "height"],
-                                        "additionalProperties": false
-                                    }
-                                },
-                                "notes": {
-                                    "type": "array",
-                                    "description": "Short temporary note cards on this page. Without x/y they are placed beside the first highlight.",
-                                    "items": {
-                                        "type": "object",
-                                        "properties": {
-                                            "text": {"type": "string", "description": "Short note text."},
-                                            "x": {"type": "number", "description": "Optional left position as a fraction (0 to 1) of the page width."},
-                                            "y": {"type": "number", "description": "Optional top position as a fraction (0 to 1) of the page height."}
-                                        },
-                                        "required": ["text"],
-                                        "additionalProperties": false
-                                    }
-                                }
-                            },
-                            "required": ["explanation", "page"],
-                            "additionalProperties": false
-                        }
+                        "items": presentation_slide_schema(false)
                     }
                 },
                 "required": ["slides"],
                 "additionalProperties": false
             }),
+        },
+        ToolSpec {
+            name: PRESENTATION_UPDATE_SLIDE_TOOL,
+            description: "Replace one existing draft slide (1-based slide number) with corrected content, page, targets, overlays or explanation. Use this after checking a slide instead of appending a duplicate.",
+            parameters: presentation_slide_schema(true),
         },
         ToolSpec {
             name: PRESENTATION_FINISH_TOOL,
@@ -516,9 +555,10 @@ pub fn quiz_custom_instructions_prompt(text: &str) -> String {
 pub fn presentation_mode_prompt() -> &'static str {
     "\n\n## Active workflow: @presentation\n\
      The user selected the @presentation workflow. Build a guided presentation from a PDF that is currently open in the workspace. Never present a library-only PDF that isn't open in a workspace tab. In this workflow the viewer navigation and overlay tools are not offered; use only the read-only PDF tools and the presentation tools.\n\
-     - First inspect what you need (search_document, get_page_text, render_page/render_region) so page numbers, wording and equations are exact.\n\
+     - First inspect what you need (search_document, get_page_text, get_page_layout, render_page/render_region) so page numbers, wording and equations are exact. Call get_page_layout for every page whose text you want to highlight or focus: its block/line IDs resolve to exact text boxes.\n\
      - Call presentation_start with a short title and the open PDF title if the conversation's book isn't the right one.\n\
-     - Then call presentation_add_slides in small batches (1-3 slides per call, never more than 4). Use as many slides as the question truly needs and optimize for the clearest, most digestible explanation possible: one idea per slide, a short scoped explanation in the chat, and a page with highlights/rectangles/notes that direct attention. Highlight exact phrases from the page when possible (you can verify the text with get_page_text); otherwise frame regions as rectangles. Place notes so they don't cover the content being discussed. Each slide replaces the previous slide's overlays.\n\
+     - Then call presentation_add_slides in small batches (1-3 slides per call, never more than 4). Use as many slides as the question truly needs and optimize for the clearest, most digestible explanation possible: one idea per slide, a short scoped explanation in the chat, and a page with highlights/rectangles/notes that direct attention. Build highlights and focus from get_page_layout block/line IDs (never guess text coordinates from a rendered image); use rectangles only for non-text regions such as figures or equations. Place notes so they don't cover the content being discussed. Each slide replaces the previous slide's overlays.\n\
+     - Use presentation_update_slide to replace an existing slide when a target, explanation or overlay needs correcting.\n\
      - Call presentation_finish when the deck is complete. The presentation tab opens when your turn ends.\n\
      - If a tool reports invalid data, fix it and retry; never silently skip a slide. If the request is too vague to choose a sensible topic or book, ask one brief clarifying question without calling tools."
 }
@@ -613,6 +653,7 @@ mod title_tests {
             assert!(!names.contains(&removed), "{removed} should be removed");
         }
         assert!(names.contains(&"get_page_text"));
+        assert!(names.contains(&"get_page_layout"));
         assert!(names.contains(&"render_region"));
         let all = tool_specs(true);
         let all_names: Vec<&str> = all.iter().map(|tool| tool.name).collect();
@@ -630,8 +671,22 @@ mod title_tests {
         assert!(is_mark_creation_tool("add_note"));
         assert!(!is_mark_creation_tool("navigate_to_page"));
         assert!(is_hidden_tool(PRESENTATION_ADD_SLIDES_TOOL));
+        assert!(is_hidden_tool(PRESENTATION_UPDATE_SLIDE_TOOL));
         assert!(is_hidden_tool(QUIZ_RECORD_GRADE_TOOL));
         assert!(!is_hidden_tool("get_page_text"));
+        let presentation: Vec<&str> = presentation_tool_specs()
+            .iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert_eq!(
+            presentation,
+            vec![
+                PRESENTATION_START_TOOL,
+                PRESENTATION_ADD_SLIDES_TOOL,
+                PRESENTATION_UPDATE_SLIDE_TOOL,
+                PRESENTATION_FINISH_TOOL
+            ]
+        );
     }
 
     #[test]

@@ -18,11 +18,12 @@ use super::overlay::{OverlayKind, OverlayMark};
 use super::responses::{ImageAttachment, ToolResultContent};
 use super::tools::{ToolReply, ToolReplySender};
 use super::workflow::{PresentationSlide, SlideInput};
-use crate::engine::text::{TextPage, extract_text};
+use crate::engine::text::{PageRect, TextPage, extract_text};
 use crate::engine::{PageInfo, render_target};
 use crate::model::{NormPoint, NormRect, clamp_to_page};
 
 const MAX_TEXT_CHARS: usize = 24_000;
+const MAX_LAYOUT_CHARS: usize = 24_000;
 const MAX_OUTLINE_ENTRIES: usize = 300;
 const MAX_RENDER_DIM: u32 = 4096;
 const MAX_RENDER_PIXELS: u64 = 12_000_000;
@@ -53,6 +54,11 @@ pub enum PdfJob {
         reply: ToolReplySender,
     },
     PageText {
+        path: String,
+        page: usize,
+        reply: ToolReplySender,
+    },
+    PageLayout {
         path: String,
         page: usize,
         reply: ToolReplySender,
@@ -114,6 +120,10 @@ impl PdfJob {
             }
             PdfJob::PageText { path, page, reply } => {
                 let result = job_page_text(cache, &path, page);
+                let _ = reply.send(result);
+            }
+            PdfJob::PageLayout { path, page, reply } => {
+                let result = job_page_layout(cache, &path, page);
                 let _ = reply.send(result);
             }
             PdfJob::RenderPage {
@@ -345,6 +355,309 @@ fn job_page_text(cache: &mut WorkerCache, path: &str, page: usize) -> ToolReply 
         "Page {page} text ({:.0} x {:.0} pt):\n{text}",
         text_page.width, text_page.height
     ))
+}
+
+#[derive(Clone, Debug)]
+struct LayoutLine {
+    rect: NormRect,
+    text: String,
+}
+
+#[derive(Clone, Debug)]
+struct LayoutBlock {
+    /// Indices into `PageLayout::lines`.
+    lines: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct PageLayout {
+    page: usize,
+    lines: Vec<LayoutLine>,
+    blocks: Vec<LayoutBlock>,
+}
+
+impl PageLayout {
+    fn line_id(&self, index: usize) -> String {
+        format!("p{}:l{}", self.page, index + 1)
+    }
+
+    fn block_id(&self, index: usize) -> String {
+        format!("p{}:b{}", self.page, index + 1)
+    }
+
+    fn block_rect(&self, block: &LayoutBlock) -> NormRect {
+        union_rects(block.lines.iter().map(|index| self.lines[*index].rect))
+    }
+
+    fn target_lines(&self, target: &str) -> Result<Vec<usize>, String> {
+        let target = target.trim();
+        let prefix = format!("p{}:", self.page);
+        let Some(rest) = target.strip_prefix(&prefix) else {
+            return Err(format!(
+                "Unknown target \"{target}\" for page {}. Use an ID returned by get_page_layout({}).",
+                self.page, self.page
+            ));
+        };
+        if let Some(number) = rest.strip_prefix('l') {
+            if let Ok(number) = number.parse::<usize>()
+                && number >= 1
+                && number <= self.lines.len()
+            {
+                return Ok(vec![number - 1]);
+            }
+        } else if let Some(number) = rest.strip_prefix('b')
+            && let Ok(number) = number.parse::<usize>()
+            && number >= 1
+            && number <= self.blocks.len()
+        {
+            return Ok(self.blocks[number - 1].lines.clone());
+        }
+        Err(format!(
+            "Unknown target \"{target}\" for page {}. Use an ID returned by get_page_layout({}).",
+            self.page, self.page
+        ))
+    }
+
+    fn target_rects(&self, targets: &[String]) -> Result<Vec<NormRect>, String> {
+        let mut rects = Vec::new();
+        for target in targets {
+            for line_index in self.target_lines(target)? {
+                let rect = self.lines[line_index].rect;
+                if !rects.contains(&rect) {
+                    rects.push(rect);
+                }
+            }
+        }
+        if rects.is_empty() {
+            return Err(format!(
+                "No text targets were given for page {}.",
+                self.page
+            ));
+        }
+        Ok(rects)
+    }
+
+    fn target_rect(&self, target: &str) -> Result<NormRect, String> {
+        let rects = self.target_rects(std::slice::from_ref(&target.to_string()))?;
+        Ok(union_rects(rects.into_iter()))
+    }
+}
+
+fn union_rects(mut rects: impl Iterator<Item = NormRect>) -> NormRect {
+    let first = rects.next().expect("at least one rectangle");
+    rects.fold(first, NormRect::union)
+}
+
+struct LineBuilder {
+    rect: PageRect,
+    text: String,
+    last_visible: Option<(PageRect, f32, f32)>,
+    last_was_space: bool,
+}
+
+fn finish_line(builder: LineBuilder, width: f32, height: f32, out: &mut Vec<LayoutLine>) {
+    let text = builder.text.trim().to_string();
+    if text.is_empty() {
+        return;
+    }
+    let width = width.max(1.0);
+    let height = height.max(1.0);
+    let rect = NormRect::new(
+        builder.rect.x0 / width,
+        builder.rect.y0 / height,
+        builder.rect.width() / width,
+        builder.rect.height() / height,
+    );
+    if let Some(rect) = clamp_to_page(rect) {
+        out.push(LayoutLine { rect, text });
+    }
+}
+
+fn build_page_layout(page: usize, text_page: &TextPage) -> PageLayout {
+    let mut lines: Vec<LayoutLine> = Vec::new();
+    let mut current: Option<LineBuilder> = None;
+    for index in 0..text_page.len() {
+        let glyph = &text_page.glyphs[index];
+        let glyph_text = text_page.glyph_text(index);
+        let Some(rect) = glyph.rect() else {
+            if let Some(cur) = current.as_mut() {
+                for ch in glyph_text.chars() {
+                    if ch.is_whitespace() && !cur.last_was_space && !cur.text.is_empty() {
+                        cur.text.push(' ');
+                        cur.last_was_space = true;
+                    }
+                }
+            }
+            continue;
+        };
+        let em = glyph.em.max(1.0);
+        let should_break = current
+            .as_ref()
+            .and_then(|cur| cur.last_visible)
+            .is_some_and(|(prev_rect, prev_baseline, prev_em)| {
+                let line_tol = 0.45 * prev_em.max(em);
+                let gap = (rect.x0 - prev_rect.x1).max(prev_rect.x0 - rect.x1);
+                (glyph.baseline_y - prev_baseline).abs() > line_tol || gap > 6.0 * prev_em.max(em)
+            });
+        if should_break && let Some(cur) = current.take() {
+            finish_line(cur, text_page.width, text_page.height, &mut lines);
+        }
+        let cur = current.get_or_insert_with(|| LineBuilder {
+            rect,
+            text: String::new(),
+            last_visible: None,
+            last_was_space: true,
+        });
+        if let Some((prev_rect, _, prev_em)) = cur.last_visible {
+            let gap = (rect.x0 - prev_rect.x1).max(prev_rect.x0 - rect.x1);
+            let glyph_starts_space = glyph_text.chars().next().is_some_and(char::is_whitespace);
+            if gap > 0.25 * prev_em.min(em)
+                && !cur.last_was_space
+                && !cur.text.is_empty()
+                && !glyph_starts_space
+            {
+                cur.text.push(' ');
+                cur.last_was_space = true;
+            }
+        }
+        for ch in glyph_text.chars() {
+            if ch.is_whitespace() {
+                if !cur.last_was_space && !cur.text.is_empty() {
+                    cur.text.push(' ');
+                    cur.last_was_space = true;
+                }
+            } else {
+                cur.text.push(ch);
+                cur.last_was_space = false;
+            }
+        }
+        cur.rect = cur.rect.union(rect);
+        cur.last_visible = Some((rect, glyph.baseline_y, em));
+    }
+    if let Some(cur) = current {
+        finish_line(cur, text_page.width, text_page.height, &mut lines);
+    }
+
+    let mut gaps: Vec<f32> = lines
+        .windows(2)
+        .map(|pair| pair[1].rect.y - pair[0].rect.bottom())
+        .filter(|gap| *gap >= 0.0)
+        .collect();
+    gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median_gap = gaps.get(gaps.len() / 2).copied().unwrap_or(0.0);
+    let max_block_gap = (median_gap * 2.2).max(0.004);
+    let mut blocks: Vec<LayoutBlock> = Vec::new();
+    for (line_index, line) in lines.iter().enumerate() {
+        let attach = blocks.last().and_then(|block| {
+            let prev_index = *block.lines.last()?;
+            let prev = &lines[prev_index];
+            let height = prev.rect.h.max(line.rect.h).max(0.004);
+            let gap = line.rect.y - prev.rect.bottom();
+            let overlap =
+                (prev.rect.right().min(line.rect.right()) - prev.rect.x.max(line.rect.x)).max(0.0);
+            let min_width = prev.rect.w.min(line.rect.w).max(0.001);
+            (gap >= -0.35 * height
+                && gap <= 0.8 * height
+                && gap <= max_block_gap
+                && overlap / min_width >= 0.45)
+                .then_some(())
+        });
+        if attach.is_some() {
+            if let Some(block) = blocks.last_mut() {
+                block.lines.push(line_index);
+            }
+        } else {
+            blocks.push(LayoutBlock {
+                lines: vec![line_index],
+            });
+        }
+    }
+    PageLayout {
+        page,
+        lines,
+        blocks,
+    }
+}
+
+fn page_layout(
+    cache: &mut WorkerCache,
+    path: &str,
+    page: usize,
+) -> Result<(Arc<TextPage>, PageLayout), String> {
+    cache.ensure_pdf(path)?;
+    let WorkerCache { pdf, text, .. } = cache;
+    let pdf = pdf.as_ref().expect("cached PDF");
+    let index = page_index(pdf, page)?;
+    let Some(text_page) = text.get(pdf, index) else {
+        return Err(format!("Page {page} couldn't be read."));
+    };
+    let layout = build_page_layout(page, &text_page);
+    Ok((text_page, layout))
+}
+
+fn job_page_layout(cache: &mut WorkerCache, path: &str, page: usize) -> ToolReply {
+    let (text_page, layout) = match page_layout(cache, path, page) {
+        Ok(value) => value,
+        Err(message) => return ToolReply::error(message),
+    };
+    if layout.lines.is_empty() {
+        return ToolReply::text(format!(
+            "Page {page} has no extractable text layer. Use rectangles for figures or regions on this page."
+        ));
+    }
+    let mut out = format!(
+        "Page {page} layout ({:.0} x {:.0} pt). Use these exact IDs in presentation highlights and focus:\n",
+        text_page.width, text_page.height
+    );
+    let mut truncated = false;
+    for (block_index, block) in layout.blocks.iter().enumerate() {
+        let rect = layout.block_rect(block);
+        let first = layout.line_id(block.lines[0]);
+        let last = layout.line_id(*block.lines.last().unwrap_or(&block.lines[0]));
+        let block_line = if first == last {
+            format!("line {first}")
+        } else {
+            format!("lines {first}-{last}")
+        };
+        let header = format!(
+            "{}  x={:.4} y={:.4} w={:.4} h={:.4}  {block_line}\n",
+            layout.block_id(block_index),
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h
+        );
+        if out.chars().count() + header.chars().count() > MAX_LAYOUT_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push_str(&header);
+        for line_index in &block.lines {
+            let line = &layout.lines[*line_index];
+            let text = line.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let line_text = format!(
+                "  {}  x={:.4} y={:.4} w={:.4} h={:.4}  \"{}\"\n",
+                layout.line_id(*line_index),
+                line.rect.x,
+                line.rect.y,
+                line.rect.w,
+                line.rect.h,
+                text
+            );
+            if out.chars().count() + line_text.chars().count() > MAX_LAYOUT_CHARS {
+                truncated = true;
+                break;
+            }
+            out.push_str(&line_text);
+        }
+        if truncated {
+            break;
+        }
+    }
+    if truncated {
+        out.push_str("[layout truncated]\n");
+    }
+    ToolReply::text(out)
 }
 
 fn extract_attachment_text_with_limits(
@@ -706,51 +1019,44 @@ fn resolve_one_slide(
     cache: &mut WorkerCache,
     input: &SlideInput,
 ) -> Result<PresentationSlide, String> {
-    let index = {
-        let pdf = cache
-            .pdf
+    let needs_layout = input.focus.is_some() || !input.highlights.is_empty();
+    let layout = if needs_layout {
+        let WorkerCache { pdf, text, .. } = &mut *cache;
+        let pdf = pdf
             .as_ref()
             .ok_or_else(|| "The PDF couldn't be opened.".to_string())?;
-        page_index(pdf, input.page)?
-    };
-    let mut overlays = Vec::new();
-    let mut focus_rect: Option<NormRect> = input.focus;
-    for highlight in &input.highlights {
-        if let Some(text) = &highlight.text {
-            let rects = {
-                let pdf = cache
-                    .pdf
-                    .as_ref()
-                    .ok_or_else(|| "The PDF couldn't be opened.".to_string())?;
-                let Some(text_page) = cache.text.get(pdf, index) else {
-                    return Err(format!("Page {} couldn't be read.", input.page));
-                };
-                if text_page.is_empty() {
-                    return Err(format!(
-                        "Page {} has no text layer to highlight. Frame the region with a rectangle instead.",
-                        input.page
-                    ));
-                }
-                highlight_text_rects(&text_page, input.page, text)?
-            };
-            if focus_rect.is_none()
-                && let Some(first) = rects.first()
-            {
-                focus_rect = Some(*first);
-            }
-            overlays.push(OverlayMark {
-                page: input.page,
-                kind: OverlayKind::Highlight { rects },
-            });
-        } else if let Some(rect) = highlight.rect {
-            if focus_rect.is_none() {
-                focus_rect = Some(rect);
-            }
-            overlays.push(OverlayMark {
-                page: input.page,
-                kind: OverlayKind::Highlight { rects: vec![rect] },
-            });
+        let index = page_index(pdf, input.page)?;
+        let Some(text_page) = text.get(pdf, index) else {
+            return Err(format!("Page {} couldn't be read.", input.page));
+        };
+        let layout = build_page_layout(input.page, &text_page);
+        if layout.lines.is_empty() {
+            return Err(format!(
+                "Page {} has no extractable text layer. Use rectangles for figures or regions instead.",
+                input.page
+            ));
         }
+        Some(layout)
+    } else {
+        None
+    };
+    let layout = layout.as_ref();
+    let mut overlays = Vec::new();
+    let mut focus_rect: Option<NormRect> = None;
+    if let Some(target) = &input.focus {
+        let layout = layout.expect("layout for focus target");
+        focus_rect = Some(layout.target_rect(target)?);
+    }
+    for highlight in &input.highlights {
+        let layout = layout.expect("layout for highlight targets");
+        let rects = layout.target_rects(&highlight.targets)?;
+        if focus_rect.is_none() {
+            focus_rect = Some(union_rects(rects.iter().copied()));
+        }
+        overlays.push(OverlayMark {
+            page: input.page,
+            kind: OverlayKind::Highlight { rects },
+        });
     }
     for rectangle in &input.rectangles {
         if focus_rect.is_none() {
@@ -1144,6 +1450,20 @@ mod tests {
         ])
     }
 
+    fn layout_pdf() -> Vec<u8> {
+        let content = "BT /F1 12 Tf 20 360 Td (First line) Tj 0 -15 Td (Second line) Tj 0 -40 Td (Another block) Tj ET";
+        build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_string(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+        ])
+    }
+
     fn temp_pdf(name: &str, bytes: &[u8]) -> String {
         let path = std::env::temp_dir().join(format!(
             "jpdf-ai-pdf-{name}-{}-{}.pdf",
@@ -1201,9 +1521,40 @@ mod tests {
     }
 
     #[test]
-    fn resolves_presentation_slides_and_renders_quiz_images() {
-        let path = temp_pdf("workflow", &sample_pdf());
+    fn provides_exact_layout_targets_for_slides() {
+        let path = temp_pdf("layout", &layout_pdf());
         let mut cache = WorkerCache::new();
+        let reply = job_page_layout(&mut cache, &path, 1);
+        assert!(!reply.result.is_error, "{}", reply.result.text);
+        for expected in [
+            "p1:b1",
+            "p1:l1",
+            "p1:l2",
+            "p1:b2",
+            "p1:l3",
+            "First line",
+            "Another block",
+        ] {
+            assert!(
+                reply.result.text.contains(expected),
+                "{}",
+                reply.result.text
+            );
+        }
+        let (_, layout) = page_layout(&mut cache, &path, 1).unwrap();
+        assert_eq!(layout.blocks.len(), 2);
+        assert_eq!(layout.blocks[0].lines, vec![0, 1]);
+        assert_eq!(layout.blocks[1].lines, vec![2]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn resolves_presentation_slides_and_renders_quiz_images() {
+        let path = temp_pdf("workflow", &layout_pdf());
+        let mut cache = WorkerCache::new();
+        let (_, layout) = page_layout(&mut cache, &path, 1).unwrap();
+        let block_rects = layout.target_rects(&["p1:b1".to_string()]).unwrap();
+        let line_rect = layout.target_rects(&["p1:l3".to_string()]).unwrap();
         let slides = vec![
             crate::ai::workflow::SlideInput {
                 title: Some("Intro".to_string()),
@@ -1212,12 +1563,10 @@ mod tests {
                 focus: None,
                 highlights: vec![
                     crate::ai::workflow::SlideHighlightInput {
-                        text: Some("Hello PDF".to_string()),
-                        rect: None,
+                        targets: vec!["p1:b1".to_string()],
                     },
                     crate::ai::workflow::SlideHighlightInput {
-                        text: None,
-                        rect: Some(NormRect::new(0.1, 0.1, 0.4, 0.1)),
+                        targets: vec!["p1:l3".to_string()],
                     },
                 ],
                 rectangles: vec![crate::ai::workflow::SlideRectInput {
@@ -1232,8 +1581,8 @@ mod tests {
             crate::ai::workflow::SlideInput {
                 title: None,
                 explanation: "Second page.".to_string(),
-                page: 2,
-                focus: Some(NormRect::new(0.2, 0.2, 0.2, 0.2)),
+                page: 1,
+                focus: Some("p1:l3".to_string()),
                 highlights: vec![],
                 rectangles: vec![],
                 notes: vec![],
@@ -1246,27 +1595,45 @@ mod tests {
         assert_eq!(first.overlays.len(), 4);
         assert!(first.focus.is_some());
         match &first.overlays[0].kind {
-            OverlayKind::Highlight { rects } => assert!(!rects.is_empty()),
+            OverlayKind::Highlight { rects } => assert_eq!(rects, &block_rects),
             other => panic!("unexpected first overlay {other:?}"),
+        }
+        match &first.overlays[1].kind {
+            OverlayKind::Highlight { rects } => assert_eq!(rects, &line_rect),
+            other => panic!("unexpected second overlay {other:?}"),
         }
         let second = results[1].as_ref().unwrap();
         let focus = second.focus.unwrap();
-        assert!((focus.x - 0.3).abs() < 0.001);
-        assert!((focus.y - 0.3).abs() < 0.001);
+        let expected = line_rect[0];
+        assert!((focus.x - (expected.x + expected.w * 0.5)).abs() < 0.0001);
+        assert!((focus.y - (expected.y + expected.h * 0.5)).abs() < 0.0001);
 
         let bad = vec![crate::ai::workflow::SlideInput {
             title: None,
-            explanation: "Missing phrase.".to_string(),
+            explanation: "Missing target.".to_string(),
             page: 1,
             focus: None,
             highlights: vec![crate::ai::workflow::SlideHighlightInput {
-                text: Some("not on the page".to_string()),
-                rect: None,
+                targets: vec!["p1:l99".to_string()],
             }],
             rectangles: vec![],
             notes: vec![],
         }];
-        assert!(job_resolve_slides(&mut cache, &path, &bad)[0].is_err());
+        let bad_results = job_resolve_slides(&mut cache, &path, &bad);
+        let error = bad_results[0].as_ref().unwrap_err();
+        assert!(error.contains("Unknown target"), "{error}");
+        let wrong_page = vec![crate::ai::workflow::SlideInput {
+            title: None,
+            explanation: "Wrong page target.".to_string(),
+            page: 1,
+            focus: None,
+            highlights: vec![crate::ai::workflow::SlideHighlightInput {
+                targets: vec!["p2:l1".to_string()],
+            }],
+            rectangles: vec![],
+            notes: vec![],
+        }];
+        assert!(job_resolve_slides(&mut cache, &path, &wrong_page)[0].is_err());
 
         let full = job_render_quiz_image(&mut cache, &path, 1, None, 800).unwrap();
         assert_eq!(full.media_type, "image/png");
@@ -1274,7 +1641,7 @@ mod tests {
         let crop = job_render_quiz_image(
             &mut cache,
             &path,
-            2,
+            1,
             Some(NormRect::new(0.0, 0.0, 0.5, 0.5)),
             800,
         )

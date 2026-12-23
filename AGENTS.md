@@ -102,7 +102,7 @@ checkout.
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo check --all-targets          # must finish with 0 warnings
-cargo test -- --test-threads=1     # 236 tests: 220 lib + 7 engine + 6 perf + 3 real books
+cargo test -- --test-threads=1     # 237 tests: 221 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 8 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -548,7 +548,7 @@ render through Markdown too; raw `U+FF5C` is normalized to `|`. Optional Segoe
 UI Symbol fallback covers Unicode math symbols. Tools are PDF-only plus the first-turn-only hidden
 `set_conversation_title` naming tool:
 `list_open_documents`, `get_document_info`, `get_outline`, `search_document`,
-`get_page_text`, `get_selection`, `get_marks`, `navigate_to_page` (transient:
+`get_page_text`, `get_page_layout`, `get_selection`, `get_marks`, `navigate_to_page` (transient:
 changes only the live viewer `page`; never updates `workspace_page`,
 `workspace.json`, remembered book layouts or saved reading progress), `add_highlight`
 (real highlight over an exact text phrase; color from the 5-color highlight palette,
@@ -637,15 +637,23 @@ next user reply continues it (until output is produced, an explicit mention
 overrides it, or the conversation is deleted). Chat tabs, workspace tabs,
 splits, pop-outs, deferred drafts and the title tool are unchanged.
 
-**`@presentation`:** the model builds a deck incrementally through hidden
+**`@presentation`:** `get_page_layout(page)` returns deterministic paragraph
+blocks and lines built from `TextPage` glyph boxes: page-prefixed IDs
+(`p<page>:bN` / `p<page>:lN`), exact normalized bounds and text. The model
+builds a deck incrementally through hidden
 tools `presentation_start` (title + optional open-workspace PDF; never a
 library-only book), `presentation_add_slides` (1–4 slides per call; there is no
 tool-round cap; each slide has a Markdown/LaTeX chat explanation, a 1-based
-page, optional focus/rectangles, highlights by exact text phrase or normalized
-rect and notes; text highlights are resolved/validated on the background
-`PdfWorker` via `PdfJob::ResolveSlides`, which also clamps geometry and places
-default note positions and the focus point; invalid text/geometry returns a
-clear tool error so the model retries) and `presentation_finish`. The in-progress
+page, optional focus target ID, highlights with `targets` arrays of
+`get_page_layout` block/line IDs, freeform `rectangles` only for non-text
+figures/equations, and notes; `PdfJob::ResolveSlides` resolves targets to exact
+glyph line rectangles, validates IDs/page prefixes, clamps geometry, derives
+focus from explicit target or first highlight/rectangle, and places default
+notes; invalid targets return a clear tool error), `presentation_update_slide`
+(replace an existing draft slide by 1-based slide number with the same clean
+schema, so mistakes can be corrected instead of appended as duplicates) and
+`presentation_finish`. There is no legacy phrase/rect highlight path for
+presentation slides. The in-progress
 `PresentationDraft` is persisted incrementally in `ai_workflow_state`
 (`presentation_draft`) after `presentation_start` and every accepted slide
 batch, so a failed/cancelled turn or app restart doesn't lose slides: the next
@@ -889,7 +897,7 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/widgets.rs` | Standard components: `button`, `icon_button`, `rail_button`, `toolbar_button`, `segmented`, `scroll_layout_switch` (split Scroll button + direction dropdown), `switch`, `swatch_dot`, `menu_item`, `check_item`, `popover_frame`, `paint_truncated`, `paint_clamped`, width helpers. |
 | `src/icons.rs` | 24-unit vector icons painted with egui shapes (includes `Crown` for main tabs, `Robot` for the AI presentation tab and `AcademicCap` for the quiz loading indicator). Add new icons here (update `Icon::COUNT`). |
 | `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates, AI, and the AI providers subpage); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing; `+` starts a fresh unsaved AI chat tab on AI panes or opens the PDF picker on PDF tabs), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon for PDF panes; conversation-title top bar with AI transcript zoom and a quiet AI status bar on AI panes), AI chat UI/compact composer, click-to-view image lightbox modal, searchable conversations popover, deferred draft conversations + AI title tool, duplicate-tab sync, multi-kind attachment pipeline and chips, conversation lifecycle, agent-event and PDF-tool dispatch, modals; open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
-| `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction, attached-file block headers + persistence markers, local workflow item stripping/hidden prompt conversion), `agent.rs` (background turn loop with no artificial tool-round limit + tool round-trips, hidden first-turn title tool/event, extra workflow tools), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/render/highlight worker, presentation slide resolver and quiz image renderer + attachment text extraction), `tools.rs` (PDF tool schemas/prompt, title tool + sanitizer, presentation/quiz workflow tool schemas and prompts, custom instruction prompt helpers), `marks.rs` (persisted AI mark proposal groups and statuses), `workflow.rs` (presentation/quiz state structs, history marker types, workflow argument parsers and tests), `overlay.rs` (presentation slide overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
+| `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction, attached-file block headers + persistence markers, local workflow item stripping/hidden prompt conversion), `agent.rs` (background turn loop with no artificial tool-round limit + tool round-trips, hidden first-turn title tool/event, extra workflow tools), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/layout-target/render/highlight worker, presentation slide target resolver and quiz image renderer + attachment text extraction), `tools.rs` (PDF tool schemas/prompt, title tool + sanitizer, presentation/quiz workflow tool schemas and prompts, custom instruction prompt helpers), `marks.rs` (persisted AI mark proposal groups and statuses), `workflow.rs` (presentation/quiz state structs, history marker types, workflow argument parsers and tests), `overlay.rs` (presentation slide overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
 | `src/ai_workflow_ui.rs` | `@presentation` and `@quiz` transcript cards (presentation Previous/Next/Done/Replay card, permanent Start quiz setup card, interactive quiz attempt card with inline Markdown/math option rows, instant local MC grading, Skip, Try again / Show answer / per-choice review, Previous/Next/Finish quiz, collapsed one-row finished summary + View Attempt/Hide attempt review, robot+academic-cap loading animation) plus `QuizInputDraft`. |
 | `src/ai_ui.rs` | AI transcript parser (`parse_history`, splitting attached-file blocks into chips, workflow cards and hidden turns, structurally suppressing assistant prose on workflow-card turns while keeping reasoning/tool work logs, stripping DSML), inline/block Markdown + LaTeX math renderer (nested emphasis/escapes/links/code/lists/quotes/tables/centered math/wrap-anywhere), plain-text wrapper for user answers, background PNG decode + bounded LRU thumbnail texture cache with clickable thumbnails, model picker row, tool-name formatting. |
 | `src/find.rs` | Browser-style find: floating find bar UI, global find state (focused tab or visible tabs when unfocused), PDF text corpus/match tracking, AI visible-message matching, PDF/AI highlight helpers, matcher utilities and tests. |

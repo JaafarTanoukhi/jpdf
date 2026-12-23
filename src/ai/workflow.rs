@@ -149,8 +149,8 @@ pub const MAX_NOTES_PER_SLIDE: usize = 4;
 
 #[derive(Clone, Debug)]
 pub struct SlideHighlightInput {
-    pub text: Option<String>,
-    pub rect: Option<NormRect>,
+    /// IDs from `get_page_layout` (`p<page>:bN` blocks or `p<page>:lN` lines).
+    pub targets: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -170,7 +170,8 @@ pub struct SlideInput {
     pub title: Option<String>,
     pub explanation: String,
     pub page: usize,
-    pub focus: Option<NormRect>,
+    /// Optional `get_page_layout` target ID used to center the slide.
+    pub focus: Option<String>,
     pub highlights: Vec<SlideHighlightInput>,
     pub rectangles: Vec<SlideRectInput>,
     pub notes: Vec<SlideNoteInput>,
@@ -210,6 +211,147 @@ fn parse_rect(value: &Value, what: &str) -> Result<NormRect, String> {
         .ok_or_else(|| format!("{what} is empty or outside the page."))
 }
 
+fn parse_targets(value: &Value, what: &str) -> Result<Vec<String>, String> {
+    let Some(items) = value.as_array() else {
+        return Err(format!("{what} needs a non-empty \"targets\" array."));
+    };
+    if items.is_empty() {
+        return Err(format!("{what} needs at least one target ID."));
+    }
+    let mut targets = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(target) = item
+            .as_str()
+            .map(str::trim)
+            .filter(|target| !target.is_empty())
+        else {
+            return Err(format!(
+                "{what} targets must be non-empty IDs returned by get_page_layout."
+            ));
+        };
+        targets.push(target.to_string());
+    }
+    Ok(targets)
+}
+
+fn parse_slide(value: &Value, label: &str) -> Result<SlideInput, String> {
+    if !value.is_object() {
+        return Err(format!("{label} must be an object."));
+    }
+    let Some(explanation) = arg_str(value, "explanation")
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    else {
+        return Err(format!("{label} needs a non-empty \"explanation\"."));
+    };
+    let Some(page) = arg_usize(value, "page").filter(|page| *page >= 1) else {
+        return Err(format!("{label} needs a 1-based \"page\" number."));
+    };
+    let title = arg_str(value, "title")
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+    let focus = match value.get("focus") {
+        Some(Value::Null) | None => None,
+        Some(Value::String(target)) => {
+            let target = target.trim();
+            if target.is_empty() {
+                return Err(format!(
+                    "{label} focus needs a target ID returned by get_page_layout."
+                ));
+            }
+            Some(target.to_string())
+        }
+        Some(_) => {
+            return Err(format!(
+                "{label} focus must be a block or line ID from get_page_layout."
+            ));
+        }
+    };
+    let mut highlights = Vec::new();
+    if let Some(items) = value.get("highlights").and_then(Value::as_array) {
+        if items.len() > MAX_HIGHLIGHTS_PER_SLIDE {
+            return Err(format!(
+                "{label} has too many highlights (at most {MAX_HIGHLIGHTS_PER_SLIDE})."
+            ));
+        }
+        for (item_index, item) in items.iter().enumerate() {
+            let what = format!("{label} highlight {}", item_index + 1);
+            let Some(targets_value) = item.get("targets") else {
+                return Err(format!(
+                    "{what} needs \"targets\" with IDs returned by get_page_layout."
+                ));
+            };
+            let targets = parse_targets(targets_value, &what)?;
+            highlights.push(SlideHighlightInput { targets });
+        }
+    } else if value.get("highlights").is_some_and(|v| !v.is_null()) {
+        return Err(format!("{label} \"highlights\" must be an array."));
+    }
+    let mut rectangles = Vec::new();
+    if let Some(items) = value.get("rectangles").and_then(Value::as_array) {
+        if items.len() > MAX_RECTANGLES_PER_SLIDE {
+            return Err(format!(
+                "{label} has too many rectangles (at most {MAX_RECTANGLES_PER_SLIDE})."
+            ));
+        }
+        for (item_index, item) in items.iter().enumerate() {
+            let what = format!("{label} rectangle {}", item_index + 1);
+            let rect = parse_rect(item, &what)?;
+            let label_text = arg_str(item, "label")
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(|text| text.chars().take(80).collect::<String>());
+            rectangles.push(SlideRectInput {
+                rect,
+                label: label_text,
+            });
+        }
+    }
+    let mut notes = Vec::new();
+    if let Some(items) = value.get("notes").and_then(Value::as_array) {
+        if items.len() > MAX_NOTES_PER_SLIDE {
+            return Err(format!(
+                "{label} has too many notes (at most {MAX_NOTES_PER_SLIDE})."
+            ));
+        }
+        for (item_index, item) in items.iter().enumerate() {
+            let what = format!("{label} note {}", item_index + 1);
+            let Some(text) = arg_str(item, "text")
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            else {
+                return Err(format!("{what} needs non-empty \"text\"."));
+            };
+            let point = match (arg_f32(item, "x"), arg_f32(item, "y")) {
+                (Some(x), Some(y)) => Some(NormPoint {
+                    x: x.clamp(0.02, 0.86),
+                    y: y.clamp(0.02, 0.9),
+                }),
+                (None, None) => None,
+                _ => {
+                    return Err(format!(
+                        "{what} needs both x and y (fractions of the page) or neither."
+                    ));
+                }
+            };
+            notes.push(SlideNoteInput {
+                text: text.chars().take(280).collect(),
+                point,
+            });
+        }
+    }
+    Ok(SlideInput {
+        title,
+        explanation: explanation.to_string(),
+        page,
+        focus,
+        highlights,
+        rectangles,
+        notes,
+    })
+}
+
 /// Validate one `presentation_add_slides` tool call.
 pub fn parse_presentation_slides(args: &Value) -> Result<Vec<SlideInput>, String> {
     let Some(slides) = args.get("slides").and_then(Value::as_array) else {
@@ -227,120 +369,19 @@ pub fn parse_presentation_slides(args: &Value) -> Result<Vec<SlideInput>, String
     let mut out = Vec::with_capacity(slides.len());
     for (index, slide) in slides.iter().enumerate() {
         let label = format!("Slide {}", index + 1);
-        if !slide.is_object() {
-            return Err(format!("{label} must be an object."));
-        }
-        let Some(explanation) = arg_str(slide, "explanation")
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-        else {
-            return Err(format!("{label} needs a non-empty \"explanation\"."));
-        };
-        let Some(page) = arg_usize(slide, "page").filter(|page| *page >= 1) else {
-            return Err(format!("{label} needs a 1-based \"page\" number."));
-        };
-        let title = arg_str(slide, "title")
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_string);
-        let focus = match slide.get("focus") {
-            Some(Value::Null) | None => None,
-            Some(value) => Some(parse_rect(value, &format!("{label} focus"))?),
-        };
-        let mut highlights = Vec::new();
-        if let Some(items) = slide.get("highlights").and_then(Value::as_array) {
-            if items.len() > MAX_HIGHLIGHTS_PER_SLIDE {
-                return Err(format!(
-                    "{label} has too many highlights (at most {MAX_HIGHLIGHTS_PER_SLIDE})."
-                ));
-            }
-            for (item_index, item) in items.iter().enumerate() {
-                let what = format!("{label} highlight {}", item_index + 1);
-                if let Some(text) = arg_str(item, "text")
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                {
-                    highlights.push(SlideHighlightInput {
-                        text: Some(text.to_string()),
-                        rect: None,
-                    });
-                } else if item.get("x").is_some() || item.get("width").is_some() {
-                    let rect = parse_rect(item, &what)?;
-                    highlights.push(SlideHighlightInput {
-                        text: None,
-                        rect: Some(rect),
-                    });
-                } else {
-                    return Err(format!(
-                        "{what} needs an exact \"text\" phrase or numeric x, y, width and height."
-                    ));
-                }
-            }
-        }
-        let mut rectangles = Vec::new();
-        if let Some(items) = slide.get("rectangles").and_then(Value::as_array) {
-            if items.len() > MAX_RECTANGLES_PER_SLIDE {
-                return Err(format!(
-                    "{label} has too many rectangles (at most {MAX_RECTANGLES_PER_SLIDE})."
-                ));
-            }
-            for (item_index, item) in items.iter().enumerate() {
-                let what = format!("{label} rectangle {}", item_index + 1);
-                let rect = parse_rect(item, &what)?;
-                let label_text = arg_str(item, "label")
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                    .map(|text| text.chars().take(80).collect::<String>());
-                rectangles.push(SlideRectInput {
-                    rect,
-                    label: label_text,
-                });
-            }
-        }
-        let mut notes = Vec::new();
-        if let Some(items) = slide.get("notes").and_then(Value::as_array) {
-            if items.len() > MAX_NOTES_PER_SLIDE {
-                return Err(format!(
-                    "{label} has too many notes (at most {MAX_NOTES_PER_SLIDE})."
-                ));
-            }
-            for (item_index, item) in items.iter().enumerate() {
-                let what = format!("{label} note {}", item_index + 1);
-                let Some(text) = arg_str(item, "text")
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                else {
-                    return Err(format!("{what} needs non-empty \"text\"."));
-                };
-                let point = match (arg_f32(item, "x"), arg_f32(item, "y")) {
-                    (Some(x), Some(y)) => Some(NormPoint {
-                        x: x.clamp(0.02, 0.86),
-                        y: y.clamp(0.02, 0.9),
-                    }),
-                    (None, None) => None,
-                    _ => {
-                        return Err(format!(
-                            "{what} needs both x and y (fractions of the page) or neither."
-                        ));
-                    }
-                };
-                notes.push(SlideNoteInput {
-                    text: text.chars().take(280).collect(),
-                    point,
-                });
-            }
-        }
-        out.push(SlideInput {
-            title,
-            explanation: explanation.to_string(),
-            page,
-            focus,
-            highlights,
-            rectangles,
-            notes,
-        });
+        out.push(parse_slide(slide, &label)?);
     }
     Ok(out)
+}
+
+/// Validate one `presentation_update_slide` tool call.
+pub fn parse_presentation_update(args: &Value) -> Result<(usize, SlideInput), String> {
+    let Some(slide_number) = arg_usize(args, "slide").filter(|slide| *slide >= 1) else {
+        return Err("presentation_update_slide needs a 1-based \"slide\" number.".to_string());
+    };
+    let label = format!("Slide {slide_number}");
+    let slide = parse_slide(args, &label)?;
+    Ok((slide_number, slide))
 }
 
 // ---------------------------------------------------------------------------
@@ -768,41 +809,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_presentation_slides_and_rejects_bad_geometry() {
+    fn parses_presentation_slides_and_rejects_bad_targets() {
         let args = json!({
             "slides": [
                 {
                     "title": "Idea",
                     "explanation": "Look at the **definition**.",
                     "page": 4,
+                    "focus": "p4:b2",
                     "highlights": [
-                        {"text": "electric field"},
-                        {"x": 0.1, "y": 0.2, "width": 0.3, "height": 0.05}
+                        {"targets": ["p4:b2"]},
+                        {"targets": ["p4:l8", "p4:l9"]}
                     ],
                     "rectangles": [{"x": 0.1, "y": 0.5, "width": 0.4, "height": 0.2, "label": "Eq. 2"}],
-                    "notes": [{"text": "Remember this"}, {"text": "Pinned", "x": 0.7, "y": 0.6}],
-                    "focus": {"x": 0.1, "y": 0.15, "width": 0.3, "height": 0.2}
+                    "notes": [{"text": "Remember this"}, {"text": "Pinned", "x": 0.7, "y": 0.6}]
                 }
             ]
         });
         let slides = parse_presentation_slides(&args).unwrap();
         assert_eq!(slides.len(), 1);
         assert_eq!(slides[0].page, 4);
+        assert_eq!(slides[0].focus.as_deref(), Some("p4:b2"));
         assert_eq!(slides[0].highlights.len(), 2);
-        assert!(slides[0].highlights[0].text.is_some());
-        assert!(slides[0].highlights[1].rect.is_some());
+        assert_eq!(slides[0].highlights[0].targets, vec!["p4:b2"]);
+        assert_eq!(slides[0].highlights[1].targets, vec!["p4:l8", "p4:l9"]);
         assert_eq!(slides[0].notes[1].point.unwrap().x, 0.7);
+
+        let update = parse_presentation_update(&json!({
+            "slide": 3,
+            "explanation": "Corrected.",
+            "page": 4,
+            "highlights": [{"targets": ["p4:l8"]}]
+        }))
+        .unwrap();
+        assert_eq!(update.0, 3);
+        assert_eq!(update.1.highlights[0].targets, vec!["p4:l8"]);
 
         let too_many = json!({"slides": vec![json!({"explanation":"x","page":1}); 5]});
         assert!(parse_presentation_slides(&too_many).is_err());
         let bad_rect = json!({"slides": [{
             "explanation": "x",
             "page": 1,
-            "highlights": [{"x": 1.2, "y": 0.1, "width": 0.2, "height": 0.1}]
+            "rectangles": [{"x": 1.2, "y": 0.1, "width": 0.2, "height": 0.1}]
         }]});
         assert!(parse_presentation_slides(&bad_rect).is_err());
+        let empty_targets = json!({"slides": [{
+            "explanation": "x",
+            "page": 1,
+            "highlights": [{"targets": []}]
+        }]});
+        assert!(parse_presentation_slides(&empty_targets).is_err());
+        let legacy_text = json!({"slides": [{
+            "explanation": "x",
+            "page": 1,
+            "highlights": [{"text": "old style"}]
+        }]});
+        assert!(parse_presentation_slides(&legacy_text).is_err());
         let no_topic = json!({"slides": [{"explanation": " ", "page": 1}]});
         assert!(parse_presentation_slides(&no_topic).is_err());
+        let missing_slide = json!({"explanation": "x", "page": 1});
+        assert!(parse_presentation_update(&missing_slide).is_err());
     }
 
     #[test]

@@ -244,11 +244,14 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 - **`@presentation`:** the AI builds a guided slide deck from a PDF currently
   open in the workspace (never a library-only book), reading the pages and
   adding 1–4 slides at a time: each slide has a short Markdown/LaTeX chat
-  explanation plus a page with temporary highlights (exact text or rectangles),
-  framed regions and notes. Tool calls aren't capped — the AI can keep reading
-  and adding slides until it finishes or you press Stop — and in-progress drafts
-  are saved after each slide batch, so a failed/cancelled turn or restart can
-  resume the same deck on your next reply. When it finishes, a temporary **AI presentation
+  explanation plus a page with temporary text highlights, framed non-text
+  regions and notes. Text highlights and focus come from exact
+  `get_page_layout` block/line IDs (no coordinate eyeballing);
+  `presentation_update_slide` can replace a slide to fix mistakes. Tool calls
+  aren't capped — the AI can keep reading and adding slides until it finishes
+  or you press Stop — and in-progress drafts are saved after each slide batch
+  or update, so a failed/cancelled turn or restart can resume the same deck on
+  your next reply. When it finishes, a temporary **AI presentation
   tab** opens beside your chat in the active PDF pane with a robot icon instead
   of the crown/X (it can't be closed or dragged by hand and is never saved in
   your workspace or reading progress). Its temporary overlays belong only to
@@ -348,8 +351,9 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   re-spawns the marks and swaps back to Confirm AI Marks / Discard. Confirmed and
   Discarded stay as bold text and survive restarts. The PDF file itself is never
   modified. Text-only models are not offered image tools. In a
-  `@presentation` turn it also gets `presentation_start`,
-  `presentation_add_slides` and `presentation_finish`; in `@quiz` it gets
+  `@presentation` turn it also gets `get_page_layout`, `presentation_start`,
+  `presentation_add_slides`, `presentation_update_slide` and
+  `presentation_finish`; in `@quiz` it gets
   `quiz_create`, while hidden question turns get `quiz_ask_question` and
   hidden grading turns get `quiz_record_grade` with PDF page/region images for
   quiz questions. Workflow
