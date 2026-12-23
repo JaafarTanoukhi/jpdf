@@ -52,6 +52,10 @@ pub struct Palette {
     pub danger: Color32,
     pub danger_bg: Color32,
     pub danger_border: Color32,
+    /// Positive feedback and correct quiz answers.
+    pub success: Color32,
+    pub success_bg: Color32,
+    pub success_border: Color32,
     /// Focus pulse on annotations (attention signal, not decoration).
     pub amber: Color32,
     /// Text selection overlay.
@@ -129,6 +133,9 @@ pub fn palette(dark: bool) -> Palette {
             danger: rgb(0xF08A7B),
             danger_bg: rgb(0x3A1E1A),
             danger_border: rgb(0x623630),
+            success: rgb(0x7AD69D),
+            success_bg: rgb(0x1C3827),
+            success_border: rgb(0x315C43),
             amber: rgb(0xE9A23B),
             selection: Color32::from_rgba_unmultiplied(255, 122, 112, 76),
             scrollbar: Color32::from_rgba_unmultiplied(237, 237, 237, 52),
@@ -165,6 +172,9 @@ pub fn palette(dark: bool) -> Palette {
             danger: rgb(0xA3231D),
             danger_bg: rgb(0xFBE9E7),
             danger_border: rgb(0xEFC5C1),
+            success: rgb(0x1E6B3A),
+            success_bg: rgb(0xE8F5EC),
+            success_border: rgb(0xBDDCC8),
             amber: rgb(0xC98A07),
             selection: Color32::from_rgba_unmultiplied(198, 47, 40, 52),
             scrollbar: Color32::from_rgba_unmultiplied(30, 30, 30, 64),
@@ -532,6 +542,27 @@ mod tests {
                 pal.danger_bg,
                 4.5,
                 "danger text on danger background",
+            );
+            assert_contrast(
+                &pal,
+                pal.success,
+                pal.surface,
+                4.5,
+                "success text on surface",
+            );
+            assert_contrast(
+                &pal,
+                pal.success,
+                pal.success_bg,
+                4.5,
+                "success text on success background",
+            );
+            assert_contrast(
+                &pal,
+                pal.muted,
+                pal.success_bg,
+                4.5,
+                "muted text on success background",
             );
             // Icon-only / non-text indicators need 3:1.
             assert_contrast(&pal, pal.accent, pal.surface, 3.0, "accent icon on surface");

@@ -266,18 +266,20 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   attempt is an interactive card with free-text or multiple-choice answers (plus
   optional page/region images); multiple-choice options render Markdown/LaTeX
   and are graded instantly using the AI's per-choice feedback: right answers show
-  a tick and move on, while wrong choices immediately explain why each picked
-  option is wrong and offer **Try again**, **Show answer** or **Skip**. Free-text
+  a green tick and enable **Next**, while wrong choices show a red box with a
+  **Wrong** badge, immediately explain why each picked option is wrong and offer
+  **Try again**, **Show answer** or **Skip**. Free-text
   answers are checked by the AI after you submit (“Checking your answer”);
   wrong answers offer **Try again** / **Show answer** with an optional hint, and
   **Skip** moves on without counting the question as correct. Questions are
   grounded in the book's material, support Markdown and LaTeX, and never repeat
-  within an attempt. Multiple-choice end reviews (after **Show answer** and in
-  finished attempts) show a **Your Answer:** box with the chosen choice, then the
-  **Choices** breakdown with a red X on the chosen wrong option(s), a red tick on
-  the correct option(s) and muted X marks on other wrong options; free-text
-  reviews keep your **Your Answer:** box with the typed answer, verdict and
-  canonical answer/explanation. Footer **Previous / Next / Finish quiz** controls
+  within an attempt. Answer reviews show a **Your Answer:** box highlighted green
+  with **Correct** ✓ or red with **Wrong** ✗ in its top-right corner, containing
+  the chosen choice or typed answer. Multiple-choice end reviews (after **Show
+  answer** and in finished attempts) follow it with the **Choices** breakdown: a
+  green tick on the correct option(s), a red X on chosen wrong options and muted
+  X marks on other wrong options; free-text reviews keep the hint and canonical
+  answer/explanation. Footer **Previous / Next / Finish quiz** controls
   navigate questions and finish the attempt; finished attempts collapse to a
   one-row summary (title, score and skipped count) with **View Attempt** to
   expand the saved review card (**Hide attempt** collapses it again).

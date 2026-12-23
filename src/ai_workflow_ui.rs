@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align, CornerRadius, Frame, Label, Layout, Margin, Response, RichText, Sense, Stroke,
-    StrokeKind, TextEdit, Ui, pos2, vec2,
+    self, Align, Color32, CornerRadius, Frame, Label, Layout, Margin, Response, RichText, Sense,
+    Stroke, StrokeKind, TextEdit, Ui, pos2, vec2,
 };
 
 use crate::ai::responses::ImageAttachment;
@@ -125,26 +125,31 @@ fn card_header(ui: &mut Ui, pal: &Palette, title: &str, meta: &str) {
     });
 }
 
-fn status_line(ui: &mut Ui, pal: &Palette, icon: Icon, text: &str, danger: bool) {
-    ui.horizontal(|ui| {
-        let color = if danger { pal.danger } else { pal.accent_text };
-        paint_icon(
-            ui.painter(),
-            egui::Rect::from_center_size(
-                pos2(ui.cursor().min.x + 7.0, ui.cursor().min.y + 8.0),
-                vec2(14.0, 14.0),
-            ),
-            icon,
-            color,
-            1.7,
-        );
-        ui.add_space(20.0);
-        ui.label(
-            RichText::new(text)
-                .font(fonts::ui_medium(12.5))
-                .color(if danger { pal.danger } else { pal.ink }),
-        );
-    });
+#[derive(Clone, Copy)]
+struct AnswerBoxStyle {
+    fill: Color32,
+    border: Color32,
+    status: Option<(&'static str, Icon, Color32)>,
+}
+
+fn answer_box_style(pal: &Palette, verdict: Option<QuizVerdict>) -> AnswerBoxStyle {
+    match verdict {
+        Some(QuizVerdict::Correct) => AnswerBoxStyle {
+            fill: pal.success_bg,
+            border: pal.success_border,
+            status: Some(("Correct", Icon::Check, pal.success)),
+        },
+        Some(QuizVerdict::Wrong) => AnswerBoxStyle {
+            fill: pal.danger_bg,
+            border: pal.danger_border,
+            status: Some(("Wrong", Icon::X, pal.danger)),
+        },
+        _ => AnswerBoxStyle {
+            fill: pal.surface_alt,
+            border: pal.hairline_soft,
+            status: None,
+        },
+    }
 }
 
 fn skipped_line(ui: &mut Ui, pal: &Palette) {
@@ -447,18 +452,34 @@ fn has_choice_details(q: &QuizQuestion) -> bool {
 }
 
 fn your_answer_box_ui(ui: &mut Ui, pal: &Palette, zoom: f32, q: &QuizQuestion) {
+    let style = answer_box_style(pal, q.verdict);
     Frame::NONE
-        .fill(pal.surface_alt)
-        .stroke(Stroke::new(1.0, pal.hairline_soft))
+        .fill(style.fill)
+        .stroke(Stroke::new(1.0, style.border))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new("Your Answer:")
-                    .font(fonts::ui_medium(11.5))
-                    .color(pal.muted),
-            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Your Answer:")
+                        .font(fonts::ui_medium(11.5))
+                        .color(pal.muted),
+                );
+                if let Some((label, icon, color)) = style.status {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                        paint_icon(ui.painter(), icon_rect, icon, color, 1.7);
+                        ui.label(
+                            RichText::new(label)
+                                .font(fonts::ui_medium(11.5))
+                                .color(color),
+                        );
+                    });
+                }
+            });
             ui.add_space(2.0);
             let answer = q
                 .user_answer
@@ -503,7 +524,7 @@ fn choices_review_ui(ui: &mut Ui, pal: &Palette, zoom: f32, q: &QuizQuestion) ->
         let correct = q.correct_options.contains(&index);
         let selected = chosen.contains(&index);
         let (icon, color) = if correct {
-            (Icon::Check, pal.accent_text)
+            (Icon::Check, pal.success)
         } else if selected {
             (Icon::X, pal.danger)
         } else {
@@ -545,23 +566,15 @@ fn review_answer_ui(
         skipped_line(ui, pal);
     } else {
         your_answer_box_ui(ui, pal, zoom, q);
-        if let Some(verdict) = q.verdict {
-            ui.add_space(8.0);
-            match verdict {
-                QuizVerdict::Correct => status_line(ui, pal, Icon::Check, "Correct", false),
-                QuizVerdict::Wrong => status_line(ui, pal, Icon::X, "Not quite", true),
-                QuizVerdict::Skipped => skipped_line(ui, pal),
-            }
-            if verdict == QuizVerdict::Wrong
-                && let Some(feedback) = q
-                    .feedback
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|feedback| !feedback.is_empty())
-            {
-                ui.add_space(4.0);
-                ai_ui::markdown_ui_scaled(ui, pal, feedback, zoom);
-            }
+        if q.verdict == Some(QuizVerdict::Wrong)
+            && let Some(feedback) = q
+                .feedback
+                .as_deref()
+                .map(str::trim)
+                .filter(|feedback| !feedback.is_empty())
+        {
+            ui.add_space(4.0);
+            ai_ui::markdown_ui_scaled(ui, pal, feedback, zoom);
         }
     }
     if q.verdict.is_none() && q.user_answer.is_some() && !q.revealed {
@@ -807,7 +820,7 @@ pub fn quiz_attempt_card_ui(
             match q.verdict {
                 Some(QuizVerdict::Correct) => {
                     ui.add_space(8.0);
-                    status_line(ui, pal, Icon::Check, "Correct", false);
+                    your_answer_box_ui(ui, pal, zoom, q);
                 }
                 Some(QuizVerdict::Skipped) => {
                     ui.add_space(8.0);
@@ -816,8 +829,6 @@ pub fn quiz_attempt_card_ui(
                 Some(QuizVerdict::Wrong) if !q.revealed => {
                     ui.add_space(8.0);
                     your_answer_box_ui(ui, pal, zoom, q);
-                    ui.add_space(8.0);
-                    status_line(ui, pal, Icon::X, "Not quite", true);
                     if let Some(feedback) = q
                         .feedback
                         .as_deref()
@@ -1132,6 +1143,25 @@ mod tests {
     }
 
     #[test]
+    fn answer_box_highlights_correct_and_wrong_in_both_themes() {
+        for dark in [false, true] {
+            let pal = theme::palette(dark);
+            let correct = answer_box_style(&pal, Some(QuizVerdict::Correct));
+            assert_eq!(correct.fill, pal.success_bg);
+            assert_eq!(correct.border, pal.success_border);
+            assert_eq!(correct.status, Some(("Correct", Icon::Check, pal.success)));
+            let wrong = answer_box_style(&pal, Some(QuizVerdict::Wrong));
+            assert_eq!(wrong.fill, pal.danger_bg);
+            assert_eq!(wrong.border, pal.danger_border);
+            assert_eq!(wrong.status, Some(("Wrong", Icon::X, pal.danger)));
+            let neutral = answer_box_style(&pal, Some(QuizVerdict::Skipped));
+            assert_eq!(neutral.fill, pal.surface_alt);
+            assert_eq!(neutral.border, pal.hairline_soft);
+            assert!(neutral.status.is_none());
+        }
+    }
+
+    #[test]
     fn quiz_attempt_summary_review_and_loading_states_render() {
         let ctx = egui::Context::default();
         theme::install_fonts(&ctx);
@@ -1177,7 +1207,7 @@ mod tests {
             conversation_id: "conv".to_string(),
             created_at: 1,
             status: QuizAttemptStatus::Finished,
-            questions: vec![skipped, correct],
+            questions: vec![skipped, correct.clone()],
             current: 0,
             pending: false,
             last_error: None,
@@ -1246,6 +1276,27 @@ mod tests {
             texts.iter().any(|text| text == "Your Answer:"),
             "multiple-choice finished review shows the user's answer label: {texts:?}"
         );
+        let mut correct_review = finished.clone();
+        correct_review.current = 1;
+        let texts = run(&correct_review, true);
+        assert!(texts.iter().any(|text| text == "Correct"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "Your Answer:"), "{texts:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Correctly says every E is a subset.")),
+            "{texts:?}"
+        );
+
+        let correct_active = QuizAttempt {
+            status: QuizAttemptStatus::Active,
+            questions: vec![correct.clone()],
+            current: 0,
+            ..finished.clone()
+        };
+        let texts = run(&correct_active, false);
+        assert!(texts.iter().any(|text| text == "Correct"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "Your Answer:"), "{texts:?}");
 
         let active = QuizAttempt {
             status: QuizAttemptStatus::Active,
@@ -1276,6 +1327,7 @@ mod tests {
         let texts = run(&revealed, false);
         assert!(texts.iter().any(|text| text == "Choices"), "{texts:?}");
         assert!(texts.iter().any(|text| text == "Your Answer:"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "Wrong"), "{texts:?}");
         assert!(
             texts.iter().any(|text| text.contains("not quite")),
             "chosen answer text is shown: {texts:?}"
@@ -1309,6 +1361,7 @@ mod tests {
         };
         let texts = run(&free_attempt, false);
         assert!(texts.iter().any(|text| text == "Your Answer:"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "Wrong"), "{texts:?}");
         assert!(
             texts.iter().any(|text| text == "my typed answer"),
             "free-text review shows the user's actual answer: {texts:?}"

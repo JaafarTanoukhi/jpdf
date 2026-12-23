@@ -102,7 +102,7 @@ checkout.
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo check --all-targets          # must finish with 0 warnings
-cargo test -- --test-threads=1     # 233 tests: 217 lib + 7 engine + 6 perf + 3 real books
+cargo test -- --test-threads=1     # 234 tests: 218 lib + 7 engine + 6 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 8 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -730,14 +730,19 @@ Try again / Show answer, optional per-choice review explanations, and footer
 Previous / Next / Finish quiz; Next is disabled until resolved (or zero
 questions to retry). `QuizQuestion.selected_options` persists the chosen
 multiple-choice indices (older saved questions fall back to matching the answer).
-For multiple-choice questions the end states (after `Show answer` on the live
-card and in finished-attempt review) show a `surface_alt` `Your Answer:` box
-(the chosen option text, or `Skipped` / `No answer`) followed by the `Choices`
-breakdown: each option with its explanation, a red (`danger`) X on the chosen
-wrong option(s), the red (`accent_text`) Check on the correct option(s) and a
-normal muted X on unchosen wrong options; the old `Not quite` / hint / `Answer` /
-explanation blocks are omitted there. Free-text questions keep the `Your Answer:`
-box (the actual typed answer), verdict, hint, canonical answer and explanation.
+Every rendered `Your Answer:` box (the chosen option text or `Skipped` / `No
+answer` for multiple choice; the actual typed answer for free-text) is tinted
+by verdict: `success_bg` / `success_border` with a top-right green
+(`success`) `Correct` + Check, `danger_bg` / `danger_border` with a top-right
+red (`danger`) `Wrong` + X, or neutral `surface_alt` / `hairline_soft` while
+ungraded or skipped; the old standalone `Correct` / `Not quite` status lines
+are gone. Multiple-choice end states (after `Show answer` on the live card and
+in finished review) show the box followed by the `Choices` breakdown: each
+option with its explanation, a red (`danger`) X on the chosen wrong option(s),
+a green (`success`) Check on the correct option(s) and a normal muted X on
+unchosen wrong options; the old hint / `Answer` / explanation blocks are
+omitted there. Free-text reviews show the tinted box, hint, canonical `Answer`
+and explanation.
 The setup card has no meta/caption helper text; the fresh free-text question has
 no "answers are checked by the AI" helper line. Finishing collapses the attempt in
 the transcript to a one-row summary card (title, score, skipped count when

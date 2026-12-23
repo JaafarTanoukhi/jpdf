@@ -195,7 +195,8 @@ Light ("Charcoal"):
 | `accent_soft` | `#F7E2E0` | Active item background |
 | `accent_soft_border` | `#EAC2BE` | Active item border where needed |
 | `on_accent` | `#FFFFFF` | Text/icons on accent fill |
-| `danger` / `danger_bg` / `danger_border` | `#A3231D` / `#FBE9E7` / `#EFC5C1` | Errors, destructive actions |
+| `danger` / `danger_bg` / `danger_border` | `#A3231D` / `#FBE9E7` / `#EFC5C1` | Errors, destructive actions, wrong quiz answers |
+| `success` / `success_bg` / `success_border` | `#1E6B3A` / `#E8F5EC` / `#BDDCC8` | Positive feedback, correct quiz answers |
 | `amber` | `#C98A07` | Focus pulse on annotations (attention signal, not decoration) |
 | `selection` | `rgba(198,47,40,0.20)` | Text selection overlay |
 | `scrollbar` / `scrollbar_hover` | `rgba(30,30,30,0.25)` / `0.47` | Scrollbar thumbs |
@@ -222,6 +223,7 @@ Dark ("Charcoal"):
 | `accent_soft` / `accent_soft_border` | `#3A2123` / `#5A3033` |
 | `on_accent` | `#FFFFFF` |
 | `danger` / `danger_bg` / `danger_border` | `#F08A7B` / `#3A1E1A` / `#623630` |
+| `success` / `success_bg` / `success_border` | `#7AD69D` / `#1C3827` / `#315C43` |
 | `amber` | `#E9A23B` |
 | `selection` | `rgba(255,122,112,0.30)` |
 | `scrollbar` / `scrollbar_hover` | `rgba(237,237,237,0.20)` / `0.43` |
@@ -847,9 +849,13 @@ all-caps); concrete numerals for page counts.
       PDF images, free-text `input_bg` field (no helper caption) or 4 px
       Markdown/LaTeX option
       rows with 14 px check squares (selected accent-soft + check), Primary
-      Submit and Secondary/Ghost Skip; correct shows a Check + "Correct" and
-      advances, wrong shows X + "Not quite" + per-choice feedback hint (or the
-      selected option's explanation) with Secondary "Try again" / "Show
+      Submit and Secondary/Ghost Skip. Submitted answers show a 4 px
+      `Your Answer:` box tinted `success_bg` / `success_border` with a
+      top-right green (`success`) `Correct` + Check, or `danger_bg` /
+      `danger_border` with top-right red (`danger`) `Wrong` + X (neutral
+      `surface_alt` / `hairline_soft` while grading or skipped). Correct
+      enables Next; wrong shows per-choice feedback hint (or the selected
+      option's explanation) below the box with Secondary "Try again" / "Show
       answer" and Ghost "Skip". A small functional loading row (accent `Robot`
       + `AcademicCap` icon with three stepping dots, 90 ms repaints) shows only
       "Checking your answer" while free-text grading runs or "Preparing the
@@ -860,14 +866,15 @@ all-caps); concrete numerals for page counts.
       attempts collapse to a one-row summary card (Robot icon, title, score +
       skipped count, Secondary "View Attempt"); expanding shows the saved
       review with Previous/Next and Ghost "Hide attempt". Reviews and end
-      states show a `surface_alt` "Your Answer:" box with the user's actual
+      states use the same tinted `Your Answer:` box with the user's actual
       answer (chosen option text for multiple choice, typed answer for
-      free-text; Skipped / No answer when absent). Free-text review also keeps
-      verdict, canonical answer and explanation; multiple-choice end states
-      (after "Show answer" and in finished review) show the "Choices" breakdown
-      with each option's explanation, a red (`danger`) X on chosen wrong
-      options, a red (`accent_text`) Check on correct options and a muted X on
-      unchosen wrong options.
+      free-text; Skipped / No answer when absent) and its top-right Correct /
+      Wrong status. Free-text review also keeps hint, canonical answer and
+      explanation; multiple-choice end states (after "Show answer" and in
+      finished review) show the "Choices" breakdown with each option's
+      explanation, a red (`danger`) X on chosen wrong options, a green
+      (`success`) Check on correct options and a muted X on unchosen wrong
+      options.
   - Appearance: Theme segmented (System / Light / Dark) — changes apply and persist
     immediately.
   - Memory: Page cache log slider (64–2048 MB, step 16, readout box "N MB").
