@@ -1512,7 +1512,7 @@ Previous memory work is load-bearing; keep it intact:
 
 - Windows-only build: `Cargo.toml` links `wgpu` directly with only `dx12,
   parking_lot` (no Unix/macOS target dependency blocks); eframe features are
-  `accesskit`, `clipboard`, `default_fonts`, `links`,
+  `accesskit`, `clipboard`, `default_fonts`,
   `wgpu_no_default_features` (no `wayland`/`x11`); non-Windows cfg stubs in
   `http.rs`, `shell.rs`, `library.rs`, `update.rs`, `storage.rs`, `ai/crypto.rs`,
   `ai/clipboard.rs` and `app.rs` are removed. `system_font_fallback: false`.
