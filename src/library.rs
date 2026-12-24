@@ -208,14 +208,11 @@ pub fn move_library_contents(old_root: &Path, new_root: &Path) -> Result<(), Str
     if same_path(&old_abs, &new_abs) {
         return Ok(());
     }
-    let old_key = crate::storage::normalize_path(&old_abs)
-        .replace('/', "\\")
-        .to_lowercase();
-    let new_key = crate::storage::normalize_path(&new_abs)
-        .replace('/', "\\")
-        .to_lowercase();
-    if new_key.starts_with(&format!("{old_key}\\")) || old_key.starts_with(&format!("{new_key}\\"))
-    {
+    // Compare lexically-normalized absolute paths: canonicalizing the existing
+    // folder but not the new one could turn a short (8.3) path into its long
+    // form and miss a nested target, which would make the move recurse into
+    // itself.
+    if path_is_within(&new_abs, &old_abs) || path_is_within(&old_abs, &new_abs) {
         return Err("Choose a folder outside the current Library folder.".to_string());
     }
     std::fs::create_dir_all(&new_abs)
@@ -829,6 +826,10 @@ pub fn copy_folder_into(src_dir: &Path, dest_dir: &Path) -> Result<PathBuf, Stri
 }
 
 fn copy_tree(src: &Path, dest: &Path) -> Result<(), String> {
+    // Never descend into a destination created inside the source tree.
+    if path_is_within(dest, src) {
+        return Err("A folder can't be copied inside itself.".to_string());
+    }
     std::fs::create_dir_all(dest)
         .map_err(|error| format!("Couldn't create {}: {error}", dest.display()))?;
     let read = std::fs::read_dir(src)
@@ -1410,6 +1411,19 @@ mod tests {
             std::fs::read(new_root.join("Course").join("Week 1").join("B.pdf")).unwrap(),
             b"b"
         );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn copy_tree_refuses_to_copy_a_folder_into_itself() {
+        let base = temp_dir("copy-into-self");
+        let src = base.join("Src");
+        std::fs::create_dir_all(src.join("Course")).unwrap();
+        std::fs::write(src.join("A.pdf"), b"a").unwrap();
+
+        let error = copy_tree(&src, &src.join("Nested")).unwrap_err();
+        assert!(error.contains("inside itself"), "{error}");
+        assert!(!src.join("Nested").exists());
         std::fs::remove_dir_all(&base).unwrap();
     }
 }
