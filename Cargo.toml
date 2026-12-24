@@ -1,6 +1,6 @@
 [package]
 name = "jpdf"
-version = "0.1.2"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.95"
 description = "A fast, lightweight desktop PDF reader for books and generated documents"
@@ -16,7 +16,6 @@ eframe = { version = "0.38.1", default-features = false, features = [
     "accesskit",
     "clipboard",
     "default_fonts",
-    "links",
     "wgpu_no_default_features",
 ] }
 egui = "0.38.1"

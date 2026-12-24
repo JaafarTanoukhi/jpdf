@@ -609,6 +609,7 @@ fn job_page_layout(cache: &mut WorkerCache, path: &str, page: usize) -> ToolRepl
         "Page {page} layout ({:.0} x {:.0} pt). Use these exact IDs in presentation highlights and focus:\n",
         text_page.width, text_page.height
     );
+    let mut out_chars = out.chars().count();
     let mut truncated = false;
     for (block_index, block) in layout.blocks.iter().enumerate() {
         let rect = layout.block_rect(block);
@@ -627,14 +628,16 @@ fn job_page_layout(cache: &mut WorkerCache, path: &str, page: usize) -> ToolRepl
             rect.w,
             rect.h
         );
-        if out.chars().count() + header.chars().count() > MAX_LAYOUT_CHARS {
+        let header_chars = header.chars().count();
+        if out_chars + header_chars > MAX_LAYOUT_CHARS {
             truncated = true;
             break;
         }
         out.push_str(&header);
+        out_chars += header_chars;
         for line_index in &block.lines {
             let line = &layout.lines[*line_index];
-            let text = line.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let text = super::html_text::collapse_whitespace(&line.text);
             let line_text = format!(
                 "  {}  x={:.4} y={:.4} w={:.4} h={:.4}  \"{}\"\n",
                 layout.line_id(*line_index),
@@ -644,11 +647,13 @@ fn job_page_layout(cache: &mut WorkerCache, path: &str, page: usize) -> ToolRepl
                 line.rect.h,
                 text
             );
-            if out.chars().count() + line_text.chars().count() > MAX_LAYOUT_CHARS {
+            let line_chars = line_text.chars().count();
+            if out_chars + line_chars > MAX_LAYOUT_CHARS {
                 truncated = true;
                 break;
             }
             out.push_str(&line_text);
+            out_chars += line_chars;
         }
         if truncated {
             break;
@@ -937,6 +942,7 @@ fn job_search(cache: &mut WorkerCache, path: &str, query: &str, max_results: usi
             continue;
         }
         let (haystack, map) = normalize_search_text(&plain);
+        let original_chars: Vec<char> = plain.chars().collect();
         let mut start = 0usize;
         while start + needle.len() <= haystack.len() {
             let Some(offset) = haystack[start..]
@@ -949,11 +955,10 @@ fn job_search(cache: &mut WorkerCache, path: &str, query: &str, max_results: usi
             let match_end = match_start + needle.len() - 1;
             let original_start = map[match_start];
             let original_end = map[match_end];
-            let original_chars: Vec<char> = plain.chars().collect();
             let from = original_start.saturating_sub(70);
             let to = (original_end + 1 + 90).min(original_chars.len());
-            let mut snippet: String = original_chars[from..to].iter().collect();
-            snippet = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+            let snippet: String = original_chars[from..to].iter().collect();
+            let snippet = super::html_text::collapse_whitespace(&snippet);
             let prefix = if from > 0 { "…" } else { "" };
             let suffix = if to < original_chars.len() { "…" } else { "" };
             hits.push(format!(

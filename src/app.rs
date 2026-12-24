@@ -2283,7 +2283,7 @@ impl JpdfApp {
     }
 
     fn refresh_library(&mut self) {
-        refresh_library_browser(&mut self.library, self.settings.recents_enabled);
+        let _ = refresh_library_browser(&mut self.library, self.settings.recents_enabled);
     }
 
     fn invalidate_library_previews(&mut self) {
@@ -2295,9 +2295,9 @@ impl JpdfApp {
 
     fn refresh_all_library_browsers(&mut self) {
         let recents_enabled = self.settings.recents_enabled;
-        refresh_library_browser(&mut self.library, recents_enabled);
+        let _ = refresh_library_browser(&mut self.library, recents_enabled);
         if let Some(picker) = self.tab_picker.as_mut() {
-            refresh_library_browser(&mut picker.browser, recents_enabled);
+            let _ = refresh_library_browser(&mut picker.browser, recents_enabled);
         }
     }
 
@@ -2903,7 +2903,7 @@ impl JpdfApp {
             nav,
             ..LibraryBrowserState::default()
         };
-        refresh_library_browser(&mut browser, self.settings.recents_enabled);
+        let _ = refresh_library_browser(&mut browser, self.settings.recents_enabled);
         self.tab_picker = Some(TabPickerState { browser });
     }
 
@@ -2961,9 +2961,7 @@ impl JpdfApp {
         let flash_until = Instant::now() + LIBRARY_REFRESH_FLASH;
         if self.show_library && self.home_page == HomePage::Library && self.library_dialog.is_none()
         {
-            let before = self.library.entries.clone();
-            refresh_library_browser(&mut self.library, self.settings.recents_enabled);
-            changed = before != self.library.entries;
+            changed = refresh_library_browser(&mut self.library, self.settings.recents_enabled);
             if changed {
                 self.library.refresh_flash_until = Some(flash_until);
             }
@@ -2971,10 +2969,8 @@ impl JpdfApp {
         if self.tab_picker.is_some() && self.library_dialog.is_none() {
             let recents_enabled = self.settings.recents_enabled;
             if let Some(picker) = self.tab_picker.as_mut() {
-                let before = picker.browser.entries.clone();
                 let before_all = picker.browser.all_books.len();
-                refresh_library_browser(&mut picker.browser, recents_enabled);
-                let picker_changed = before != picker.browser.entries
+                let picker_changed = refresh_library_browser(&mut picker.browser, recents_enabled)
                     || before_all != picker.browser.all_books.len();
                 if picker_changed {
                     picker.browser.refresh_flash_until = Some(flash_until);
@@ -5980,28 +5976,29 @@ impl JpdfApp {
                     ("highlight", "Highlights"),
                     ("ink", "Drawings"),
                 ];
-                let sorted = viewer.sorted_annotations();
-                CATEGORIES
-                    .iter()
-                    .filter_map(|(kind, title)| {
-                        let rows: Vec<Row> = sorted
-                            .iter()
-                            .filter(|ann| ann.kind_name() == *kind)
-                            .map(|ann| Row {
-                                id: ann.id.clone(),
-                                label: ann.label(),
-                                snippet: ann.snippet(),
-                                icon: icon_for(ann.kind_name()),
-                            })
-                            .collect();
-                        (!rows.is_empty()).then(|| ((*title).to_string(), rows))
-                    })
-                    .collect()
+                viewer.with_sorted_annotations(|sorted| {
+                    CATEGORIES
+                        .iter()
+                        .filter_map(|(kind, title)| {
+                            let rows: Vec<Row> = sorted
+                                .iter()
+                                .filter(|ann| ann.kind_name() == *kind)
+                                .map(|ann| Row {
+                                    id: ann.id.clone(),
+                                    label: ann.label(),
+                                    snippet: ann.snippet(),
+                                    icon: icon_for(ann.kind_name()),
+                                })
+                                .collect();
+                            (!rows.is_empty()).then(|| ((*title).to_string(), rows))
+                        })
+                        .collect()
+                })
             }
-            MarkGrouping::ByPage => {
+            MarkGrouping::ByPage => viewer.with_sorted_annotations(|sorted| {
                 let mut groups: Vec<(String, Vec<Row>)> = Vec::new();
                 let mut current_page = 0usize;
-                for ann in viewer.sorted_annotations() {
+                for ann in sorted {
                     let row = Row {
                         id: ann.id.clone(),
                         label: ann.label(),
@@ -6016,7 +6013,7 @@ impl JpdfApp {
                     }
                 }
                 groups
-            }
+            }),
         };
 
         let mut action: Option<(String, bool)> = None; // (mark id, delete?)
@@ -6674,7 +6671,7 @@ impl JpdfApp {
             nav_changed = true;
         }
         if nav_changed {
-            refresh_library_browser(&mut picker.browser, recents_enabled);
+            let _ = refresh_library_browser(&mut picker.browser, recents_enabled);
         }
         self.last_tab_picker_nav = Some(picker.browser.nav.clone());
         if let Some(path) = actions.open_book.take() {
@@ -15331,7 +15328,7 @@ impl JpdfApp {
             );
             return;
         }
-        let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let collapsed = crate::ai::html_text::collapse_whitespace(&text);
         let snippet: String = collapsed.chars().take(1500).collect();
         let prompt = format!("Explain this passage from page {page}:\n\"{snippet}\"");
         if tab.composer_text.trim().is_empty() {
@@ -18832,7 +18829,9 @@ impl JpdfApp {
 
         let targets = self.find_target_tabs();
         let targets_changed = targets != self.find.targets;
-        self.find.targets = targets.clone();
+        if targets_changed {
+            self.find.targets = targets.clone();
+        }
         let all_ai = !targets.is_empty() && targets.iter().all(|id| self.ai_tabs.contains_key(id));
         let all_pdf = !targets.is_empty() && targets.iter().all(|id| self.tabs.contains_key(id));
         self.find.target_hint = if all_ai {
@@ -18843,11 +18842,17 @@ impl JpdfApp {
             FindHintKind::Neutral
         };
 
-        let normalized_query = crate::engine::text::normalize_search_text(&self.find.query);
-        let query_changed = normalized_query != self.find.normalized_query;
-        if query_changed {
-            self.find.normalized_query = normalized_query.clone();
+        let mut query_changed = false;
+        if self.find.raw_query != self.find.query {
+            self.find.raw_query.clear();
+            self.find.raw_query.push_str(&self.find.query);
+            let normalized = crate::engine::text::normalize_search_text(&self.find.query);
+            query_changed = normalized != self.find.normalized_query;
+            if query_changed {
+                self.find.normalized_query = normalized;
+            }
         }
+        let normalized_query = self.find.normalized_query.clone();
         if targets_changed || query_changed {
             self.find.current_ref = None;
             self.find.current = 0;
@@ -18855,21 +18860,19 @@ impl JpdfApp {
             self.find.ai_reveal.clear();
         }
 
-        let open_generations: HashSet<u64> = self
-            .documents
-            .values()
-            .map(|doc| doc.borrow().generation)
-            .collect();
-        self.find
-            .corpora
-            .retain(|generation, _| open_generations.contains(generation));
-        let open_ai_tabs: HashSet<TabId> = self.ai_tabs.keys().copied().collect();
+        let documents = &self.documents;
+        self.find.corpora.retain(|generation, _| {
+            documents
+                .values()
+                .any(|doc| doc.borrow().generation == *generation)
+        });
+        let ai_tabs = &self.ai_tabs;
         self.find
             .ai_cache
-            .retain(|tab, _| open_ai_tabs.contains(tab));
+            .retain(|tab, _| ai_tabs.contains_key(tab));
         self.find
             .ai_reveal
-            .retain(|tab, _| open_ai_tabs.contains(tab));
+            .retain(|tab, _| ai_tabs.contains_key(tab));
 
         if query_changed {
             for corpus in self.find.corpora.values_mut() {
@@ -18884,16 +18887,15 @@ impl JpdfApp {
                 let Some(tab) = self.ai_tabs.get(&tab_id) else {
                     continue;
                 };
-                let entries_ptr = Arc::as_ptr(&tab.entries) as usize;
                 let has_live = tab.live.is_some();
                 let needs_texts = self
                     .find
                     .ai_cache
                     .get(&tab_id)
-                    .is_none_or(|cache| !cache.same_source(entries_ptr, has_live));
+                    .is_none_or(|cache| !cache.same_source(&tab.entries, has_live));
                 if needs_texts {
                     let texts = ai_visible_texts(&tab.entries, has_live);
-                    let mut cache = AiTabCache::new(entries_ptr, has_live, texts);
+                    let mut cache = AiTabCache::new(tab.entries.clone(), has_live, texts);
                     cache.set_query(&normalized_query);
                     self.find.ai_cache.insert(tab_id, cache);
                     model_dirty = true;
@@ -20090,8 +20092,9 @@ fn collect_cover_requests(
     requested: &HashSet<String>,
     out: &mut Vec<(String, String)>,
 ) {
+    let mut queued = HashSet::new();
     let mut push_target = |key: &str, target: &Path| {
-        if requested.contains(key) || out.iter().any(|(existing, _)| existing == key) {
+        if requested.contains(key) || !queued.insert(key.to_string()) {
             return;
         }
         out.push((key.to_string(), target.to_string_lossy().to_string()));
@@ -20158,8 +20161,9 @@ fn clear_library_selection(browser: &mut LibraryBrowserState) {
     browser.marquee = None;
 }
 
-fn refresh_library_browser(browser: &mut LibraryBrowserState, recents_enabled: bool) {
+fn refresh_library_browser(browser: &mut LibraryBrowserState, recents_enabled: bool) -> bool {
     let entries = library_scanned_entries(&browser.nav, recents_enabled);
+    let entries_changed = entries != browser.entries;
     let folder_paths: HashSet<PathBuf> = entries
         .iter()
         .filter(|entry| entry.is_dir && !entry.missing)
@@ -20207,6 +20211,7 @@ fn refresh_library_browser(browser: &mut LibraryBrowserState, recents_enabled: b
     {
         browser.selection_anchor = None;
     }
+    entries_changed
 }
 
 /// Painted geometry of one folder card, used for drag-drop hit testing,

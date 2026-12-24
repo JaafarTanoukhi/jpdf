@@ -12,17 +12,12 @@ pub enum Icon {
     BookOpen,
     ChevronLeft,
     ChevronRight,
-    ZoomIn,
-    ZoomOut,
     FitWidth,
     FitHeight,
     ScrollVertical,
     ScrollHorizontal,
     RotateCcw,
     RotateCw,
-    Lock,
-    Unlock,
-    PanelRight,
     Fullscreen,
     ExitFullscreen,
     Settings,
@@ -30,13 +25,10 @@ pub enum Icon {
     Highlighter,
     StickyNote,
     PenLine,
-    Eraser,
     X,
     Trash,
     Check,
     Copy,
-    ArrowRight,
-    Rows3,
     Square,
     Minus,
     Plus,
@@ -47,8 +39,6 @@ pub enum Icon {
     ArrowUpRight,
     Undo,
     Redo,
-    Columns,
-    Pin,
     Crown,
     Folder,
     FolderPlus,
@@ -69,7 +59,7 @@ pub enum Icon {
 
 impl Icon {
     /// Total number of icons (keeps exhaustive matches honest in tests).
-    pub const COUNT: usize = 55;
+    pub const COUNT: usize = 45;
 }
 
 /// Paint a wider bookmark outline with a numeric count centered inside it
@@ -190,14 +180,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
             circle(10.6, 10.6, 6.4);
             seg(15.4, 15.4, 20.2, 20.2);
         }
-        Icon::ZoomIn | Icon::ZoomOut => {
-            circle(10.8, 10.8, 6.6);
-            seg(15.6, 15.6, 20.4, 20.4);
-            seg(7.9, 10.8, 13.7, 10.8);
-            if icon == Icon::ZoomIn {
-                seg(10.8, 7.9, 10.8, 13.7);
-            }
-        }
         Icon::FitWidth => {
             seg(3.5, 12.0, 20.5, 12.0);
             line(vec![p(7.2, 8.2), p(3.5, 12.0), p(7.2, 15.8)]);
@@ -234,23 +216,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
                 arrow_head(tip, dir, 3.3);
             }
             line(pts);
-        }
-        Icon::Lock => {
-            rounded_rect(5.0, 10.8, 19.0, 20.6, 2.2);
-            let mut pts = vec![p(8.2, 10.8), p(8.2, 8.2)];
-            pts.extend(arc(12.0, 8.2, 3.8, 180.0, 180.0));
-            pts.push(p(15.8, 10.8));
-            line(pts);
-        }
-        Icon::Unlock => {
-            rounded_rect(5.0, 10.8, 19.0, 20.6, 2.2);
-            let mut pts = vec![p(8.2, 10.8), p(8.2, 7.6)];
-            pts.extend(arc(12.0, 7.6, 3.8, 180.0, 142.0));
-            line(pts);
-        }
-        Icon::PanelRight => {
-            rounded_rect(3.4, 4.4, 20.6, 19.6, 2.6);
-            seg(15.0, 4.4, 15.0, 19.6);
         }
         Icon::Fullscreen => {
             line(vec![p(4.0, 9.2), p(4.0, 4.0), p(9.2, 4.0)]);
@@ -316,17 +281,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
             ]);
             seg(13.0, 6.2, 17.4, 10.6);
         }
-        Icon::Eraser => {
-            line(vec![
-                p(7.4, 20.2),
-                p(3.4, 16.2),
-                p(13.0, 6.6),
-                p(18.8, 12.4),
-                p(13.0, 20.2),
-            ]);
-            seg(7.4, 20.2, 21.0, 20.2);
-            seg(5.2, 11.4, 14.0, 20.2);
-        }
         Icon::X => {
             seg(6.0, 6.0, 18.0, 18.0);
             seg(18.0, 6.0, 6.0, 18.0);
@@ -348,15 +302,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
                 p(15.4, 3.4),
                 p(15.4, 5.6),
             ]);
-        }
-        Icon::ArrowRight => {
-            seg(4.0, 12.0, 20.0, 12.0);
-            line(vec![p(14.4, 6.6), p(19.8, 12.0), p(14.4, 17.4)]);
-        }
-        Icon::Rows3 => {
-            seg(4.5, 6.0, 19.5, 6.0);
-            seg(4.5, 12.0, 19.5, 12.0);
-            seg(4.5, 18.0, 19.5, 18.0);
         }
         Icon::Square => {
             rounded_rect(4.2, 4.2, 19.8, 19.8, 2.6);
@@ -407,23 +352,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
             line(vec![p(19.5, 9.5), p(9.5, 9.5)]);
             line(arc(9.5, 14.5, 5.0, -90.0, -180.0));
             line(vec![p(9.5, 19.5), p(13.0, 19.5)]);
-        }
-        Icon::Columns => {
-            rounded_rect(3.5, 4.5, 20.5, 19.5, 2.2);
-            seg(12.0, 4.5, 12.0, 19.5);
-        }
-        Icon::Pin => {
-            // Pushpin: cap, flared body/base and needle.
-            seg(9.0, 4.5, 15.0, 4.5);
-            line(vec![
-                p(10.4, 4.5),
-                p(10.4, 9.4),
-                p(6.8, 13.4),
-                p(17.2, 13.4),
-                p(13.6, 9.4),
-                p(13.6, 4.5),
-            ]);
-            seg(12.0, 13.4, 12.0, 20.0);
         }
         Icon::Crown => {
             line(vec![

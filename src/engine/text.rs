@@ -18,6 +18,7 @@ use hayro::hayro_interpret::{
 };
 use hayro::hayro_syntax::Pdf;
 use hayro::kurbo::{Affine, BezPath, Point, Shape};
+use std::collections::HashMap;
 use std::ops::Range;
 
 /// An axis-aligned rectangle in natural page points (top-left origin).
@@ -162,14 +163,20 @@ impl TextPage {
 
     /// Index of the glyph closest to `(x, y)` in natural page points, within `max_dist`.
     pub fn nearest_glyph(&self, x: f32, y: f32, max_dist: f32) -> Option<usize> {
+        if max_dist.is_nan() || max_dist < 0.0 {
+            return None;
+        }
+        let max_dist_sq = max_dist * max_dist;
         let mut best: Option<(usize, f32)> = None;
         for (idx, glyph) in self.glyphs.iter().enumerate() {
             let Some(rect) = glyph.rect() else {
                 continue;
             };
-            let dist = rect.distance_to(x, y);
-            if dist <= max_dist && best.is_none_or(|(_, d)| dist < d) {
-                best = Some((idx, dist));
+            let dx = (rect.x0 - x).max(0.0).max(x - rect.x1);
+            let dy = (rect.y0 - y).max(0.0).max(y - rect.y1);
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq <= max_dist_sq && best.is_none_or(|(_, d)| dist_sq < d) {
+                best = Some((idx, dist_sq));
             }
         }
         best.map(|(idx, _)| idx)
@@ -177,6 +184,16 @@ impl TextPage {
 
     /// Build the selection between two glyph indexes (inclusive, either order).
     pub fn selection(&self, a: usize, b: usize) -> Option<TextSelection> {
+        self.select_range(a, b, true)
+    }
+
+    fn selection_rects(&self, a: usize, b: usize) -> Vec<PageRect> {
+        self.select_range(a, b, false)
+            .map(|selection| selection.rects)
+            .unwrap_or_default()
+    }
+
+    fn select_range(&self, a: usize, b: usize, include_text: bool) -> Option<TextSelection> {
         if self.glyphs.is_empty() {
             return None;
         }
@@ -189,7 +206,11 @@ impl TextPage {
         let mut has_visible = false;
 
         for (offset, glyph) in self.glyphs[lo..=hi].iter().enumerate() {
-            let glyph_text = self.glyph_text(lo + offset);
+            let glyph_text = if include_text {
+                self.glyph_text(lo + offset)
+            } else {
+                ""
+            };
             let rect = glyph.rect();
             let line_tol = prev_visible
                 .map(|p| 0.45 * p.em.max(glyph.em).max(1.0))
@@ -205,25 +226,27 @@ impl TextPage {
                     })
             });
 
-            if let Some(p) = prev {
-                if line_break && prev_visible.is_some() {
-                    // Only break before a glyph that actually carries text.
-                    if !text.is_empty() && !text.ends_with('\n') {
-                        text.push('\n');
-                    }
-                } else if let (Some(pr), Some(gr)) = (p.rect(), rect) {
-                    let gap = (gr.x0 - pr.x1).max(pr.x0 - gr.x1);
-                    let em = p.em.min(glyph.em).max(1.0);
-                    if gap > 0.25 * em
-                        && !text.ends_with(' ')
-                        && !text.ends_with('\n')
-                        && !glyph_text.starts_with(' ')
-                    {
-                        text.push(' ');
+            if include_text {
+                if let Some(p) = prev {
+                    if line_break && prev_visible.is_some() {
+                        // Only break before a glyph that actually carries text.
+                        if !text.is_empty() && !text.ends_with('\n') {
+                            text.push('\n');
+                        }
+                    } else if let (Some(pr), Some(gr)) = (p.rect(), rect) {
+                        let gap = (gr.x0 - pr.x1).max(pr.x0 - gr.x1);
+                        let em = p.em.min(glyph.em).max(1.0);
+                        if gap > 0.25 * em
+                            && !text.ends_with(' ')
+                            && !text.ends_with('\n')
+                            && !glyph_text.starts_with(' ')
+                        {
+                            text.push(' ');
+                        }
                     }
                 }
+                text.push_str(glyph_text);
             }
-            text.push_str(glyph_text);
 
             if let Some(rect) = rect {
                 let merge = match (prev_visible.and_then(|p| p.rect()), rects.last()) {
@@ -340,10 +363,9 @@ impl TextPage {
             if haystack[index..index + needle.len()] == needle[..] {
                 let a = glyph_map[index];
                 let b = glyph_map[index + needle.len() - 1];
-                if let Some(selection) = self.selection(a.min(b), a.max(b))
-                    && !selection.rects.is_empty()
-                {
-                    matches.push(selection.rects);
+                let rects = self.selection_rects(a.min(b), a.max(b));
+                if !rects.is_empty() {
+                    matches.push(rects);
                 }
                 index += needle.len();
             } else {
@@ -423,7 +445,10 @@ pub fn extract_text(pdf: &Pdf, page_index: usize) -> Option<TextPage> {
         height,
         glyphs: Vec::new(),
         text: String::new(),
-        recent: Vec::new(),
+        recent: [RecentGlyph::default(); RECENT_GLYPHS],
+        recent_len: 0,
+        recent_next: 0,
+        outline_boxes: HashMap::new(),
     };
     interpret_page(page, &mut context, &mut collector);
     let Collector {
@@ -442,6 +467,19 @@ pub fn extract_text(pdf: &Pdf, page_index: usize) -> Option<TextPage> {
     })
 }
 
+/// Number of recently recorded visible glyphs kept for fake-bold dedupe.
+const RECENT_GLYPHS: usize = 48;
+
+/// A recently recorded visible glyph, pointing into [`Collector::text`].
+#[derive(Clone, Copy, Default)]
+struct RecentGlyph {
+    text_start: u32,
+    text_len: u32,
+    /// Glyph origin in half-points (x * 2, y * 2, rounded).
+    kx: i32,
+    ky: i32,
+}
+
 struct Collector {
     width: f32,
     height: f32,
@@ -449,29 +487,42 @@ struct Collector {
     /// Packed glyph strings, referenced by `TextGlyph::text_start/text_len`.
     text: String,
     /// Recently recorded visible glyphs, used to drop duplicates caused by
-    /// fake-bold text (fill + stroke of the same run).
-    recent: Vec<(String, i32, i32)>,
+    /// fake-bold text (fill + stroke of the same run). A fixed-size ring buffer
+    /// of ranges into `text`, so checking and remembering allocate nothing.
+    recent: [RecentGlyph; RECENT_GLYPHS],
+    recent_len: usize,
+    recent_next: usize,
+    /// Glyph-space outline boxes keyed by `GlyphIdentifier::glyph_key`, so
+    /// repeated glyphs on a page reuse one outline extraction and
+    /// bounding-box pass instead of rebuilding the outline for every glyph.
+    outline_boxes: HashMap<u128, Option<hayro::kurbo::Rect>>,
 }
 
 impl Collector {
-    fn glyph_visible(&self, text: &str, x: f32, y: f32) -> bool {
-        let kx = (x * 2.0).round() as i32;
-        let ky = (y * 2.0).round() as i32;
-        !self
-            .recent
-            .iter()
-            .any(|(t, rx, ry)| t == text && (*rx - kx).abs() <= 1 && (*ry - ky).abs() <= 1)
+    fn glyph_visible(&self, text: &str, kx: i32, ky: i32) -> bool {
+        !self.recent[..self.recent_len].iter().any(|entry| {
+            (entry.kx - kx).abs() <= 1
+                && (entry.ky - ky).abs() <= 1
+                && self.text.get(
+                    entry.text_start as usize..entry.text_start as usize + entry.text_len as usize,
+                ) == Some(text)
+        })
     }
 
-    fn remember(&mut self, text: &str, x: f32, y: f32) {
-        if self.recent.len() >= 48 {
-            self.recent.remove(0);
+    fn remember(&mut self, text_start: u32, text_len: u32, kx: i32, ky: i32) {
+        let entry = RecentGlyph {
+            text_start,
+            text_len,
+            kx,
+            ky,
+        };
+        if self.recent_len < RECENT_GLYPHS {
+            self.recent[self.recent_len] = entry;
+            self.recent_len += 1;
+        } else {
+            self.recent[self.recent_next] = entry;
+            self.recent_next = (self.recent_next + 1) % RECENT_GLYPHS;
         }
-        self.recent.push((
-            text.to_string(),
-            (x * 2.0).round() as i32,
-            (y * 2.0).round() as i32,
-        ));
     }
 }
 
@@ -491,11 +542,26 @@ impl<'a> Device<'a> for Collector {
     }
 
     fn draw_glyph_run(&mut self, glyph_run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _: &DrawMode) {
+        let mut char_buf = [0u8; 4];
+        // Resolving a glyph's Unicode text can allocate and do a glyph-name
+        // lookup. A GlyphRun comes from one font state, so each char code maps
+        // to the same text for the whole run; borrow it from the cache instead
+        // of allocating per glyph.
+        let mut unicode_cache: Vec<(u32, Option<BfString>)> = Vec::new();
         for glyph in glyph_run.glyphs() {
-            let text = match glyph.as_unicode() {
-                Some(BfString::Char(c)) => c.to_string(),
+            let code = glyph.char_code();
+            let index = match unicode_cache.iter().position(|(cached, _)| *cached == code) {
+                Some(index) => index,
+                None => {
+                    unicode_cache.push((code, glyph.as_unicode()));
+                    unicode_cache.len() - 1
+                }
+            };
+            let unicode = &unicode_cache[index].1;
+            let text: &str = match unicode {
+                Some(BfString::Char(c)) => c.encode_utf8(&mut char_buf),
                 Some(BfString::String(s)) => s,
-                None => "\u{FFFD}".to_string(),
+                None => "\u{FFFD}",
             };
             if text.is_empty() {
                 continue;
@@ -515,9 +581,13 @@ impl<'a> Device<'a> for Collector {
             } else {
                 let raw: hayro::kurbo::Rect = match &**glyph {
                     Glyph::Outline(outline) => {
-                        let path = outline.outline();
-                        let bbox = path.bounding_box();
-                        if bbox.width() > 0.0 || bbox.height() > 0.0 {
+                        // Extract each distinct glyph outline at most once per page.
+                        let key = outline.identifier().glyph_key();
+                        let glyph_box = *self.outline_boxes.entry(key).or_insert_with(|| {
+                            let bbox = outline.outline().bounding_box();
+                            (bbox.width() > 0.0 || bbox.height() > 0.0).then_some(bbox)
+                        });
+                        if let Some(bbox) = glyph_box {
                             tf.transform_rect_bbox(bbox)
                         } else {
                             // No outline (e.g. space-like glyph with visible text): use metrics box.
@@ -534,15 +604,17 @@ impl<'a> Device<'a> for Collector {
                     .unwrap_or(PageRect::new(0.0, 0.0, 0.0, 0.0))
             };
 
-            if !blank && !self.glyph_visible(&text, ox, oy) {
+            let kx = (ox * 2.0).round() as i32;
+            let ky = (oy * 2.0).round() as i32;
+            if !blank && !self.glyph_visible(text, kx, ky) {
                 continue;
             }
-            if !blank {
-                self.remember(&text, ox, oy);
-            }
             let text_start = self.text.len() as u32;
-            self.text.push_str(&text);
+            self.text.push_str(text);
             let text_len = self.text.len() as u32 - text_start;
+            if !blank {
+                self.remember(text_start, text_len, kx, ky);
+            }
             self.glyphs.push(TextGlyph {
                 bbox,
                 baseline_y: oy,

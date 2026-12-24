@@ -505,15 +505,18 @@ type ImageDecodeReceiver = (u64, Receiver<ImageDecodeMessage>);
 
 #[derive(Default)]
 pub struct ImageTextureCache {
-    entries: HashMap<u64, Option<TextureHandle>>,
+    entries: HashMap<u64, (Option<TextureHandle>, usize)>,
     order: VecDeque<u64>,
     pending: HashSet<u64>,
     queue: VecDeque<(u64, ImageAttachment)>,
     receivers: Vec<ImageDecodeReceiver>,
     active: usize,
+    byte_total: usize,
 }
 
 const MAX_CACHED_AI_IMAGES: usize = 24;
+/// GPU/RAM budget for cached decoded image textures (RGBA8 bytes).
+const MAX_CACHED_AI_IMAGE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_AI_IMAGE_DECODERS: usize = 2;
 
 impl ImageTextureCache {
@@ -525,19 +528,30 @@ impl ImageTextureCache {
     }
 
     fn get(&mut self, key: u64) -> Option<Option<TextureHandle>> {
-        let entry = self.entries.get(&key).cloned()?;
+        let entry = self.entries.get(&key).map(|(handle, _)| handle.clone())?;
         self.touch(key);
         Some(entry)
     }
 
     fn insert(&mut self, key: u64, handle: Option<TextureHandle>) {
-        self.entries.insert(key, handle);
+        let bytes = handle.as_ref().map_or(0, |texture| {
+            let [width, height] = texture.resolution();
+            width.saturating_mul(height).saturating_mul(4)
+        });
+        if let Some((_, old_bytes)) = self.entries.insert(key, (handle, bytes)) {
+            self.byte_total = self.byte_total.saturating_sub(old_bytes);
+        }
+        self.byte_total = self.byte_total.saturating_add(bytes);
         self.touch(key);
-        while self.entries.len() > MAX_CACHED_AI_IMAGES {
+        while self.entries.len() > MAX_CACHED_AI_IMAGES
+            || (self.byte_total > MAX_CACHED_AI_IMAGE_BYTES && self.entries.len() > 1)
+        {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            if self.entries.remove(&oldest).is_some() {}
+            if let Some((_, evicted_bytes)) = self.entries.remove(&oldest) {
+                self.byte_total = self.byte_total.saturating_sub(evicted_bytes);
+            }
         }
     }
 

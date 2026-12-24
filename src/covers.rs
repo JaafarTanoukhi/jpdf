@@ -78,11 +78,16 @@ impl CoverLoader {
                             bg_color: WHITE,
                         },
                     );
+                    let width = pixmap.width() as u32;
+                    let height = pixmap.height() as u32;
                     let _ = results_tx.send(CoverResult {
                         key,
-                        width: pixmap.width() as u32,
-                        height: pixmap.height() as u32,
-                        rgba: pixmap.data_as_u8_slice().to_vec(),
+                        width,
+                        height,
+                        // Move the premultiplied RGBA buffer out instead of copying it.
+                        rgba: pixmap.take_rgba8(
+                            hayro::vello_cpu::peniko::ImageAlphaType::AlphaPremultiplied,
+                        ),
                     });
                     wake();
                 }

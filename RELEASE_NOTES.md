@@ -1,30 +1,11 @@
-What's new in jpdf v0.1.2
+What's new in jpdf v1.0.0
 
-- feat: @presentation and @quiz AI workflows with robot presentation tab, slide cards, endless live-graded quiz attempts and saved review cards
-- feat: AI-requested highlights and notes with Confirm AI Marks, Discard and persisted View changes review
-- feat: composer @ workflow picker with highlighted selected mentions and Settings → AI → Custom instructions subpage
-- fix: compare shortcut targets by canonical path in test
-- fix: clean up refresh icon arrowhead
-- fix: center library card highlight tiles and add hover highlight
-- feat: library multi-selection, marquee, bulk actions and centered selection tiles
-- fix: tighten Scroll split button and equalize Scroll/Pages widths
-- feat: split Scroll button with scroll direction dropdown
-- feat: scroll direction, direction-aware wheel and drag panning
-- feat: unified undo/redo history, main tab document navigation, crown tab and undo settings
-- feat: selecting a mark moves all tabs of its document when unfocused
-- fix: library header spacing and numeric empty counts
-- feat: reorder library folders by drag with Recents pinned first
-- fix: library canvas header alignment, non-jumping views and folder background drop
-- feat: folder-only breadcrumbs with drag hover, marks icon count and view-wide controls
-- feat: folder breadcrumbs, matched library card sizes and tab focus fixes
-- feat: minimal folder library, all-books view, inline rename and popup browser
-- feat: folder-backed library, tab picker, recents and per-book layouts
-- feat: focus tab from canvas and show page bookmark badge
-- feat: tab-focused zoom, status bar order and minimized new notes
-- feat: workspace tabs, splits, pop-outs and shared documents
-- perf: trim stale background work while reading
-- feat: remove rotation lock control
-- perf: drop queued render/text jobs outside the visible set
-- fix: center top-bar page label between chevrons
-- docs: fix shortcut list after removing eraser tool
-- feat: note cards, mark actions, bookmarks, undo/redo and UI cleanup
+- feat: AI web research tools — SearXNG web search with a learned searxng.txt instance list, read web page, Wikipedia/arXiv/Crossref lookups and open external PDFs in memory with page renders
+- feat: clickable Markdown links in AI replies — hover shows the URL, click opens it in your browser (http/https only)
+- feat: @presentation and @quiz AI workflows — robot presentation tab, slide cards, endless live-graded quiz attempts and saved review cards
+- feat: AI-requested highlights and notes — Confirm AI Marks, Discard and persisted View changes review
+- feat: rich AI visuals, inline images with click-to-view lightbox, collapsible Working/Worked summaries with timers and mid-turn steering
+- feat: browser-style Ctrl+F find across PDFs and AI chats
+- feat: composer @ workflow picker with highlighted mentions and Settings → AI → Custom instructions subpage
+- feat: provider-reported reasoning efforts, searchable AI conversations, multi-kind attachments and a dedicated AI pane with AI zoom/scroll chrome
+- feat: library and settings polish, faster reading performance, and installer/uninstaller fixes

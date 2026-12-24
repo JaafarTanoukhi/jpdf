@@ -763,14 +763,11 @@ impl Viewer {
             .collect()
     }
 
-    /// Marks sorted the way the sidebar lists them (page, then vertical position).
-    pub fn sorted_annotations(&self) -> Vec<Annotation> {
-        self.doc
-            .borrow()
-            .sorted_annotations()
-            .into_iter()
-            .cloned()
-            .collect()
+    /// Marks sorted the way the sidebar lists them (page, then vertical position),
+    /// borrowed from the shared document so per-frame callers don't clone marks.
+    pub fn with_sorted_annotations<R>(&self, f: impl FnOnce(&[&Annotation]) -> R) -> R {
+        let doc = self.doc.borrow();
+        f(&doc.sorted_annotations())
     }
 
     pub fn focus_annotation(&mut self, id: &str) {
@@ -2145,13 +2142,6 @@ impl Viewer {
                 && !blocked.iter().any(|r| r.contains(p))
         });
         let erase_active = secondary_down && press_on_page;
-        // Only pressing/erasing needs a snapshot; hover and paint borrow the
-        // shared annotation list directly instead of cloning it every frame.
-        let annotations = if primary_pressed || erase_active {
-            doc_rc.borrow().annotations.clone()
-        } else {
-            Vec::new()
-        };
 
         // Primary press.
         if primary_pressed && let Some(pos) = interactive_pointer {
@@ -2170,9 +2160,10 @@ impl Viewer {
                     .map(|(action, _)| *action);
                 (c.id.clone(), c.rect.min, action)
             });
-            let page_mark_hit = geom_here
-                .as_ref()
-                .and_then(|geom| hit_page_mark(&annotations, geom, pos));
+            let page_mark_hit = geom_here.as_ref().and_then(|geom| {
+                let doc = doc_rc.borrow();
+                hit_page_mark(&doc.annotations, geom, pos)
+            });
 
             if let Some((id, origin, action)) = card_hit {
                 claimed = true;
@@ -2189,7 +2180,13 @@ impl Viewer {
                         self.note_drag = None;
                     }
                     Some(NoteAction::Edit) => {
-                        if let Some(ann) = annotations.iter().find(|a| a.id == id).cloned() {
+                        let annotation = doc_rc
+                            .borrow()
+                            .annotations
+                            .iter()
+                            .find(|a| a.id == id)
+                            .cloned();
+                        if let Some(ann) = annotation {
                             self.open_note(&ann);
                         }
                         self.note_drag = None;
@@ -2362,11 +2359,12 @@ impl Viewer {
                 .find(|c| c.rect.contains(pos))
                 .map(|c| c.id.clone())
                 .or_else(|| {
+                    let doc = doc_rc.borrow();
                     layout
                         .pages
                         .iter()
                         .find(|g| g.rect.contains(pos))
-                        .and_then(|geom| hit_page_mark(&annotations, geom, pos))
+                        .and_then(|geom| hit_page_mark(&doc.annotations, geom, pos))
                 });
             if let Some(id) = target {
                 self.erase_annotation(&id);
@@ -2502,11 +2500,9 @@ impl Viewer {
             });
             for geom in &visible {
                 let page = geom.page + 1;
-                let marks: Vec<&Annotation> =
-                    annotations.iter().filter(|a| a.page == page).collect();
 
                 // Highlights.
-                for ann in &marks {
+                for ann in annotations.iter().filter(|a| a.page == page) {
                     if let AnnotationKind::Highlight { rects, .. } = &ann.kind {
                         let focused = pulse.and_then(|(id, a)| (id == ann.id).then_some(a));
                         let erase_hover = erase_target.as_deref() == Some(ann.id.as_str());
@@ -2558,13 +2554,15 @@ impl Viewer {
                 }
 
                 // Ink strokes.
-                for ann in &marks {
+                for ann in annotations.iter().filter(|a| a.page == page) {
                     if let AnnotationKind::Ink { points } = &ann.kind {
                         let pts: Vec<Pos2> =
                             points.iter().map(|p| natural_to_screen(geom, *p)).collect();
                         if pts.is_empty() {
                             continue;
                         }
+                        let first = pts.first().copied();
+                        let last = pts.last().copied();
                         let [r, g, b] = ann.color.rgb();
                         let base = Color32::from_rgb(r, g, b);
                         let focused = pulse.and_then(|(id, a)| (id == ann.id).then_some(a));
@@ -2585,10 +2583,10 @@ impl Viewer {
                                 Stroke::new(11.0, with_alpha(pal.danger_page, 0.30)),
                             ));
                         }
-                        painter.add(Shape::line(pts.clone(), Stroke::new(width, color)));
+                        painter.add(Shape::line(pts, Stroke::new(width, color)));
                         // Round caps.
-                        for end in [pts.first(), pts.last()].into_iter().flatten() {
-                            painter.circle_filled(*end, width * 0.5, color);
+                        for end in [first, last].into_iter().flatten() {
+                            painter.circle_filled(end, width * 0.5, color);
                         }
                     }
                 }
@@ -3907,11 +3905,10 @@ fn hit_page_mark(annotations: &[Annotation], geom: &PageGeom, pos: Pos2) -> Opti
 
     // 1. Ink strokes within 8 px.
     for ann in on_page() {
-        if let AnnotationKind::Ink { points } = &ann.kind {
-            let pts: Vec<Pos2> = points.iter().map(|p| natural_to_screen(geom, *p)).collect();
-            if polyline_distance(&pts, pos) <= 8.0 {
-                return Some(ann.id.clone());
-            }
+        if let AnnotationKind::Ink { points } = &ann.kind
+            && polyline_distance_natural(points, geom, pos) <= 8.0
+        {
+            return Some(ann.id.clone());
         }
     }
     // 2. Highlight rectangles.
@@ -3937,6 +3934,24 @@ fn point_segment_distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     (p - (a + ab * t)).length()
 }
 
+fn polyline_distance_natural(points: &[NormPoint], geom: &PageGeom, p: Pos2) -> f32 {
+    match points.len() {
+        0 => f32::INFINITY,
+        1 => (p - natural_to_screen(geom, points[0])).length(),
+        _ => {
+            let mut prev = natural_to_screen(geom, points[0]);
+            let mut best = f32::INFINITY;
+            for point in &points[1..] {
+                let cur = natural_to_screen(geom, *point);
+                best = best.min(point_segment_distance(p, prev, cur));
+                prev = cur;
+            }
+            best
+        }
+    }
+}
+
+#[cfg(test)]
 fn polyline_distance(points: &[Pos2], p: Pos2) -> f32 {
     match points.len() {
         0 => f32::INFINITY,

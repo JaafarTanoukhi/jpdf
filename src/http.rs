@@ -118,9 +118,18 @@ impl ParsedUrl {
             "http" => false,
             other => return Err(format!("Unsupported URL scheme: {other}.")),
         };
-        let (authority, path) = match rest.find('/') {
-            Some(index) => (&rest[..index], &rest[index..]),
-            None => (rest, "/"),
+        let (authority, path) = {
+            let split = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let authority = &rest[..split];
+            let tail = &rest[split..];
+            let path = match tail.as_bytes().first() {
+                None => "/".to_string(),
+                Some(b'/') => tail.to_string(),
+                Some(b'?') => format!("/{tail}"),
+                Some(b'#') => "/".to_string(),
+                _ => unreachable!("split is at '/', '?' or '#' or end"),
+            };
+            (authority, path)
         };
         if authority.is_empty() {
             return Err("The URL is missing a host.".to_string());
@@ -157,7 +166,7 @@ impl ParsedUrl {
             secure,
             host: host.to_string(),
             port,
-            path: path.to_string(),
+            path,
         })
     }
 }
@@ -627,6 +636,24 @@ mod tests {
                 secure: true,
                 host: "example.com".to_string(),
                 port: 443,
+                path: "/".to_string(),
+            }
+        );
+        assert_eq!(
+            ParsedUrl::parse("https://example.com?x=1").unwrap(),
+            ParsedUrl {
+                secure: true,
+                host: "example.com".to_string(),
+                port: 443,
+                path: "/?x=1".to_string(),
+            }
+        );
+        assert_eq!(
+            ParsedUrl::parse("http://example.com:8080#frag").unwrap(),
+            ParsedUrl {
+                secure: false,
+                host: "example.com".to_string(),
+                port: 8080,
                 path: "/".to_string(),
             }
         );

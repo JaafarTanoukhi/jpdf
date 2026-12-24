@@ -40,9 +40,8 @@ pub fn fetch(url: &str, cancel: Option<&CancelToken>) -> Result<FetchedImage, St
     if cancel.is_some_and(CancelToken::is_cancelled) {
         return Err("Cancelled by the user.".to_string());
     }
-    let ua = format!("jpdf/{}", env!("CARGO_PKG_VERSION"));
     let headers = [
-        ("User-Agent", ua.as_str()),
+        ("User-Agent", super::web_research::USER_AGENT),
         (
             "Accept",
             "image/png,image/jpeg,image/webp,image/gif,*/*;q=0.5",

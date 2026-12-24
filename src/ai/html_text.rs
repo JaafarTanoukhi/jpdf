@@ -7,6 +7,7 @@
 //! MathML `application/x-tex` annotation), so formulas reach the model as
 //! `$...$` / `$$...$$` instead of MathML trees.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 /// Readable result of converting one HTML document.
@@ -199,12 +200,10 @@ pub fn html_to_text(html: &str, base_url: &str) -> HtmlPage {
 /// Inner HTML of the first `<main>` element that contains a meaningful amount
 /// of text (at least 200 chars after stripping tags).
 fn main_content(html: &str) -> Option<&str> {
-    let lower = html.to_ascii_lowercase();
     let mut position = 0usize;
-    while let Some(relative) = lower[position..].find("<main") {
-        let start = position + relative;
-        let after = lower.as_bytes().get(start + 5).copied();
-        let Some(open_relative) = lower[start..].find('>') else {
+    while let Some(start) = find_ci(html, "<main", position) {
+        let after = html.as_bytes().get(start + 5).copied();
+        let Some(open_relative) = html[start..].find('>') else {
             break;
         };
         let open_end = start + open_relative + 1;
@@ -212,14 +211,14 @@ fn main_content(html: &str) -> Option<&str> {
             position = start + 5;
             continue;
         }
-        let Some(close_relative) = lower[open_end..].find("</main>") else {
+        let Some(close) = find_ci(html, "</main>", open_end) else {
             break;
         };
-        let inner = &html[open_end..open_end + close_relative];
+        let inner = &html[open_end..close];
         if strip_tags(inner).chars().count() >= 200 {
             return Some(inner);
         }
-        position = open_end + close_relative + "</main>".len();
+        position = close + "</main>".len();
     }
     None
 }
@@ -240,20 +239,33 @@ pub fn strip_tags(fragment: &str) -> String {
                     .unwrap_or(bytes.len());
                 continue;
             }
-            match fragment[i..].find('>') {
-                Some(p) => {
-                    i += p + 1;
-                    continue;
+            let tag_start = matches!(
+                bytes.get(i + 1),
+                Some(byte) if byte.is_ascii_alphabetic() || *byte == b'/' || *byte == b'!'
+            );
+            if tag_start {
+                match fragment[i..].find('>') {
+                    Some(p) => {
+                        i += p + 1;
+                        continue;
+                    }
+                    None => break,
                 }
-                None => break,
             }
         }
-        let next = fragment[i..]
+        // A bare `<` that doesn't open a tag is literal text; include it.
+        let search_from = if bytes[i] == b'<' { i + 1 } else { i };
+        let next = fragment[search_from..]
             .find('<')
-            .map(|p| i + p)
+            .map(|p| search_from + p)
             .unwrap_or(bytes.len());
-        let decoded = decode_entities(&fragment[i..next]);
-        push_collapsed_into(&mut out, &mut pending, &decoded);
+        let chunk = &fragment[i..next];
+        if chunk.contains('&') {
+            let decoded = decode_entities(chunk);
+            push_collapsed_into(&mut out, &mut pending, &decoded);
+        } else {
+            push_collapsed_into(&mut out, &mut pending, chunk);
+        }
         i = next;
     }
     out.trim().to_string()
@@ -261,7 +273,20 @@ pub fn strip_tags(fragment: &str) -> String {
 
 /// Collapse every whitespace run to a single space and trim the ends.
 pub fn collapse_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn extract_title(html: &str) -> Option<String> {
@@ -274,9 +299,46 @@ fn extract_title(html: &str) -> Option<String> {
     if title.is_empty() { None } else { Some(title) }
 }
 
+/// Block-level tags that implicitly close an unclosed `<a>`.
+fn breaks_link_block(name: &str) -> bool {
+    matches!(
+        name,
+        "p" | "div"
+            | "section"
+            | "article"
+            | "main"
+            | "header"
+            | "aside"
+            | "ul"
+            | "ol"
+            | "blockquote"
+            | "table"
+            | "dl"
+            | "figure"
+            | "figcaption"
+            | "details"
+            | "summary"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "li"
+            | "dt"
+            | "dd"
+            | "tr"
+            | "pre"
+    )
+}
+
 impl Converter {
     fn text(&mut self, raw: &str) {
-        let decoded = decode_entities(raw);
+        let decoded = if raw.contains('&') {
+            Cow::Owned(decode_entities(raw))
+        } else {
+            Cow::Borrowed(raw)
+        };
         if self.in_pre {
             self.pre_buf.push_str(&decoded);
             return;
@@ -353,6 +415,9 @@ impl Converter {
             }
             return;
         }
+        if self.link.is_some() && breaks_link_block(name) {
+            self.finish_link();
+        }
         let void = tag.self_closing || VOID_TAGS.contains(&name);
         if let Some(frame) = self.skip.last_mut() {
             if name == frame.tag && !void {
@@ -398,7 +463,8 @@ impl Converter {
                 }
             }
             "a" => {
-                if self.link.is_none()
+                if !void
+                    && self.link.is_none()
                     && let Some(href) = tag.attr("href")
                     && let Some(url) = resolve_url(&self.base_url, href)
                 {
@@ -442,6 +508,9 @@ impl Converter {
                 }
             }
             return;
+        }
+        if self.link.is_some() && breaks_link_block(name) {
+            self.finish_link();
         }
         match name {
             "p" | "div" | "section" | "article" | "main" | "header" | "aside" | "ul" | "ol"
@@ -513,7 +582,9 @@ impl Converter {
         }
     }
 
-    fn finish(&self) -> String {
+    fn finish(&mut self) -> String {
+        // Emit any link the page never closed so its text isn't dropped.
+        self.finish_link();
         let mut lines: Vec<String> = Vec::new();
         let mut in_fence = false;
         for line in self.out.lines() {
@@ -728,7 +799,7 @@ fn normalize_dot_segments(path: &str) -> String {
     out
 }
 
-fn find_ci(haystack: &str, needle: &str, from: usize) -> Option<usize> {
+pub(crate) fn find_ci(haystack: &str, needle: &str, from: usize) -> Option<usize> {
     let hay = haystack.as_bytes();
     let needle = needle.as_bytes();
     if needle.is_empty() || from >= hay.len() || hay.len() - from < needle.len() {
@@ -824,7 +895,12 @@ fn parse_open_tag(html: &str, start: usize) -> Option<Tag> {
                 value = html[value_start..i].to_string();
             }
         }
-        attrs.push((attr_name, decode_entities(&value)));
+        let value = if value.contains('&') {
+            decode_entities(&value)
+        } else {
+            value
+        };
+        attrs.push((attr_name, value));
     }
     Some(Tag {
         name,
@@ -1095,6 +1171,10 @@ mod tests {
             decode_entities("&lt;x&gt; &#65; &#x42; &nbsp; &unknown; &amp"),
             "<x> A B   &unknown; &amp"
         );
+        assert_eq!(
+            strip_tags("if x < y then z > w and <b>bold</b>"),
+            "if x < y then z > w and bold"
+        );
     }
 
     #[test]
@@ -1176,5 +1256,22 @@ mod tests {
             "{}",
             page.text
         );
+    }
+
+    #[test]
+    fn unclosed_and_self_closing_anchors_do_not_swallow_text() {
+        let unclosed = r#"<p>See <a href="/docs">the docs and more text</p>"#;
+        let page = html_to_text(unclosed, "https://example.com/");
+        assert!(
+            page.text
+                .contains("[the docs and more text](https://example.com/docs)"),
+            "{}",
+            page.text
+        );
+
+        let self_closing = r#"<p>Before <a href="/docs"/> after</p>"#;
+        let page = html_to_text(self_closing, "https://example.com/");
+        assert!(page.text.contains("Before"), "{}", page.text);
+        assert!(page.text.contains("after"), "{}", page.text);
     }
 }

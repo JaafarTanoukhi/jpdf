@@ -27,7 +27,7 @@ const MAX_RAW_FALLBACK_CHARS: usize = 6_000;
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
 const PAGE_TIMEOUT: Duration = Duration::from_secs(25);
 const API_TIMEOUT: Duration = Duration::from_secs(25);
-const USER_AGENT: &str = concat!("jpdf/", env!("CARGO_PKG_VERSION"));
+pub(crate) const USER_AGENT: &str = concat!("jpdf/", env!("CARGO_PKG_VERSION"));
 const MAX_INSTANCE_LINES: usize = 64;
 
 // ---------------------------------------------------------------------------
@@ -378,21 +378,22 @@ fn parse_search_article(block: &str, base_url: &str) -> Option<SearchHit> {
 /// "no results" page; `None` means the response wasn't a results page at all
 /// (bot check, block page, error page).
 fn parse_searxng_page(html: &str, base_url: &str) -> Option<Vec<SearchHit>> {
-    let lower = html.to_ascii_lowercase();
     let mut hits = Vec::new();
     let mut position = 0usize;
-    while let Some(relative) = lower[position..].find("<article") {
-        let start = position + relative;
-        let Some(open_relative) = lower[start..].find('>') else {
+    while let Some(start) = html_text::find_ci(html, "<article", position) {
+        let after = html.as_bytes().get(start + "<article".len()).copied();
+        let Some(open_relative) = html[start..].find('>') else {
             break;
         };
         let open_end = start + open_relative;
-        let Some(close_relative) = lower[open_end..].find("</article>") else {
+        let Some(close) = html_text::find_ci(html, "</article>", open_end) else {
             break;
         };
-        let close = open_end + close_relative;
-        let open_tag = &lower[start..=open_end];
         position = close + "</article>".len();
+        if !matches!(after, Some(byte) if byte.is_ascii_whitespace() || byte == b'>') {
+            continue;
+        }
+        let open_tag = html[start..=open_end].to_ascii_lowercase();
         if !open_tag.contains("result") {
             continue;
         }
@@ -403,7 +404,9 @@ fn parse_searxng_page(html: &str, base_url: &str) -> Option<Vec<SearchHit>> {
     if !hits.is_empty() {
         return Some(hits);
     }
-    if lower.contains("no-results") || lower.contains("no results found") {
+    if html_text::find_ci(html, "no-results", 0).is_some()
+        || html_text::find_ci(html, "no results found", 0).is_some()
+    {
         Some(Vec::new())
     } else {
         None

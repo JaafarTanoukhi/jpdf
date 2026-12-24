@@ -6,6 +6,7 @@
 //! bubbles and assistant final prose only.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use eframe::egui::{
     self, Align2, CornerRadius, Frame, Key, Margin, Modifiers, Rect, RichText, Sense, Stroke, pos2,
@@ -13,9 +14,7 @@ use eframe::egui::{
 };
 
 use crate::ai_ui::ChatEntry;
-use crate::engine::text::{
-    count_search_matches, normalize_search_text, normalize_search_text as normalize_query,
-};
+use crate::engine::text::{count_search_matches, normalize_search_text};
 use crate::icons::{Icon, paint_icon};
 use crate::theme::{Palette, fonts};
 use crate::widgets::{icon_button, popover_frame};
@@ -131,7 +130,10 @@ impl PdfCorpus {
 /// assistant final prose are included (no reasoning, tool rows or cards).
 #[derive(Clone, Debug)]
 pub struct AiTabCache {
-    pub entries_ptr: usize,
+    /// The exact entries snapshot the cached texts came from. Holding the Arc
+    /// keeps its address unique, so a freed-and-reused allocation can't look
+    /// like the same source.
+    entries: Arc<Vec<ChatEntry>>,
     pub has_live: bool,
     /// `(entry index, normalized visible text)`.
     pub texts: Vec<(usize, String)>,
@@ -141,9 +143,9 @@ pub struct AiTabCache {
 }
 
 impl AiTabCache {
-    pub fn new(entries_ptr: usize, has_live: bool, texts: Vec<(usize, String)>) -> Self {
+    pub fn new(entries: Arc<Vec<ChatEntry>>, has_live: bool, texts: Vec<(usize, String)>) -> Self {
         Self {
-            entries_ptr,
+            entries,
             has_live,
             texts,
             query: String::new(),
@@ -151,8 +153,8 @@ impl AiTabCache {
         }
     }
 
-    pub fn same_source(&self, entries_ptr: usize, has_live: bool) -> bool {
-        self.entries_ptr == entries_ptr && self.has_live == has_live
+    pub fn same_source(&self, entries: &Arc<Vec<ChatEntry>>, has_live: bool) -> bool {
+        Arc::ptr_eq(&self.entries, entries) && self.has_live == has_live
     }
 
     pub fn set_query(&mut self, query: &str) -> bool {
@@ -187,6 +189,8 @@ pub struct FindState {
     pub open: bool,
     pub window: FindWindow,
     pub query: String,
+    /// Raw query text `normalized_query` was computed from.
+    pub raw_query: String,
     pub normalized_query: String,
     pub focus_frames: u8,
     pub input_focused: bool,
@@ -233,10 +237,12 @@ impl FindState {
         self.ai_cache.clear();
         self.ai_reveal.clear();
         self.searching = false;
+        self.raw_query.clear();
         self.normalized_query.clear();
     }
 
     pub fn on_query_changed(&mut self) {
+        self.raw_query.clear();
         self.normalized_query.clear();
         self.matches.clear();
         self.current = 0;
@@ -414,7 +420,7 @@ fn normalized_with_byte_map(text: &str) -> (Vec<char>, Vec<(usize, usize)>) {
 /// Byte ranges of non-overlapping, case-insensitive, whitespace-collapsed
 /// matches of `query` in `text`.
 pub fn byte_matches(text: &str, query: &str) -> Vec<(usize, usize)> {
-    let needle: Vec<char> = normalize_query(query).chars().collect();
+    let needle: Vec<char> = normalize_search_text(query).chars().collect();
     if needle.is_empty() {
         return Vec::new();
     }

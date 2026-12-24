@@ -265,8 +265,11 @@ fn is_dsml_marker_prefix(text: &str) -> bool {
     {
         return true;
     }
-    let stripped = lower.trim_start_matches(['|', '\u{ff5c}']);
-    !stripped.is_empty() && "dsml".starts_with(stripped)
+    // Bare `dsml...` (no pipe marker) only counts once the full marker word is
+    // present, so ordinary text like `<d>` or `<ds>` isn't stripped.
+    lower
+        .trim_start_matches(['|', '\u{ff5c}'])
+        .starts_with("dsml")
 }
 
 fn contains_dsml(text: &str) -> bool {
@@ -1097,6 +1100,8 @@ pub fn parse_provider_error(
 }
 
 /// Incremental SSE decoder for Responses events.
+const MAX_SSE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+
 struct SseDecoder {
     bytes: Vec<u8>,
     data_lines: Vec<String>,
@@ -1121,6 +1126,12 @@ impl SseDecoder {
         emit: &mut dyn FnMut(StreamEvent),
     ) -> Result<(), ProviderError> {
         self.bytes.extend_from_slice(chunk);
+        if self.bytes.len() > MAX_SSE_BUFFER_BYTES {
+            return Err(ProviderError::new(
+                ProviderErrorKind::InvalidStream,
+                "The response stream exceeded the buffering limit.",
+            ));
+        }
         let mut cursor = 0usize;
         while let Some(rel) = self.bytes[cursor..].iter().position(|byte| *byte == b'\n') {
             let end = cursor + rel;
@@ -2052,6 +2063,10 @@ mod tests {
         let lowercase =
             "Oops <|dsml| calls>\n<|dsml| invoke name=\"x\"></|dsml| invoke>\n</|dsml| calls> ok";
         assert_eq!(strip_dsml_markup(lowercase), "Oops  ok");
+        assert_eq!(
+            strip_dsml_markup("Use <d> and <ds> tags"),
+            "Use <d> and <ds> tags"
+        );
     }
 
     #[test]
