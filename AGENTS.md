@@ -203,7 +203,8 @@ each folder/cover (on a shared shelf baseline per row), and both folders and
 paper covers share the same hover treatment (1 px `muted` outline + deeper
 3-step shadow). Both cover views support right-click
 menus with icons: single folder/file → Open first (FolderOpen/BookOpen; hidden
-for missing), then Show in File Explorer, Rename folder (folders) or Reset book
+for missing), then Show in File Explorer, Rename folder / Rename shortcut (folders
+or PDF shortcut cards; the original target is never renamed) or Reset book
 progress (books), divider, Delete folder/Remove shortcut (folders; hidden for
 Recents) or Delete (books), plus Show in folder view in All books. A
 multi-selection shows one shared menu with only eligible actions: Reset book
@@ -219,27 +220,30 @@ Library.`, and Del shows that hint as a toast. Deleting/renaming the folder
 shortcut card itself is always allowed and only touches the `.lnk` (never its
 target). Drops onto a folder-shortcut card are also gated by that setting
 because they modify the target folder. New folder and
-grouping/rename use an inline Windows-style name field on the folder card (text
+grouping/rename use an inline Windows-style name field on the card (text
 selected on focus; Enter or clicking outside commits, Esc cancels, no rename
-modal) — `LibraryBrowserState.inline_edit`. All deletes and reset progress open
+modal) — `LibraryBrowserState.inline_edit`; renaming a PDF shortcut renames only
+its `.lnk` (in Folders and All books views), never the original file. All
+deletes and reset progress open
 confirmation dialogs (Reset/Delete + Cancel); multi-delete reads "Delete N
 items?" / "Remove N shortcuts?" and lists names, multi-reset returns N books to
 page 1. All books lists every PDF
 recursively, deduplicated by target and sorted by name.
 Imports still go through Settings → Library → When importing Ask/Shortcut/Copy;
-folders can be copied or shortcutted. Drag a selection onto a folder to move
-every item inside, or onto a non-selected PDF to create a `New folder`
-containing the whole selection + target and immediately prompt to rename it.
-Folders are reorderable by dragging (a multi-folder selection moves as one block
-in visible order): dropping between/around cards
-shows a 2 px accent insertion bar and saves the folder order in a hidden
-`.jpdf-order` file inside that folder (one on-disk folder entry name per line;
-Recents is never stored and always sorts first in Folders view; unranked/new
-folders follow ranked ones alphabetically; PDFs stay alphabetical after folders;
-in-app rename/delete/move keep the order file in sync and copied folders carry
-their own `.jpdf-order`). Dragging a folder onto another folder card moves it
-inside; dragging a selection away from its folder (e.g. after crumb hover) moves it
-into the open folder. The managed `Recents` folder holds shortcuts to PDFs opened via
+Import file accepts multiple PDFs at once and imports all in one action (with a
+single Ask prompt when needed); folders can be copied or shortcutted. Drag a
+selection onto a folder to move every item inside, or onto a non-selected PDF to
+create a `New folder` containing the whole selection + target and immediately
+prompt to rename it. Folders and files are reorderable by dragging (a
+multi-item selection of the same kind moves as one block in visible order):
+dropping between/around cards shows a 2 px accent insertion bar and saves the
+combined order in a hidden `.jpdf-order` file inside that folder (one on-disk
+entry name per line; folders always sort before files; each kind follows its own
+ranked order then alphabetical; Recents is never stored and always sorts first in
+Folders view; in-app rename/delete/move/group keep the order file in sync and
+copied folders carry their own `.jpdf-order`). Dragging a folder onto another
+folder card moves it inside; dragging a selection away from its folder (e.g.
+after crumb hover) moves it into the open folder. The managed `Recents` folder holds shortcuts to PDFs opened via
 Quick open / `Ctrl`+`O` / drop / double-click; nothing can be imported, created
 or dragged into it, and Settings → Library → Recents folder can hide/disable it
 (folder stays intact, existing shortcuts preserved). Double-clicking a Library
@@ -248,15 +252,16 @@ workspace; the `+` picker adds a tab to the active pane. Quick open / `Ctrl`+`O`
 drop of a PDF already in the Library (stored there or the target of a
 non-Recents Library shortcut) behaves exactly like double-clicking it in the
 Library. External PDFs replace the workspace with a single crowned tab
-ignoring Remember tabs and splits, add a Recents shortcut, and show an
-**Add to Library** modal (No / Yes); Yes
-opens the imported book exactly like double-clicking its Library card (Copy mode
-rebinds the open external document and DB record/layout/conversations to the
-copied Library path with `Storage::rekey_book`, preserving page, view, marks and
-progress; Shortcut mode tracks the original file as a Library book), and when
-Remember tabs and splits is on it follows that book's remembered tabs/splits.
-When Remember tabs is off the already-open tab is kept so its reading position
-survives. Multiple
+ignoring Remember tabs and splits, add a Recents shortcut, and show an **Add to
+Library** top-bar button (hidden when the file is already in the Library) that
+opens the Library browser popup to pick a destination folder and **Add here**.
+Importing opens the book exactly like double-clicking its Library card (Copy
+mode rebinds the open external document and DB record/layout/conversations to
+the copied Library path with `Storage::rekey_book`, preserving page, view, marks
+and progress; Shortcut mode tracks the original file as a Library book), and
+when Remember tabs and splits is on it follows that book's remembered
+tabs/splits. When Remember tabs is off the already-open tab is kept so its
+reading position survives. Multiple
 instances are allowed (launch the exe again).
 
 **Workspace:** VS Code-style tabs and recursive splits. The workspace has one
@@ -277,11 +282,13 @@ dialogs) inside a responsive modal (~1040 px content max) with a compact heading
 and Quick open / Cancel footer; double-click a book to open it in a new tab
 in the active pane, double-click a folder to navigate (single click, Ctrl/Shift,
 marquee, right-click menus and Del follow the Library page), imports/New folder stay in the
-popup (Import file opens the imported PDF in the new tab). It starts in the
-last picker folder of this session, or the active main tab book's Library
-folder; Quick open picks any PDF natively, adds a Recents shortcut and opens it
-(Library books behave like Library opening; external files ignore Remember
-tabs/splits and prompt Add to Library).
+popup (Import file accepts multiple PDFs, imports all and opens each imported
+PDF in a new tab). The first `+` of a session starts in the folder the Library
+page is currently showing; later `+` presses start in the last picker folder of
+this session (fallback: active main tab book's Library folder). Quick open picks
+any PDF natively, adds a Recents shortcut and opens it (Library books behave like
+Library opening; external files ignore Remember tabs/splits and show the
+top-bar Add to Library button).
 Each pane has its own tab strip above the viewer stage; side tabs can be clicked,
 closed (X), reordered by dragging, moved to another pane (drop in the centre),
 or docked as a recursive side-by-side/top-bottom split (drop on a pane edge).
@@ -394,7 +401,7 @@ real providers or the real `%APPDATA%\jpdf`.
 
 AI is a workspace tab kind (`ai_tabs`, same tab strip/splits/pop-outs/workspace
 restore; saved as `ai_tabs` with per-tab `zoom` in `workspace.json`, no main-tab
-crown): rail Chat button and `A` open a fresh AI chat tab for the book (new
+crown): rail Chat button and `C` open a fresh AI chat tab for the book (new
 draft conversation id, session id and empty history — never another
 conversation's context), selection bar "Ask AI" (and the Ask tool `R` region
 drag) open it and send a crop/prompt to the composer. Existing conversations are
@@ -1115,9 +1122,20 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   double-click a folder to navigate (single click, Ctrl/Shift, marquee,
   right-click menus and Del match the Library page); Import file/Import
   folder/New folder/Refresh and book/folder
-  context actions work in the popup (dialogs stack above it; Import file opens
-  the imported PDF in the tab). Esc/Cancel closes. Starts at last picker folder
-  this session else the active book's Library folder.
+  context actions work in the popup (dialogs stack above it; Import file lets
+  you pick several PDFs, imports all and opens each imported PDF in a new tab).
+  The same modal doubles as the **Add to Library** destination picker (heading
+  "Add to Library" + muted `Choose a folder for "<name>"`, footer Primary
+  **Add here** + Ghost Cancel): files do not open; Add here imports the external
+  PDF into the currently shown folder (disabled in Recents / shortcut targets
+  without changes allowed). Esc/Cancel closes. The first `+` of a session starts
+  in the folder the Library page is currently showing; later `+` presses start at
+  the last picker folder this session (fallback: active book's Library folder).
+- **Top-bar Add to Library:** non-popout PDF tabs whose document is not in the
+  Library paint a 30 px Secondary `Add to Library` button (Plus icon, tooltip
+  "Choose a Library folder for this PDF") immediately after the book title (to
+  the title block's right edge; title truncates to make room). Hidden once the
+  file is in the Library (open from there/imported).
 - **Tabs, splits and pop-outs:** the main stage is a recursive tree of
   panes laid out with `SPLIT_GAP` between leaves (desk shows through the gap, with a
   1 px `hairline` divider from `Workspace::layout`; hovered/dragged dividers thicken
@@ -1248,7 +1266,7 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
 - **Tool rail:** 36 px `rail_button`s (Select V, Note N, Marker P), hairline,
   Bookmark button (click toggles current page, drag onto a page bookmarks it),
   hairline, then — only when at least one AI provider is connected (ChatGPT
-  connected/sharing or OpenCode Go key set) — `Chat` "AI chat (A)" followed by
+  connected/sharing or OpenCode Go key set) — `Chat` "AI chat (C)" followed by
   `Scan` "Ask AI about a region (R)", then hairline; without a connected
   provider both AI buttons and their trailing hairline are omitted. Then 26 px
   `swatch_dot`s for the active annotation tool only (4 note, 4 marker).
@@ -1330,7 +1348,8 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   (FolderOpen); hidden import/new folder in Recents. Empty space in All books →
   Switch to folder view (Folder). Single folder/book cards → Open first
   (FolderOpen/BookOpen, hidden when missing), Show in File Explorer, then Rename
-  folder (PenLine) or Reset book progress (Undo), divider, Delete folder/Remove
+  folder (PenLine; folder cards) or Rename shortcut (shortcut PDF cards) or
+  Reset book progress (Undo), divider, Delete folder/Remove
   shortcut (Trash; hidden for Recents) or Delete (Trash), plus Show in folder
   view (Folder) in All books after Open. Multi-selection → shared menu with only
   eligible actions: Reset book progress when all selected are books, Delete
@@ -1338,24 +1357,24 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   trailing ellipses. New folder creates `New
   folder` (or `New folder (2)`) immediately on disk and opens the inline name
   field on that card; drag grouping does the same for `New folder`; Rename
-  folder starts the inline field prefilled; Enter/outside click calls
-  `rename_library_folder_entry` (validates, supports `.lnk`), Esc restores the
-  original; invalid names toast and keep the editor focused with text selected.
-  Drag a selection onto a folder card moves every item inside; onto a
+  folder / Rename shortcut starts the inline field prefilled; Enter/outside
+  click calls `rename_library_folder_entry` (validates, supports `.lnk`), Esc
+  restores the original; invalid names toast and keep the editor focused with
+  text selected. Drag a selection onto a folder card moves every item inside; onto a
   non-selected file card groups the selection + target into `New folder` +
   inline rename; ghost chip reads `N items` for multi-selection. Folder cards
-  (except Recents and missing folders) are draggable too, including multi-folder
-  blocks: hovering over the grid outside any card shows a 2 px accent insertion
-  bar (`pal.accent`, clamped to the folder visual height) at the nearest folder
-  slot; dropping in a gap/empty area writes the reordered on-disk folder names
-  (excluding Recents) to `.jpdf-order` in the current folder, with Recents always
-  pinned first; dropping on another folder card moves the folder(s) inside.
-  Renaming keeps a ranked folder's slot, deleting/moving removes its entry from
-  the source folder's order file. Empty states: centered app logo/icon + title + "Right-click to import
+  (except Recents and missing folders) and file cards are draggable, including
+  multi-item blocks of the same kind: hovering over the grid outside any card
+  shows a 2 px accent insertion bar (`pal.accent`, clamped to the target item's
+  visual height) at the nearest slot of that kind; dropping in a gap/empty area
+  writes the reordered on-disk names to `.jpdf-order` in the current folder
+  (folders always before files; each kind keeps its own ranked order; Recents is
+  never stored); dropping on another folder card moves the item(s) inside.
+  Renaming keeps a ranked item's slot, deleting/moving/grouping removes its
+  entry from the source folder's order file. Empty states: centered app logo/icon + title + "Right-click to import
   a PDF or create a folder." (Recents: "No recent files yet"; All books: "No
-  books yet"). Dialogs (`egui::Modal`, 430 px): Add to Library (No / Yes; Yes
-  opens the Add PDF import popup or importing preference for the quick-opened
-  external file), Add PDF / Add folder, Delete
+  books yet"). Dialogs (`egui::Modal`, 430 px): Add N PDFs / Add folder
+  (multi-file import prompt), Delete
   folder/Remove shortcut, Delete book, Delete selection (`Delete N items?` /
   `Remove N shortcuts?` with names), Reset reading progress (single or
   `Return N books to page 1...`; accent Reset + Cancel). "Show in File Explorer" uses `shell::show_in_explorer`
@@ -1392,7 +1411,8 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   Reading (Reopen where I left off, Remember view for each book,
   Remember tabs and splits for each book, Reopen last session on launch
   default off / "Restore open tabs, splits and pop-outs at launch. Off starts in
-  the Library.", Undo/Redo applies on, Default zoom,
+  the Library.", Undo/Redo applies on, Default zoom (Fit height default; old
+  saved Fit width settings migrate to Fit height),
   Default layout, Default scroll direction: Vertical / Horizontal), Library
   (When importing: Ask every time default / Shortcut / Copy; Recents folder
   switch default on; `Allow changes inside folder shortcuts` switch default off
@@ -1489,7 +1509,11 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   Scroll scrolls normally; horizontal Scroll folds vertical wheel, horizontal
   wheel and Shift+wheel onto the horizontal axis; Pages turns one page per wheel
   notch (Line/Page units) or per 120 pt accumulated trackpad swipe and clamps at
-  first/last. Mouse Ctrl+wheel zoom still wins.
+  first/last. Mouse Ctrl+wheel zoom still wins. Keyboard: `W`/`A`/`S`/`D`, arrow
+  keys and numpad arrows (Num Lock off arrives as arrow keys) scroll smoothly
+  while held along the reading axis (`KEY_SCROLL_SPEED`, not recorded in undo);
+  off-axis keys (left/right in vertical Scroll, up/down in horizontal Scroll)
+  jump to the previous/next page start; any direction turns pages in Pages.
 - In Select tool, left-button drag from free page/desk space pans up/down/left/right
   after a 3 px threshold (`Grabbing` cursor); text selection, sticky-note drag,
   mark hits, note/marker tools, scrollbars and popovers claim the press first and
@@ -1832,5 +1856,6 @@ Keep the behaviour contract intact:
    note popover, selection bar, menus.
 
 If a shortcut is documented in README, it must be implemented in
-`JpdfApp::handle_shortcuts` (tool keys V/N/P, `Ctrl`+`Z`/`Ctrl`+`Y` undo/redo, `Ctrl`+`O`,
+`JpdfApp::handle_shortcuts` (tool keys V/N/P, `C` AI chat, `W`/`A`/`S`/`D` and
+arrows/numpad arrows scroll, `Ctrl`+`Z`/`Ctrl`+`Y` undo/redo, `Ctrl`+`O`,
 `Ctrl`+`C`, `Ctrl`+`F` find, `F3`/`Shift`+`F3`, `Ctrl`+`0`, `Ctrl`+`+`/`-`, arrows, PageUp/PageDown, Home/End, F11, Esc).

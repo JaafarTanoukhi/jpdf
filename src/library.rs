@@ -353,28 +353,23 @@ fn order_position(order: &[String], disk_name: &str) -> Option<usize> {
 
 /// Sort entries: the managed Recents folder first regardless of the order
 /// file, then folders in `.jpdf-order` order (unranked folders follow
-/// alphabetically), then PDFs alphabetically.
+/// alphabetically), then PDFs in `.jpdf-order` order (unranked PDFs follow
+/// alphabetically).
 fn sort_library_entries(entries: &mut [LibraryEntry], dir: &Path, recents: &Path) {
     let order = read_folder_order(dir);
     entries.sort_by(|a, b| {
         let a_recents = a.is_dir && same_path(&a.path, recents);
         let b_recents = b.is_dir && same_path(&b.path, recents);
+        let a_rank = order_position(&order, &entry_disk_name(&a.path));
+        let b_rank = order_position(&order, &entry_disk_name(&b.path));
         b_recents
             .cmp(&a_recents)
             .then_with(|| b.is_dir.cmp(&a.is_dir))
-            .then_with(|| {
-                if a.is_dir && b.is_dir && !a_recents && !b_recents {
-                    let a_rank = order_position(&order, &entry_disk_name(&a.path));
-                    let b_rank = order_position(&order, &entry_disk_name(&b.path));
-                    match (a_rank, b_rank) {
-                        (Some(a_rank), Some(b_rank)) => a_rank.cmp(&b_rank),
-                        (Some(_), None) => Ordering::Less,
-                        (None, Some(_)) => Ordering::Greater,
-                        (None, None) => Ordering::Equal,
-                    }
-                } else {
-                    Ordering::Equal
-                }
+            .then_with(|| match (a_rank, b_rank) {
+                (Some(a_rank), Some(b_rank)) => a_rank.cmp(&b_rank),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
             })
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             .then_with(|| a.name.cmp(&b.name))
@@ -1188,6 +1183,45 @@ mod tests {
             .map(|entry| entry.name)
             .collect();
         assert_eq!(alphabetical, vec!["Alpha", "Beta", "Gamma", "Zeta"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn order_file_orders_pdfs_after_folders() {
+        let dir = temp_dir("file-order");
+        for name in ["Alpha", "Zeta"] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        for name in ["a.pdf", "b.pdf", "c.pdf"] {
+            std::fs::write(dir.join(name), b"%PDF-1.4").unwrap();
+        }
+        write_folder_order(
+            &dir,
+            &[
+                "Zeta".to_string(),
+                "Alpha".to_string(),
+                "c.pdf".to_string(),
+                "a.pdf".to_string(),
+            ],
+        )
+        .unwrap();
+        let entries = scan_dir(&dir);
+        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["Zeta", "Alpha", "c", "a", "b"]);
+        assert!(entries[0].is_dir && entries[1].is_dir);
+        assert!(entries[2..].iter().all(|entry| !entry.is_dir));
+
+        // Renaming/removing a PDF shortcut keeps the order file in sync.
+        rename_in_folder_order(&dir, "c.pdf", "renamed.lnk");
+        remove_from_folder_order(&dir, "a.pdf");
+        assert_eq!(
+            read_folder_order(&dir),
+            vec![
+                "Zeta".to_string(),
+                "Alpha".to_string(),
+                "renamed.lnk".to_string()
+            ]
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

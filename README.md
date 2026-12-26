@@ -49,40 +49,45 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   title/meta line is centered directly beneath its folder or cover (hover
   outlines and shadow match for both). Manual Explorer
   changes appear automatically. Right-click a folder or book to get Open first,
-  then Show in File Explorer, Rename folder or Reset book progress (plus Show in
-  folder view in All books for books), and Delete — reset and delete ask for
-  confirmation. Right-clicking a selected card keeps a multi-selection and shows
+  then Show in File Explorer, Rename folder (or Rename shortcut for PDF
+  shortcut cards; the original file is untouched) or Reset book progress (plus
+  Show in folder view in All books for books), and Delete — reset and delete ask
+  for confirmation. Right-clicking a selected card keeps a multi-selection and shows
   the shared eligible actions (Reset book progress when all selected items are
   books, Delete unless Recents is included); Del opens the same delete
   confirmation for the selection. Unsupported files are ignored. Drag a
   selection onto a folder to move it inside, or onto a non-selected PDF to group
   everything into a new folder and rename it inline immediately. Folder cards
-  can be dragged to reorder them (a multi-folder selection moves as one block):
-  a 2 px red insertion bar marks the slot and the custom order is saved in a
-  hidden `.jpdf-order` file in that folder; the managed **Recents** folder is
-  always pinned first and never reordered. Dragging a folder onto another folder
-  moves it inside. Rename folder in the folder menu also edits inline. Menu
-  labels and buttons have no trailing dots. Inside a folder-shortcut target view
-  modifying actions (Delete, move, rename, New folder, Import, grouping, reorder)
-  are disabled by default and greyed with a hover hint until Settings → Library →
-  **Allow changes inside folder shortcuts** is enabled; removing the shortcut card
-  itself always only removes the `.lnk`.
+  and file cards can be dragged to reorder them (a multi-item selection moves as
+  one block): a 2 px red insertion bar marks the slot and the custom order is
+  saved in a hidden `.jpdf-order` file in that folder. Folders always stay
+  before files; each group follows its own order from that file. The managed
+  **Recents** folder is always pinned first and never reordered. Dragging a
+  folder onto another folder moves it inside. Rename folder / Rename shortcut
+  edits inline. Menu labels and buttons have no trailing dots. Inside a
+  folder-shortcut target view modifying actions (Delete, move, rename, New
+  folder, Import, grouping, reorder) are disabled by default and greyed with a
+  hover hint until Settings → Library → **Allow changes inside folder shortcuts**
+  is enabled; removing the shortcut card itself always only removes the `.lnk`.
 - All books lists every PDF recursively sorted by name; right-click there to
-  switch back to folder view. Import PDFs/folders with a quick **Add shortcut /
-  Copy** prompt (or pick a default in Settings → Library).
+  switch back to folder view. Import PDFs/folders with a file picker that
+  accepts several PDFs at once (each imported in one step) and a quick **Add
+  shortcut / Copy** prompt (or pick a default in Settings → Library).
 - **Quick open** (`Ctrl`+`O`, drop, or double-clicking a PDF in Windows): a PDF
   already in the Library (stored there or the target of a non-Recents Library
   shortcut) opens exactly like double-clicking it in the Library. External PDFs
   replace the workspace with a single crowned tab ignoring Remember tabs and
   splits, add a shortcut to the managed **Recents** folder (hidden by a Settings
   switch while the real folder stays intact), and show an **Add to Library**
-  prompt (No / Yes); Yes imports it and opens it exactly like a Library card
-  (in Copy mode the open book's page, view, marks, progress and conversations are
-  rebound to the copied Library file; Remember tabs/splits then track it). Multiple
+  button in the top bar next to the title (hidden when the file is already in
+  the Library). Clicking it opens the Library browser popup to choose a folder
+  and **Add here** imports it and opens it exactly like a Library card (in Copy
+  mode the open book's page, view, marks, progress and conversations are rebound
+  to the copied Library file; Remember tabs/splits then track it). Multiple
   jpdf instances can run side by side.
 - **Settings is a page**, not a modal: Reading (reopen where I left off, remember
   view per book, remember tabs and splits per book — default on, reopen last
-  session on launch — default off, default zoom,
+  session on launch — default off, default zoom (Fit height by default),
   default layout, default scroll direction), Library (when importing: Ask every
   time / Shortcut / Copy; Recents folder; Allow changes inside folder shortcuts
   off by default; Library folder with a Change folder picker, confirmation
@@ -110,7 +115,7 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 - Drop a PDF anywhere or use `Ctrl`+`O` (Quick open: Library books open like
   double-clicking them in the Library; external PDFs replace the workspace with
   a single crowned tab ignoring Remember tabs/splits, add a Recents shortcut and
-  prompt Add to Library).
+  show the top-bar Add to Library button).
   Context menus and buttons use plain labels without trailing ellipses.
 
 **Tabs, splits & pop-outs**
@@ -143,8 +148,11 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   open / Cancel footer). Double-click a book to add it to the active pane as a
   new tab (single click selects; double-click a folder to enter it). When the
   pane's active tab is an AI chat, `+` starts a fresh unsaved draft conversation
-  in a new AI chat tab in the same pane instead of the PDF picker. It starts in the last
-  folder used by the picker this session, or the active book's Library folder.
+  in a new AI chat tab in the same pane instead of the PDF picker. The first `+`
+  of a session starts in the folder the Library page is currently showing; later
+  `+` presses start in the last folder used by the picker this session. Import
+  file in the popup accepts several PDFs and opens each imported PDF in a new
+  tab.
 - **Remember tabs and splits for each book** (default on) remembers each PDF's
   tabs, splits, pop-outs and per-tab pages; opening that book from the Library
   restores its exact layout and replaces the current workspace. Quick-opened
@@ -182,15 +190,21 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   left/right in horizontal Scroll (vertical wheel, horizontal wheel and
   `Shift`+wheel all move along the reading axis), and flips one page per notch
   (or per accumulated trackpad swipe) in Pages, stopping at the first and last
-  page. In Select tool, dragging empty page/desk space with the left button pans
+  page. `W`/`A`/`S`/`D`, arrow keys and numpad arrows (Num Lock off) scroll
+  smoothly while held along the reading axis; the off-axis keys (`←`/`→` in
+  vertical Scroll, `↑`/`↓` in horizontal Scroll) jump to the previous/next page
+  start. In Select tool, dragging empty page/desk space with the left button pans
   up/down/left/right; text selection, marks, note cards and other tools take
   priority.
-- **Top bar**: book title, centred `‹ 4 / 329 ›` page navigator whose number you can
-  click and type into, undo/redo buttons, zoom cluster, and the **Marks** drawer
+- **Top bar**: book title, **Add to Library** button for external PDFs not yet in
+  the Library, centred `‹ 4 / 329 ›` page navigator whose number you can click
+  and type into, undo/redo buttons, zoom cluster, and the **Marks** drawer
   toggle (shown once the book has at least one mark)
 - Zoom: `− 100% +` cluster and menu (Fit width, Fit height, 100%, zoom steps),
   `Ctrl`+wheel (anchored under the cursor), `Ctrl`+`+`/`-`, pinch,
-  reset to 100% (`Ctrl`+`0`, 10%–1000%)
+  reset to 100% (`Ctrl`+`0`, 10%–1000%). New books open at **Fit height** by
+  default (Settings → Reading → Default zoom), and remembered per-book zoom is
+  kept when reopening.
 - A **reading ribbon** in the status bar shows reading percentage inside its knob
   and bookmark ticks; click a tick to jump to that bookmark, or click/drag the
   ribbon to jump anywhere
@@ -295,7 +309,7 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   expand the saved review card (**Hide attempt** collapses it again).
 - The assistant answers the user's question first, then can teach richly with
   structured headings, worked reasoning, analogies, examples and visuals.
-- A native AI chat tab opens from the rail chat button, `A`, the selection bar
+- A native AI chat tab opens from the rail chat button, `C`, the selection bar
   **Ask AI**, or the **Ask** region tool `R` in its own side-by-side pane to the
   right of the PDF (not as a tab inside the PDF's pane); AI tabs can still be
   split or popped out, and open tabs/conversations restore with the workspace.
@@ -458,7 +472,8 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 | `Ctrl`+`F` | Find in the focused tab (or visible tabs when no tab is focused); works in PDFs and AI chat tabs |
 | `Enter` / `Shift`+`Enter` / `F3` / `Shift`+`F3` | Next / previous find match (wraps around) |
 | `V` / `N` / `P` / `R` | Select / Note / Marker / Ask AI region tool |
-| `A` | Open the AI chat tab for the active book |
+| `C` | Open the AI chat tab for the active book |
+| `W` / `A` / `S` / `D` / arrow keys / numpad arrows (Num Lock off) | Scroll smoothly while held along the reading axis; off-axis keys jump to the previous/next page start; in Pages layout any direction turns pages |
 | `Enter` / `Shift`+`Enter` | Send an AI message — or steer the running response at the next model step — / insert a newline in the composer |
 | `Up` / `Down` / `Enter` / `Esc` | Move the highlight / open the highlighted conversation / close the Conversations popover |
 | `Ctrl`+`Z` | Undo mark, zoom, navigation, layout, rotation or tab selection |

@@ -14,6 +14,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Default cache budget for rendered pages, in megabytes.
 pub const DEFAULT_CACHE_MB: u32 = 256;
 
+/// Settings JSON revision; bump when an old saved default needs rewriting.
+pub const SETTINGS_VERSION: u32 = 1;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemePref {
@@ -26,8 +29,8 @@ pub enum ThemePref {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum DefaultZoom {
-    #[default]
     FitWidth,
+    #[default]
     FitHeight,
     Actual,
 }
@@ -116,6 +119,9 @@ pub struct Settings {
     /// Extra guidance appended to @quiz workflow prompts.
     #[serde(default)]
     pub ai_quiz_instructions: String,
+    /// Settings JSON revision (absent in older databases).
+    #[serde(default)]
+    pub version: u32,
 }
 
 impl Default for Settings {
@@ -129,7 +135,7 @@ impl Default for Settings {
             recents_enabled: true,
             allow_shortcut_folder_changes: false,
             library_folder: String::new(),
-            default_zoom: DefaultZoom::FitWidth,
+            default_zoom: DefaultZoom::FitHeight,
             default_layout: LayoutMode::Scroll,
             default_scroll_direction: ScrollDirection::Vertical,
             theme: ThemePref::Light,
@@ -145,6 +151,7 @@ impl Default for Settings {
             ai_custom_instructions: String::new(),
             ai_presentation_instructions: String::new(),
             ai_quiz_instructions: String::new(),
+            version: SETTINGS_VERSION,
         }
     }
 }
@@ -356,9 +363,24 @@ impl Storage {
             })
             .optional()
             .unwrap_or(None);
-        raw.and_then(|json| serde_json::from_str::<Settings>(&json).ok())
-            .unwrap_or_default()
-            .sanitized()
+        let Some(json) = raw else {
+            return Settings::default().sanitized();
+        };
+        match serde_json::from_str::<Settings>(&json) {
+            Ok(mut settings) => {
+                if settings.version < SETTINGS_VERSION {
+                    // v1: first-open PDFs use Fit height instead of the old
+                    // Fit width default (which showed ~200% on desktop windows).
+                    if settings.version == 0 && settings.default_zoom == DefaultZoom::FitWidth {
+                        settings.default_zoom = DefaultZoom::FitHeight;
+                    }
+                    settings.version = SETTINGS_VERSION;
+                    let _ = self.save_settings(&settings);
+                }
+                settings.sanitized()
+            }
+            Err(_) => Settings::default().sanitized(),
+        }
     }
 
     pub fn save_settings(&self, settings: &Settings) -> rusqlite::Result<()> {
@@ -1634,6 +1656,32 @@ mod tests {
         assert!(loaded.undo_categories.marks);
         assert!(loaded.undo_categories.layout);
         assert!(loaded.undo_categories.rotation);
+    }
+
+    #[test]
+    fn old_fit_width_default_migrates_to_fit_height() {
+        let s = Storage::open_in_memory().unwrap();
+        let mut old = serde_json::to_value(Settings::default()).unwrap();
+        old.as_object_mut().unwrap().remove("version");
+        old["default_zoom"] = serde_json::json!("fitwidth");
+        s.conn
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('app', ?1)",
+                params![old.to_string()],
+            )
+            .unwrap();
+        let loaded = s.settings();
+        assert_eq!(loaded.default_zoom, DefaultZoom::FitHeight);
+        assert_eq!(loaded.version, SETTINGS_VERSION);
+        let raw: String = s
+            .conn
+            .query_row("SELECT value FROM settings WHERE key = 'app'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(saved["default_zoom"], "fitheight");
+        assert_eq!(saved["version"], SETTINGS_VERSION);
     }
 
     #[test]

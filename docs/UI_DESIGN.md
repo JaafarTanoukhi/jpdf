@@ -333,7 +333,7 @@ all-caps); concrete numerals for page counts.
   hairline, the Bookmark button (36 px, active when the current page is
   bookmarked; click toggles it, dragging it onto a page bookmarks that page), a
   hairline, then — only when at least one AI provider is connected — the 36 px
-  `Chat` "AI chat (A)" button followed by the 36 px `Scan` "Ask AI about a
+  `Chat` "AI chat (C)" button followed by the 36 px `Scan` "Ask AI about a
   region (R)" button and another hairline (both icons and that hairline are
   omitted with no provider connected), then the 26 px palette dots of the active
   colour tool only (4 note, 4 marker). Keyboard: V, N, P.
@@ -609,7 +609,8 @@ all-caps); concrete numerals for page counts.
 - **Folder view:** grid of column slots (min 168 px, max 5 columns, cap 214 px):
   the managed Recents folder always first, then other folders in the current
   folder's hidden `.jpdf-order` order (unranked/new folders follow alphabetically),
-  then PDFs alphabetically. Visual items use 78% of the
+  then PDFs in that same order file's rank (unranked PDFs follow alphabetically;
+  folders always stay before files). Visual items use 78% of the
   slot width (the old folder size): folders are landscape open-folder
   illustrations (`paint_library_folder`) — tabbed `surface` back, hollow `desk`
   interior, front flap; empty folders show the hollow opening, non-empty folders
@@ -646,8 +647,9 @@ all-caps); concrete numerals for page counts.
   100 ms and repaint the refreshed grid; the header and scroll height stay put.
   Empty space in All books → Switch to folder view (Folder). Single folder or
   book cards → Open first (FolderOpen / BookOpen; hidden for missing items), then
-  Show in File Explorer (FolderOpen), Rename folder (PenLine) for folders or
-  Reset book progress (Undo) for books, then a divider and Delete
+  Show in File Explorer (FolderOpen), Rename folder (PenLine) for folders /
+  Rename shortcut for PDF shortcut cards, or Reset book progress (Undo) for
+  books, then a divider and Delete
   folder/Remove shortcut (folders; hidden for Recents) or Delete (Trash; books);
   in All books also Show in folder view (Folder) after Open. A multi-selection
   opens one shared menu with only eligible actions: Reset book progress when
@@ -683,10 +685,11 @@ all-caps); concrete numerals for page counts.
   move every item inside; drop on a non-selected PDF card to create `New folder`
   containing the whole selection + that file and start the inline rename editor
   on the new folder. Folders are draggable too (not Recents or missing
-  folders): hovering in the grid outside cards shows a 2 px accent insertion bar
-  at the nearest folder slot; dropping writes the reordered on-disk folder names
-  (excluding Recents) to `.jpdf-order` in the open folder (a multi-folder
-  selection inserts as one block in visible order); dropping a folder on another
+  folders and PDF shortcut cards): hovering in the grid outside cards shows a
+  2 px accent insertion bar at the nearest slot of that kind; dropping writes the
+  combined on-disk order (excluding Recents) to `.jpdf-order` in the open folder
+  (a multi-item selection of the same kind inserts as one block in visible
+  order; folders always sort before files); dropping a folder on another
   folder card moves it inside. Hovering an ancestor crumb while dragging a
   selection opens that folder immediately and releasing elsewhere in folder view
   moves the selection into the open folder (same-parent drops are no-ops).
@@ -708,10 +711,15 @@ all-caps); concrete numerals for page counts.
   stacked above). Footer: Quick open (Secondary, FolderOpen; no ellipsis) left,
   Cancel (Ghost) right. Double-click a PDF opens it in a new tab and closes the
   popup; double-click a folder navigates; single click, Ctrl/Shift, the marquee,
-  shared context menus and Del work as on the Library page. Import file imports
-  and opens in the new tab; Import folder/New folder/Refresh/delete/reset work
-  inside the popup. Esc or Cancel closes. Starts at the last picker folder this
-  session, otherwise the active book's Library folder.
+  shared context menus and Del work as on the Library page. Import file accepts
+  several PDFs, imports all and opens each in a new tab; Import folder/New
+  folder/Refresh/delete/reset work inside the popup. The same modal is the Add
+  to Library destination picker (heading "Add to Library" + muted `Choose a
+  folder for "<name>"`, footer Primary Add here + Ghost Cancel; starts in the
+  current Library page folder; disabled in Recents/shortcut targets without
+  changes enabled). Esc or Cancel closes. The first `+` of a session starts in
+  the folder the Library page is showing; later `+` presses start at the last
+  picker folder this session (fallback: active book's Library folder).
 - Empty states: quiet centred block — 44 px app icon / icon, `ui_medium` 21 px
   title, muted hint "Right-click to import a PDF or create a folder." (Recents:
   "No recent files yet"; All books: "No books yet"). Header count reads "0
@@ -722,9 +730,9 @@ all-caps); concrete numerals for page counts.
   Library (stored there or the target of a non-Recents Library shortcut)
   behaves exactly like that double-click. Quick open of an external PDF
   replaces the workspace with a single crowned tab ignoring Remember
-  tabs/splits, adds a Recents shortcut, and
-  shows the Add to Library modal (surface frame, 6 px radius, 20 px title, muted
-  caption `Save "<name>" in the Library folder?`, Ghost No + Primary Yes); Yes
+  tabs/splits, adds a Recents shortcut, and shows a 30 px Secondary `Add to
+  Library` button next to the book title (hidden when the file is already in the
+  Library). Clicking it opens the Library browser destination picker; Add here
   imports the PDF and opens it like a Library card, rebinding the open document,
   DB record, layouts and conversations to the copied Library path in Copy mode
   (or tracking the original in Shortcut mode) so page, view, marks and progress
@@ -743,7 +751,7 @@ all-caps); concrete numerals for page counts.
     opening a 224 px popover of 28 px `check_item` rows with 14 px radius-4
     checkboxes on the right for Marks, Zoom, Navigation, Layout, Rotation — all
     checked by default; rows toggle in place), Default zoom
-    segmented (Fit width / Fit height / 100%), Default layout segmented (Scroll /
+    segmented (Fit width / Fit height / 100%; Fit height default), Default layout segmented (Scroll /
     Pages), Default scroll direction segmented (Vertical / Horizontal, default
     Vertical). Captions: "Jump to the last page you were reading.", "Restore zoom,
     layout, rotation and scroll direction per book.", "Reopen each book with its
@@ -899,7 +907,7 @@ all-caps); concrete numerals for page counts.
     the library, where Settings lives).
 - **AI tab**: a workspace tab kind (per-pane 32 px tab strip, drag to
   reorder/move/split/pop out, closable, restored from `workspace.json` with its
-  conversation id and per-tab `zoom`). Rail Chat, `A`, selection-bar "Ask AI"
+  conversation id and per-tab `zoom`). Rail Chat, `C`, selection-bar "Ask AI"
   and the Ask-region tool open the book's AI tab in its own side-by-side right
   pane: an existing pane holding only AI tabs is reused, otherwise the active
   PDF pane splits 50/50 to the right (an existing AI tab still sharing a PDF pane
@@ -1096,7 +1104,7 @@ all-caps); concrete numerals for page counts.
   (`ui_medium` 11.5, `accent_soft_border`), highlights use 20% accent fills,
   notes use `surface` cards with `ui` 12 px `ink` and an `accent` hairline.
   They live only in the presentation robot tab and never enter the PDF or
-  saved marks. The rail adds a 36 px `Chat` button "AI chat (A)" followed by a
+  saved marks. The rail adds a 36 px `Chat` button "AI chat (C)" followed by a
   36 px `Scan` button "Ask AI about a region (R)" after Bookmark, both hidden
   (with their trailing hairline) when no provider is connected; the selection bar
   adds a Ghost "Ask AI" button with `Chat`; dragging with the Ask tool paints a
