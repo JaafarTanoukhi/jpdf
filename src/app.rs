@@ -4571,6 +4571,7 @@ impl JpdfApp {
             return;
         };
         let version = release.version.clone();
+        let release = release.clone();
         self.update_dialog = Some(UpdateDialog::Downloading {
             version,
             done: 0,
@@ -4588,8 +4589,8 @@ impl JpdfApp {
                     message: format!("Couldn't locate the running jpdf.exe: {error}"),
                 },
                 Ok(exe) => {
-                    match update::download_update(
-                        &asset,
+                    match update::download_update_for_release(
+                        &release,
                         &exe,
                         move |progress: DownloadProgress| {
                             let _ = progress_tx.send(UpdateEvent::DownloadProgress {

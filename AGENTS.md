@@ -1072,11 +1072,11 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/covers.rs` | One background worker that renders first-page cover bitmaps for the library (keyed by normalized PDF path). |
 | `src/icon.rs` | Procedural app icon (rounded tile + red geometric J + baseline) in two colour variants: dark (charcoal tile, white baseline) and light (inverted: white tile, hairline ring, charcoal baseline; same red J). Feeds the theme-matched in-app wordmark textures, the runtime window/taskbar icon (follows the theme), `assets/jpdf.ico` (dark variant), the exe resource and the installer. |
 | `src/shell.rs` | Windows shell hand-off: opens `ms-settings:defaultapps?registeredAppUser=jpdf` via `ShellExecuteW` (no window, no console flash), HTTPS-only `open_url` for provider links (ChatGPT usage, sign-in) and `open_web_url` for clicked AI chat links (validated `http://` / `https://` only, lowercase scheme, non-empty host, no whitespace/control chars). `REGISTERED_APP_NAME` must match the installer's `RegisteredApplications` value name. |
-| `src/update.rs` | Update rules: GitHub release parsing, strict `vMAJOR.MINOR.PATCH` comparison, bundled release notes, `updates.json` state, verified download + staging, PowerShell updater script + hidden launch. |
+| `src/update.rs`, `src/patch.rs` | Update rules + in-tree binary patch format: GitHub release/list parsing, strict `vMAJOR.MINOR.PATCH` comparison, bundled release notes, `updates.json` state, verified chained-patch download (applying `jpdf-patch-v<source>-to-v<target>.bin` steps with rolling-hash delta copy/literal commands) with full-`jpdf.exe` fallback, staging + PowerShell updater script + hidden launch. |
 | `src/http.rs` + `src/sha256.rs` | WinHTTP FFI client (TLS, system proxy, redirects, buffered GET/POST, 64 KiB streaming and cancellable SSE streams) and a dependency-free SHA-256 for asset digest checks and OAuth PKCE. Windows-only (no cfg stubs). |
 | `src/engine/` | Worker pool, generation-aware multi-document job queue (`open_document`/`close_generation`/`request_render_for`/`request_text_for`/`retain_desired_multi`/`drain_limited`), hayro wrapper, compact text layer. |
 | `src/model.rs`, `src/storage.rs` | Marks, rotations, zoom/layout types, SQLite schema/API (books/progress, marks, settings incl. import preference + Recents + shortcut-change safety + custom Library folder + AI defaults/custom instructions, per-book layouts `book_layouts`, AI conversations/state `ai_conversations` incl. `effort` + `search_text` index + `ai_conversation_state`, workflow persistence `ai_workflow_state`, AI mark proposal persistence `ai_mark_proposals`, fresh schema creation with no migrations, ranked local conversation search, `rekey_book` and `move_library_paths`). |
-| `build.rs` + `assets/jpdf.ico` + `examples/gen_icon.rs` | Build-time Windows resources (icon + version info via build-only `winresource`); `cargo run --release --example gen_icon` regenerates the multi-size `.ico` from `src/icon.rs`. |
+| `build.rs` + `assets/jpdf.ico` + `examples/gen_icon.rs` + `examples/make_patch.rs` | Build-time Windows resources (icon + version info via build-only `winresource`); `cargo run --release --example gen_icon` regenerates the multi-size `.ico` from `src/icon.rs`; `cargo run --release --example make_patch -- old.exe new.exe v1.0.1 v1.0.2 out.bin` builds the release binary patch. |
 | `assets/fonts/` | Bundled Source Sans 3 Regular / SemiBold / Bold (OFL, licence in `OFL.txt`) embedded into `jpdf.exe` by `theme::install_fonts`. |
 | `installer/jpdf.iss` + `installer/build.ps1` | Inno Setup 6.3+ per-user installer (PDF handler registration, uninstaller, default-app prompt) and one-command build to `dist\jpdf.exe` + `dist\jpdf-setup-<version>.exe`. |
 | `RELEASE_NOTES.md` | Notes for the upcoming release; bundled into `jpdf.exe` (offline release notes) and published as the GitHub release body. |
@@ -1605,7 +1605,9 @@ Previous memory work is load-bearing; keep it intact:
   crate/web visuals + ~1 MB for JPEG/WebP/GIF decoding), `jpdf-cli` around 6.2 MB. Do
   not add other runtime dependencies, eframe/egui features, fonts or colours
   without a measured reason.
-  The updater uses only system WinHTTP + an in-tree SHA-256 (no HTTP/TLS crates).
+  The updater uses only system WinHTTP + in-tree SHA-256/patch code (no HTTP/TLS
+  or diff crates); `examples/make_patch.rs` is a build/release tool and never
+  linked into the app.
   `winresource` is a Windows-only **build** dependency (never linked into the app);
   `build.rs` must keep degrading to a warning if the Windows SDK resource compiler
   is unavailable.
@@ -1714,6 +1716,31 @@ Keep the behaviour contract intact:
   `updates.json` in `storage::data_dir()` (`%APPDATA%\jpdf\updates.json`;
   honors `JPDF_DATA_DIR`). Notes are bundled via `include_str!`, so they work
   offline. Update modals defer while another update dialog is open.
+- **Incremental patches:** every release publishes at most one binary patch
+  asset named `jpdf-patch-v<source>-to-v<target>.bin` built from the previous
+  release tag's `jpdf.exe` to the new `dist\jpdf.exe` (`examples/make_patch.rs`
+  using `src/patch.rs`, no crates). `update.rs` parses patch assets from the
+  latest-release payload and the GitHub releases list
+  (`/releases?per_page=100`, ignoring drafts/prereleases/invalid tags). A
+  direct source-to-latest patch needs no list request; older installations walk
+  the releases list from `APP_VERSION` to the latest version requiring each
+  target release to carry a patch whose source version equals the previous
+  step's target version (up to 64 steps). Apply chain steps in order:
+  each patch asset is streamed into staging and verified by size/digest, its
+  header source/target versions must match the step, its header source SHA-256
+  must match the current bytes, and applying it yields bytes verified against
+  the header target SHA-256; the final bytes must match the latest `jpdf.exe`
+  asset's byte size and `sha256:` digest and start with `MZ`. Progress reports
+  cumulative downloaded bytes across all chain patches (total = sum of patch
+  sizes). Any missing chain step, download/validation/apply error or mismatch
+  cleans staging and falls back to the full `jpdf.exe` download (which still
+  verifies its own size/digest/MZ); the running exe is never touched until the
+  final verified staging file exists. Patch format: `JPDFPATCH\x01` magic,
+  source/target sizes + SHA-256 hashes, source/target version strings, then
+  COPY (old offset, length) and LITERAL commands (LEB128 varints); the
+  generator indexes 16-byte old windows and scans the new exe with a rolling
+  hash. Local v1.0.1 → feature build measured ~5.97 MB (~27.6% of the exe) in
+  ~0.9 s.
 - **Download & verification:** stream the asset in 64 KiB blocks to a hidden
   `.jpdf-update-<pid>-<nanos>` staging folder next to the running `jpdf.exe`
   (the per-user install folder is writable), reporting progress at most every
@@ -1742,11 +1769,14 @@ Keep the behaviour contract intact:
   30 s download timeout. `src/sha256.rs` is a small in-tree SHA-256 (standard
   test vectors). Do not add reqwest/ureq/rustls/sha2 crates; jpdf is
   Windows-only and the non-Windows cfg stubs were removed.
-- **Testing hook:** `JPDF_UPDATE_API_URL` overrides only the latest-release API
-  URL (used by local mock servers for visual/E2E checks). Never remove the
-  default derived from `GITHUB_REPOSITORY`, and never leave a real install/test
-  flow pointing at a fake repository. Never publish tags/releases or push to
-  the GitHub remote unless the user explicitly asks.
+- **Testing hook:** `JPDF_UPDATE_API_URL` overrides the latest-release API URL
+  (used by local mock servers for visual/E2E checks). The releases list used
+  for multi-step patch chains is derived from it when it ends in `/latest`
+  (`.../releases/latest` → `.../releases?per_page=100`), and
+  `JPDF_UPDATE_RELEASES_URL` overrides the list endpoint directly. Never remove
+  the defaults derived from `GITHUB_REPOSITORY`, and never leave a real
+  install/test flow pointing at a fake repository. Never publish tags/releases
+  or push to the GitHub remote unless the user explicitly asks.
 - **UI:** Settings → Updates row and the update modal are specified in the
   component recipes and `docs/UI_DESIGN.md`. The modal uses `egui::Modal` with
   `pal.scrim`; keep the app stage blocked (full-window `blocked` rect) while a
@@ -1760,13 +1790,17 @@ Keep the behaviour contract intact:
   release tests on `master` pushes and pull requests. The release workflow is
   split into a read-only `build` job (no write token; same fmt/clippy/serial
   tests, `scripts/prepare_release.py`, version verification, Inno Setup 6.3+
-  availability, `installer/build.ps1`, icon freshness check, then uploads
-  `dist/jpdf.exe`, `dist/jpdf-setup-X.exe`, `Cargo.toml`, `Cargo.lock` and
-  `RELEASE_NOTES.md` as an artifact) and a `publish` job (`contents: write`,
-  downloads the artifact, commits `chore: release vX` when needed, tags `vX`,
-  merges `release` into `master`, pushes release + master + tag atomically with
-  `git push --atomic`, and publishes the GitHub release with `gh`). The build job
-  never has a write token. `scripts/prepare_release.py` regenerates notes only
+  availability, `installer/build.ps1`, icon freshness check, **Build update
+  patch** using `git describe --tags --abbrev=0` + `gh release download` of the
+  previous tag's `jpdf.exe` + `cargo run --release --example make_patch` to
+  `dist\jpdf-patch-vPREV-to-vX.Y.Z.bin` (skipped when no stable previous tag or
+  asset), then uploads `dist/jpdf.exe`, `dist/jpdf-setup-X.exe`,
+  `dist/jpdf-patch-*.bin`, `Cargo.toml`, `Cargo.lock` and `RELEASE_NOTES.md` as
+  an artifact) and a `publish` job (`contents: write`, downloads the artifact,
+  commits `chore: release vX` when needed, tags `vX`, merges `release` into
+  `master`, pushes release + master + tag atomically with `git push --atomic`,
+  and publishes the GitHub release with `gh` including any patch asset). The
+  build job never has a write token. `scripts/prepare_release.py` regenerates notes only
   when `RELEASE_NOTES.md` is unchanged since the previous tag, from `feat:`,
   `fix:` and `perf:` commit subjects only (optional scope accepted, type prefix
   stripped, sentence-cased, deduplicated; docs/ci/chore/test/refactor and
@@ -1817,8 +1851,8 @@ Keep the behaviour contract intact:
   publishing; never report a release until the run is `completed`/`success`.
 - **Verify & sync after publishing:** `GET /releases/latest` must return the new
   `vX` tag with `draft: false`, `prerelease: false`, title `jpdf vX`, the notes
-  body, and both assets (`jpdf.exe`, `jpdf-setup-X.exe`) with sizes and
-  `sha256:` digests; `git ls-remote origin` must list `master`, `release` and
+  body, and `jpdf.exe`, `jpdf-setup-X.exe` and (when a previous release existed)
+  the `jpdf-patch-vPREV-to-vX.bin` asset with sizes and `sha256:` digests; `git ls-remote origin` must list `master`, `release` and
   `refs/tags/vX`. Fetch `origin` and fast-forward local `master` to
   `origin/master` if the workflow created a release commit (none is created
   when the version and notes were already prepared). Optionally confirm live:

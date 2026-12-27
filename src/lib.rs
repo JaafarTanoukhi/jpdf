@@ -18,6 +18,7 @@ pub mod icon;
 pub mod icons;
 pub mod library;
 pub mod model;
+pub mod patch;
 pub mod sha256;
 pub mod shell;
 pub mod storage;

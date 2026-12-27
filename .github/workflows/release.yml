@@ -92,6 +92,33 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "assets\jpdf.ico is out of date; run cargo run --release --example gen_icon and commit it."
           }
+      - name: Build update patch
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.prepare.outputs.version }}
+        run: |
+          $prevTag = git describe --tags --abbrev=0 2>$null
+          if ($LASTEXITCODE -ne 0 -or -not $prevTag) {
+            Write-Host "No previous release tag; skipping update patch."
+            exit 0
+          }
+          $prevTag = $prevTag.Trim()
+          if ($prevTag -notmatch '^v\d+\.\d+\.\d+$') {
+            Write-Host "Previous tag '$prevTag' is not a stable version; skipping update patch."
+            exit 0
+          }
+          $oldDir = Join-Path $env:RUNNER_TEMP 'jpdf-previous'
+          Remove-Item -LiteralPath $oldDir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $oldDir | Out-Null
+          gh release download $prevTag --pattern jpdf.exe --dir $oldDir --clobber
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "Previous release asset is unavailable; skipping update patch."
+            exit 0
+          }
+          $patchPath = "dist\jpdf-patch-$prevTag-to-v$env:RELEASE_VERSION.bin"
+          cargo run --release --example make_patch -- (Join-Path $oldDir 'jpdf.exe') 'dist\jpdf.exe' $prevTag "v$env:RELEASE_VERSION" $patchPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -99,6 +126,7 @@ jobs:
           path: |
             dist/jpdf.exe
             dist/jpdf-setup-${{ steps.prepare.outputs.version }}.exe
+            dist/jpdf-patch-*.bin
             Cargo.toml
             Cargo.lock
             RELEASE_NOTES.md
@@ -151,5 +179,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ needs.build.outputs.version }}
         run: |
-          gh release create "v$env:RELEASE_VERSION" "dist\jpdf.exe" "dist\jpdf-setup-$env:RELEASE_VERSION.exe" --verify-tag --title "jpdf v$env:RELEASE_VERSION" --notes-file RELEASE_NOTES.md --latest
+          $assets = @("dist\jpdf.exe", "dist\jpdf-setup-$env:RELEASE_VERSION.exe")
+          $patches = Get-ChildItem -LiteralPath 'dist' -Filter 'jpdf-patch-*.bin' -ErrorAction SilentlyContinue
+          if ($patches) { $assets += $patches.FullName }
+          $ghArgs = @("release", "create", "v$env:RELEASE_VERSION") + $assets + @("--verify-tag", "--title", "jpdf v$env:RELEASE_VERSION", "--notes-file", "RELEASE_NOTES.md", "--latest")
+          & gh @ghArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

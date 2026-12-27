@@ -559,10 +559,19 @@ behaviour mirrors EtherDrop's updater:
   Nothing is downloaded until you approve it. A newer release must include the
   `jpdf.exe` asset; older releases are never installed (no downgrades).
 - **Download & verify:** the download dialog shows downloaded / total MB, current
-  MB/s and a progress bar. The `jpdf.exe` asset is streamed into a hidden staging
-  folder next to the running executable and checked against the release's byte
-  size, SHA-256 digest (when GitHub publishes one) and `MZ` header. Failure
-  removes the staging folder and explains what went wrong.
+  MB/s and a progress bar. Updates prefer a chain of small binary patches:
+  every release publishes `jpdf-patch-v<source>-to-v<target>.bin` from the
+  previous release, and an older install downloads each intermediate patch in
+  order (e.g. six versions behind = six small patches instead of one 21 MB exe),
+  verifies each patch asset's size/SHA-256 digest, applies it to the current
+  executable bytes (each patch's source hash must match and the next patch's
+  source hash must match the reconstructed file), and finally checks the
+  reconstructed exe against the latest release's `jpdf.exe` byte size, SHA-256
+  digest and `MZ` header. If no complete patch chain exists for the installed
+  version or any patch step fails, it falls back to downloading the full
+  `jpdf.exe` asset into a hidden staging folder next to the running executable
+  with the same final verification. Failure removes the staging folder and
+  explains what went wrong.
 - **Install & restart:** a hidden PowerShell script waits for jpdf to exit, backs
   up the current exe, moves the verified download into place, and starts the new
   jpdf. If replacement fails it restores the previous exe, shows the error and
@@ -574,8 +583,8 @@ behaviour mirrors EtherDrop's updater:
   version in `%APPDATA%\jpdf\updates.json`.
 
 The update client uses the system WinHTTP stack directly (TLS, proxies and
-redirects included) and a small built-in SHA-256, so updates add no runtime
-dependencies. Updates are Windows-only.
+redirects included), a small built-in SHA-256 and an in-tree binary delta patch
+module, so updates add no runtime dependencies. Updates are Windows-only.
 
 ### Publishing a new version
 
@@ -604,13 +613,17 @@ The repository uses the same release flow as EtherDrop, adapted to `master`:
      and `perf:` commit titles (type/scope stripped, sentence-cased,
      deduplicated; docs/ci/chore/test/refactor skipped);
   3. builds `jpdf.exe` and the installer with `installer/build.ps1` (Inno Setup
-     6.3+ is installed on the runner if needed) and uploads the build artifacts;
+     6.3+ is installed on the runner if needed), downloads the previous release
+     tag's `jpdf.exe` and runs `cargo run --release --example make_patch` to
+     create `dist\jpdf-patch-vPREV-to-vX.Y.Z.bin` (skipped when there is no
+     previous tagged release), and uploads the build artifacts;
   4. the **publish** job downloads the artifact, commits the version,
      `Cargo.lock` and `RELEASE_NOTES.md` as `chore: release vX.Y.Z` when changed,
      tags `vX.Y.Z`, merges `release` into `master` and pushes `release`,
      `master` and the tag atomically, then
   5. publishes the GitHub release (marked latest) with **`jpdf.exe`** (the asset
-     the updater downloads) and `jpdf-setup-X.Y.Z.exe` attached.
+     the updater downloads), `jpdf-setup-X.Y.Z.exe` and the binary patch asset
+     (when generated) attached.
 - Edit **`RELEASE_NOTES.md`** before pushing to write the release notes (it is
   also bundled into the executable and shown in the update dialog). Keep its
   `What's new in jpdf vX.Y.Z` heading matching the release version (the release
@@ -626,7 +639,9 @@ The repository uses the same release flow as EtherDrop, adapted to `master`:
   force-push.
 
 For local UI testing of the updater, `JPDF_UPDATE_API_URL` can point at a mock
-HTTP endpoint serving a `/releases/latest` payload and `jpdf.exe` asset.
+HTTP endpoint serving a `/releases/latest` payload and `jpdf.exe` asset; a mock
+releases list for multi-step patch chains is derived from `.../releases/latest`
+or can be overridden with `JPDF_UPDATE_RELEASES_URL`.
 
 ## Build & run
 
