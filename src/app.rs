@@ -1912,6 +1912,8 @@ pub struct JpdfApp {
     history: HistoryHandle,
     /// Whether the Settings "Undo/Redo applies on" popover is open.
     settings_undo_open: bool,
+    /// Query in the Settings page search bar (cleared when leaving Settings).
+    settings_search: String,
     /// Whether the status-bar Scroll direction dropdown is open (main window).
     scroll_menu_open: bool,
     popout_ui: HashMap<PopoutId, PopoutUi>,
@@ -2077,6 +2079,7 @@ impl JpdfApp {
             zoom_focus: None,
             find: FindState::default(),
             settings_undo_open: false,
+            settings_search: String::new(),
             scroll_menu_open: false,
             popout_ui: HashMap::new(),
             library: LibraryBrowserState::default(),
@@ -7560,6 +7563,7 @@ impl JpdfApp {
         let mut ai_actions: Vec<AiSettingsAction> = Vec::new();
         let update_busy = self.update_busy;
         let undo_open = &mut self.settings_undo_open;
+        let search_query = &mut self.settings_search;
         let ai_state = &mut self.ai_state;
         let settings = &mut self.settings;
 
@@ -7571,21 +7575,14 @@ impl JpdfApp {
                 let left_pad = ((avail_w - content_w) * 0.5).max(28.0);
                 ui.add_space(26.0);
 
-                // Screen heading.
+                // Screen heading (same position and metrics as before, no subtitle).
                 let (heading, _) = ui.allocate_exact_size(vec2(avail_w, 48.0), Sense::hover());
                 {
                     let painter = ui.painter().with_clip_rect(ui.clip_rect());
-                    let galley = painter.layout_no_wrap("Settings".to_string(), fonts::ui_medium(24.0), pal.ink);
-                    let size = galley.size();
+                    let galley =
+                        painter.layout_no_wrap("Settings".to_string(), fonts::ui_medium(24.0), pal.ink);
                     let pos = pos2(heading.min.x + left_pad, heading.min.y);
                     painter.galley(pos, galley, pal.ink);
-                    painter.text(
-                        pos2(pos.x + size.x + 14.0, pos.y + size.y - 3.0),
-                        Align2::LEFT_BOTTOM,
-                        "Reading, appearance and memory",
-                        fonts::ui(12.5),
-                        pal.muted,
-                    );
                 }
                 ui.add_space(16.0);
 
@@ -7595,354 +7592,607 @@ impl JpdfApp {
                         ui.set_width(content_w);
                         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
+                        let search_w = (content_w * 0.25).clamp(150.0, 170.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(content_w - search_w);
+                            ui.allocate_ui_with_layout(
+                                vec2(search_w, 30.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    settings_search_field(ui, pal, search_query);
+                                },
+                            );
+                        });
+                        ui.add_space(14.0);
+                        let search_tokens = settings_search_tokens(search_query);
+                        let search_active = !search_tokens.is_empty();
+                        let mut any_matched = false;
+
                         // ---- AI ----
-                        JpdfApp::ai_settings_group_ui(
+                        if JpdfApp::ai_settings_group_ui(
                             ui,
                             pal,
                             ai_state,
                             settings,
                             &mut ai_actions,
-                        );
+                            &search_tokens,
+                        ) {
+                            any_matched = true;
+                        }
 
                         // ---- Reading ----
-                        group_label(ui, pal, "Reading");
-                        let resume = &mut settings.resume_last_position;
-                        let remember = &mut settings.remember_view;
-                        let remember_tabs = &mut settings.remember_tabs;
-                        let reopen_last_session = &mut settings.reopen_last_session;
-                        let undo_categories = &mut settings.undo_categories;
-                        let default_zoom = &mut settings.default_zoom;
-                        let default_layout = &mut settings.default_layout;
-                        let default_scroll_direction = &mut settings.default_scroll_direction;
-                        settings_panel(ui, pal, |ui| {
-                            setting_row(
-                                ui,
-                                pal,
+                        let reading_visible = [
+                            settings_search_matches(
+                                &search_tokens,
+                                "Reading",
                                 "Reopen where I left off",
                                 "Jump to the last page you were reading.",
-                                false,
-                                56.0,
-                                |ui| switch(ui, pal, resume, ""),
-                            );
-                            setting_row(
-                                ui,
-                                pal,
+                                "resume continue progress last page",
+                            ),
+                            settings_search_matches(
+                                &search_tokens,
+                                "Reading",
                                 "Remember view for each book",
                                 "Restore zoom, layout, rotation and scroll direction per book.",
-                                false,
-                                56.0,
-                                |ui| switch(ui, pal, remember, ""),
-                            );
-                            setting_row(
-                                ui,
-                                pal,
+                                "remember zoom layout rotation scroll direction view",
+                            ),
+                            settings_search_matches(
+                                &search_tokens,
+                                "Reading",
                                 "Remember tabs and splits for each book",
                                 "Reopen each book with its tabs, splits and pop-outs.",
-                                false,
-                                56.0,
-                                |ui| switch(ui, pal, remember_tabs, ""),
-                            );
-                            setting_row(
-                                ui,
-                                pal,
+                                "remember tabs splits popouts tab strip",
+                            ),
+                            settings_search_matches(
+                                &search_tokens,
+                                "Reading",
                                 "Reopen last session on launch",
                                 "Restore open tabs, splits and pop-outs at launch. Off starts in the Library.",
-                                false,
-                                56.0,
-                                |ui| switch(ui, pal, reopen_last_session, ""),
-                            );
-                            setting_row(
-                                ui,
-                                pal,
+                                "startup launch session restore tabs splits popouts library",
+                            ),
+                            settings_search_matches(
+                                &search_tokens,
+                                "Reading",
                                 "Undo/Redo applies on",
                                 "Choose which actions undo and redo restore.",
-                                false,
-                                220.0,
-                                |ui| undo_categories_picker(ui, pal, undo_categories, undo_open),
-                            );
-                            let picked_zoom = setting_row(
-                                ui,
-                                pal,
+                                "undo redo marks zoom navigation layout rotation categories",
+                            ),
+                            settings_search_matches(
+                                &search_tokens,
+                                "Reading",
                                 "Default zoom",
                                 "For new books, and when a book has no saved view.",
-                                false,
-                                236.0,
-                                |ui| {
-                                    segmented(
-                                        ui,
-                                        pal,
-                                        &[
-                                            (DefaultZoom::FitWidth, "Fit width"),
-                                            (DefaultZoom::FitHeight, "Fit height"),
-                                            (DefaultZoom::Actual, "100%"),
-                                        ],
-                                        *default_zoom,
-                                    )
-                                },
-                            );
-                            if let Some(value) = picked_zoom {
-                                *default_zoom = value;
-                            }
-                            let picked_layout = setting_row(
-                                ui,
-                                pal,
+                                "fit width fit height actual 100% scale",
+                            ),
+                            settings_search_matches(
+                                &search_tokens,
+                                "Reading",
                                 "Default layout",
                                 "Continuous scroll or one page at a time.",
-                                false,
-                                140.0,
-                                |ui| {
-                                    segmented(
-                                        ui,
-                                        pal,
-                                        &[(LayoutMode::Scroll, "Scroll"), (LayoutMode::Paged, "Pages")],
-                                        *default_layout,
-                                    )
-                                },
-                            );
-                            if let Some(value) = picked_layout {
-                                *default_layout = value;
-                            }
-                            let picked_direction = setting_row(
-                                ui,
-                                pal,
+                                "scroll pages paged layout continuous",
+                            ),
+                            settings_search_matches(
+                                &search_tokens,
+                                "Reading",
                                 "Default scroll direction",
                                 "Direction for Scroll layout in new books.",
-                                true,
-                                190.0,
-                                |ui| {
-                                    segmented(
+                                "vertical horizontal scroll direction",
+                            ),
+                        ];
+                        if reading_visible.iter().any(|visible| *visible) {
+                            any_matched = true;
+                            group_label(ui, pal, "Reading");
+                            settings_panel(ui, pal, |ui| {
+                                let resume = &mut settings.resume_last_position;
+                                let remember = &mut settings.remember_view;
+                                let remember_tabs = &mut settings.remember_tabs;
+                                let reopen_last_session = &mut settings.reopen_last_session;
+                                let undo_categories = &mut settings.undo_categories;
+                                let default_zoom = &mut settings.default_zoom;
+                                let default_layout = &mut settings.default_layout;
+                                let default_scroll_direction =
+                                    &mut settings.default_scroll_direction;
+                                if reading_visible[0] {
+                                    setting_row(
                                         ui,
                                         pal,
-                                        &[
-                                            (ScrollDirection::Vertical, "Vertical"),
-                                            (ScrollDirection::Horizontal, "Horizontal"),
-                                        ],
-                                        *default_scroll_direction,
-                                    )
-                                },
-                            );
-                            if let Some(value) = picked_direction {
-                                *default_scroll_direction = value;
-                            }
-                        });
+                                        "Reopen where I left off",
+                                        "Jump to the last page you were reading.",
+                                        last_settings_row(&reading_visible, 0),
+                                        56.0,
+                                        |ui| switch(ui, pal, resume, ""),
+                                    );
+                                }
+                                if reading_visible[1] {
+                                    setting_row(
+                                        ui,
+                                        pal,
+                                        "Remember view for each book",
+                                        "Restore zoom, layout, rotation and scroll direction per book.",
+                                        last_settings_row(&reading_visible, 1),
+                                        56.0,
+                                        |ui| switch(ui, pal, remember, ""),
+                                    );
+                                }
+                                if reading_visible[2] {
+                                    setting_row(
+                                        ui,
+                                        pal,
+                                        "Remember tabs and splits for each book",
+                                        "Reopen each book with its tabs, splits and pop-outs.",
+                                        last_settings_row(&reading_visible, 2),
+                                        56.0,
+                                        |ui| switch(ui, pal, remember_tabs, ""),
+                                    );
+                                }
+                                if reading_visible[3] {
+                                    setting_row(
+                                        ui,
+                                        pal,
+                                        "Reopen last session on launch",
+                                        "Restore open tabs, splits and pop-outs at launch. Off starts in the Library.",
+                                        last_settings_row(&reading_visible, 3),
+                                        56.0,
+                                        |ui| switch(ui, pal, reopen_last_session, ""),
+                                    );
+                                }
+                                if reading_visible[4] {
+                                    setting_row(
+                                        ui,
+                                        pal,
+                                        "Undo/Redo applies on",
+                                        "Choose which actions undo and redo restore.",
+                                        last_settings_row(&reading_visible, 4),
+                                        220.0,
+                                        |ui| {
+                                            undo_categories_picker(
+                                                ui,
+                                                pal,
+                                                undo_categories,
+                                                undo_open,
+                                            )
+                                        },
+                                    );
+                                }
+                                if reading_visible[5] {
+                                    let picked_zoom = setting_row(
+                                        ui,
+                                        pal,
+                                        "Default zoom",
+                                        "For new books, and when a book has no saved view.",
+                                        last_settings_row(&reading_visible, 5),
+                                        236.0,
+                                        |ui| {
+                                            segmented(
+                                                ui,
+                                                pal,
+                                                &[
+                                                    (DefaultZoom::FitWidth, "Fit width"),
+                                                    (DefaultZoom::FitHeight, "Fit height"),
+                                                    (DefaultZoom::Actual, "100%"),
+                                                ],
+                                                *default_zoom,
+                                            )
+                                        },
+                                    );
+                                    if let Some(value) = picked_zoom {
+                                        *default_zoom = value;
+                                    }
+                                }
+                                if reading_visible[6] {
+                                    let picked_layout = setting_row(
+                                        ui,
+                                        pal,
+                                        "Default layout",
+                                        "Continuous scroll or one page at a time.",
+                                        last_settings_row(&reading_visible, 6),
+                                        140.0,
+                                        |ui| {
+                                            segmented(
+                                                ui,
+                                                pal,
+                                                &[
+                                                    (LayoutMode::Scroll, "Scroll"),
+                                                    (LayoutMode::Paged, "Pages"),
+                                                ],
+                                                *default_layout,
+                                            )
+                                        },
+                                    );
+                                    if let Some(value) = picked_layout {
+                                        *default_layout = value;
+                                    }
+                                }
+                                if reading_visible[7] {
+                                    let picked_direction = setting_row(
+                                        ui,
+                                        pal,
+                                        "Default scroll direction",
+                                        "Direction for Scroll layout in new books.",
+                                        last_settings_row(&reading_visible, 7),
+                                        190.0,
+                                        |ui| {
+                                            segmented(
+                                                ui,
+                                                pal,
+                                                &[
+                                                    (ScrollDirection::Vertical, "Vertical"),
+                                                    (ScrollDirection::Horizontal, "Horizontal"),
+                                                ],
+                                                *default_scroll_direction,
+                                            )
+                                        },
+                                    );
+                                    if let Some(value) = picked_direction {
+                                        *default_scroll_direction = value;
+                                    }
+                                }
+                            });
+                        }
 
                         // ---- Library ----
-                        group_label(ui, pal, "Library");
-                        let import_pref = &mut settings.import_preference;
-                        let recents = &mut settings.recents_enabled;
-                        let shortcut_changes = &mut settings.allow_shortcut_folder_changes;
                         let library_folder_caption = library_folder_display.clone();
-                        settings_panel(ui, pal, |ui| {
-                            let picked_import = setting_row(
-                                ui,
-                                pal,
+                        let library_visible = [
+                            settings_search_matches(
+                                &search_tokens,
+                                "Library",
                                 "When importing",
                                 "Ask every time, add a shortcut, or copy into the Library folder.",
-                                false,
-                                280.0,
-                                |ui| {
-                                    segmented(
-                                        ui,
-                                        pal,
-                                        &[
-                                            (ImportPreference::Ask, "Ask every time"),
-                                            (ImportPreference::Shortcut, "Shortcut"),
-                                            (ImportPreference::Copy, "Copy"),
-                                        ],
-                                        *import_pref,
-                                    )
-                                },
-                            );
-                            if let Some(value) = picked_import {
-                                *import_pref = value;
-                            }
-                            setting_row(
-                                ui,
-                                pal,
+                                "import importing ask shortcut copy preference",
+                            ),
+                            settings_search_matches(
+                                &search_tokens,
+                                "Library",
                                 "Recents folder",
                                 "Collect shortcuts to PDFs opened from outside the Library.",
-                                true,
-                                56.0,
-                                |ui| switch(ui, pal, recents, ""),
-                            );
-                            setting_row(
-                                ui,
-                                pal,
+                                "recent files history shortcuts folder",
+                            ),
+                            settings_search_matches(
+                                &search_tokens,
+                                "Library",
                                 "Allow changes inside folder shortcuts",
                                 "Delete, move, rename or import files inside folder shortcut folders.",
-                                true,
-                                56.0,
-                                |ui| switch(ui, pal, shortcut_changes, ""),
-                            );
-                            let response = setting_row(
-                                ui,
-                                pal,
+                                "folder shortcut changes delete move rename import permissions",
+                            ),
+                            settings_search_matches(
+                                &search_tokens,
+                                "Library",
                                 "Library folder",
                                 &library_folder_caption,
-                                true,
-                                110.0,
-                                |ui| {
-                                    button(
+                                "library path location folder change move",
+                            ),
+                        ];
+                        if library_visible.iter().any(|visible| *visible) {
+                            any_matched = true;
+                            group_label(ui, pal, "Library");
+                            settings_panel(ui, pal, |ui| {
+                                let import_pref = &mut settings.import_preference;
+                                let recents = &mut settings.recents_enabled;
+                                let shortcut_changes =
+                                    &mut settings.allow_shortcut_folder_changes;
+                                if library_visible[0] {
+                                    let picked_import = setting_row(
                                         ui,
                                         pal,
-                                        "Change",
-                                        Some(Icon::FolderOpen),
-                                        ButtonKind::Secondary,
-                                        true,
-                                        0.0,
-                                    )
-                                },
-                            );
-                            if response.clicked() {
-                                change_library_folder = true;
-                            }
-                        });
+                                        "When importing",
+                                        "Ask every time, add a shortcut, or copy into the Library folder.",
+                                        last_settings_row(&library_visible, 0),
+                                        280.0,
+                                        |ui| {
+                                            segmented(
+                                                ui,
+                                                pal,
+                                                &[
+                                                    (ImportPreference::Ask, "Ask every time"),
+                                                    (ImportPreference::Shortcut, "Shortcut"),
+                                                    (ImportPreference::Copy, "Copy"),
+                                                ],
+                                                *import_pref,
+                                            )
+                                        },
+                                    );
+                                    if let Some(value) = picked_import {
+                                        *import_pref = value;
+                                    }
+                                }
+                                if library_visible[1] {
+                                    setting_row(
+                                        ui,
+                                        pal,
+                                        "Recents folder",
+                                        "Collect shortcuts to PDFs opened from outside the Library.",
+                                        last_settings_row(&library_visible, 1),
+                                        56.0,
+                                        |ui| switch(ui, pal, recents, ""),
+                                    );
+                                }
+                                if library_visible[2] {
+                                    setting_row(
+                                        ui,
+                                        pal,
+                                        "Allow changes inside folder shortcuts",
+                                        "Delete, move, rename or import files inside folder shortcut folders.",
+                                        last_settings_row(&library_visible, 2),
+                                        56.0,
+                                        |ui| switch(ui, pal, shortcut_changes, ""),
+                                    );
+                                }
+                                if library_visible[3] {
+                                    let response = setting_row(
+                                        ui,
+                                        pal,
+                                        "Library folder",
+                                        &library_folder_caption,
+                                        last_settings_row(&library_visible, 3),
+                                        110.0,
+                                        |ui| {
+                                            button(
+                                                ui,
+                                                pal,
+                                                "Change",
+                                                Some(Icon::FolderOpen),
+                                                ButtonKind::Secondary,
+                                                true,
+                                                0.0,
+                                            )
+                                        },
+                                    );
+                                    if response.clicked() {
+                                        change_library_folder = true;
+                                    }
+                                }
+                            });
+                        }
 
                         // ---- Marks ----
-                        group_label(ui, pal, "Marks");
-                        let grouping = &mut settings.group_marks_by;
-                        let multiple_bookmarks = &mut settings.multiple_bookmarks;
-                        settings_panel(ui, pal, |ui| {
-                            let picked_grouping = setting_row(
-                                ui,
-                                pal,
+                        let marks_visible = [
+                            settings_search_matches(
+                                &search_tokens,
+                                "Marks",
                                 "Group marks by",
                                 "Default order for the Marks panel.",
-                                false,
-                                160.0,
-                                |ui| {
-                                    segmented(
-                                        ui,
-                                        pal,
-                                        &[
-                                            (MarkGrouping::ByMark, "By mark"),
-                                            (MarkGrouping::ByPage, "By page"),
-                                        ],
-                                        *grouping,
-                                    )
-                                },
-                            );
-                            if let Some(value) = picked_grouping {
-                                *grouping = value;
-                            }
-                            setting_row(
-                                ui,
-                                pal,
+                                "group order panel by mark page drawer",
+                            ),
+                            settings_search_matches(
+                                &search_tokens,
+                                "Marks",
                                 "Multiple bookmarks",
                                 "Keep more than one bookmark per book.",
-                                true,
-                                56.0,
-                                |ui| switch(ui, pal, multiple_bookmarks, ""),
-                            );
-                        });
+                                "bookmarks multiple per book",
+                            ),
+                        ];
+                        if marks_visible.iter().any(|visible| *visible) {
+                            any_matched = true;
+                            group_label(ui, pal, "Marks");
+                            settings_panel(ui, pal, |ui| {
+                                let grouping = &mut settings.group_marks_by;
+                                let multiple_bookmarks = &mut settings.multiple_bookmarks;
+                                if marks_visible[0] {
+                                    let picked_grouping = setting_row(
+                                        ui,
+                                        pal,
+                                        "Group marks by",
+                                        "Default order for the Marks panel.",
+                                        last_settings_row(&marks_visible, 0),
+                                        160.0,
+                                        |ui| {
+                                            segmented(
+                                                ui,
+                                                pal,
+                                                &[
+                                                    (MarkGrouping::ByMark, "By mark"),
+                                                    (MarkGrouping::ByPage, "By page"),
+                                                ],
+                                                *grouping,
+                                            )
+                                        },
+                                    );
+                                    if let Some(value) = picked_grouping {
+                                        *grouping = value;
+                                    }
+                                }
+                                if marks_visible[1] {
+                                    setting_row(
+                                        ui,
+                                        pal,
+                                        "Multiple bookmarks",
+                                        "Keep more than one bookmark per book.",
+                                        last_settings_row(&marks_visible, 1),
+                                        56.0,
+                                        |ui| switch(ui, pal, multiple_bookmarks, ""),
+                                    );
+                                }
+                            });
+                        }
 
                         // ---- Appearance ----
-                        group_label(ui, pal, "Appearance");
-                        let theme_pref = &mut settings.theme;
-                        settings_panel(ui, pal, |ui| {
-                            let picked = setting_row(
-                                ui,
-                                pal,
-                                "Theme",
-                                "Light reads like paper; dark dims the desk around the page.",
-                                true,
-                                190.0,
-                                |ui| {
-                                    segmented(
-                                        ui,
-                                        pal,
-                                        &[
-                                            (ThemePref::System, "System"),
-                                            (ThemePref::Light, "Light"),
-                                            (ThemePref::Dark, "Dark"),
-                                        ],
-                                        *theme_pref,
-                                    )
-                                },
-                            );
-                            if let Some(value) = picked {
-                                *theme_pref = value;
-                            }
-                        });
+                        let appearance_visible = settings_search_matches(
+                            &search_tokens,
+                            "Appearance",
+                            "Theme",
+                            "Light reads like paper; dark dims the desk around the page.",
+                            "theme light dark system color colour appearance mode",
+                        );
+                        if appearance_visible {
+                            any_matched = true;
+                            group_label(ui, pal, "Appearance");
+                            let theme_pref = &mut settings.theme;
+                            settings_panel(ui, pal, |ui| {
+                                let picked = setting_row(
+                                    ui,
+                                    pal,
+                                    "Theme",
+                                    "Light reads like paper; dark dims the desk around the page.",
+                                    true,
+                                    190.0,
+                                    |ui| {
+                                        segmented(
+                                            ui,
+                                            pal,
+                                            &[
+                                                (ThemePref::System, "System"),
+                                                (ThemePref::Light, "Light"),
+                                                (ThemePref::Dark, "Dark"),
+                                            ],
+                                            *theme_pref,
+                                        )
+                                    },
+                                );
+                                if let Some(value) = picked {
+                                    *theme_pref = value;
+                                }
+                            });
+                        }
 
                         // ---- Memory ----
-                        group_label(ui, pal, "Memory");
-                        let cache_mb = &mut settings.cache_budget_mb;
-                        settings_panel(ui, pal, |ui| {
-                            setting_row(
-                                ui,
-                                pal,
-                                "Page cache",
-                                "Memory kept for rendered pages (more speeds up revisits).",
-                                true,
-                                240.0,
-                                |ui| {
-                                    cache_slider(ui, pal, cache_mb);
-                                },
-                            );
-                        });
+                        let memory_visible = settings_search_matches(
+                            &search_tokens,
+                            "Memory",
+                            "Page cache",
+                            "Memory kept for rendered pages (more speeds up revisits).",
+                            "cache memory ram page budget mb size",
+                        );
+                        if memory_visible {
+                            any_matched = true;
+                            group_label(ui, pal, "Memory");
+                            let cache_mb = &mut settings.cache_budget_mb;
+                            settings_panel(ui, pal, |ui| {
+                                setting_row(
+                                    ui,
+                                    pal,
+                                    "Page cache",
+                                    "Memory kept for rendered pages (more speeds up revisits).",
+                                    true,
+                                    240.0,
+                                    |ui| {
+                                        cache_slider(ui, pal, cache_mb);
+                                    },
+                                );
+                            });
+                        }
 
                         // ---- Windows integration (installer registers jpdf as a handler) ----
-                        group_label(ui, pal, "Windows");
-                        settings_panel(ui, pal, |ui| {
-                            let response = setting_row(
-                                ui,
-                                pal,
-                                "Default PDF app",
-                                "Open Windows Default apps to choose jpdf for PDF files.",
-                                true,
-                                168.0,
-                                |ui| {
-                                    button(
-                                        ui,
-                                        pal,
-                                        "Set as default",
-                                        Some(Icon::ArrowUpRight),
-                                        ButtonKind::Secondary,
-                                        true,
-                                        0.0,
-                                    )
-                                },
-                            );
-                            if response.clicked() {
-                                crate::shell::open_default_apps();
-                            }
-                        });
+                        let windows_visible = settings_search_matches(
+                            &search_tokens,
+                            "Windows",
+                            "Default PDF app",
+                            "Open Windows Default apps to choose jpdf for PDF files.",
+                            "default pdf app windows handler set as default",
+                        );
+                        if windows_visible {
+                            any_matched = true;
+                            group_label(ui, pal, "Windows");
+                            settings_panel(ui, pal, |ui| {
+                                let response = setting_row(
+                                    ui,
+                                    pal,
+                                    "Default PDF app",
+                                    "Open Windows Default apps to choose jpdf for PDF files.",
+                                    true,
+                                    168.0,
+                                    |ui| {
+                                        button(
+                                            ui,
+                                            pal,
+                                            "Set as default",
+                                            Some(Icon::ArrowUpRight),
+                                            ButtonKind::Secondary,
+                                            true,
+                                            0.0,
+                                        )
+                                    },
+                                );
+                                if response.clicked() {
+                                    crate::shell::open_default_apps();
+                                }
+                            });
+                        }
 
                         // ---- Updates ----
-                        group_label(ui, pal, "Updates");
-                        settings_panel(ui, pal, |ui| {
-                            let caption = format!(
-                                "Version {} · checks GitHub at launch and from here.",
-                                update::APP_VERSION
+                        let caption = format!(
+                            "Version {} · checks GitHub at launch and from here.",
+                            update::APP_VERSION
+                        );
+                        let updates_visible = settings_search_matches(
+                            &search_tokens,
+                            "Updates",
+                            "Check for updates",
+                            &caption,
+                            "updates github version check release download restart",
+                        );
+                        if updates_visible {
+                            any_matched = true;
+                            group_label(ui, pal, "Updates");
+                            settings_panel(ui, pal, |ui| {
+                                let response = setting_row(
+                                    ui,
+                                    pal,
+                                    "Check for updates",
+                                    &caption,
+                                    true,
+                                    150.0,
+                                    |ui| {
+                                        button(
+                                            ui,
+                                            pal,
+                                            if update_busy {
+                                                "Checking"
+                                            } else {
+                                                "Check for updates"
+                                            },
+                                            None,
+                                            ButtonKind::Secondary,
+                                            !update_busy,
+                                            0.0,
+                                        )
+                                    },
+                                );
+                                if response.clicked() && !update_busy {
+                                    check_updates = true;
+                                }
+                            });
+                        }
+
+                        if search_active && !any_matched {
+                            ui.add_space(8.0);
+                            let (icon_row, _) =
+                                ui.allocate_exact_size(vec2(content_w, 28.0), Sense::hover());
+                            paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(icon_row.center(), Vec2::splat(22.0)),
+                                Icon::Search,
+                                pal.muted,
+                                1.6,
                             );
-                            let response = setting_row(
-                                ui,
-                                pal,
-                                "Check for updates",
-                                &caption,
-                                true,
-                                150.0,
-                                |ui| {
-                                    button(
-                                        ui,
-                                        pal,
-                                        if update_busy {
-                                            "Checking"
-                                        } else {
-                                            "Check for updates"
-                                        },
-                                        None,
-                                        ButtonKind::Secondary,
-                                        !update_busy,
-                                        0.0,
-                                    )
-                                },
-                            );
-                            if response.clicked() && !update_busy {
-                                check_updates = true;
-                            }
-                        });
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new("No settings match.")
+                                        .font(fonts::ui_medium(13.5))
+                                        .color(pal.ink),
+                                );
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new("Try another search or clear the field.")
+                                        .font(fonts::ui(12.0))
+                                        .color(pal.muted),
+                                );
+                                ui.add_space(10.0);
+                                if button(
+                                    ui,
+                                    pal,
+                                    "Clear search",
+                                    Some(Icon::X),
+                                    ButtonKind::Ghost,
+                                    true,
+                                    0.0,
+                                )
+                                .clicked()
+                                {
+                                    search_query.clear();
+                                }
+                            });
+                            ui.add_space(20.0);
+                        }
 
                         // ---- Footer ----
                         let (footer, _) = ui.allocate_exact_size(vec2(content_w, 34.0), Sense::hover());
@@ -17801,214 +18051,114 @@ impl JpdfApp {
         ai_state: &mut AiUiState,
         settings: &mut Settings,
         actions: &mut Vec<AiSettingsAction>,
-    ) {
-        group_label(ui, pal, "AI");
-        settings_panel(ui, pal, |ui| {
-            let summary = ai_providers_summary(ai_state);
-            let manage_w = button_width(ui, "Manage providers", None, 0.0);
-            setting_row(ui, pal, "Providers", &summary, false, manage_w, |ui| {
-                if button(
-                    ui,
-                    pal,
-                    "Manage providers",
-                    None,
-                    ButtonKind::Secondary,
-                    true,
-                    0.0,
-                )
-                .clicked()
-                {
-                    actions.push(AiSettingsAction::OpenProviders);
-                }
-            });
-
-            let chatgpt_ready = ai_state.chatgpt_ready();
-            let go_ready = ai_state.go_key_set;
-            let models = ai_state.models.clone();
-            let loading = ai_state.models_loading;
-            let models_error = ai_state.models_error.clone();
-            let current_label = if settings.ai_default_model.is_empty() {
-                "First available model".to_string()
-            } else {
-                models
-                    .iter()
-                    .find(|info| {
-                        info.id == settings.ai_default_model
-                            && ProviderId::parse(&settings.ai_default_provider)
-                                == Some(info.provider)
-                    })
-                    .map(|info| info.name.clone())
-                    .unwrap_or_else(|| settings.ai_default_model.clone())
-            };
-            let mut open = ai_state.settings_model_open;
-            let mut picked_default: Option<ModelSelection> = None;
-            setting_row(
-                ui,
-                pal,
+        search: &[String],
+    ) -> bool {
+        let summary = ai_providers_summary(ai_state);
+        let has_custom = !settings.ai_custom_instructions.trim().is_empty()
+            || !settings.ai_presentation_instructions.trim().is_empty()
+            || !settings.ai_quiz_instructions.trim().is_empty();
+        let custom_caption = if has_custom {
+            "Extra guidance for chat, presentations and quizzes. Custom instructions are set."
+        } else {
+            "Extra guidance for chat, presentations and quizzes."
+        };
+        let visible = [
+            settings_search_matches(
+                search,
+                "AI",
+                "Providers",
+                &summary,
+                "provider connect chatgpt sign in opencode go key manage usage",
+            ),
+            settings_search_matches(
+                search,
+                "AI",
                 "Default model",
                 "Used for new AI conversations.",
-                true,
-                236.0,
-                |ui| {
-                    let response =
-                        ai_settings_dropdown_button(ui, pal, 236.0, &current_label, true);
-                    if response.clicked() {
-                        open = !open;
-                    }
-                    let mut is_open = open;
-                    Popup::from_response(&response)
-                        .open_bool(&mut is_open)
-                        .kind(PopupKind::Menu)
-                        .layout(Layout::top_down_justified(Align::Min))
-                        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-                        .align(RectAlign::BOTTOM_END)
-                        .gap(6.0)
-                        .width(292.0)
-                        .frame(popover_frame(pal))
-                        .show(|ui| {
-                            ui.set_width(280.0);
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            if loading {
-                                ui.label(
-                                    RichText::new("Loading models…")
-                                        .font(fonts::ui(12.5))
-                                        .color(pal.muted),
-                                );
-                            }
-                            if let Some(error) = &models_error {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(error)
-                                            .font(fonts::ui(11.5))
-                                            .color(pal.danger),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                            let any = ScrollArea::vertical()
-                                .id_salt("jpdf-ai-settings-models")
-                                .max_height(360.0)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    let mut any = false;
-                                    for provider in [ProviderId::ChatGpt, ProviderId::OpenCodeGo] {
-                                        let ready = match provider {
-                                            ProviderId::ChatGpt => chatgpt_ready,
-                                            ProviderId::OpenCodeGo => go_ready,
-                                        };
-                                        if !ready {
-                                            continue;
-                                        }
-                                        let list: Vec<&ModelInfo> = models
-                                            .iter()
-                                            .filter(|info| {
-                                                info.provider == provider
-                                                    && ai_model_enabled(
-                                                        settings, provider, &info.id,
-                                                    )
-                                            })
-                                            .collect();
-                                        if list.is_empty() {
-                                            continue;
-                                        }
-                                        any = true;
-                                        ui.label(
-                                            RichText::new(provider.label())
-                                                .font(fonts::ui_medium(11.5))
-                                                .color(pal.muted),
-                                        );
-                                        for info in list {
-                                            let selected = settings.ai_default_provider
-                                                == provider.as_str()
-                                                && settings.ai_default_model == info.id;
-                                            let capability = if info.supports_images {
-                                                "Images"
-                                            } else {
-                                                "Text"
-                                            };
-                                            if ai_ui::model_picker_row(
-                                                ui, pal, &info.name, capability, selected,
-                                            )
-                                            .clicked()
-                                            {
-                                                picked_default = Some(info.selection());
-                                            }
-                                        }
-                                        ui.add_space(6.0);
-                                    }
-                                    any
-                                })
-                                .inner;
-                            if !any && !loading {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(
-                                            "No models available. Connect a provider first.",
-                                        )
-                                        .font(fonts::ui(12.0))
-                                        .color(pal.muted),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                            if button(
-                                ui,
-                                pal,
-                                "Refresh models",
-                                Some(Icon::Refresh),
-                                ButtonKind::Ghost,
-                                true,
-                                0.0,
-                            )
-                            .clicked()
-                            {
-                                actions.push(AiSettingsAction::RetryModels);
-                            }
-                        });
-                    if picked_default.is_some() {
-                        is_open = false;
-                    }
-                    open = is_open;
-                },
-            );
-            ai_state.settings_model_open = open;
-            if let Some(selection) = picked_default {
-                ai_set_default_model(settings, &models, selection);
-            }
-
-            let default_model = ai_selected_default_model(settings);
-            let effort_enabled = default_model.is_some();
-            let reported_efforts = default_model
-                .map(|(provider, model)| ai_collect_reported_efforts(&models, provider, model))
-                .unwrap_or_default();
-            let effective_effort = default_model
-                .map(|(provider, model)| {
-                    ai_effective_effort(&models, provider, model, &settings.ai_default_effort)
-                })
-                .unwrap_or_default();
-            let effort_label = ai_effort_label(&effective_effort);
-            let mut effort_open = effort_enabled && ai_state.settings_effort_open;
-            let mut picked_effort: Option<String> = None;
-            setting_row(
-                ui,
-                pal,
+                "model provider chatgpt opencode go",
+            ),
+            settings_search_matches(
+                search,
+                "AI",
                 "Default effort",
                 "Used for new AI conversations when the model supports it.",
-                true,
-                160.0,
-                |ui| {
-                    let response =
-                        ai_settings_dropdown_button(ui, pal, 160.0, &effort_label, effort_enabled);
-                    let response = if effort_enabled {
-                        response
-                    } else {
-                        response.on_hover_text("Choose a default model first.")
-                    };
-                    if effort_enabled && response.clicked() {
-                        effort_open = !effort_open;
-                    }
-                    let mut is_open = effort_enabled && effort_open;
-                    if effort_enabled {
+                "reasoning effort auto minimal low medium high extra max",
+            ),
+            settings_search_matches(
+                search,
+                "AI",
+                "Custom instructions",
+                custom_caption,
+                "guidance prompt chat presentation quiz edit general",
+            ),
+        ];
+        if !visible.iter().any(|visible| *visible) {
+            return false;
+        }
+        group_label(ui, pal, "AI");
+        settings_panel(ui, pal, |ui| {
+            if visible[0] {
+                let manage_w = button_width(ui, "Manage providers", None, 0.0);
+                setting_row(
+                    ui,
+                    pal,
+                    "Providers",
+                    &summary,
+                    last_settings_row(&visible, 0),
+                    manage_w,
+                    |ui| {
+                        if button(
+                            ui,
+                            pal,
+                            "Manage providers",
+                            None,
+                            ButtonKind::Secondary,
+                            true,
+                            0.0,
+                        )
+                        .clicked()
+                        {
+                            actions.push(AiSettingsAction::OpenProviders);
+                        }
+                    },
+                );
+            }
+
+            if visible[1] {
+                let chatgpt_ready = ai_state.chatgpt_ready();
+                let go_ready = ai_state.go_key_set;
+                let models = ai_state.models.clone();
+                let loading = ai_state.models_loading;
+                let models_error = ai_state.models_error.clone();
+                let current_label = if settings.ai_default_model.is_empty() {
+                    "First available model".to_string()
+                } else {
+                    models
+                        .iter()
+                        .find(|info| {
+                            info.id == settings.ai_default_model
+                                && ProviderId::parse(&settings.ai_default_provider)
+                                    == Some(info.provider)
+                        })
+                        .map(|info| info.name.clone())
+                        .unwrap_or_else(|| settings.ai_default_model.clone())
+                };
+                let mut open = ai_state.settings_model_open;
+                let mut picked_default: Option<ModelSelection> = None;
+                setting_row(
+                    ui,
+                    pal,
+                    "Default model",
+                    "Used for new AI conversations.",
+                    last_settings_row(&visible, 1),
+                    236.0,
+                    |ui| {
+                        let response =
+                            ai_settings_dropdown_button(ui, pal, 236.0, &current_label, true);
+                        if response.clicked() {
+                            open = !open;
+                        }
+                        let mut is_open = open;
                         Popup::from_response(&response)
                             .open_bool(&mut is_open)
                             .kind(PopupKind::Menu)
@@ -18016,90 +18166,251 @@ impl JpdfApp {
                             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                             .align(RectAlign::BOTTOM_END)
                             .gap(6.0)
-                            .width(176.0)
+                            .width(292.0)
                             .frame(popover_frame(pal))
                             .show(|ui| {
-                                ui.set_width(164.0);
-                                ui.spacing_mut().item_spacing.y = 0.0;
-                                if menu_item(
+                                ui.set_width(280.0);
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                if loading {
+                                    ui.label(
+                                        RichText::new("Loading models…")
+                                            .font(fonts::ui(12.5))
+                                            .color(pal.muted),
+                                    );
+                                }
+                                if let Some(error) = &models_error {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(error)
+                                                .font(fonts::ui(11.5))
+                                                .color(pal.danger),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                let any = ScrollArea::vertical()
+                                    .id_salt("jpdf-ai-settings-models")
+                                    .max_height(360.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        let mut any = false;
+                                        for provider in
+                                            [ProviderId::ChatGpt, ProviderId::OpenCodeGo]
+                                        {
+                                            let ready = match provider {
+                                                ProviderId::ChatGpt => chatgpt_ready,
+                                                ProviderId::OpenCodeGo => go_ready,
+                                            };
+                                            if !ready {
+                                                continue;
+                                            }
+                                            let list: Vec<&ModelInfo> = models
+                                                .iter()
+                                                .filter(|info| {
+                                                    info.provider == provider
+                                                        && ai_model_enabled(
+                                                            settings, provider, &info.id,
+                                                        )
+                                                })
+                                                .collect();
+                                            if list.is_empty() {
+                                                continue;
+                                            }
+                                            any = true;
+                                            ui.label(
+                                                RichText::new(provider.label())
+                                                    .font(fonts::ui_medium(11.5))
+                                                    .color(pal.muted),
+                                            );
+                                            for info in list {
+                                                let selected = settings.ai_default_provider
+                                                    == provider.as_str()
+                                                    && settings.ai_default_model == info.id;
+                                                let capability = if info.supports_images {
+                                                    "Images"
+                                                } else {
+                                                    "Text"
+                                                };
+                                                if ai_ui::model_picker_row(
+                                                    ui, pal, &info.name, capability, selected,
+                                                )
+                                                .clicked()
+                                                {
+                                                    picked_default = Some(info.selection());
+                                                }
+                                            }
+                                            ui.add_space(6.0);
+                                        }
+                                        any
+                                    })
+                                    .inner;
+                                if !any && !loading {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                "No models available. Connect a provider first.",
+                                            )
+                                            .font(fonts::ui(12.0))
+                                            .color(pal.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                if button(
                                     ui,
                                     pal,
-                                    None,
-                                    "Auto",
-                                    None,
-                                    Some(effective_effort.is_empty()),
+                                    "Refresh models",
+                                    Some(Icon::Refresh),
+                                    ButtonKind::Ghost,
+                                    true,
+                                    0.0,
                                 )
                                 .clicked()
                                 {
-                                    picked_effort = Some(String::new());
+                                    actions.push(AiSettingsAction::RetryModels);
                                 }
-                                for effort in &reported_efforts {
-                                    let label = ai_effort_label(effort);
+                            });
+                        if picked_default.is_some() {
+                            is_open = false;
+                        }
+                        open = is_open;
+                    },
+                );
+                ai_state.settings_model_open = open;
+                if let Some(selection) = picked_default {
+                    ai_set_default_model(settings, &models, selection);
+                }
+            }
+
+            if visible[2] {
+                let default_model = ai_selected_default_model(settings);
+                let effort_enabled = default_model.is_some();
+                let models = ai_state.models.clone();
+                let loading = ai_state.models_loading;
+                let reported_efforts = default_model
+                    .map(|(provider, model)| ai_collect_reported_efforts(&models, provider, model))
+                    .unwrap_or_default();
+                let effective_effort = default_model
+                    .map(|(provider, model)| {
+                        ai_effective_effort(&models, provider, model, &settings.ai_default_effort)
+                    })
+                    .unwrap_or_default();
+                let effort_label = ai_effort_label(&effective_effort);
+                let mut effort_open = effort_enabled && ai_state.settings_effort_open;
+                let mut picked_effort: Option<String> = None;
+                setting_row(
+                    ui,
+                    pal,
+                    "Default effort",
+                    "Used for new AI conversations when the model supports it.",
+                    last_settings_row(&visible, 2),
+                    160.0,
+                    |ui| {
+                        let response = ai_settings_dropdown_button(
+                            ui,
+                            pal,
+                            160.0,
+                            &effort_label,
+                            effort_enabled,
+                        );
+                        let response = if effort_enabled {
+                            response
+                        } else {
+                            response.on_hover_text("Choose a default model first.")
+                        };
+                        if effort_enabled && response.clicked() {
+                            effort_open = !effort_open;
+                        }
+                        let mut is_open = effort_enabled && effort_open;
+                        if effort_enabled {
+                            Popup::from_response(&response)
+                                .open_bool(&mut is_open)
+                                .kind(PopupKind::Menu)
+                                .layout(Layout::top_down_justified(Align::Min))
+                                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                                .align(RectAlign::BOTTOM_END)
+                                .gap(6.0)
+                                .width(176.0)
+                                .frame(popover_frame(pal))
+                                .show(|ui| {
+                                    ui.set_width(164.0);
+                                    ui.spacing_mut().item_spacing.y = 0.0;
                                     if menu_item(
                                         ui,
                                         pal,
                                         None,
-                                        &label,
+                                        "Auto",
                                         None,
-                                        Some(effective_effort == *effort),
+                                        Some(effective_effort.is_empty()),
                                     )
                                     .clicked()
                                     {
-                                        picked_effort = Some(effort.clone());
+                                        picked_effort = Some(String::new());
                                     }
-                                }
-                                if reported_efforts.is_empty() {
-                                    ui.add_space(4.0);
-                                    let message = if loading {
-                                        "Loading models…"
-                                    } else {
-                                        "No effort options reported for this model."
-                                    };
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(message)
-                                                .font(fonts::ui(11.5))
-                                                .color(pal.muted),
+                                    for effort in &reported_efforts {
+                                        let label = ai_effort_label(effort);
+                                        if menu_item(
+                                            ui,
+                                            pal,
+                                            None,
+                                            &label,
+                                            None,
+                                            Some(effective_effort == *effort),
                                         )
-                                        .wrap(),
-                                    );
-                                    ui.add_space(4.0);
-                                }
-                            });
-                    }
-                    if picked_effort.is_some() {
-                        is_open = false;
-                    }
-                    effort_open = is_open;
-                },
-            );
-            ai_state.settings_effort_open = effort_open;
-            if let Some(effort) = picked_effort {
-                settings.ai_default_effort = effort;
+                                        .clicked()
+                                        {
+                                            picked_effort = Some(effort.clone());
+                                        }
+                                    }
+                                    if reported_efforts.is_empty() {
+                                        ui.add_space(4.0);
+                                        let message = if loading {
+                                            "Loading models…"
+                                        } else {
+                                            "No effort options reported for this model."
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(message)
+                                                    .font(fonts::ui(11.5))
+                                                    .color(pal.muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add_space(4.0);
+                                    }
+                                });
+                        }
+                        if picked_effort.is_some() {
+                            is_open = false;
+                        }
+                        effort_open = is_open;
+                    },
+                );
+                ai_state.settings_effort_open = effort_open;
+                if let Some(effort) = picked_effort {
+                    settings.ai_default_effort = effort;
+                }
             }
 
-            let has_custom = !settings.ai_custom_instructions.trim().is_empty()
-                || !settings.ai_presentation_instructions.trim().is_empty()
-                || !settings.ai_quiz_instructions.trim().is_empty();
-            let custom_caption = if has_custom {
-                "Extra guidance for chat, presentations and quizzes. Custom instructions are set."
-            } else {
-                "Extra guidance for chat, presentations and quizzes."
-            };
-            setting_row(
-                ui,
-                pal,
-                "Custom instructions",
-                custom_caption,
-                false,
-                button_width(ui, "Edit", None, 0.0),
-                |ui| {
-                    if button(ui, pal, "Edit", None, ButtonKind::Secondary, true, 0.0).clicked() {
-                        actions.push(AiSettingsAction::OpenInstructions);
-                    }
-                },
-            );
+            if visible[3] {
+                setting_row(
+                    ui,
+                    pal,
+                    "Custom instructions",
+                    custom_caption,
+                    last_settings_row(&visible, 3),
+                    button_width(ui, "Edit", None, 0.0),
+                    |ui| {
+                        if button(ui, pal, "Edit", None, ButtonKind::Secondary, true, 0.0).clicked()
+                        {
+                            actions.push(AiSettingsAction::OpenInstructions);
+                        }
+                    },
+                );
+            }
         });
+        true
     }
 
     fn ai_settings_instructions_ui(&mut self, ctx: &egui::Context, ui: &mut Ui, pal: &Palette) {
@@ -19381,6 +19692,7 @@ impl eframe::App for JpdfApp {
         let ctx = ui.ctx().clone();
         if self.home_page != HomePage::Settings || !self.show_library {
             self.settings_undo_open = false;
+            self.settings_search.clear();
             self.ai_state.providers_open = false;
             self.ai_state.instructions_open = false;
             self.ai_state.chatgpt_models_open = false;
@@ -23770,6 +24082,78 @@ fn open_pdf_button(ui: &mut Ui, pal: &Palette, rect: Rect) -> Response {
     response.on_hover_text("Quick open a PDF from this computer without importing it (Ctrl+O)")
 }
 
+/// Split the Settings search query into lowercase whitespace tokens.
+fn settings_search_tokens(query: &str) -> Vec<String> {
+    query.split_whitespace().map(str::to_lowercase).collect()
+}
+
+/// Match every search token against a setting's group, title, caption and
+/// hidden search keywords (case-insensitive).
+fn settings_search_matches(
+    tokens: &[String],
+    group: &str,
+    title: &str,
+    caption: &str,
+    keywords: &str,
+) -> bool {
+    if tokens.is_empty() {
+        return true;
+    }
+    let haystack = format!("{group}\n{title}\n{caption}\n{keywords}").to_lowercase();
+    tokens.iter().all(|token| haystack.contains(token))
+}
+
+/// True when no later row in the panel is visible, so its divider is omitted.
+fn last_settings_row(visible: &[bool], index: usize) -> bool {
+    visible[index + 1..].iter().all(|visible| !*visible)
+}
+
+/// Quiet 30 px Settings search field matching the app's search controls.
+fn settings_search_field(ui: &mut Ui, pal: &Palette, query: &mut String) {
+    let search_id = ui.scope_id().with("jpdf-settings-search");
+    let focused = ui.memory(|memory| memory.has_focus(search_id));
+    Frame::NONE
+        .fill(pal.input_bg)
+        .stroke(Stroke::new(
+            1.0,
+            if focused {
+                pal.accent
+            } else {
+                pal.hairline_soft
+            },
+        ))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(8, 0))
+        .show(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 30.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    paint_icon(ui.painter(), icon_rect, Icon::Search, pal.muted, 1.6);
+                    let clear_space = if query.is_empty() { 0.0 } else { 36.0 };
+                    let response = ui.add(
+                        egui::TextEdit::singleline(query)
+                            .id(search_id)
+                            .font(fonts::ui(12.5))
+                            .text_color(pal.ink)
+                            .hint_text(RichText::new("Search settings").color(pal.muted))
+                            .frame(Frame::NONE)
+                            .align(Align2::LEFT_CENTER)
+                            .desired_width((ui.available_width() - clear_space).max(40.0)),
+                    );
+                    if !query.is_empty()
+                        && icon_button(ui, pal, Icon::X, "Clear search", false, true).clicked()
+                    {
+                        query.clear();
+                        response.request_focus();
+                    }
+                },
+            );
+        });
+}
+
 /// Paragraph-style group label on the settings page (sentence case, no caps).
 fn group_label(ui: &mut Ui, pal: &Palette, label: &str) {
     ui.label(
@@ -26490,6 +26874,114 @@ mod tests {
         state.profiles = vec![ai_profile_summary("p1", ProfileStatus::Connected, true)];
         assert!(!state.any_provider_connected());
         assert_eq!(ai_providers_summary(&state), "No providers connected.");
+    }
+
+    #[test]
+    fn settings_search_matches_tokens_groups_captions_and_keywords() {
+        let tokens = settings_search_tokens("  DEFAULT   zoom ");
+        assert_eq!(tokens, vec!["default", "zoom"]);
+        assert!(settings_search_matches(
+            &tokens,
+            "Reading",
+            "Default zoom",
+            "For new books, and when a book has no saved view.",
+            "fit width fit height actual 100% scale"
+        ));
+        assert!(settings_search_matches(
+            &settings_search_tokens("DARK mode"),
+            "Appearance",
+            "Theme",
+            "Light reads like paper; dark dims the desk around the page.",
+            "theme light dark system appearance mode"
+        ));
+        assert!(settings_search_matches(
+            &settings_search_tokens("chatgpt"),
+            "AI",
+            "Providers",
+            "ChatGPT plan connected.",
+            "provider connect chatgpt sign in opencode go key manage usage"
+        ));
+        assert!(settings_search_matches(
+            &settings_search_tokens("library folder"),
+            "Library",
+            "Library folder",
+            r"C:\Users\student\Documents\jpdf\Library",
+            "library path location folder change move"
+        ));
+        assert!(settings_search_matches(
+            &settings_search_tokens("folder shortcuts"),
+            "Library",
+            "Allow changes inside folder shortcuts",
+            "Delete, move, rename or import files inside folder shortcut folders.",
+            "folder shortcut changes"
+        ));
+        assert!(!settings_search_matches(
+            &settings_search_tokens("zzz"),
+            "Reading",
+            "Default zoom",
+            "For new books, and when a book has no saved view.",
+            "fit width fit height actual 100% scale"
+        ));
+        assert!(!settings_search_matches(
+            &settings_search_tokens("default theme"),
+            "Appearance",
+            "Theme",
+            "Light reads like paper; dark dims the desk around the page.",
+            "theme light dark system appearance mode"
+        ));
+        assert!(settings_search_matches(
+            &[],
+            "Anything",
+            "Title",
+            "Caption",
+            ""
+        ));
+        assert!(settings_search_tokens("   ").is_empty());
+    }
+
+    #[test]
+    fn settings_row_dividers_follow_the_last_visible_row() {
+        assert!(last_settings_row(&[true], 0));
+        assert!(!last_settings_row(&[true, true], 0));
+        assert!(last_settings_row(&[true, false], 0));
+        assert!(last_settings_row(&[false, true], 1));
+        assert!(last_settings_row(&[false, true, false], 1));
+        assert!(!last_settings_row(&[false, true, true], 1));
+    }
+
+    #[test]
+    fn settings_search_field_accepts_typed_query_headless() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let pal = crate::theme::palette(false);
+        let mut query = String::new();
+        let run = |events: Vec<egui::Event>, query: &mut String| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 72.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                settings_search_field(ui, &pal, query);
+            });
+            output.textures_delta.clear();
+        };
+        run(vec![], &mut query);
+        let pos = pos2(120.0, 16.0);
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        run(vec![egui::Event::PointerMoved(pos)], &mut query);
+        run(vec![click(true)], &mut query);
+        run(vec![click(false)], &mut query);
+        run(
+            vec![egui::Event::Text("theme dark".to_string())],
+            &mut query,
+        );
+        assert_eq!(query, "theme dark");
     }
 
     #[test]

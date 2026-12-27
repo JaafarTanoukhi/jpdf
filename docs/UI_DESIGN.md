@@ -738,11 +738,22 @@ all-caps); concrete numerals for page counts.
   (or tracking the original in Shortcut mode) so page, view, marks and progress
   survive; Remember tabs/splits then keeps tracking it.
 - **Settings is a page, not a modal window**: same sidebar (Settings active),
-  "Settings" heading in `ui_medium` 24 px + muted tagline "Reading, appearance and
-  memory", centred column (max 680 px), groups as flat panels (radius 4, hairline, no
-  shadow) with 60 px hairline-separated rows: title (ui_medium 13.5) + caption
-  (ui 12 muted, single line, truncated with tooltip-free ellipsis at the minimum
-  window) on the left, right-aligned control on the right.
+  "Settings" heading in `ui_medium` 24 px unchanged (no subtitle), centred column
+  (max 680 px), groups as flat panels (radius 4, hairline, no shadow) with 60 px
+  hairline-separated rows: title (ui_medium 13.5) + caption (ui 12 muted, single
+  line, truncated with tooltip-free ellipsis at the minimum window) on the left,
+  right-aligned control on the right. Directly under the heading sits a compact
+  right-aligned search field (170×30 px at full column width, 150–170 px
+  responsive, starting around the column's 3/4 mark and ending at its right
+  edge; `input_bg`, radius 4, `hairline_soft` border turning `accent` when
+  focused, muted "Search settings" hint 12.5 px, Search icon and an X clear
+  button when nonempty) that filters rows across all groups as you type with
+  case-insensitive multi-token matching over group, title, caption and hidden
+  keywords; matching panels keep only matching rows with the divider on the
+  last visible row, empty groups collapse, and no matches shows a centered
+  Search icon, "No settings match.", "Try another search or clear the field."
+  and a Ghost "Clear search" button while the footer stays. The query clears
+  when leaving Settings.
   - Reading: switches Reopen where I left off, Remember view for each book,
     Remember tabs and splits for each book (all on by default), Reopen last
     session on launch (default off), **Undo/Redo

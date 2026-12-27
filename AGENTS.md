@@ -1391,7 +1391,19 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
 - **Settings page:** flat panels (radius 4, hairline, no shadow), 60 px rows
   with title + caption and a right-aligned control (`switch`, `segmented`,
   `cache_slider`, `undo_categories_picker`). Group labels are sentence-case
-  muted ui_medium, not all-caps.
+  muted ui_medium, not all-caps. Directly under the unchanged "Settings" heading,
+  right-aligned within the centred column, sits a compact quarter-width
+  `input_bg` search field (170×30 px at full column width, 150–170 px
+  responsive, starting around the column's 3/4 mark and ending at its right
+  edge; radius 4, `hairline_soft` border turning `accent` when focused, Search
+  icon, muted "Search settings" hint, and an X clear button when nonempty). It
+  filters rows across all groups with case-insensitive multi-token matching over
+  group name, title, caption and hidden keywords (options and common synonyms);
+  matching panels keep only matching rows with dividers on the last visible row,
+  empty groups collapse, and no matches shows a centered Search icon, "No
+  settings match.", "Try another search or clear the field." and a Ghost "Clear
+  search" button while the footer stays. The query clears whenever Settings is
+  left.
   Groups: AI (four rows: `Providers` with a quiet summary caption ("No
   providers connected." / "ChatGPT plan connected." / "OpenCode Go connected." /
   "ChatGPT plan and OpenCode Go connected." / "ChatGPT plan needs sign-in.";

@@ -85,9 +85,13 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   mode the open book's page, view, marks, progress and conversations are rebound
   to the copied Library file; Remember tabs/splits then track it). Multiple
   jpdf instances can run side by side.
-- **Settings is a page**, not a modal: Reading (reopen where I left off, remember
-  view per book, remember tabs and splits per book — default on, reopen last
-  session on launch — default off, default zoom (Fit height by default),
+- **Settings is a page**, not a modal: a compact right-aligned **Search settings**
+  field directly under the Settings heading filters rows across every group as
+  you type (multi-word, case-insensitive, matching titles, captions, group names
+  and common synonyms; clear X button; no matches shows a clear-search action).
+  Reading (reopen where I left off,
+  remember view per book, remember tabs and splits per book — default on, reopen
+  last session on launch — default off, default zoom (Fit height by default),
   default layout, default scroll direction), Library (when importing: Ask every
   time / Shortcut / Copy; Recents folder; Allow changes inside folder shortcuts
   off by default; Library folder with a Change folder picker, confirmation
