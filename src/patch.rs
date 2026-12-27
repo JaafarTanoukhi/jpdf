@@ -269,6 +269,54 @@ pub fn patch_metadata(patch: &[u8]) -> Result<PatchMetadata, String> {
     parse_header(&mut reader)
 }
 
+/// Validate the full command stream before reserving the output buffer so a
+/// damaged header can't trigger a huge allocation before failing.
+fn validate_commands(
+    reader: &mut Reader<'_>,
+    source_len: u64,
+    target_size: usize,
+) -> Result<(), String> {
+    let mut produced = 0usize;
+    while produced < target_size {
+        let tag = reader.u8()?;
+        match tag {
+            COMMAND_COPY => {
+                let offset = reader.varint()?;
+                let len = reader.varint()?;
+                if len == 0 {
+                    return Err(DAMAGED.to_string());
+                }
+                let end = offset.checked_add(len).ok_or_else(|| DAMAGED.to_string())?;
+                if end > source_len {
+                    return Err(DAMAGED.to_string());
+                }
+                let len = usize::try_from(len).map_err(|_| DAMAGED.to_string())?;
+                if len > target_size - produced {
+                    return Err(DAMAGED.to_string());
+                }
+                produced += len;
+            }
+            COMMAND_LITERAL => {
+                let len = reader.varint()?;
+                if len == 0 {
+                    return Err(DAMAGED.to_string());
+                }
+                let len = usize::try_from(len).map_err(|_| DAMAGED.to_string())?;
+                if len > target_size - produced {
+                    return Err(DAMAGED.to_string());
+                }
+                reader.take(len)?;
+                produced += len;
+            }
+            _ => return Err(DAMAGED.to_string()),
+        }
+    }
+    if reader.remaining() != 0 {
+        return Err(DAMAGED.to_string());
+    }
+    Ok(())
+}
+
 /// Apply `patch` to `old`, verifying source/target hashes and sizes.
 pub fn apply_patch(old: &[u8], patch: &[u8]) -> Result<Vec<u8>, String> {
     let mut reader = Reader::new(patch);
@@ -278,6 +326,9 @@ pub fn apply_patch(old: &[u8], patch: &[u8]) -> Result<Vec<u8>, String> {
     }
     let target_size = usize::try_from(metadata.target_size).map_err(|_| DAMAGED.to_string())?;
     let source_len = old.len() as u64;
+    let command_start = reader.pos;
+    validate_commands(&mut reader, source_len, target_size)?;
+    reader.pos = command_start;
     let mut out = Vec::new();
     out.try_reserve_exact(target_size)
         .map_err(|_| "Not enough memory to apply the update patch.".to_string())?;
@@ -417,5 +468,66 @@ mod tests {
             hex_digest(&patch_metadata(&patch).unwrap().target_sha256)
         );
         assert!(digest.starts_with("sha256:"));
+    }
+
+    #[test]
+    fn patch_rejects_malformed_commands_before_allocating() {
+        let old = pattern(64, 2);
+        let raw_patch = |target_size: u64, commands: &[u8]| {
+            let mut patch = Vec::new();
+            patch.extend_from_slice(MAGIC);
+            patch.extend_from_slice(&(old.len() as u64).to_le_bytes());
+            patch.extend_from_slice(&target_size.to_le_bytes());
+            patch.extend_from_slice(&sha256_bytes(&old));
+            patch.extend_from_slice(&[0u8; 32]);
+            write_string(&mut patch, "1.0.0").unwrap();
+            write_string(&mut patch, "1.0.1").unwrap();
+            patch.extend_from_slice(commands);
+            patch
+        };
+
+        // An empty command stream claiming a 512 MiB target is rejected
+        // before any output capacity is reserved.
+        assert_eq!(
+            apply_patch(&old, &raw_patch(MAX_TARGET_SIZE, &[])).unwrap_err(),
+            DAMAGED
+        );
+
+        let mut zero_copy = vec![COMMAND_COPY];
+        write_varint(&mut zero_copy, 0);
+        write_varint(&mut zero_copy, 0);
+        assert_eq!(
+            apply_patch(&old, &raw_patch(1, &zero_copy)).unwrap_err(),
+            DAMAGED
+        );
+
+        let mut out_of_bounds = vec![COMMAND_COPY];
+        write_varint(&mut out_of_bounds, 0);
+        write_varint(&mut out_of_bounds, old.len() as u64 + 1);
+        assert_eq!(
+            apply_patch(&old, &raw_patch(1, &out_of_bounds)).unwrap_err(),
+            DAMAGED
+        );
+
+        assert_eq!(
+            apply_patch(&old, &raw_patch(1, &[COMMAND_LITERAL, 0])).unwrap_err(),
+            DAMAGED
+        );
+        assert_eq!(
+            apply_patch(
+                &old,
+                &raw_patch(1, &[COMMAND_LITERAL, 1, b'X', COMMAND_LITERAL])
+            )
+            .unwrap_err(),
+            DAMAGED
+        );
+
+        let mut too_large = raw_patch(MAX_TARGET_SIZE + 1, &[]);
+        assert_eq!(
+            apply_patch(&old, &too_large).unwrap_err(),
+            "The update patch is too large."
+        );
+        too_large.truncate(12);
+        assert!(patch_metadata(&too_large).is_err());
     }
 }

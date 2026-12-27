@@ -536,16 +536,21 @@ pub fn download_update(
     }
 }
 
-/// True when the whole patch chain transfers fewer bytes than downloading the
-/// full executable asset. Malformed (zero or overflowing) sizes prefer the exe.
-fn patch_chain_is_smaller(chain: &[PatchStep], full_size: u64) -> bool {
-    let Some(total) = chain
+/// Sum a chain's download size, rejecting empty chains, zero-sized steps and
+/// overflow so malformed metadata always prefers the full executable.
+fn patch_chain_total(chain: &[PatchStep]) -> Option<u64> {
+    if chain.is_empty() || chain.iter().any(|step| step.asset.size == 0) {
+        return None;
+    }
+    chain
         .iter()
         .try_fold(0u64, |total, step| total.checked_add(step.asset.size))
-    else {
-        return false;
-    };
-    total > 0 && total < full_size
+}
+
+/// True when the whole patch chain transfers fewer bytes than downloading the
+/// full executable asset.
+fn patch_chain_is_smaller(chain: &[PatchStep], full_size: u64) -> bool {
+    patch_chain_total(chain).is_some_and(|total| total < full_size)
 }
 
 /// Download the update for `release`, preferring a verified chain of binary
@@ -595,10 +600,9 @@ fn apply_patch_chain(
             "The latest release does not contain {RELEASE_ASSET} yet."
         ));
     };
-    let total: u64 = chain.iter().map(|step| step.asset.size).sum();
-    if chain.is_empty() || total == 0 {
-        return Err("The update patch is empty.".to_string());
-    }
+    let Some(total) = patch_chain_total(chain) else {
+        return Err("The update patch chain is invalid.".to_string());
+    };
     let mut expected_source = chain[0].source_version;
     let mut base = 0u64;
     for (index, step) in chain.iter().enumerate() {
@@ -624,6 +628,9 @@ fn apply_patch_chain(
             || metadata.target_version != format_version(step.target_version)
         {
             return Err("The update patch is for another version.".to_string());
+        }
+        if index + 1 == chain.len() && metadata.target_size != full_asset.size {
+            return Err("The update patch produced an unexpected file size.".to_string());
         }
         current = patch::apply_patch(&current, &patch_bytes)?;
         base = base.saturating_add(step.asset.size);
@@ -1605,6 +1612,8 @@ mod tests {
         assert!(!patch_chain_is_smaller(&[step(10), step(20)], 30));
         assert!(!patch_chain_is_smaller(&[step(10), step(21)], 30));
         assert!(!patch_chain_is_smaller(&[step(0)], 10));
+        assert!(!patch_chain_is_smaller(&[step(0), step(10)], 100));
+        assert!(!patch_chain_is_smaller(&[step(10), step(0)], 100));
         assert!(!patch_chain_is_smaller(&[], 10));
         assert!(!patch_chain_is_smaller(
             &[step(u64::MAX), step(1)],
@@ -1672,5 +1681,74 @@ mod tests {
             let _ = std::fs::remove_dir_all(&staging);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn patch_with_wrong_final_size_falls_back_to_full_exe() {
+        let current = version_tuple(APP_VERSION).unwrap();
+        let mut next = current;
+        next[2] += 1;
+        let next_version = format_version(next);
+        let next_tag = format!("v{next_version}");
+        let old = sample_executable(4096, 9);
+        let mut new = old.clone();
+        new.splice(1200..1200, [0x42; 16]);
+        new[2000] ^= 0x99;
+        let patch_data = patch::create_patch(&old, &new, APP_VERSION, &next_version).unwrap();
+        let mut mismatched = patch_data.clone();
+        // Header layout: magic (10), source size (8), target size (8).
+        mismatched[18..26].copy_from_slice(&(new.len() as u64 + 1).to_le_bytes());
+        let patch_name = patch_asset_name(APP_VERSION, &next_version);
+
+        let requested = Arc::new(Mutex::new(Vec::new()));
+        let server = Server::start(2, {
+            let mismatched = mismatched.clone();
+            let new = new.clone();
+            let requested = Arc::clone(&requested);
+            move |path| {
+                requested.lock().unwrap().push(path.to_string());
+                match path {
+                    "/patch" => http_response("200 OK", &mismatched),
+                    "/full" => http_response("200 OK", &new),
+                    _ => http_response("404 Not Found", b"missing"),
+                }
+            }
+        });
+        let body = release_json(
+            &next_tag,
+            Some("Notes"),
+            serde_json::json!([
+                asset_json(
+                    RELEASE_ASSET,
+                    &format!("{}/full", server.base),
+                    new.len(),
+                    Some(&sha256_digest(&new)),
+                ),
+                asset_json(
+                    &patch_name,
+                    &format!("{}/patch", server.base),
+                    mismatched.len(),
+                    Some(&sha256_digest(&mismatched)),
+                ),
+            ]),
+        );
+        let release = parse_release(&body, APP_VERSION).unwrap();
+        let dir = test_dir("patch-final-size");
+        let target = dir.join(RELEASE_ASSET);
+        std::fs::write(&target, &old).unwrap();
+        let mut progress = Vec::new();
+        let staging = download_update_for_release(&release, &target, |p| progress.push(p)).unwrap();
+        assert_eq!(std::fs::read(staging.join(RELEASE_ASSET)).unwrap(), new);
+        assert_eq!(progress.last().unwrap().done, new.len() as u64);
+        assert_eq!(progress.last().unwrap().total, new.len() as u64);
+        assert_eq!(*requested.lock().unwrap(), vec!["/patch", "/full"]);
+        let files: Vec<String> = std::fs::read_dir(&staging)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(files, vec![RELEASE_ASSET.to_string()]);
+        server.finish();
+        let _ = std::fs::remove_dir_all(&staging);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

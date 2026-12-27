@@ -1734,7 +1734,10 @@ Keep the behaviour contract intact:
   cumulative downloaded bytes across all chain patches (total = sum of patch
   sizes). Before downloading any patch, the total declared size of the chain
   must be strictly smaller than the latest `jpdf.exe` asset size; equal, larger,
-  zero or overflowing totals skip the chain and download the full exe directly.
+  zero-sized steps, zero or overflowing totals skip the chain and download the
+  full exe directly. The final patch header's target size must also match the
+  latest `jpdf.exe` asset size before applying, and patch commands are fully
+  validated before the output buffer is allocated.
   Any missing chain step, download/validation/apply error or mismatch cleans
   staging and falls back to the full `jpdf.exe` download (which still verifies
   its own size/digest/MZ); the running exe is never touched until the final

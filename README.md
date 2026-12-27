@@ -567,12 +567,14 @@ behaviour mirrors EtherDrop's updater:
   executable bytes (each patch's source hash must match and the next patch's
   source hash must match the reconstructed file), and finally checks the
   reconstructed exe against the latest release's `jpdf.exe` byte size, SHA-256
-  digest and `MZ` header. If no complete patch chain exists for the installed
+  digest and `MZ` header. Patch commands are validated before allocating the
+  reconstructed file. If no complete patch chain exists for the installed
   version, the total declared size of its patches is not smaller than the full
-  `jpdf.exe` asset, or any patch step fails, it falls back to downloading the
-  full `jpdf.exe` asset into a hidden staging folder next to the running
-  executable with the same final verification. Failure removes the staging
-  folder and explains what went wrong.
+  `jpdf.exe` asset (including zero-sized steps), the final patch's target size is
+  wrong, or any patch step fails, it falls back to downloading the full
+  `jpdf.exe` asset into a hidden staging folder next to the running executable
+  with the same final verification. Failure removes the staging folder and
+  explains what went wrong.
 - **Install & restart:** a hidden PowerShell script waits for jpdf to exit, backs
   up the current exe, moves the verified download into place, and starts the new
   jpdf. If replacement fails it restores the previous exe, shows the error and
