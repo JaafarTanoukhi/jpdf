@@ -1,3 +1,5 @@
-What's new in jpdf v1.0.1
+What's new in jpdf v1.0.2
 
-- Add scroll keys, multi-import, library picker and file ordering
+- Harden update patch size and validation guards
+- Skip patch chains larger than the full update
+- Add chained binary patch downloads for updates
