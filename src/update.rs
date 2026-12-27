@@ -11,7 +11,8 @@
 //! running executable, verified against GitHub's size/SHA-256 digest, applied
 //! to the current exe bytes, and the next patch's source hash must match the
 //! reconstructed file. When the installed version is too old for a complete
-//! chain, or any patch check fails, it falls back to the full `jpdf.exe` asset.
+//! chain, the patches would download at least as many bytes as the full exe, or
+//! any patch check fails, it falls back to the full `jpdf.exe` asset.
 //! The final exe is verified against GitHub's size and SHA-256 digest and an
 //! `MZ` header, then a hidden PowerShell script waits for jpdf to exit, swaps
 //! `jpdf.exe` in place (restoring the backup on failure) and starts the new
@@ -535,9 +536,22 @@ pub fn download_update(
     }
 }
 
+/// True when the whole patch chain transfers fewer bytes than downloading the
+/// full executable asset. Malformed (zero or overflowing) sizes prefer the exe.
+fn patch_chain_is_smaller(chain: &[PatchStep], full_size: u64) -> bool {
+    let Some(total) = chain
+        .iter()
+        .try_fold(0u64, |total, step| total.checked_add(step.asset.size))
+    else {
+        return false;
+    };
+    total > 0 && total < full_size
+}
+
 /// Download the update for `release`, preferring a verified chain of binary
-/// patches from `APP_VERSION` and falling back to the full `jpdf.exe` asset
-/// when no complete chain matches or any patch step fails validation.
+/// patches from `APP_VERSION` whose total size is smaller than the full
+/// `jpdf.exe` asset. Falls back to the full asset when the chain is missing,
+/// not smaller, or any patch step fails validation.
 pub fn download_update_for_release(
     release: &LatestRelease,
     current_exe: &Path,
@@ -551,7 +565,7 @@ pub fn download_update_for_release(
     let staging = create_staging(current_exe)?;
     let result = (|| -> Result<(), String> {
         let chain = resolve_patch_chain(APP_VERSION, release);
-        if !chain.is_empty()
+        if patch_chain_is_smaller(&chain, asset.size)
             && let Ok(current) = std::fs::read(current_exe)
             && apply_patch_chain(&staging, current, release, &chain, &mut on_progress).is_ok()
         {
@@ -1573,5 +1587,90 @@ mod tests {
         server.finish();
         let _ = std::fs::remove_dir_all(&staging);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_chain_not_smaller_than_full_exe_downloads_full_directly() {
+        let step = |size: u64| PatchStep {
+            source_version: [1, 0, 1],
+            target_version: [1, 0, 2],
+            asset: ReleaseAsset {
+                name: "jpdf-patch-v1.0.1-to-v1.0.2.bin".to_string(),
+                url: "https://example.test/patch".to_string(),
+                size,
+                digest: None,
+            },
+        };
+        assert!(patch_chain_is_smaller(&[step(10), step(20)], 31));
+        assert!(!patch_chain_is_smaller(&[step(10), step(20)], 30));
+        assert!(!patch_chain_is_smaller(&[step(10), step(21)], 30));
+        assert!(!patch_chain_is_smaller(&[step(0)], 10));
+        assert!(!patch_chain_is_smaller(&[], 10));
+        assert!(!patch_chain_is_smaller(
+            &[step(u64::MAX), step(1)],
+            u64::MAX
+        ));
+        assert!(!patch_chain_is_smaller(&[step(1)], 0));
+
+        let current = version_tuple(APP_VERSION).unwrap();
+        let mut next = current;
+        next[2] += 1;
+        let next_version = format_version(next);
+        let next_tag = format!("v{next_version}");
+        let old = sample_executable(4096, 7);
+        let mut new = old.clone();
+        new.splice(1200..1200, [0x42; 16]);
+        new[2000] ^= 0x99;
+        let patch_data = patch::create_patch(&old, &new, APP_VERSION, &next_version).unwrap();
+        let patch_name = patch_asset_name(APP_VERSION, &next_version);
+
+        // Equal or larger patch totals skip the chain without fetching any patch.
+        for patch_size in [new.len(), new.len() + 1] {
+            let requested = Arc::new(Mutex::new(Vec::new()));
+            let server = Server::start(1, {
+                let new = new.clone();
+                let requested = Arc::clone(&requested);
+                move |path| {
+                    requested.lock().unwrap().push(path.to_string());
+                    match path {
+                        "/full" => http_response("200 OK", &new),
+                        _ => http_response("404 Not Found", b"missing"),
+                    }
+                }
+            });
+            let body = release_json(
+                &next_tag,
+                Some("Notes"),
+                serde_json::json!([
+                    asset_json(
+                        RELEASE_ASSET,
+                        &format!("{}/full", server.base),
+                        new.len(),
+                        Some(&sha256_digest(&new)),
+                    ),
+                    asset_json(
+                        &patch_name,
+                        &format!("{}/patch", server.base),
+                        patch_size,
+                        Some(&sha256_digest(&patch_data)),
+                    ),
+                ]),
+            );
+            let release = parse_release(&body, APP_VERSION).unwrap();
+            let dir = test_dir("patch-size-guard");
+            let target = dir.join(RELEASE_ASSET);
+            std::fs::write(&target, &old).unwrap();
+            let mut progress = Vec::new();
+            let staging =
+                download_update_for_release(&release, &target, |p| progress.push(p)).unwrap();
+            assert_eq!(std::fs::read(staging.join(RELEASE_ASSET)).unwrap(), new);
+            assert_eq!(progress.first().unwrap().total, new.len() as u64);
+            assert_eq!(progress.last().unwrap().done, new.len() as u64);
+            assert_eq!(progress.last().unwrap().total, new.len() as u64);
+            assert_eq!(*requested.lock().unwrap(), vec!["/full"]);
+            server.finish();
+            let _ = std::fs::remove_dir_all(&staging);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

@@ -1732,10 +1732,13 @@ Keep the behaviour contract intact:
   the header target SHA-256; the final bytes must match the latest `jpdf.exe`
   asset's byte size and `sha256:` digest and start with `MZ`. Progress reports
   cumulative downloaded bytes across all chain patches (total = sum of patch
-  sizes). Any missing chain step, download/validation/apply error or mismatch
-  cleans staging and falls back to the full `jpdf.exe` download (which still
-  verifies its own size/digest/MZ); the running exe is never touched until the
-  final verified staging file exists. Patch format: `JPDFPATCH\x01` magic,
+  sizes). Before downloading any patch, the total declared size of the chain
+  must be strictly smaller than the latest `jpdf.exe` asset size; equal, larger,
+  zero or overflowing totals skip the chain and download the full exe directly.
+  Any missing chain step, download/validation/apply error or mismatch cleans
+  staging and falls back to the full `jpdf.exe` download (which still verifies
+  its own size/digest/MZ); the running exe is never touched until the final
+  verified staging file exists. Patch format: `JPDFPATCH\x01` magic,
   source/target sizes + SHA-256 hashes, source/target version strings, then
   COPY (old offset, length) and LITERAL commands (LEB128 varints); the
   generator indexes 16-byte old windows and scans the new exe with a rolling
