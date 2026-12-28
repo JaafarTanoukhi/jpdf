@@ -1756,6 +1756,84 @@ struct SavedAiTab {
     zoom: f32,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct HiddenAiDock {
+    tabs: Vec<TabId>,
+    active: Option<TabId>,
+    /// Dock width as a fraction of the workspace width before hiding.
+    width_fraction: f32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct HiddenAiDetachedPopout {
+    popout: PopoutId,
+    /// Removed AI tabs with their original positions in the pop-out strip.
+    tabs: Vec<(usize, TabId)>,
+    /// Active tab when hidden, if it was one of the hidden AI tabs.
+    active: Option<TabId>,
+}
+
+/// AI chat tabs hidden by toggling the rail Chat button off. The tabs stay
+/// alive in `JpdfApp::ai_tabs` (running turns continue); only their workspace
+/// placement is stored here so toggling back restores them as they were.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct HiddenAiTabs {
+    dock: Option<HiddenAiDock>,
+    /// Whole pop-out windows that held only AI tabs.
+    popouts: Vec<Popout>,
+    /// AI tabs removed from mixed PDF/AI pop-out windows.
+    detached: Vec<HiddenAiDetachedPopout>,
+}
+
+impl HiddenAiTabs {
+    fn is_empty(&self) -> bool {
+        self.dock.is_none() && self.popouts.is_empty() && self.detached.is_empty()
+    }
+
+    fn tab_ids(&self) -> Vec<TabId> {
+        let mut ids = Vec::new();
+        if let Some(dock) = &self.dock {
+            ids.extend(dock.tabs.iter().copied());
+        }
+        for popout in &self.popouts {
+            ids.extend(popout.tabs.iter().copied());
+        }
+        for detached in &self.detached {
+            ids.extend(detached.tabs.iter().map(|(_, tab)| *tab));
+        }
+        ids
+    }
+
+    fn retain_tabs(&mut self, keep: impl Fn(TabId) -> bool) {
+        if let Some(dock) = &mut self.dock {
+            dock.tabs.retain(|tab| keep(*tab));
+            if dock.active.is_none_or(|tab| !dock.tabs.contains(&tab)) {
+                dock.active = dock.tabs.last().copied();
+            }
+            if dock.tabs.is_empty() {
+                self.dock = None;
+            }
+        }
+        self.popouts.retain_mut(|popout| {
+            popout.tabs.retain(|tab| keep(*tab));
+            if popout.active.is_none_or(|tab| !popout.tabs.contains(&tab)) {
+                popout.active = popout.tabs.first().copied();
+            }
+            !popout.tabs.is_empty()
+        });
+        self.detached.retain_mut(|detached| {
+            detached.tabs.retain(|(_, tab)| keep(*tab));
+            if detached
+                .active
+                .is_some_and(|active| !detached.tabs.iter().any(|(_, tab)| *tab == active))
+            {
+                detached.active = None;
+            }
+            !detached.tabs.is_empty()
+        });
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct SavedWorkspace {
     version: u32,
@@ -1763,6 +1841,8 @@ struct SavedWorkspace {
     tabs: Vec<SavedTab>,
     main_tab: Option<TabId>,
     ai_tabs: Vec<SavedAiTab>,
+    #[serde(default)]
+    hidden_ai: Option<HiddenAiTabs>,
     next_tab_id: TabId,
     next_pane_id: PaneId,
     next_popout_id: PopoutId,
@@ -1846,6 +1926,8 @@ pub struct JpdfApp {
     tabs: HashMap<TabId, Tab>,
     /// Open AI conversation tabs, keyed by the same workspace tab ids.
     ai_tabs: HashMap<TabId, AiTab>,
+    /// AI tabs hidden by the rail Chat toggle (still live in `ai_tabs`).
+    ai_hidden: Option<HiddenAiTabs>,
     ai_store: CredentialStore,
     ai_state: AiUiState,
     /// Persisted AI mark proposals per conversation, in creation order.
@@ -2038,6 +2120,7 @@ impl JpdfApp {
             documents: HashMap::new(),
             tabs: HashMap::new(),
             ai_tabs: HashMap::new(),
+            ai_hidden: None,
             ai_store,
             ai_state: AiUiState::default(),
             ai_mark_proposals: HashMap::new(),
@@ -3176,7 +3259,9 @@ impl JpdfApp {
     /// OS windows. Used when switching the workspace to another book.
     fn close_all_tabs(&mut self, ctx: &egui::Context) {
         let popouts: Vec<PopoutId> = self.workspace.popouts.iter().map(|p| p.id).collect();
-        let ids = self.all_tab_ids_in_order();
+        let mut ids = self.all_tab_ids_in_order();
+        ids.extend(self.ai_hidden_tab_ids());
+        self.ai_hidden = None;
         for id in ids {
             self.close_tab(id);
         }
@@ -3532,9 +3617,11 @@ impl JpdfApp {
                 self.ai_unspawn_pending_marks(&tab.conversation_id);
             }
             self.workspace.remove_tab(tab_id);
+            self.ai_prune_hidden_tab(tab_id);
             self.workspace_dirty = true;
             self.open_menu = None;
             self.page_input = None;
+            self.close_hidden_ai_if_workspace_empty();
             if self.workspace.is_empty() {
                 self.show_library = true;
                 self.home_page = HomePage::Library;
@@ -3591,6 +3678,7 @@ impl JpdfApp {
         self.workspace_dirty = true;
         self.open_menu = None;
         self.page_input = None;
+        self.close_hidden_ai_if_workspace_empty();
         if self.workspace.is_empty() {
             self.show_library = true;
             self.home_page = HomePage::Library;
@@ -4146,6 +4234,7 @@ impl JpdfApp {
             restored_ai.insert(saved_ai.id, tab);
         }
         let mut workspace = saved.workspace;
+        let mut hidden_ai = saved.hidden_ai;
         let valid: HashSet<TabId> = restored
             .keys()
             .copied()
@@ -4159,8 +4248,19 @@ impl JpdfApp {
         for popout in &workspace.popouts {
             referenced.extend(popout.tabs.iter().copied());
         }
+        if let Some(hidden) = hidden_ai.as_mut() {
+            let restored_ai_ids: HashSet<TabId> = restored_ai.keys().copied().collect();
+            hidden.retain_tabs(|id| restored_ai_ids.contains(&id) && !referenced.contains(&id));
+            if hidden.is_empty() {
+                hidden_ai = None;
+            }
+        }
+        let hidden_ids: HashSet<TabId> = hidden_ai
+            .as_ref()
+            .map(|hidden| hidden.tab_ids().into_iter().collect())
+            .unwrap_or_default();
         restored.retain(|id, _| referenced.contains(id));
-        restored_ai.retain(|id, _| referenced.contains(id));
+        restored_ai.retain(|id, _| referenced.contains(id) || hidden_ids.contains(id));
         // The main tab of each PDF is its first-created (lowest id) tab.
         let mut restored_ids: Vec<TabId> = restored.keys().copied().collect();
         restored_ids.sort_unstable();
@@ -4193,6 +4293,7 @@ impl JpdfApp {
         }
         self.tabs = restored;
         self.ai_tabs = restored_ai;
+        self.ai_hidden = hidden_ai;
         self.workspace = workspace;
         self.main_tab = saved_main_tab
             .filter(|id| self.tabs.contains_key(id))
@@ -4225,6 +4326,7 @@ impl JpdfApp {
                 tabs: Vec::new(),
                 main_tab: None,
                 ai_tabs: Vec::new(),
+                hidden_ai: None,
                 next_tab_id: 1,
                 next_pane_id: 1,
                 next_popout_id: 1,
@@ -4275,6 +4377,7 @@ impl JpdfApp {
                     zoom: tab.zoom,
                 })
                 .collect(),
+            hidden_ai: self.ai_hidden.clone(),
             next_tab_id: self.next_tab_id,
             next_pane_id: self.next_pane_id,
             next_popout_id: self.next_popout_id,
@@ -4375,6 +4478,7 @@ impl JpdfApp {
         if self.update_closing {
             return;
         }
+        self.ai_ensure_state_loaded();
 
         // Deliver updater work from the background threads.
         while let Ok(event) = self.update_rx.try_recv() {
@@ -4989,16 +5093,30 @@ impl JpdfApp {
             tab.scroll_to_bottom = true;
             return;
         }
-        if !wants_keyboard
-            && ctx.input(|i| i.key_pressed(Key::C))
-            && let Some(doc) = tab_doc(&self.tabs, active_tab)
-        {
-            let (path, title) = {
-                let doc = doc.borrow();
-                (doc.path.clone(), doc.title.clone())
-            };
-            self.ai_open_for_book(ctx, &path, &title, true);
-            return;
+        if !wants_keyboard && ctx.input(|i| i.key_pressed(Key::C)) {
+            let book = tab_doc(&self.tabs, active_tab)
+                .map(|doc| {
+                    let doc = doc.borrow();
+                    (doc.path.clone(), doc.title.clone())
+                })
+                .or_else(|| {
+                    main_chrome_tab(
+                        &self.workspace,
+                        &self.tabs,
+                        &self.ai_tabs,
+                        active_tab,
+                        self.zoom_focus,
+                    )
+                    .and_then(|id| self.tabs.get(&id))
+                    .map(|tab| {
+                        let doc = tab.doc.borrow();
+                        (doc.path.clone(), doc.title.clone())
+                    })
+                });
+            if self.ai_chat_tabs_visible() || self.ai_hidden.is_some() || book.is_some() {
+                self.ai_toggle_chat_tabs(ctx, book);
+                return;
+            }
         }
         if let Some(ai_id) = focused_ai {
             if let Some(cmd) = Self::consume_ai_scroll_shortcuts(ctx)
@@ -5861,6 +5979,7 @@ impl JpdfApp {
         multiple: bool,
         bookmark_drag: &mut bool,
         ai_available: bool,
+        ai_chat_active: bool,
         chapters_available: bool,
         chapters_open: bool,
     ) -> RailResult {
@@ -6013,7 +6132,7 @@ impl JpdfApp {
                     base.with("ai-chat"),
                     Icon::Chat,
                     "AI chat (C)",
-                    false,
+                    ai_chat_active,
                 )
                 .clicked()
                 {
@@ -8853,8 +8972,9 @@ impl JpdfApp {
     fn main_rail_ui(&mut self, ui: &mut Ui, pal: &Palette) {
         let ctx = ui.ctx().clone();
         let mut open_ai_book: Option<(String, String)> = None;
-        let mut focus_ai_tab: Option<TabId> = None;
+        let mut toggle_ai = false;
         let ai_available = self.ai_state.any_provider_connected();
+        let ai_chat_active = self.ai_chat_tabs_visible();
         {
             let JpdfApp {
                 tabs,
@@ -8895,6 +9015,7 @@ impl JpdfApp {
                     settings.multiple_bookmarks,
                     bookmark_drag,
                     ai_available,
+                    ai_chat_active,
                     chapters_available,
                     *chapters_open,
                 )
@@ -8921,22 +9042,15 @@ impl JpdfApp {
                 );
             }
             if result.open_ai {
-                if ai_tabs.contains_key(&active_tab) {
-                    focus_ai_tab = Some(active_tab);
-                } else if let Some(doc) = nav_doc {
+                toggle_ai = true;
+                if let Some(doc) = nav_doc {
                     let doc = doc.borrow();
                     open_ai_book = Some((doc.path.clone(), doc.title.clone()));
                 }
             }
         }
-        if let Some(tab_id) = focus_ai_tab
-            && let Some(tab) = self.ai_tabs.get_mut(&tab_id)
-        {
-            tab.focus_composer_frames = 2;
-            tab.scroll_to_bottom = true;
-        }
-        if let Some((path, title)) = open_ai_book {
-            self.ai_open_for_book(&ctx, &path, &title, true);
+        if toggle_ai {
+            self.ai_toggle_chat_tabs(&ctx, open_ai_book);
         }
     }
 
@@ -9641,6 +9755,7 @@ impl JpdfApp {
     fn show_popouts(&mut self, ctx: &egui::Context, pal: &Palette) {
         let mut ids: Vec<PopoutId> = self.workspace.popouts.iter().map(|p| p.id).collect();
         ids.sort_unstable();
+        let mut open_ai_requests: Vec<(String, String)> = Vec::new();
         let icon = if pal.dark {
             self.icon_dark.clone()
         } else {
@@ -9681,7 +9796,7 @@ impl JpdfApp {
                 });
             }
             if let Some((path, title)) = outcome.open_ai.take() {
-                self.ai_open_for_book(ctx, &path, &title, true);
+                open_ai_requests.push((path, title));
             }
             if is_new_window {
                 // New top-level windows need the big (taskbar) icon applied
@@ -9723,6 +9838,9 @@ impl JpdfApp {
                 }
             }
         }
+        for (path, title) in open_ai_requests {
+            self.ai_toggle_chat_tabs(ctx, Some((path, title)));
+        }
     }
 
     fn popout_window_ui(
@@ -9737,6 +9855,8 @@ impl JpdfApp {
         self.close_pending_history(&ctx);
         let screen_rect = ui.max_rect();
         let ai_available = self.ai_state.any_provider_connected();
+        let ai_chat_active = self.ai_chat_tabs_visible()
+            || popout.tabs.iter().any(|id| self.ai_tabs.contains_key(id));
         let JpdfApp {
             tabs,
             ai_tabs,
@@ -10163,6 +10283,7 @@ impl JpdfApp {
                         multiple_bookmarks,
                         &mut pui.bookmark_drag,
                         ai_available,
+                        ai_chat_active,
                         chapters_available,
                         pui.chapters_open,
                     ));
@@ -10632,11 +10753,34 @@ impl JpdfApp {
         }
     }
 
-    fn ai_ensure_loaded(&mut self, ctx: &egui::Context) {
+    /// Load the credential summary once at startup (or on demand) so the rail
+    /// AI buttons reflect the connected providers without visiting Settings.
+    fn ai_ensure_state_loaded(&mut self) {
         if !self.ai_state.secrets_loaded {
             self.ai_refresh_state_from_store();
         }
+    }
+
+    fn ai_ensure_loaded(&mut self, ctx: &egui::Context) {
+        self.ai_ensure_state_loaded();
         if !self.ai_state.models_loaded && !self.ai_state.models_loading {
+            self.ai_refresh_models(ctx);
+        }
+    }
+
+    /// Retry the model list when a connected provider's models are missing or
+    /// the last fetch failed. Called at discrete entry points (opening a chat,
+    /// opening the model menu) so an offline launch recovers without restarting
+    /// or refreshing in Settings.
+    fn ai_refresh_models_if_unavailable(&mut self, ctx: &egui::Context) {
+        if self.ai_state.models_loading {
+            return;
+        }
+        let any_ready = self.ai_provider_ready(ProviderId::ChatGpt)
+            || self.ai_provider_ready(ProviderId::OpenCodeGo);
+        let unavailable = self.ai_state.models.is_empty() || self.ai_state.models_error.is_some();
+        if !self.ai_state.models_loaded || (any_ready && unavailable) {
+            self.ai_state.models_loaded = false;
             self.ai_refresh_models(ctx);
         }
     }
@@ -10785,7 +10929,11 @@ impl JpdfApp {
         let settings = &self.settings;
         let models = &self.ai_state.models;
         for (tab_id, tab) in self.ai_tabs.iter_mut() {
-            if !tab.model.is_empty() {
+            let model_known = models.is_empty()
+                || models
+                    .iter()
+                    .any(|info| info.provider == tab.provider && info.id == tab.model);
+            if !tab.model.is_empty() && model_known {
                 continue;
             }
             let choice =
@@ -11195,6 +11343,149 @@ impl JpdfApp {
         self.workspace_dirty = true;
     }
 
+    fn ai_chat_tabs_visible(&self) -> bool {
+        self.workspace
+            .all_tabs()
+            .into_iter()
+            .any(|id| self.ai_tabs.contains_key(&id))
+            || self
+                .workspace
+                .popouts
+                .iter()
+                .any(|popout| popout.tabs.iter().any(|id| self.ai_tabs.contains_key(id)))
+    }
+
+    fn ai_hidden_tab_ids(&self) -> Vec<TabId> {
+        self.ai_hidden
+            .as_ref()
+            .map(HiddenAiTabs::tab_ids)
+            .unwrap_or_default()
+    }
+
+    fn ai_prune_hidden_tab(&mut self, tab_id: TabId) {
+        if let Some(hidden) = self.ai_hidden.as_mut() {
+            hidden.retain_tabs(|id| id != tab_id);
+            if hidden.is_empty() {
+                self.ai_hidden = None;
+            }
+        }
+    }
+
+    fn close_hidden_ai_if_workspace_empty(&mut self) {
+        if self.workspace.is_empty() && self.ai_hidden.is_some() {
+            let ids = self.ai_hidden_tab_ids();
+            self.ai_hidden = None;
+            for id in ids {
+                self.close_tab(id);
+            }
+        }
+    }
+
+    /// Hide every AI chat tab (main dock and pop-outs) while keeping the tab
+    /// state alive; toggling the rail Chat button restores them as they were.
+    fn ai_hide_chat_tabs(&mut self, ctx: &egui::Context) {
+        if self.ai_hidden.is_some() || !self.ai_chat_tabs_visible() {
+            return;
+        }
+        let hidden = {
+            let JpdfApp {
+                workspace, ai_tabs, ..
+            } = self;
+            hide_ai_tabs_in_workspace(workspace, &|id| ai_tabs.contains_key(&id))
+        };
+        if hidden.is_empty() {
+            return;
+        }
+        for popout in &hidden.popouts {
+            self.close_popout_window(ctx, popout.id);
+        }
+        self.ai_hidden = Some(hidden);
+        if self
+            .zoom_focus
+            .is_some_and(|id| self.ai_tabs.contains_key(&id))
+        {
+            self.zoom_focus = None;
+        }
+        if self
+            .ai_image_lightbox
+            .as_ref()
+            .is_some_and(|lightbox| self.ai_tabs.contains_key(&lightbox.tab_id))
+        {
+            self.ai_image_lightbox = None;
+        }
+        self.workspace_dirty = true;
+        self.open_menu = None;
+        self.page_input = None;
+        self.tab_drag = None;
+        if self.workspace.is_empty() && !self.workspace.popouts.is_empty() {
+            let pane = self.next_pane_id;
+            if self.workspace.ensure_main_tab(pane) {
+                self.next_pane_id += 1;
+            }
+        }
+        if self.workspace.is_empty() {
+            self.show_library = true;
+            self.home_page = HomePage::Library;
+            self.drawer_open = false;
+            self.chapters_open = false;
+        }
+    }
+
+    fn ai_show_hidden_chat_tabs(&mut self) -> bool {
+        let Some(hidden) = self.ai_hidden.take() else {
+            return false;
+        };
+        let JpdfApp {
+            workspace,
+            next_pane_id,
+            next_popout_id,
+            ai_tabs,
+            ..
+        } = self;
+        let (changed, active) = show_hidden_ai_tabs_in_workspace(
+            workspace,
+            next_pane_id,
+            next_popout_id,
+            hidden,
+            &|id| ai_tabs.contains_key(&id),
+        );
+        if let Some(active) = active {
+            self.zoom_focus = Some(active);
+        }
+        if changed {
+            self.workspace_dirty = true;
+            self.show_library = false;
+            self.home_page = HomePage::Library;
+            self.open_menu = None;
+            self.page_input = None;
+            self.tab_drag = None;
+        }
+        changed
+    }
+
+    /// Rail Chat button and `C`: hide visible AI chat tabs, reopen hidden ones
+    /// as they were, or open a fresh draft when there are none.
+    fn ai_toggle_chat_tabs(&mut self, ctx: &egui::Context, book: Option<(String, String)>) {
+        if self.ai_chat_tabs_visible() {
+            self.ai_hide_chat_tabs(ctx);
+            ctx.request_repaint();
+        } else if self.ai_hidden.is_some() {
+            if self.ai_show_hidden_chat_tabs() {
+                self.ai_refresh_models_if_unavailable(ctx);
+                if let Some(id) = self.zoom_focus.filter(|id| self.ai_tabs.contains_key(id))
+                    && let Some(tab) = self.ai_tabs.get_mut(&id)
+                {
+                    tab.focus_composer_frames = 2;
+                    tab.scroll_to_bottom = true;
+                }
+                ctx.request_repaint();
+            }
+        } else if let Some((path, title)) = book {
+            self.ai_open_for_book(ctx, &path, &title, true);
+            ctx.request_repaint();
+        }
+    }
+
     /// Open a fresh AI chat for a book. Existing conversations stay available
     /// through the Clock popover; only the tab-strip `+` duplicates a tab onto
     /// an existing conversation.
@@ -11205,7 +11496,9 @@ impl JpdfApp {
         book_title: &str,
         focus_composer: bool,
     ) -> Option<TabId> {
+        self.ai_show_hidden_chat_tabs();
         self.ai_ensure_loaded(ctx);
+        self.ai_refresh_models_if_unavailable(ctx);
         let tab = self.ai_create_draft_tab(book_path, book_title)?;
         let id = self.ai_insert_tab_in_own_pane(tab);
         if let Some(tab) = self.ai_tabs.get_mut(&id) {
@@ -11223,7 +11516,9 @@ impl JpdfApp {
         target_tab: Option<TabId>,
         conversation_id: &str,
     ) {
+        self.ai_show_hidden_chat_tabs();
         self.ai_ensure_loaded(ctx);
+        self.ai_refresh_models_if_unavailable(ctx);
         if let Some(existing) = self
             .ai_tabs
             .iter()
@@ -16492,6 +16787,7 @@ impl JpdfApp {
         let mut effort_anchor: Option<Response> = None;
         let mut history_anchor: Option<Response> = None;
         let mut mention_anchor: Option<(Response, Vec<WorkflowKind>, MentionQuery)> = None;
+        let mut refresh_models_on_open = false;
         let composer = egui::Panel::bottom(Id::unique(("jpdf-ai-composer-panel", tab_id)))
             .frame(
                 Frame::NONE
@@ -16895,6 +17191,9 @@ impl JpdfApp {
                                 model_open = !model_open;
                                 effort_open = false;
                                 history_open = false;
+                                if model_open {
+                                    refresh_models_on_open = true;
+                                }
                             }
                             model_anchor = Some(resp);
                         }
@@ -17073,6 +17372,9 @@ impl JpdfApp {
             composer.response.rect.min.y + 0.5,
             Stroke::new(1.0, pal.hairline),
         );
+        if refresh_models_on_open {
+            self.ai_refresh_models_if_unavailable(ui.ctx());
+        }
 
         if let Some((anchor, candidates, query)) = mention_anchor.take() {
             let selected_index = self
@@ -20665,6 +20967,216 @@ fn normalize_ai_dock_in_workspace(
     }
     let after = serde_json::to_string(&workspace).ok();
     before != after
+}
+
+/// Remove every AI tab from the workspace (main dock and pop-outs) and return
+/// where they lived so toggling the Chat button can put them back unchanged.
+fn hide_ai_tabs_in_workspace(
+    workspace: &mut Workspace,
+    is_ai: &impl Fn(TabId) -> bool,
+) -> HiddenAiTabs {
+    let mut hidden = HiddenAiTabs::default();
+    let mut dock_tabs = Vec::new();
+    let mut dock_active = None;
+    let mut dock_width = 0.25f32;
+    if let Some(dock) = right_edge_ai_dock(workspace, is_ai) {
+        if let Some(pane) = workspace.pane(dock) {
+            dock_tabs.extend(pane.tabs.iter().copied());
+            dock_active = pane.active;
+        }
+        dock_active = dock_active.or_else(|| workspace.active_tab().filter(|id| is_ai(*id)));
+        dock_width = workspace.pane_width_fraction(dock).unwrap_or(0.25);
+        workspace.remove_pane(dock);
+    }
+    let main_ai: Vec<TabId> = workspace
+        .all_tabs()
+        .into_iter()
+        .filter(|id| is_ai(*id))
+        .collect();
+    if !main_ai.is_empty() {
+        if dock_tabs.is_empty() {
+            if let Some(pane) = main_ai.iter().find_map(|id| workspace.pane_for_tab(*id)) {
+                dock_width = workspace.pane_width_fraction(pane).unwrap_or(0.25);
+            }
+            dock_active = workspace
+                .active_tab()
+                .filter(|id| is_ai(*id))
+                .or_else(|| main_ai.last().copied());
+        }
+        for tab in main_ai {
+            workspace.remove_tab(tab);
+            if !dock_tabs.contains(&tab) {
+                dock_tabs.push(tab);
+            }
+        }
+    }
+    if !dock_tabs.is_empty() {
+        hidden.dock = Some(HiddenAiDock {
+            active: dock_active
+                .filter(|id| dock_tabs.contains(id))
+                .or_else(|| dock_tabs.last().copied()),
+            tabs: dock_tabs,
+            width_fraction: dock_width.clamp(0.12, 0.88),
+        });
+    }
+    let popouts = workspace.popouts.clone();
+    for popout in popouts {
+        let ai_tabs: Vec<(usize, TabId)> = popout
+            .tabs
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, tab)| is_ai(*tab))
+            .collect();
+        if ai_tabs.is_empty() {
+            continue;
+        }
+        if ai_tabs.len() == popout.tabs.len() {
+            if workspace.remove_popout(popout.id).is_some() {
+                hidden.popouts.push(popout);
+            }
+        } else {
+            let active = popout.active.filter(|tab| is_ai(*tab));
+            for (_, tab) in &ai_tabs {
+                workspace.remove_tab(*tab);
+            }
+            hidden.detached.push(HiddenAiDetachedPopout {
+                popout: popout.id,
+                tabs: ai_tabs,
+                active,
+            });
+        }
+    }
+    hidden
+}
+
+/// Put hidden AI tabs back into the workspace in their original right dock and
+/// pop-outs. Whole hidden pop-out windows get fresh pop-out ids. Returns
+/// `(changed, restored dock active tab)`.
+fn show_hidden_ai_tabs_in_workspace(
+    workspace: &mut Workspace,
+    next_pane_id: &mut PaneId,
+    next_popout_id: &mut PopoutId,
+    hidden: HiddenAiTabs,
+    is_ai: &impl Fn(TabId) -> bool,
+) -> (bool, Option<TabId>) {
+    let mut changed = false;
+    let mut restored_dock_active = None;
+    let mut dock_pane = None;
+    let mut unplaced = Vec::new();
+    if let Some(dock) = hidden.dock {
+        let tabs: Vec<TabId> = dock
+            .tabs
+            .into_iter()
+            .filter(|id| is_ai(*id) && workspace.locate_tab(*id).is_none())
+            .collect();
+        if !tabs.is_empty() {
+            let mut pane = None;
+            if workspace.is_empty() {
+                let new_pane = *next_pane_id;
+                *next_pane_id += 1;
+                workspace.set_root_pane(new_pane, tabs[0]);
+                for tab in tabs.iter().skip(1) {
+                    workspace.add_tab(new_pane, *tab, None);
+                }
+                pane = Some(new_pane);
+            } else {
+                let width = dock.width_fraction.clamp(0.12, 0.88);
+                let new_pane = *next_pane_id;
+                if workspace.wrap_root_with_right_pane(new_pane, (1.0 - width).clamp(0.12, 0.88)) {
+                    *next_pane_id += 1;
+                    for tab in &tabs {
+                        workspace.add_tab(new_pane, *tab, None);
+                    }
+                    pane = Some(new_pane);
+                } else {
+                    unplaced.extend(tabs.iter().copied());
+                }
+            }
+            if let Some(new_pane) = pane {
+                let active = dock
+                    .active
+                    .filter(|id| tabs.contains(id))
+                    .unwrap_or(*tabs.last().unwrap());
+                workspace.set_active_tab(new_pane, active);
+                restored_dock_active = Some(active);
+                dock_pane = Some(new_pane);
+                changed = true;
+            }
+        }
+    }
+    for detached in hidden.detached {
+        for (index, tab) in detached.tabs {
+            if !is_ai(tab) || workspace.locate_tab(tab).is_some() {
+                continue;
+            }
+            let Some(popout) = workspace.popout_mut(detached.popout) else {
+                unplaced.push(tab);
+                continue;
+            };
+            if popout.tabs.contains(&tab) {
+                continue;
+            }
+            let index = index.min(popout.tabs.len());
+            popout.tabs.insert(index, tab);
+            if detached.active == Some(tab) {
+                popout.active = Some(tab);
+            }
+            changed = true;
+        }
+    }
+    for mut popout in hidden.popouts {
+        popout
+            .tabs
+            .retain(|id| is_ai(*id) && workspace.locate_tab(*id).is_none());
+        if popout.tabs.is_empty() {
+            continue;
+        }
+        let active = popout
+            .active
+            .filter(|id| popout.tabs.contains(id))
+            .unwrap_or(popout.tabs[0]);
+        popout.active = Some(active);
+        popout.id = *next_popout_id;
+        *next_popout_id += 1;
+        workspace.add_popout(popout);
+        changed = true;
+    }
+    if !unplaced.is_empty() {
+        let pane = if let Some(pane) = dock_pane.or_else(|| right_edge_ai_dock(workspace, is_ai)) {
+            Some(pane)
+        } else if workspace.is_empty() {
+            let new_pane = *next_pane_id;
+            *next_pane_id += 1;
+            if let Some(first) = unplaced.first() {
+                workspace.set_root_pane(new_pane, *first);
+                if restored_dock_active.is_none() {
+                    restored_dock_active = Some(*first);
+                }
+                changed = true;
+            }
+            Some(new_pane)
+        } else {
+            let new_pane = *next_pane_id;
+            if workspace.wrap_root_with_right_pane(new_pane, 0.75) {
+                *next_pane_id += 1;
+                Some(new_pane)
+            } else {
+                None
+            }
+        };
+        if let Some(pane) = pane {
+            for tab in unplaced {
+                if workspace.pane_for_tab(tab).is_none() && workspace.add_tab(pane, tab, None) {
+                    changed = true;
+                    if restored_dock_active.is_none() {
+                        restored_dock_active = Some(tab);
+                    }
+                }
+            }
+        }
+    }
+    (changed, restored_dock_active)
 }
 
 /// Tab whose viewer supplies top-bar/status-bar page, zoom and progress values
@@ -27382,6 +27894,97 @@ mod tests {
     }
 
     #[test]
+    fn hidden_ai_tabs_round_trip_through_workspace_layout() {
+        let is_ai = |tab: TabId| tab >= 90;
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 600.0));
+        let mut ws = Workspace::new();
+        ws.set_root_pane(1, 10);
+        assert!(ws.wrap_root_with_right_pane(2, 0.75));
+        ws.add_tab(2, 99, None);
+        ws.add_tab(2, 98, None);
+        ws.add_popout(Popout::new(3, vec![97], Some(97), 10.0, 10.0, 600.0, 400.0));
+        ws.add_popout(Popout::new(
+            4,
+            vec![20, 96],
+            Some(96),
+            20.0,
+            20.0,
+            600.0,
+            400.0,
+        ));
+        let hidden = hide_ai_tabs_in_workspace(&mut ws, &is_ai);
+        assert_eq!(ws.all_tabs(), vec![10]);
+        assert_eq!(
+            ws.popouts
+                .iter()
+                .map(|popout| popout.id)
+                .collect::<Vec<_>>(),
+            vec![4]
+        );
+        assert_eq!(ws.popout(4).unwrap().tabs, vec![20]);
+        assert_eq!(ws.popout(4).unwrap().active, Some(20));
+        let dock = hidden.dock.as_ref().unwrap();
+        assert_eq!(dock.tabs, vec![99, 98]);
+        assert_eq!(dock.active, Some(98));
+        assert!((dock.width_fraction - 0.25).abs() < 0.01);
+        assert_eq!(hidden.popouts.len(), 1);
+        assert_eq!(hidden.popouts[0].tabs, vec![97]);
+        assert_eq!(hidden.detached.len(), 1);
+        assert_eq!(hidden.detached[0].popout, 4);
+        assert_eq!(hidden.detached[0].tabs, vec![(1, 96)]);
+        assert_eq!(hidden.detached[0].active, Some(96));
+
+        let mut next_pane_id = 3;
+        let mut next_popout_id = 5;
+        let (changed, active) = show_hidden_ai_tabs_in_workspace(
+            &mut ws,
+            &mut next_pane_id,
+            &mut next_popout_id,
+            hidden,
+            &is_ai,
+        );
+        assert!(changed);
+        assert_eq!(next_pane_id, 4);
+        assert_eq!(next_popout_id, 6);
+        assert_eq!(ws.all_tabs(), vec![10, 99, 98]);
+        assert_eq!(ws.active_tab(), Some(98));
+        assert_eq!(active, Some(98));
+        let layout = ws.layout(rect, 0.0);
+        let ai = layout.pane_rect(3).unwrap();
+        assert!((ai.min.x - 750.0).abs() < 0.5, "{ai:?}");
+        assert!((ai.max.x - 1000.0).abs() < 0.5);
+        assert_eq!(ws.popout(4).unwrap().tabs, vec![20, 96]);
+        assert_eq!(ws.popout(4).unwrap().active, Some(96));
+        assert_eq!(ws.popout(5).unwrap().tabs, vec![97]);
+        assert_eq!(ws.popout(5).unwrap().active, Some(97));
+    }
+
+    #[test]
+    fn hidden_ai_tabs_drop_deleted_ids() {
+        let mut hidden = HiddenAiTabs {
+            dock: Some(HiddenAiDock {
+                tabs: vec![98, 99],
+                active: Some(99),
+                width_fraction: 0.25,
+            }),
+            popouts: vec![Popout::new(3, vec![97], Some(97), 0.0, 0.0, 500.0, 300.0)],
+            detached: vec![HiddenAiDetachedPopout {
+                popout: 4,
+                tabs: vec![(1, 96)],
+                active: Some(96),
+            }],
+        };
+        hidden.retain_tabs(|tab| tab != 99 && tab != 97 && tab != 96);
+        let dock = hidden.dock.as_ref().unwrap();
+        assert_eq!(dock.tabs, vec![98]);
+        assert_eq!(dock.active, Some(98));
+        assert!(hidden.popouts.is_empty());
+        assert!(hidden.detached.is_empty());
+        hidden.retain_tabs(|_| false);
+        assert!(hidden.is_empty());
+    }
+
+    #[test]
     fn ai_lightbox_image_fits_without_upscaling() {
         let large = ai_lightbox_display_size(vec2(1920.0, 1080.0), vec2(1440.0, 900.0));
         assert!(large.x <= 1440.0 - AI_LIGHTBOX_PAD * 2.0 + 0.01);
@@ -27739,6 +28342,7 @@ mod tests {
                 conversation_id: "conv_abc".to_string(),
                 zoom: 1.0,
             }],
+            hidden_ai: None,
             next_tab_id: 4,
             next_pane_id: 6,
             next_popout_id: 2,

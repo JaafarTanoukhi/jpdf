@@ -328,13 +328,18 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   expand the saved review card (**Hide attempt** collapses it again).
 - The assistant answers the user's question first, then can teach richly with
   structured headings, worked reasoning, analogies, examples and visuals.
-- A native AI chat tab opens from the rail chat button, `C`, the selection bar
-  **Ask AI**, or the **Ask** region tool `R` in a single full-height docked AI
-  column spanning the far right edge of the workspace (not as a tab inside a
-  PDF's pane, never between PDF panes, and never limited to a sub-row of a nested
-  split; saved layouts with a middle, nested or mixed AI pane are docked right on
-  restore); AI tabs can still be split or popped out, and open
-  tabs/conversations restore with the workspace.
+- A native AI chat tab opens from the rail `AI chat (C)` button, `C`, the
+  selection bar **Ask AI**, or the **Ask** region tool `R` in a single full-height
+  docked AI column spanning the far right edge of the workspace (not as a tab
+  inside a PDF's pane, never between PDF panes, and never limited to a sub-row of
+  a nested split; saved layouts with a middle, nested or mixed AI pane are docked
+  right on restore); AI tabs can still be split or popped out, and open
+  tabs/conversations restore with the workspace. Pressing the rail `AI chat (C)`
+  button or `C` again toggles all AI chat tabs (including pop-out chat windows):
+  they hide while keeping their state, and pressing again reopens the same tabs
+  as they were (not new drafts). Hidden tabs survive app restart with session
+  restore on. Connected providers and model lists load at startup, and opening a
+  chat or the model menu retries a failed/empty model fetch automatically.
   While an AI tab is active, the top bar shows the conversation title, undo/redo,
   AI text zoom (`− 100% +`, 60%–250%, `Ctrl`+`+`/`-`/`0`, `Ctrl`+wheel, persisted
   per tab) and full screen, with no page navigator or Marks; the status bar shows
@@ -494,7 +499,7 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 | `Ctrl`+`F` | Find in the focused tab (or visible tabs when no tab is focused); works in PDFs and AI chat tabs |
 | `Enter` / `Shift`+`Enter` / `F3` / `Shift`+`F3` | Next / previous find match (wraps around) |
 | `V` / `N` / `P` / `R` | Select / Note / Marker / Ask AI region tool |
-| `C` | Open the AI chat tab for the active book |
+| `C` | Toggle AI chat tabs hidden/visible (opens a fresh chat when none are open) |
 | `W` / `A` / `S` / `D` / arrow keys / numpad arrows (Num Lock off) | Scroll smoothly while held along the reading axis; off-axis keys jump to the previous/next page start; in Pages layout any direction turns pages |
 | `Enter` / `Shift`+`Enter` | Send an AI message — or steer the running response at the next model step — / insert a newline in the composer |
 | `Up` / `Down` / `Enter` / `Esc` | Move the highlight / open the highlighted conversation / close the Conversations popover |

@@ -437,12 +437,27 @@ HTTPS-only (provider links); `shell::open_web_url` opens validated `http://` /
 `https://` links clicked in AI chat Markdown. Tests use local mock servers and `JPDF_AI_GO_BASE_URL` only; never call
 real providers or the real `%APPDATA%\jpdf`.
 
+The credential summary loads once at app startup (`ai_ensure_state_loaded` in
+`tick`) so the rail AI buttons reflect connected providers without visiting
+Settings. Model lists load on demand; opening an AI chat or the composer model
+menu retries (`ai_refresh_models_if_unavailable`) when a connected provider's
+models are missing or the last fetch failed, and `ai_pick_models_for_empty_tabs`
+also replaces empty or stale tab models once a list arrives.
+
 AI is a workspace tab kind (`ai_tabs`, same tab strip/splits/pop-outs/workspace
 restore; saved as `ai_tabs` with per-tab `zoom` in `workspace.json`, no main-tab
-crown): rail Chat button and `C` open a fresh AI chat tab for the book (new
-draft conversation id, session id and empty history — never another
-conversation's context), selection bar "Ask AI" (and the Ask tool `R` region
-drag) open it and send a crop/prompt to the composer. Existing conversations are
+crown): the rail `Chat` "AI chat (C)" button and `C` toggle all AI chat tabs.
+With AI tabs visible they hide every AI tab (the main right dock and any
+pop-out AI windows) while the tabs stay alive in `ai_tabs` (running turns
+continue); pressing again restores them exactly as they were (same tab ids,
+conversation state, dock order/active tab/width, pop-out bounds and slots).
+With no AI tabs open, the button/`C` opens a fresh draft conversation for the
+book (new draft conversation id, session id and empty history — never another
+conversation's context). Hidden AI tabs are saved in `workspace.json`
+(`hidden_ai`) and come back hidden on restore; closing the last main PDF tab
+discards hidden tabs. Selection bar "Ask AI" (and the Ask tool `R` region
+drag) restore any hidden tabs, open a fresh chat and send a crop/prompt to the
+composer. Existing conversations are
 reopened explicitly from the Clock Conversations popover; its bottom "New chat"
 row starts a fresh draft in the same tab like switching history rows (closes the
 popover, focuses the composer, keeps the tab/pane/split and refuses with a toast
@@ -1324,8 +1339,9 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   hairline, Bookmark button (click toggles current page, drag onto a page
   bookmarks it), hairline, then — only when at least one AI provider is connected
   (ChatGPT connected/sharing or OpenCode Go key set) — `Chat` "AI chat (C)"
-  followed by `Scan` "Ask AI about a region (R)", then hairline; without a
-  connected provider both AI buttons and their trailing hairline are omitted.
+  (active while any AI chat tab is visible; toggles all AI chat tabs
+  hidden/visible) followed by `Scan` "Ask AI about a region (R)", then hairline;
+  without a connected provider both AI buttons and their trailing hairline are omitted.
   Then 26 px `swatch_dot`s for the active annotation tool only (4 note, 4 marker).
 - **Chapters panel:** flat `surface` left panel (`CHAPTERS_WIDTH` 280 px) between
   rail and stage, 1 px hairline on its right edge; header "Chapters" + close X

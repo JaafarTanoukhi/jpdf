@@ -336,9 +336,12 @@ all-caps); concrete numerals for page counts.
   hairline, the Bookmark button (36 px, active when the current page is
   bookmarked; click toggles it, dragging it onto a page bookmarks that page), a
   hairline, then — only when at least one AI provider is connected — the 36 px
-  `Chat` "AI chat (C)" button followed by the 36 px `Scan` "Ask AI about a
+  `Chat` "AI chat (C)" toggle (active while any AI chat tab is visible; click or
+  `C` hides all AI chat tabs and clicking again restores them as they were,
+  including pop-out windows) followed by the 36 px `Scan` "Ask AI about a
   region (R)" button and another hairline (both icons and that hairline are
-  omitted with no provider connected), then the 26 px palette dots of the active
+  omitted with no provider connected; connected provider state loads at app
+  startup), then the 26 px palette dots of the active
   colour tool only (4 note, 4 marker). Keyboard: V, N, P.
 - **Status bar** (32 px): Rotate left 30 px icon button, layout switch
   (`[Scroll|↕][Pages]` track): a compact **Scroll** button that reads as one
@@ -939,8 +942,14 @@ all-caps); concrete numerals for page counts.
     the library, where Settings lives).
 - **AI tab**: a workspace tab kind (per-pane 32 px tab strip, drag to
   reorder/move/split/pop out, closable, restored from `workspace.json` with its
-  conversation id and per-tab `zoom`). Rail Chat, `C`, selection-bar "Ask AI"
-  and the Ask-region tool open the book's AI tab in a single full-height docked AI
+  conversation id and per-tab `zoom`). Rail Chat and `C` toggle all AI chat tabs:
+  visible tabs (main dock and pop-out AI windows) hide while staying alive, and
+  toggling again restores the same tabs (dock order/active tab/width, pop-out
+  bounds/slots) rather than creating new ones; with none open they open a fresh
+  draft chat. Hidden tabs are saved as `hidden_ai` in `workspace.json` and stay
+  hidden after restart until toggled back; closing the last main PDF tab discards
+  them. Selection-bar "Ask AI" and the Ask-region tool restore hidden tabs, open a
+  fresh chat and send the crop/prompt. AI tabs open in a single full-height docked AI
   column spanning the far right edge of the main workspace: an existing
   right-edge AI-only column is reused, otherwise the whole layout is wrapped in a
   horizontal split with the old workspace on the left and the AI pane on the far
@@ -1145,7 +1154,8 @@ all-caps); concrete numerals for page counts.
   (`ui_medium` 11.5, `accent_soft_border`), highlights use 20% accent fills,
   notes use `surface` cards with `ui` 12 px `ink` and an `accent` hairline.
   They live only in the presentation robot tab and never enter the PDF or
-  saved marks. The rail adds a 36 px `Chat` button "AI chat (C)" followed by a
+  saved marks. The rail adds a 36 px `Chat` toggle button "AI chat (C)" (active
+  while AI chat tabs are visible; hides/reopens all AI chat tabs) followed by a
   36 px `Scan` button "Ask AI about a region (R)" after Bookmark, both hidden
   (with their trailing hairline) when no provider is connected; the selection bar
   adds a Ghost "Ask AI" button with `Chat`; dragging with the Ask tool paints a
