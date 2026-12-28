@@ -55,11 +55,13 @@ pub enum Icon {
     Robot,
     /// Quiz loading indicator and exam cards.
     AcademicCap,
+    /// Chapters / outline panel toggle.
+    List,
 }
 
 impl Icon {
     /// Total number of icons (keeps exhaustive matches honest in tests).
-    pub const COUNT: usize = 45;
+    pub const COUNT: usize = 46;
 }
 
 /// Paint a wider bookmark outline with a numeric count centered inside it
@@ -477,6 +479,13 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
             ]);
             seg(20.2, 8.7, 20.2, 15.3);
             painter.circle_filled(p(20.2, 16.2), 1.05 * k, color);
+        }
+        Icon::List => {
+            // Three lines with leading bullets: a table of contents.
+            for y in [6.5, 12.0, 17.5] {
+                painter.circle_filled(p(4.8, y), 1.15 * k, color);
+                seg(9.0, y, 20.0, y);
+            }
         }
     }
 }

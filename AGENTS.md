@@ -297,8 +297,17 @@ windows (drag a tab outside the window) rendered in-process with the same shared
 documents/caches; the last tab remaining in the main workspace cannot be popped
 out (at least one tab always stays in the main window; a toast explains it).
 Dragging a pop-out tab outside its window docks it back, and
-closing a pop-out docks main tabs back while closing side tabs. Tab right-click
-context menus are removed (no Pop out / Close / Dock dropdown). Every tab has independent page, scroll, zoom, layout,
+closing a pop-out docks main tabs back while closing side tabs. Right-clicking a
+tab itself (never the page stage) opens a 190 px `popover_frame` context menu
+(`Popup::context_menu`, plain labels, icons): the crowned main tab offers only
+**Duplicate tab**; every other PDF tab offers Duplicate tab, a divider and
+**Close tab**; AI chat tabs offer only **Close tab**; the robot presentation tab
+has no menu (`tab_context_actions`). Duplicate inserts a copy right after the
+source in the same pane (or pop-out window), focuses it and copies the source
+view (page, zoom, layout, rotation, scroll direction, scroll position, tool,
+colours) over the same shared `Document`; the copy is always a regular closable
+side tab and never becomes the workspace main tab or the PDF's progress writer.
+Every tab has independent page, scroll, zoom, layout,
 scroll direction, rotation and tool state; marks/notes/bookmarks/undo history are shared live
 across every view of the same PDF. View focus (`zoom_focus`): clicking a tab or
 canvas focuses that pane's active tab; clicking empty tab-strip space focuses
@@ -354,6 +363,35 @@ into the app timeline, page texture LRU, text-layer cache and failed-page sets
 shared by all tabs/panes/pop-out windows showing it; opening the same PDF again
 reuses it without re-reading or re-parsing.
 
+- **Chapters (document outline):** `engine::outline::parse_outline` reads the PDF
+  `/Outlines` tree during `engine::probe` (resolving `/Dest`, `/A /D` GoTo
+  actions and named destinations; `/XYZ`, `/FitH`, `/FitBH`, `/FitR` give an
+  optional normalized top position on unrotated pages) into a flat pre-order
+  list of `OutlineEntry { title, depth, page (0-based), top, parent,
+  has_children }` stored on `DocumentInfo.outline` (max 5000 entries, depth 24;
+  the AI `get_outline` tool reuses the same parser and caps its text at 300
+  lines). When the displayed PDF has a non-empty outline, the left rail shows a
+  `List` "Show chapters"/"Hide chapters" button above Select (active = rail
+  active state) that toggles a flat 280 px `CHAPTERS_WIDTH` left panel between
+  the rail and the stage (main window `chapters_open` + `chapters_expanded`, and
+  per pop-out in `PopoutUi`). The panel mirrors the Marks drawer header ("Chapters",
+  19 px `ui_medium`, close X tooltip "Close chapters", 52 px + hairline), auto-closes
+  when the displayed PDF has no outline, and renders a vertical scrolling tree of
+  28 px rows: 6 px inset hover/accent tiles, 14 px indent per depth (capped at 10),
+  a 18 px ChevronRight/ChevronDown twisty for parents, `ui` 12.5 titles truncated
+  with a hover tooltip, right-aligned muted page numbers, and the active entry on
+  `accent_soft` + `accent_text` `ui_medium`. Entries without a destination are
+  muted and only expand/collapse parents. Default expansion reveals only the
+  current entry's ancestor path once per document (then remembered); the current
+  entry comes from `outline::active_entry(outline, page, page_y)` using
+  `Viewer::outline_position()` (page at the viewport top + natural y fraction),
+  so lower same-page destinations activate as the reader scrolls past them.
+  Clicking a navigable entry dispatches `ViewerAction::GoToDestination { page, y }`
+  through the normal navigation scope/history (focused tab alone; unfocused every
+  open tab of the document including pop-outs; undoable Navigation) and
+  `Viewer::go_to_destination` jumps to the page and optional top offset
+  (`pending_outline_jump`); other page navigation and layout/orientation changes
+  clear the pending offset.
 - **Find (`Ctrl`+`F`):** a browser-style find bar centered at the top of the
   workspace. It is global across tabs and applies the query only to the focused
   tab; when no tab is focused it applies to the visible tabs like zoom focus.
@@ -1059,7 +1097,7 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/theme.rs` | `Palette` tokens, `metrics::*`, `fonts::*` (bundled Source Sans 3 + Consolas hints/code + optional Segoe UI Symbol math fallback), `install_fonts`, egui `Visuals` + style, WCAG helpers and design-system tests. |
 | `src/widgets.rs` | Standard components: `button`, `icon_button`, `rail_button`, `toolbar_button`, `segmented`, `scroll_layout_switch` (split Scroll button + direction dropdown), `switch`, `swatch_dot`, `menu_item`, `check_item`, `popover_frame`, `paint_truncated`, `paint_clamped`, width helpers. |
 | `src/icons.rs` | 24-unit vector icons painted with egui shapes (includes `Crown` for main tabs, `Robot` for the AI presentation tab and `AcademicCap` for the quiz loading indicator). Add new icons here (update `Icon::COUNT`). |
-| `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates, AI, and the AI providers subpage); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing; `+` starts a fresh unsaved AI chat tab on AI panes or opens the PDF picker on PDF tabs), active-pane chrome (top bar/menus, rail, marks drawer, status bar + reading ribbon for PDF panes; conversation-title top bar with AI transcript zoom and a quiet AI status bar on AI panes), AI chat UI/compact composer, click-to-view image lightbox modal, searchable conversations popover, deferred draft conversations + AI title tool, duplicate-tab sync, multi-kind attachment pipeline and chips, conversation lifecycle, agent-event and PDF-tool dispatch, modals; open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
+| `src/app.rs` | Shell: home sidebar + library + settings pages (including Updates, AI, and the AI providers subpage); workspace tabs/splits/pop-out OS windows, per-pane tab strips (drag/drop docking, resizing; `+` starts a fresh unsaved AI chat tab on AI panes or opens the PDF picker on PDF tabs), active-pane chrome (top bar/menus, rail, chapters panel, marks drawer, status bar + reading ribbon for PDF panes; conversation-title top bar with AI transcript zoom and a quiet AI status bar on AI panes), AI chat UI/compact composer, click-to-view image lightbox modal, searchable conversations popover, deferred draft conversations + AI title tool, duplicate-tab sync, multi-kind attachment pipeline and chips, conversation lifecycle, agent-event and PDF-tool dispatch, modals; open-document registry and workspace persistence; unified undo/redo dispatch; update modal and check/download state machine; shortcuts; persistence glue; toast. |
 | `src/ai/` | Native AI harness: `chatgpt.rs` (Sign in with ChatGPT OAuth/JWKS/refresh/revoke/models), `go_provider.rs` (Go key validation/models/usage), `responses.rs` (shared Responses request builder, SSE streaming decoder, error mapping, image/input compaction, attached-file block headers + persistence markers, local workflow item stripping/hidden prompt conversion), `agent.rs` (background turn loop with no artificial tool-round limit + tool round-trips, mid-turn steer inbox checked at model-step boundaries, hidden first-turn title tool/event, extra workflow tools), `store.rs` (DPAPI-encrypted credentials + host id), `crypto.rs` (CNG RS256 verify, DPAPI, random), `pdf_worker.rs` (text/search/layout-target/render/highlight worker, presentation slide target resolver and quiz image renderer + attachment text extraction), `tools.rs` (PDF/visual tool schemas/prompt, rich explanation + jpdf-visual schema guidance, title tool + sanitizer, presentation/quiz workflow tool schemas and prompts, custom instruction prompt helpers), `visual.rs` (validated `jpdf-visual` blocks: statement/cards/steps/callout/plot rendering and visible text), `web_image.rs` (WinHTTP direct image URL fetch/validation and source labels), `html_text.rs` (in-tree HTML → readable text with headings/lists/links/tables/code, MediaWiki data-mw TeX math, entity decoding and URL resolution), `web_research.rs` (SearXNG HTML-search `web_search` with the learned `searxng.txt` instance list, `read_web_page`, and `lookup_reference` for Wikipedia/arXiv/Crossref), `web_pdf.rs` (in-memory external PDF download/cache, text extraction and page renders for `open_web_pdf`), `marks.rs` (persisted AI mark proposal groups and statuses), `workflow.rs` (presentation/quiz state structs incl. `fit_region`, history marker types `jpdf_steer_user`/`jpdf_ai_image`, workflow argument parsers and tests), `overlay.rs` (presentation slide overlays), `clipboard.rs` (Win32 clipboard image read), `models.rs`, `util.rs`. |
 | `src/ai_workflow_ui.rs` | `@presentation` and `@quiz` transcript cards (presentation Previous/Next/Done/Replay card, permanent Start quiz setup card, interactive quiz attempt card with inline Markdown/math option rows, instant local MC grading, Skip, Try again / Show answer / per-choice review, Previous/Next/Finish quiz, collapsed one-row finished summary + View Attempt/Hide attempt review, robot+academic-cap loading animation) plus `QuizInputDraft`. |
 | `src/ai_ui.rs` | AI transcript parser (`parse_history`, attached-file chips, workflow cards, hidden turns, consumed steer reordering above one work run, visual image entries resolved from tool outputs, DSML stripping), Markdown hierarchy + LaTeX renderer (H1 24/H2 20/H3 16.5/H4 14.5/H5-H6 13 vs 13 body, nested emphasis/links/lists/quotes/tables/code wells, `jpdf-visual` fence dispatch, centered math/wrap-anywhere, clickable Markdown links with glyph hit-testing, URL tooltip and `shell::open_web_url`), plain-text wrapper for user answers, image decode (PNG/JPEG/WebP/GIF via `image` crate) + bounded LRU thumbnail texture cache, model picker row, tool-name formatting. |
@@ -1074,7 +1112,7 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/shell.rs` | Windows shell hand-off: opens `ms-settings:defaultapps?registeredAppUser=jpdf` via `ShellExecuteW` (no window, no console flash), HTTPS-only `open_url` for provider links (ChatGPT usage, sign-in) and `open_web_url` for clicked AI chat links (validated `http://` / `https://` only, lowercase scheme, non-empty host, no whitespace/control chars). `REGISTERED_APP_NAME` must match the installer's `RegisteredApplications` value name. |
 | `src/update.rs`, `src/patch.rs` | Update rules + in-tree binary patch format: GitHub release/list parsing, strict `vMAJOR.MINOR.PATCH` comparison, bundled release notes, `updates.json` state, verified chained-patch download (applying `jpdf-patch-v<source>-to-v<target>.bin` steps with rolling-hash delta copy/literal commands) with full-`jpdf.exe` fallback, staging + PowerShell updater script + hidden launch. |
 | `src/http.rs` + `src/sha256.rs` | WinHTTP FFI client (TLS, system proxy, redirects, buffered GET/POST, 64 KiB streaming and cancellable SSE streams) and a dependency-free SHA-256 for asset digest checks and OAuth PKCE. Windows-only (no cfg stubs). |
-| `src/engine/` | Worker pool, generation-aware multi-document job queue (`open_document`/`close_generation`/`request_render_for`/`request_text_for`/`retain_desired_multi`/`drain_limited`), hayro wrapper, compact text layer. |
+| `src/engine/` | Worker pool, generation-aware multi-document job queue (`open_document`/`close_generation`/`request_render_for`/`request_text_for`/`retain_desired_multi`/`drain_limited`), hayro wrapper, compact text layer, document outline parsing (`outline.rs`: `OutlineEntry`, `parse_outline`, `active_entry`). |
 | `src/model.rs`, `src/storage.rs` | Marks, rotations, zoom/layout types, SQLite schema/API (books/progress, marks, settings incl. import preference + Recents + shortcut-change safety + custom Library folder + AI defaults/custom instructions, per-book layouts `book_layouts`, AI conversations/state `ai_conversations` incl. `effort` + `search_text` index + `ai_conversation_state`, workflow persistence `ai_workflow_state`, AI mark proposal persistence `ai_mark_proposals`, fresh schema creation with no migrations, ranked local conversation search, `rekey_book` and `move_library_paths`). |
 | `build.rs` + `assets/jpdf.ico` + `examples/gen_icon.rs` + `examples/make_patch.rs` | Build-time Windows resources (icon + version info via build-only `winresource`); `cargo run --release --example gen_icon` regenerates the multi-size `.ico` from `src/icon.rs`; `cargo run --release --example make_patch -- old.exe new.exe v1.0.1 v1.0.2 out.bin` builds the release binary patch. |
 | `assets/fonts/` | Bundled Source Sans 3 Regular / SemiBold / Bold (OFL, licence in `OFL.txt`) embedded into `jpdf.exe` by `theme::install_fonts`. |
@@ -1085,8 +1123,8 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 
 ### Layout metrics (`theme::metrics`)
 
-`TOPBAR_HEIGHT 48`, `STATUSBAR_HEIGHT 32`, `RAIL_WIDTH 48`, `DRAWER_WIDTH 296`,
-`SIDEBAR_WIDTH 204`, `TABSTRIP_HEIGHT 32` (per-pane tab strip above every stage),
+`TOPBAR_HEIGHT 48`, `STATUSBAR_HEIGHT 32`, `RAIL_WIDTH 48`, `CHAPTERS_WIDTH 280`,
+`DRAWER_WIDTH 296`, `SIDEBAR_WIDTH 204`, `TABSTRIP_HEIGHT 32` (per-pane tab strip above every stage),
 `SPLIT_GAP 6` (gap between split panes / divider hit target), `TAB_MIN_WIDTH 64`,
 `TAB_MAX_WIDTH 208`, `TAB_CLOSE_SIZE 20`. Stage: `PAGE_PAD 20`, `PAGE_GAP 12`, `SCROLLBAR_GUTTER 14`
 (viewer). Library grid: side margin `clamp((avail-980)/2, 28, 160)`, column slot
@@ -1165,8 +1203,11 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   accent border) to split left/right/top/bottom, drop outside the window to pop out
   (refused for the last tab left in the main workspace so at least one tab always
   stays in the main window; restored layouts also bring one tab back to main).
-  Tab right-click context menus are removed (no Pop out / Close / Dock dropdown).
-  Pop-out windows are `show_viewport_immediate` OS windows
+  Right-clicking a tab itself opens its context menu (main tab: Duplicate tab
+  only; side PDF tab: Duplicate tab, divider, Close tab; AI chat tab: Close tab
+  only; robot presentation tab: no menu; same in pop-outs), and Duplicate copies
+  the view next to the source in the same pane/pop-out as a regular side tab
+  over the shared document. Pop-out windows are `show_viewport_immediate` OS windows
   with the same 32 px tab strip, top bar (title, page navigator, undo/redo, zoom
   cluster/menu, full screen — no wordmark or Marks toggle), tool rail, status bar
   and stage; an AI tab in a pop-out uses only its 32 px tab strip, chat and
@@ -1263,13 +1304,23 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   combined button. Then Rotate right icon button; reading ribbon fills the middle;
   status text right. `PageUp`/`PageDown` step along the reading axis in Scroll and
   flip pages in Pages.
-- **Tool rail:** 36 px `rail_button`s (Select V, Note N, Marker P), hairline,
-  Bookmark button (click toggles current page, drag onto a page bookmarks it),
-  hairline, then — only when at least one AI provider is connected (ChatGPT
-  connected/sharing or OpenCode Go key set) — `Chat` "AI chat (C)" followed by
-  `Scan` "Ask AI about a region (R)", then hairline; without a connected
-  provider both AI buttons and their trailing hairline are omitted. Then 26 px
-  `swatch_dot`s for the active annotation tool only (4 note, 4 marker).
+- **Tool rail:** at the top, only when the active PDF has an outline, a 36 px
+  `List` "Show chapters"/"Hide chapters" toggle (active = rail active state)
+  followed by a hairline; then 36 px `rail_button`s (Select V, Note N, Marker P),
+  hairline, Bookmark button (click toggles current page, drag onto a page
+  bookmarks it), hairline, then — only when at least one AI provider is connected
+  (ChatGPT connected/sharing or OpenCode Go key set) — `Chat` "AI chat (C)"
+  followed by `Scan` "Ask AI about a region (R)", then hairline; without a
+  connected provider both AI buttons and their trailing hairline are omitted.
+  Then 26 px `swatch_dot`s for the active annotation tool only (4 note, 4 marker).
+- **Chapters panel:** flat `surface` left panel (`CHAPTERS_WIDTH` 280 px) between
+  rail and stage, 1 px hairline on its right edge; header "Chapters" + close X
+  (same 52 px header as Marks); scrollable outline tree with 28 px rows, 14 px
+  indent per depth (capped at 10), 18 px twisty for parents, single-line
+  truncated titles with tooltip, right-aligned page numbers, active row
+  `accent_soft` + `accent_text` `ui_medium`, muted rows for entries without a
+  destination. Clicking navigates via `GoToDestination`; twisty/childless-group
+  clicks toggle expansion. Expansion memory is per document path per window.
 - **Marks drawer:** header "Marks" + close only; By mark / By page segmented
   toggle bound to `Settings.group_marks_by` (default By mark). By mark groups:
   Bookmarks, Notes, Highlights, Drawings (sorted by page within a group); By page

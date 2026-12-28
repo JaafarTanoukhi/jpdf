@@ -5,12 +5,14 @@
 //! document it's currently working on, so fonts/images/outlines parsed for one
 //! page are reused when rendering other pages of the same book.
 
+pub mod outline;
 pub mod text;
 
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
+pub use outline::OutlineEntry;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -46,6 +48,8 @@ impl PageInfo {
 #[derive(Clone, Debug)]
 pub struct DocumentInfo {
     pub pages: Vec<PageInfo>,
+    /// Flattened document outline (chapters / bookmarks), in reading order.
+    pub outline: Vec<OutlineEntry>,
 }
 
 impl DocumentInfo {
@@ -77,7 +81,8 @@ pub fn probe(bytes: &Arc<Vec<u8>>) -> Result<DocumentInfo, String> {
     if pages.is_empty() {
         return Err("This PDF has no pages.".to_string());
     }
-    Ok(DocumentInfo { pages })
+    let outline = outline::parse_outline(&pdf);
+    Ok(DocumentInfo { pages, outline })
 }
 
 /// Round a physical scale (pixels per PDF point) to 0.5% steps so small zoom

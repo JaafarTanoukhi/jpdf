@@ -147,6 +147,7 @@ pub struct ViewSnapshot {
     scroll: Vec2,
     pending_anchor: Option<Anchor>,
     pending_jump: Option<usize>,
+    pending_outline_jump: Option<(usize, f32)>,
     pending_reveal: Option<(usize, f32, f32)>,
     last_scale: f32,
     focus_mark: Option<String>,
@@ -299,6 +300,9 @@ pub struct Viewer {
     scroll: Vec2,
     pending_anchor: Option<Anchor>,
     pending_jump: Option<usize>,
+    /// Pending outline/chapter destination: 0-based page and normalized
+    /// y-from-top position on the natural page.
+    pending_outline_jump: Option<(usize, f32)>,
     pending_reveal: Option<(usize, f32, f32)>,
     /// Pending presentation fit: page index and normalized highlight region.
     pending_presentation_fit: Option<(usize, Option<NormRect>)>,
@@ -394,6 +398,7 @@ impl Viewer {
             } else {
                 None
             },
+            pending_outline_jump: None,
             pending_reveal: None,
             pending_presentation_fit: None,
             page_wheel_accum: 0.0,
@@ -435,6 +440,62 @@ impl Viewer {
             find_reveal: None,
             find_cache: HashMap::new(),
         }
+    }
+
+    /// Duplicate this view into a new tab over the same shared document,
+    /// keeping the page, layout, zoom, rotation, scroll position and tool.
+    pub fn duplicate(&self) -> Self {
+        let mut viewer = Viewer::new(
+            self.doc.clone(),
+            ViewerConfig {
+                zoom: self.zoom,
+                layout: self.layout,
+                rotation: self.rotation,
+                scroll_direction: self.scroll_direction,
+                initial_page: self.page,
+            },
+        );
+        viewer.scroll = self.scroll;
+        viewer.pending_anchor = self.pending_anchor;
+        viewer.pending_jump = self.pending_jump;
+        viewer.pending_outline_jump = self.pending_outline_jump;
+        viewer.pending_reveal = self.pending_reveal;
+        viewer.last_scale = self.last_scale;
+        viewer.tool = self.tool;
+        viewer.note_color = self.note_color;
+        viewer.pen_color = self.pen_color;
+        viewer
+    }
+
+    /// Reading position used to pick the active outline entry: 1-based page
+    /// and normalized natural y-from-top of the page point at the top of the
+    /// viewport (falling back to the page top).
+    pub fn outline_position(&self) -> (usize, f32) {
+        let page = self.page.clamp(1, self.page_count.max(1));
+        let Some(layout) = &self.last_layout else {
+            return (page, 0.0);
+        };
+        let stage = self.last_stage;
+        if !stage.is_positive() {
+            return (page, 0.0);
+        }
+        if self.layout == LayoutMode::Scroll && self.scroll_direction == ScrollDirection::Vertical {
+            let probe = pos2(stage.center().x, stage.min.y + 4.0);
+            if let Some(geom) = layout.pages.iter().find(|g| g.rect.contains(probe)) {
+                let natural = norm_from_screen_clamped(geom, probe);
+                return (geom.page + 1, natural.y);
+            }
+            return (page, 0.0);
+        }
+        let Some(geom) = layout.geom(page - 1) else {
+            return (page, 0.0);
+        };
+        let probe = pos2(
+            geom.rect.center().x,
+            (stage.min.y + 4.0).clamp(geom.rect.min.y, geom.rect.max.y),
+        );
+        let natural = norm_from_screen_clamped(geom, probe);
+        (page, natural.y)
     }
 
     pub fn page_count(&self) -> usize {
@@ -660,6 +721,7 @@ impl Viewer {
             scroll: self.scroll,
             pending_anchor: self.pending_anchor,
             pending_jump: self.pending_jump,
+            pending_outline_jump: self.pending_outline_jump,
             pending_reveal: self.pending_reveal,
             last_scale: self.last_scale,
             focus_mark: self.focus.as_ref().map(|f| f.id.clone()),
@@ -678,6 +740,7 @@ impl Viewer {
         self.scroll = snapshot.scroll;
         self.pending_anchor = snapshot.pending_anchor;
         self.pending_jump = snapshot.pending_jump;
+        self.pending_outline_jump = snapshot.pending_outline_jump;
         self.pending_reveal = snapshot.pending_reveal;
         self.pending_presentation_fit = None;
         self.last_scale = snapshot.last_scale;
@@ -818,10 +881,39 @@ impl Viewer {
         self.page = target;
         self.workspace_page = target;
         self.transient_navigation = false;
+        self.pending_outline_jump = None;
         if self.layout == LayoutMode::Paged {
             self.scroll = Vec2::ZERO;
         } else {
             self.pending_jump = Some(target);
+        }
+        self.progress_dirty = true;
+    }
+
+    /// Jump to a document-outline destination. When `top` is given (normalized
+    /// from the top of the natural page), the view lands on that vertical
+    /// position instead of the page start.
+    pub fn go_to_destination(&mut self, page: usize, top: Option<f32>) {
+        let target = page.clamp(1, self.page_count.max(1));
+        self.page = target;
+        self.workspace_page = target;
+        self.transient_navigation = false;
+        self.pending_jump = None;
+        self.pending_outline_jump = None;
+        match top {
+            Some(top) => {
+                if self.layout == LayoutMode::Paged {
+                    self.scroll = Vec2::ZERO;
+                }
+                self.pending_outline_jump = Some((target - 1, top.clamp(0.0, 1.0)));
+            }
+            None => {
+                if self.layout == LayoutMode::Paged {
+                    self.scroll = Vec2::ZERO;
+                } else {
+                    self.pending_jump = Some(target);
+                }
+            }
         }
         self.progress_dirty = true;
     }
@@ -832,6 +924,7 @@ impl Viewer {
         let target = page.clamp(1, self.page_count.max(1));
         self.page = target;
         self.transient_navigation = true;
+        self.pending_outline_jump = None;
         if self.layout == LayoutMode::Paged {
             self.scroll = Vec2::ZERO;
         } else {
@@ -850,6 +943,7 @@ impl Viewer {
         self.focus = None;
         self.pending_anchor = None;
         self.pending_jump = None;
+        self.pending_outline_jump = None;
         self.pending_reveal = None;
         self.page_wheel_accum = 0.0;
         self.pending_presentation_fit = Some((target, region));
@@ -908,6 +1002,7 @@ impl Viewer {
         }
         self.pending_anchor = None;
         self.pending_jump = None;
+        self.pending_outline_jump = None;
         self.pending_reveal = None;
         self.view_dirty = true;
     }
@@ -1022,6 +1117,7 @@ impl Viewer {
             local,
         });
         self.pending_jump = None;
+        self.pending_outline_jump = None;
         self.zoom_settling_until = None;
         self.view_dirty = true;
     }
@@ -1033,6 +1129,7 @@ impl Viewer {
         self.layout = mode;
         self.scroll = Vec2::ZERO;
         self.pending_anchor = None;
+        self.pending_outline_jump = None;
         self.pending_jump = if mode == LayoutMode::Scroll && self.page > 1 {
             Some(self.page)
         } else {
@@ -1052,6 +1149,7 @@ impl Viewer {
         if self.layout == LayoutMode::Scroll {
             self.scroll = Vec2::ZERO;
             self.pending_anchor = None;
+            self.pending_outline_jump = None;
             self.pending_jump = Some(self.page);
         }
         self.pan_drag = None;
@@ -1662,6 +1760,33 @@ impl Viewer {
                     self.scroll.y = ns_y;
                     layout = self.compute_layout(stage, self.scroll);
                 }
+            }
+        }
+        if let Some((page0, y)) = self.pending_outline_jump.take()
+            && let Some(geom) = layout.pages.iter().find(|g| g.page == page0).cloned()
+        {
+            let shown = rotate_point(
+                NormPoint {
+                    x: 0.5,
+                    y: y.clamp(0.0, 1.0),
+                },
+                geom.rot,
+            );
+            let horizontal = self.layout == LayoutMode::Scroll
+                && self.scroll_direction == ScrollDirection::Horizontal;
+            let mut next = self.scroll;
+            if horizontal {
+                next.x =
+                    (geom.rect.min.x - stage.min.x + self.scroll.x).clamp(0.0, layout.max_scroll.x);
+            }
+            if !horizontal || layout.max_scroll.y > 0.5 {
+                let content_y = geom.rect.min.y - stage.min.y + self.scroll.y;
+                next.y = (content_y + shown.y.clamp(0.0, 1.0) * geom.rect.height())
+                    .clamp(0.0, layout.max_scroll.y);
+            }
+            if (next - self.scroll).length_sq() > 0.01 {
+                self.scroll = next;
+                layout = self.compute_layout(stage, self.scroll);
             }
         }
         if let Some((page, natural_x, natural_y)) = self.pending_reveal.take()
@@ -4062,6 +4187,7 @@ mod tests {
                 };
                 page_count
             ],
+            outline: Vec::new(),
         };
         let doc = Rc::new(RefCell::new(Document::new(1, &book, info, Vec::new())));
         Viewer::new(
@@ -4441,6 +4567,61 @@ mod tests {
         assert!(viewer.take_view_dirty());
         viewer.set_scroll_direction(ScrollDirection::Horizontal);
         assert!(!viewer.take_view_dirty());
+    }
+
+    #[test]
+    fn outline_destinations_queue_page_and_optional_position_jumps() {
+        let mut viewer = test_viewer(5);
+        viewer.go_to_destination(3, Some(0.25));
+        assert_eq!(viewer.page, 3);
+        assert_eq!(viewer.workspace_page, 3);
+        assert_eq!(viewer.pending_jump, None);
+        assert_eq!(viewer.pending_outline_jump, Some((2, 0.25)));
+        assert!(viewer.progress_dirty);
+
+        // A page-top destination uses the regular page jump and clears any
+        // pending outline position.
+        viewer.go_to_destination(2, None);
+        assert_eq!(viewer.page, 2);
+        assert_eq!(viewer.pending_jump, Some(2));
+        assert_eq!(viewer.pending_outline_jump, None);
+
+        // Paged layout starts from the page top and still queues the position.
+        viewer.set_layout(LayoutMode::Paged);
+        viewer.go_to_destination(4, Some(0.6));
+        assert_eq!(viewer.page, 4);
+        assert_eq!(viewer.scroll, Vec2::ZERO);
+        assert_eq!(viewer.pending_jump, None);
+        assert_eq!(viewer.pending_outline_jump, Some((3, 0.6)));
+
+        // A regular page jump cancels a pending outline position.
+        viewer.go_to_page(1);
+        assert_eq!(viewer.pending_outline_jump, None);
+    }
+
+    #[test]
+    fn duplicating_a_view_shares_the_document_and_copies_view_state() {
+        let mut viewer = test_viewer(5);
+        viewer.go_to_destination(3, Some(0.4));
+        viewer.scroll = vec2(12.0, 34.0);
+        viewer.zoom = ZoomMode::Custom(1.5);
+        viewer.last_scale = 1.5;
+        viewer.set_tool(Tool::Note);
+        viewer.note_color = MarkColor::Blue;
+        let copy = viewer.duplicate();
+        assert!(Rc::ptr_eq(&viewer.doc, &copy.doc));
+        assert_eq!(copy.page, 3);
+        assert_eq!(copy.workspace_page, 3);
+        assert_eq!(copy.zoom, ZoomMode::Custom(1.5));
+        assert_eq!(copy.last_scale, 1.5);
+        assert_eq!(copy.scroll, vec2(12.0, 34.0));
+        assert_eq!(copy.pending_outline_jump, Some((2, 0.4)));
+        assert_eq!(copy.tool, Tool::Note);
+        assert_eq!(copy.note_color, MarkColor::Blue);
+        // The copy has its own camera state and leaves the source untouched.
+        let mut moved = copy;
+        moved.scroll = vec2(500.0, 0.0);
+        assert_eq!(viewer.scroll, vec2(12.0, 34.0));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Background PDF worker for AI tools. It parses/renders on its own thread so
 //! AI exploration never touches the viewer's GPU texture cache or blocks the UI.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
@@ -9,8 +9,6 @@ use std::time::SystemTime;
 
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
-use hayro::hayro_syntax::object::dict::Dict;
-use hayro::hayro_syntax::object::{Array, Object, ObjectIdentifier};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
 
@@ -1232,193 +1230,26 @@ fn highlight_text_rects(
 // Outline (table of contents)
 // ---------------------------------------------------------------------------
 
-fn decode_pdf_string(bytes: &[u8]) -> String {
-    if bytes.starts_with(&[0xFE, 0xFF]) {
-        let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
-            .collect();
-        return String::from_utf16_lossy(&units);
-    }
-    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        return String::from_utf8_lossy(&bytes[3..]).to_string();
-    }
-    bytes.iter().map(|byte| *byte as char).collect()
-}
-
-fn object_page_index(
-    object: &Object<'_>,
-    page_ids: &HashMap<ObjectIdentifier, usize>,
-) -> Option<usize> {
-    match object {
-        Object::Array(array) => {
-            let first = array.raw_iter().next()?;
-            let id = match first {
-                hayro::hayro_syntax::object::MaybeRef::Ref(object_ref) => object_ref.into(),
-                hayro::hayro_syntax::object::MaybeRef::NotRef(Object::Dict(dict)) => {
-                    dict.obj_id()?
-                }
-                _ => return None,
-            };
-            page_ids.get(&id).copied()
-        }
-        Object::Dict(dict) => {
-            if let Some(dest) = dict.get::<Object>(b"D") {
-                return object_page_index(&dest, page_ids);
-            }
-            if let Some(dest) = dict.get::<Object>(b"Dest") {
-                return object_page_index(&dest, page_ids);
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-fn lookup_name_tree<'a>(node: Dict<'a>, name: &str, depth: usize) -> Option<Object<'a>> {
-    if depth > 16 {
-        return None;
-    }
-    if let Some(names) = node.get::<Array>(b"Names") {
-        let items: Vec<Object> = names.iter::<Object>().collect();
-        for pair in items.chunks_exact(2) {
-            if let Object::String(key) = &pair[0]
-                && key.as_bytes() == name.as_bytes()
-            {
-                return Some(pair[1].clone());
-            }
-        }
-    }
-    if let Some(kids) = node.get::<Array>(b"Kids") {
-        for kid in kids.iter::<Dict>() {
-            if let Some(found) = lookup_name_tree(kid, name, depth + 1) {
-                return Some(found);
-            }
-        }
-    }
-    None
-}
-
-fn resolve_named_dest<'a>(pdf: &'a Pdf, catalog: &Dict<'a>, name: &str) -> Option<Object<'a>> {
-    if let Some(dests) = catalog.get::<Dict>(b"Dests")
-        && let Some(found) = dests.get::<Object>(name.as_bytes())
-    {
-        return Some(found);
-    }
-    if let Some(names) = catalog.get::<Dict>(b"Names")
-        && let Some(dest_tree) = names.get::<Dict>(b"Dests")
-    {
-        return lookup_name_tree(dest_tree, name, 0);
-    }
-    let _ = pdf;
-    None
-}
-
-fn resolve_dest_page<'a>(
-    pdf: &'a Pdf,
-    catalog: &Dict<'a>,
-    dest: &Object<'a>,
-    page_ids: &HashMap<ObjectIdentifier, usize>,
-    depth: usize,
-) -> Option<usize> {
-    if depth > 8 {
-        return None;
-    }
-    match dest {
-        Object::Array(_) | Object::Dict(_) => object_page_index(dest, page_ids),
-        Object::String(name) => {
-            let resolved = resolve_named_dest(pdf, catalog, &decode_pdf_string(name.as_bytes()))?;
-            resolve_dest_page(pdf, catalog, &resolved, page_ids, depth + 1)
-        }
-        Object::Name(name) => {
-            let resolved = resolve_named_dest(pdf, catalog, name.as_str())?;
-            resolve_dest_page(pdf, catalog, &resolved, page_ids, depth + 1)
-        }
-        _ => None,
-    }
-}
-
-fn collect_outline(
-    pdf: &Pdf,
-    catalog: &Dict<'_>,
-    item: &Dict<'_>,
-    depth: usize,
-    page_ids: &HashMap<ObjectIdentifier, usize>,
-    visited: &mut HashSet<ObjectIdentifier>,
-    lines: &mut Vec<String>,
-) {
-    let mut current = Some(item.clone());
-    let mut guard = 0;
-    while let Some(entry) = current {
-        if lines.len() >= MAX_OUTLINE_ENTRIES || guard > MAX_OUTLINE_ENTRIES {
-            break;
-        }
-        guard += 1;
-        if let Some(id) = entry.obj_id()
-            && !visited.insert(id)
-        {
-            break;
-        }
-        let title = entry
-            .get::<Object>(b"Title")
-            .and_then(|object| match object {
-                Object::String(text) => Some(decode_pdf_string(text.as_bytes())),
-                _ => None,
-            })
-            .unwrap_or_else(|| "(untitled)".to_string());
-        let dest = entry.get::<Object>(b"Dest").or_else(|| {
-            entry
-                .get::<Dict>(b"A")
-                .and_then(|action| action.get::<Object>(b"D"))
-        });
-        let page = dest.and_then(|dest| resolve_dest_page(pdf, catalog, &dest, page_ids, 0));
-        let indent = "  ".repeat(depth.min(8));
-        match page {
-            Some(index) => lines.push(format!("{indent}- {title} (page {})", index + 1)),
-            None => lines.push(format!("{indent}- {title}")),
-        }
-        if let Some(child) = entry.get::<Dict>(b"First") {
-            collect_outline(pdf, catalog, &child, depth + 1, page_ids, visited, lines);
-        }
-        current = entry.get::<Dict>(b"Next");
-    }
-}
-
 fn job_outline(cache: &mut WorkerCache, path: &str) -> ToolReply {
     if let Err(message) = cache.ensure_pdf(path) {
         return ToolReply::error(message);
     }
     let pdf = cache.pdf.as_ref().expect("cached PDF");
-    let root_id = pdf.xref().root_id();
-    let Some(catalog) = pdf.xref().get::<Dict>(root_id) else {
+    let entries = crate::engine::outline::parse_outline(pdf);
+    if entries.is_empty() {
         return ToolReply::text("This document has no outline.".to_string());
-    };
-    let Some(outlines) = catalog.get::<Dict>(b"Outlines") else {
-        return ToolReply::text("This document has no outline.".to_string());
-    };
-    let Some(first) = outlines.get::<Dict>(b"First") else {
-        return ToolReply::text("This document has no outline.".to_string());
-    };
-    let mut page_ids = HashMap::new();
-    for (index, page) in pdf.pages().iter().enumerate() {
-        if let Some(id) = page.raw().obj_id() {
-            page_ids.insert(id, index);
-        }
     }
-    let mut lines = Vec::new();
-    let mut visited = HashSet::new();
-    if let Some(id) = outlines.obj_id() {
-        visited.insert(id);
-    }
-    collect_outline(
-        pdf,
-        &catalog,
-        &first,
-        0,
-        &page_ids,
-        &mut visited,
-        &mut lines,
-    );
+    let lines: Vec<String> = entries
+        .iter()
+        .take(MAX_OUTLINE_ENTRIES)
+        .map(|entry| {
+            let indent = "  ".repeat(entry.depth.min(8));
+            match entry.page {
+                Some(index) => format!("{indent}- {} (page {})", entry.title, index + 1),
+                None => format!("{indent}- {}", entry.title),
+            }
+        })
+        .collect();
     if lines.is_empty() {
         ToolReply::text("This document has no outline entries.".to_string())
     } else {

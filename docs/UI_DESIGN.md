@@ -328,7 +328,10 @@ all-caps); concrete numerals for page counts.
   - Zoom menu (200 px `popover_frame`): Fit width ✓, Fit height ✓, Actual size
     (100%) ✓, divider, Zoom in, Zoom out. Full screen lives on the dedicated
     button and `F11`.
-- **Left rail**: Select, Note, Marker (36 px targets, 40 px pitch; active =
+- **Left rail**: at the top, only when the active PDF has an embedded outline, a
+  36 px `List` chapters toggle ("Show chapters"/"Hide chapters"; active = accent
+  tile + edge bar) with a hairline under it; then Select, Note, Marker (36 px
+  targets, 40 px pitch; active =
   accent-soft tile + 2 px accent bar on the rail's left edge + accent icon), a
   hairline, the Bookmark button (36 px, active when the current page is
   bookmarked; click toggles it, dragging it onto a page bookmarks that page), a
@@ -363,6 +366,18 @@ all-caps); concrete numerals for page counts.
   PageUp/PageDown) applies to every open tab of the displayed main tab's
   document only — tabs of other documents must be focused explicitly. See the
   interaction rules below for the exact status order.
+- **Chapters panel**: flat `surface` left panel, `CHAPTERS_WIDTH` 280 px, between
+  the rail and the stage with a 1 px right hairline (also in pop-out windows).
+  Header "Chapters" (`ui_medium` 19 px) + close X (tooltip "Close chapters",
+  52 px header + hairline, matching Marks). Scrollable tree of 28 px rows with
+  6 px horizontal inset tiles: 14 px indent per depth (capped at 10), 18 px
+  ChevronRight/ChevronDown twisty for parents, single-line truncated `ui` 12.5
+  titles with hover tooltip and right-aligned muted 11 px page numbers; the
+  active entry uses `accent_soft` + `accent_text` `ui_medium`; entries without a
+  destination are muted. Clicking an entry jumps every open view of the document
+  to its page and optional destination top; entries without a destination only
+  toggle parents. Expansion is remembered per document path per window, defaulting
+  to the path of the current entry on first open.
 - **Marks drawer**: header "Marks" (`ui_medium` 19 px) + close (no subtitle);
   By mark / By page segmented toggle (Bound to Settings → Marks → Group marks
   by, default By mark). By page groups marks under `Page N` with a trailing
@@ -524,7 +539,13 @@ all-caps); concrete numerals for page counts.
   (refused when it is the last tab in the main workspace, so at least one tab
   always remains in the main window; a toast explains it, and restored/remapped
   layouts bring one tab back to the main workspace).
-  Tabs have no right-click context menu (no Pop out / Close / Dock dropdown).
+  Right-clicking the tab itself (never the page stage) opens a 190 px context
+  menu (`popover_frame`, 28 px `menu_item` rows with icons): the crowned main tab
+  offers only Duplicate tab (no Close), other PDF tabs offer Duplicate tab, a
+  divider and Close tab, AI chat tabs offer only Close tab, and the robot
+  presentation tab has no menu. Duplicate copies the view (page, zoom, layout,
+  rotation, scroll position, tool) into a regular closable side tab right after
+  the source in the same pane/pop-out, over the same shared document.
 - **Pop-out windows:** in-process `ViewportBuilder` immediate OS viewports
   sharing the same `Document`s/caches. Each has its own 32 px tab strip (no `+`),
   top bar (`TOPBAR_HEIGHT`, no wordmark or Marks drawer toggle; title, page

@@ -586,6 +586,7 @@ mod tests {
                 };
                 2
             ],
+            outline: Vec::new(),
         };
         Document::new(1, &book, info, Vec::new())
     }

@@ -84,6 +84,8 @@ pub mod metrics {
     pub const TOPBAR_HEIGHT: f32 = 48.0;
     pub const STATUSBAR_HEIGHT: f32 = 32.0;
     pub const RAIL_WIDTH: f32 = 48.0;
+    /// Left chapters/outline navigation panel, between the rail and the stage.
+    pub const CHAPTERS_WIDTH: f32 = 280.0;
     pub const DRAWER_WIDTH: f32 = 296.0;
     pub const SIDEBAR_WIDTH: f32 = 204.0;
     /// Per-pane tab strip above every viewer stage.

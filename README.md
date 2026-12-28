@@ -174,9 +174,15 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   has its own tab strip, top bar, rail and status bar (an AI tab in a pop-out
   shows just its tab strip, chat and composer) and shares
   documents/caches with the main window. The last tab left in the main window
-  can't be popped out — at least one tab always stays in the main window. Tabs
-  have no right-click menu; drag a pop-out tab outside its window (or close the
-  window) to dock back.
+  can't be popped out — at least one tab always stays in the main window.
+  Right-click a tab for its small context menu (only on the tab itself, never on
+  the page): the crowned main tab offers only **Duplicate tab**, other PDF tabs
+  offer **Duplicate tab** and **Close tab**, and AI chat tabs offer only
+  **Close tab** (the AI presentation tab has no menu). Duplicate opens a copy
+  next to the source in the same pane or pop-out at the same page, zoom, layout,
+  rotation and scroll position, sharing the same in-memory document; the copy is
+  always a regular closable side tab. Drag a pop-out tab outside its window (or
+  close the window) to dock back.
 - The wordmark returns to the library without closing tabs. Open tabs, splits,
   active tabs, per-tab view state and pop-out windows are saved to
   `workspace.json`; they restore on launch when **Reopen last session on launch**
@@ -200,6 +206,15 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   start. In Select tool, dragging empty page/desk space with the left button pans
   up/down/left/right; text selection, marks, note cards and other tools take
   priority.
+- **Chapters** panel: when the open PDF has an embedded outline (bookmarks / table
+  of contents), the left rail gains a Chapters button at the top. It opens a
+  left navigation panel with the collapsible outline tree (native nesting,
+  truncated titles with hover tooltips, page numbers on the right) and
+  highlights the chapter at the current reading position. Clicking an entry
+  jumps every open view of that document to its destination page and position
+  (entries without a destination are muted and only expand/collapse); expansion
+  is remembered per document while the session is open. The same panel and rail
+  button work in pop-out windows.
 - **Top bar**: book title, **Add to Library** button for external PDFs not yet in
   the Library, centred `‹ 4 / 329 ›` page navigator whose number you can click
   and type into, undo/redo buttons, zoom cluster, and the **Marks** drawer
@@ -856,8 +871,9 @@ src/
   main.rs            desktop entry point (jpdf.exe); `--default-apps` helper flag
   bin/jpdf-cli.rs    console info/text/render/bench helper
   app.rs             app shell: sidebar, library, settings page, workspace tabs/splits,
-                     pop-out OS windows, top bar + menus, tool rail, marks drawer,
-                     status bar + reading ribbon, shortcuts, workspace persistence
+                     pop-out OS windows, top bar + menus, tool rail, chapters panel,
+                     marks drawer, tab context menus, status bar + reading ribbon,
+                     shortcuts, workspace persistence
   document.rs        shared per-PDF document: marks/undo, page & text caches, save state
   workspace.rs       recursive pane tree, drop zones, divider layout, pop-outs, serde
   viewer.rs          one tab's view: page layout, preview lookup, zoom/scroll, selection,
@@ -894,6 +910,7 @@ src/
   ai_ui.rs           chat history parser (attachments, workflow cards, steers, visual images), Markdown hierarchy + LaTeX + jpdf-visual rendering, image decode/cache
   ai_workflow_ui.rs  presentation and quiz cards in the AI transcript
   engine/mod.rs      document probing, render worker pool, job queue
+  engine/outline.rs  PDF document outline (bookmarks/TOC) parsing and active-chapter lookup
   engine/text.rs     text-layer extraction through hayro's Device interface
   model.rs           annotations, colors, rotation math, normalized coordinates
   storage.rs         SQLite storage (books, marks, settings, AI conversations/state/search index, workflow state)
