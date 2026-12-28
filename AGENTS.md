@@ -300,8 +300,8 @@ Dragging a pop-out tab outside its window docks it back, and
 closing a pop-out docks main tabs back while closing side tabs. Right-clicking a
 tab itself (never the page stage) opens a 190 px `popover_frame` context menu
 (`Popup::context_menu`, plain labels, icons): the crowned main tab offers only
-**Duplicate tab**; every other PDF tab offers Duplicate tab, a divider and
-**Close tab**; AI chat tabs offer only **Close tab**; the robot presentation tab
+**Duplicate tab**; every other PDF tab offers **Close tab** above **Duplicate
+tab** (no divider between them); AI chat tabs offer only **Close tab**; the robot presentation tab
 has no menu (`tab_context_actions`). Duplicate inserts a copy right after the
 source in the same pane (or pop-out window), focuses it and copies the source
 view (page, zoom, layout, rotation, scroll direction, scroll position, tool,
@@ -451,12 +451,19 @@ while a response is running). The tab-strip
 tab right after the source tab in the same pane (new conversation/session id,
 default model/effort, empty history/composer; tooltip "Start a new chat"), not
 a duplicate. Only restored duplicate saved tabs share a conversation id.
-Opening via those AI tools puts the AI tab in its own side-by-side pane on the
-right rather than as a new tab inside the PDF's pane: reuse an existing pane that
-holds only AI tabs, otherwise split the active pane to the right 50/50; an
-existing AI tab still sharing a pane with PDF tabs moves into its own right-hand
-pane. PDF-active panes keep the Open PDF in new tab picker, and pop-out AI strips
-hide `+`. There is no new-chat `+` near the model or in the composer; New chat
+Opening via those AI tools puts the AI tab in a single AI chat dock at the
+**far right edge** of the main workspace rather than in the active PDF pane or
+in the middle between PDF panes: `ensure_ai_right_dock_pane` reuses the last
+leaf pane (`Workspace::last_leaf`) when it already holds only AI tabs, otherwise
+splits that rightmost pane on its right 50/50 into a fresh pane, and moves AI
+tabs from any other AI-only pane into the dock so those panes collapse. An
+existing AI tab still sharing a pane with PDF tabs moves into the right dock
+(`ai_ensure_tab_in_own_pane`); the pane tab-strip `+` on a main-workspace AI tab
+also docks the source first and inserts the new tab after it in the dock.
+Restored workspaces are normalized through `normalize_ai_dock_in_workspace` so
+old middle-AI-pane or mixed layouts dock right without losing the active tab
+(pop-out AI tabs stay in their pop-out windows). PDF-active panes keep the Open
+PDF in new tab picker, and pop-out AI strips hide `+`. There is no new-chat `+` near the model or in the composer; New chat
 lives at the bottom of the conversations popover and the tab-strip `+` on an AI
 pane. AI pop-out windows have only the 32 px tab strip, chat and composer.
 
@@ -1204,8 +1211,8 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   (refused for the last tab left in the main workspace so at least one tab always
   stays in the main window; restored layouts also bring one tab back to main).
   Right-clicking a tab itself opens its context menu (main tab: Duplicate tab
-  only; side PDF tab: Duplicate tab, divider, Close tab; AI chat tab: Close tab
-  only; robot presentation tab: no menu; same in pop-outs), and Duplicate copies
+  only; side PDF tab: Close tab above Duplicate tab with no divider; AI chat tab:
+  Close tab only; robot presentation tab: no menu; same in pop-outs), and Duplicate copies
   the view next to the source in the same pane/pop-out as a regular side tab
   over the shared document. Pop-out windows are `show_viewport_immediate` OS windows
   with the same 32 px tab strip, top bar (title, page navigator, undo/redo, zoom

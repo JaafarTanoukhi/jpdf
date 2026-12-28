@@ -541,8 +541,8 @@ all-caps); concrete numerals for page counts.
   layouts bring one tab back to the main workspace).
   Right-clicking the tab itself (never the page stage) opens a 190 px context
   menu (`popover_frame`, 28 px `menu_item` rows with icons): the crowned main tab
-  offers only Duplicate tab (no Close), other PDF tabs offer Duplicate tab, a
-  divider and Close tab, AI chat tabs offer only Close tab, and the robot
+  offers only Duplicate tab (no Close), other PDF tabs offer Close tab above
+  Duplicate tab with no divider, AI chat tabs offer only Close tab, and the robot
   presentation tab has no menu. Duplicate copies the view (page, zoom, layout,
   rotation, scroll position, tool) into a regular closable side tab right after
   the source in the same pane/pop-out, over the same shared document.
@@ -940,12 +940,17 @@ all-caps); concrete numerals for page counts.
 - **AI tab**: a workspace tab kind (per-pane 32 px tab strip, drag to
   reorder/move/split/pop out, closable, restored from `workspace.json` with its
   conversation id and per-tab `zoom`). Rail Chat, `C`, selection-bar "Ask AI"
-  and the Ask-region tool open the book's AI tab in its own side-by-side right
-  pane: an existing pane holding only AI tabs is reused, otherwise the active
-  PDF pane splits 50/50 to the right (an existing AI tab still sharing a PDF pane
-  is moved into its own right-hand pane). The pane tab-strip `+` on an AI-active
-  pane starts a fresh unsaved draft conversation in a new AI tab right after the
-  source tab in the same pane (new conversation/session ids, default
+  and the Ask-region tool open the book's AI tab in a single docked AI pane at the
+  far right edge of the main workspace: the rightmost leaf pane is reused when it
+  already holds only AI tabs, otherwise the rightmost pane splits 50/50 to the
+  right (never the active pane when another pane sits further right), AI tabs in
+  other AI-only panes move into the dock, and an existing AI tab sharing a pane
+  with PDF tabs moves into the right dock. Restored lists normalize the same way
+  (old middle-AI layouts dock right and the active AI tab stays active; pop-out
+  AI tabs stay in their windows). The pane tab-strip `+` on an AI-active
+  main-workspace pane first docks the source tab and inserts the new tab after it
+  in the dock; in a pop-out it starts a fresh unsaved draft conversation in a new
+  AI tab right after the source tab in that window (new conversation/session ids, default
   model/effort, empty history/composer; tooltip "Start a new chat"); PDF-active
   panes keep the Open PDF in new tab picker and pop-out AI strips hide `+`. There
   is no new-chat `+` near the model or composer. AI pop-out windows use only the 32 px

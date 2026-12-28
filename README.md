@@ -177,7 +177,7 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   can't be popped out — at least one tab always stays in the main window.
   Right-click a tab for its small context menu (only on the tab itself, never on
   the page): the crowned main tab offers only **Duplicate tab**, other PDF tabs
-  offer **Duplicate tab** and **Close tab**, and AI chat tabs offer only
+  offer **Close tab** above **Duplicate tab** (no divider), and AI chat tabs offer only
   **Close tab** (the AI presentation tab has no menu). Duplicate opens a copy
   next to the source in the same pane or pop-out at the same page, zoom, layout,
   rotation and scroll position, sharing the same in-memory document; the copy is
@@ -329,9 +329,11 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 - The assistant answers the user's question first, then can teach richly with
   structured headings, worked reasoning, analogies, examples and visuals.
 - A native AI chat tab opens from the rail chat button, `C`, the selection bar
-  **Ask AI**, or the **Ask** region tool `R` in its own side-by-side pane to the
-  right of the PDF (not as a tab inside the PDF's pane); AI tabs can still be
-  split or popped out, and open tabs/conversations restore with the workspace.
+  **Ask AI**, or the **Ask** region tool `R` in a single docked AI pane at the
+  far right edge of the workspace (not as a tab inside a PDF's pane and never
+  between PDF panes; saved layouts with a middle AI pane or AI tabs sharing a PDF
+  pane are docked right on restore); AI tabs can still be split or popped out,
+  and open tabs/conversations restore with the workspace.
   While an AI tab is active, the top bar shows the conversation title, undo/redo,
   AI text zoom (`− 100% +`, 60%–250%, `Ctrl`+`+`/`-`/`0`, `Ctrl`+wheel, persisted
   per tab) and full screen, with no page navigator or Marks; the status bar shows

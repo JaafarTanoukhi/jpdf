@@ -4206,9 +4206,10 @@ impl JpdfApp {
                 ids.sort_unstable();
                 ids.first().copied()
             });
+        let ai_dock_changed = self.normalize_ai_dock();
         self.zoom_focus = None;
         self.show_library = saved.show_library || self.workspace.is_empty();
-        self.workspace_dirty = false;
+        self.workspace_dirty = ai_dock_changed;
         if failed > 0 && self.toast.is_none() {
             let noun = if failed == 1 { "tab" } else { "tabs" };
             self.set_toast(format!("Couldn't reopen {failed} saved {noun}."));
@@ -11106,8 +11107,27 @@ impl JpdfApp {
         Some(tab)
     }
 
-    /// Insert an AI tab into its own side-by-side pane: reuse an existing pane
-    /// that holds only AI tabs, otherwise split the active pane to the right.
+    /// Ensure the main workspace has an AI-only pane docked at its far right
+    /// edge and return it, creating one from the rightmost pane when needed.
+    fn ensure_ai_right_dock(&mut self) -> Option<PaneId> {
+        let JpdfApp {
+            workspace,
+            next_pane_id,
+            ai_tabs,
+            ..
+        } = self;
+        ensure_ai_right_dock_pane(workspace, next_pane_id, |id| ai_tabs.contains_key(&id))
+    }
+
+    fn pane_is_ai_only(&self, pane: PaneId) -> bool {
+        self.workspace.pane(pane).is_some_and(|pane| {
+            !pane.tabs.is_empty() && pane.tabs.iter().all(|id| self.ai_tabs.contains_key(id))
+        })
+    }
+
+    /// Insert an AI tab into the far-right AI dock pane: reuse it when the
+    /// rightmost pane already holds only AI tabs, otherwise split the rightmost
+    /// pane on the right so the chat always docks at the workspace's right edge.
     fn ai_insert_tab_in_own_pane(&mut self, tab: AiTab) -> TabId {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
@@ -11116,47 +11136,10 @@ impl JpdfApp {
             let pane = self.next_pane_id;
             self.next_pane_id += 1;
             self.workspace.set_root_pane(pane, id);
-        } else {
-            let ai_pane = self
-                .workspace
-                .panes
-                .iter()
-                .find(|(_, pane)| {
-                    !pane.tabs.is_empty()
-                        && pane
-                            .tabs
-                            .iter()
-                            .all(|tab_id| self.ai_tabs.contains_key(tab_id))
-                })
-                .map(|(pane_id, _)| *pane_id);
-            if let Some(pane) = ai_pane {
-                self.workspace.add_tab(pane, id, None);
-            } else {
-                let target = self
-                    .workspace
-                    .active_pane()
-                    .or_else(|| self.workspace.panes.keys().next().copied());
-                let mut placed = false;
-                if let Some(target) = target {
-                    let new_pane = self.next_pane_id;
-                    if self
-                        .workspace
-                        .split_pane(target, DropZone::Right, new_pane)
-                        .is_some()
-                    {
-                        self.next_pane_id += 1;
-                        placed = self.workspace.add_tab(new_pane, id, None);
-                    }
-                    if !placed {
-                        placed = self.workspace.add_tab(target, id, None);
-                    }
-                }
-                if !placed {
-                    let pane = self.next_pane_id;
-                    self.next_pane_id += 1;
-                    self.workspace.set_root_pane(pane, id);
-                }
-            }
+        } else if let Some(pane) = self.ensure_ai_right_dock() {
+            self.workspace.add_tab(pane, id, None);
+        } else if let Some(pane) = self.workspace.active_pane() {
+            self.workspace.add_tab(pane, id, None);
         }
         self.zoom_focus = Some(id);
         self.show_library = false;
@@ -11165,29 +11148,36 @@ impl JpdfApp {
         id
     }
 
-    /// Move an existing AI tab out of a pane shared with PDF tabs into its own
-    /// pane on the right.
+    /// Dock an AI tab at the far-right AI pane, moving it out of a pane shared
+    /// with PDF tabs (or an AI pane that isn't the rightmost one). Pop-out AI
+    /// tabs stay in their window.
     fn ai_ensure_tab_in_own_pane(&mut self, tab_id: TabId) {
         let Some(crate::workspace::TabLocation::Pane(pane)) = self.workspace.locate_tab(tab_id)
         else {
             return;
         };
-        let shared_with_pdf = self
-            .workspace
-            .pane(pane)
-            .is_some_and(|pane| pane.tabs.iter().any(|id| self.tabs.contains_key(id)));
-        if !shared_with_pdf {
+        if self.workspace.last_leaf() == Some(pane) && self.pane_is_ai_only(pane) {
             return;
         }
-        let new_pane = self.next_pane_id;
-        if self
-            .workspace
-            .split_with_tab(tab_id, pane, DropZone::Right, new_pane)
-            .is_some()
-        {
-            self.next_pane_id += 1;
-            self.workspace_dirty = true;
+        let Some(dock) = self.ensure_ai_right_dock() else {
+            return;
+        };
+        if self.workspace.pane_for_tab(tab_id) != Some(dock) {
+            self.workspace.move_tab_to_pane(tab_id, dock, None);
         }
+        self.workspace_dirty = true;
+    }
+
+    /// Normalize a restored main workspace so every AI tab lives in the single
+    /// far-right AI dock pane. Pop-out AI tabs stay in their windows.
+    fn normalize_ai_dock(&mut self) -> bool {
+        let JpdfApp {
+            workspace,
+            next_pane_id,
+            ai_tabs,
+            ..
+        } = self;
+        normalize_ai_dock_in_workspace(workspace, next_pane_id, |id| ai_tabs.contains_key(&id))
     }
 
     fn ai_activate_tab(&mut self, tab_id: TabId) {
@@ -11332,12 +11322,14 @@ impl JpdfApp {
     }
 
     /// Tab-strip `+` on an AI tab: open a fresh draft conversation in a new AI
-    /// tab right after the source tab in the same pane.
+    /// tab right after the source tab in the same pane (the far-right AI dock
+    /// when the source lives in the main workspace).
     fn ai_new_chat_tab_in_pane(&mut self, source_id: TabId) -> Option<TabId> {
         let (book_path, book_title) = {
             let source = self.ai_tabs.get(&source_id)?;
             (source.book_path.clone(), source.book_title.clone())
         };
+        self.ai_ensure_tab_in_own_pane(source_id);
         let mut tab = self.ai_create_draft_tab(&book_path, &book_title)?;
         tab.focus_composer_frames = 2;
         tab.scroll_to_bottom = true;
@@ -20563,6 +20555,83 @@ fn apply_viewer_action_to_viewer(viewer: &mut Viewer, action: ViewerAction) {
     }
 }
 
+/// Ensure the main workspace's AI chat dock sits at the far right edge: reuse
+/// the last leaf pane when it already holds only AI tabs, otherwise split that
+/// rightmost pane to the right into a fresh pane from `next_pane_id`. AI tabs
+/// in any other AI-only pane are moved into the dock so there is a single AI
+/// pane at the right edge. Returns the dock pane.
+fn ensure_ai_right_dock_pane(
+    workspace: &mut Workspace,
+    next_pane_id: &mut PaneId,
+    is_ai: impl Fn(TabId) -> bool,
+) -> Option<PaneId> {
+    let rightmost = workspace.last_leaf()?;
+    let ai_only = |pane: &Pane| !pane.tabs.is_empty() && pane.tabs.iter().all(|tab| is_ai(*tab));
+    let dock = if workspace.pane(rightmost).is_some_and(ai_only) {
+        rightmost
+    } else {
+        let new_pane = *next_pane_id;
+        workspace.split_pane(rightmost, DropZone::Right, new_pane)?;
+        *next_pane_id += 1;
+        new_pane
+    };
+    let strays: Vec<TabId> = workspace
+        .panes
+        .iter()
+        .filter(|(id, pane)| **id != dock && ai_only(pane))
+        .flat_map(|(_, pane)| pane.tabs.iter().copied())
+        .collect();
+    for tab in strays {
+        workspace.move_tab_to_pane(tab, dock, None);
+    }
+    Some(dock)
+}
+
+/// Dock every main-workspace AI tab into the single far-right AI pane. Fixes
+/// restored layouts whose AI pane sits in the middle or whose AI tabs share a
+/// pane with PDF tabs; active focus follows a moved active AI tab, otherwise
+/// the active pane is preserved. Returns true when the layout changed.
+fn normalize_ai_dock_in_workspace(
+    workspace: &mut Workspace,
+    next_pane_id: &mut PaneId,
+    is_ai: impl Fn(TabId) -> bool,
+) -> bool {
+    let main_ai: Vec<TabId> = workspace
+        .all_tabs()
+        .into_iter()
+        .filter(|tab| is_ai(*tab))
+        .collect();
+    if main_ai.is_empty() {
+        return false;
+    }
+    let before = serde_json::to_string(&workspace).ok();
+    let active_pane = workspace.active_pane();
+    let active_ai = workspace.active_tab().filter(|tab| is_ai(*tab));
+    let Some(dock) = ensure_ai_right_dock_pane(workspace, next_pane_id, &is_ai) else {
+        return false;
+    };
+    let strays: Vec<TabId> = workspace
+        .all_tabs()
+        .into_iter()
+        .filter(|tab| is_ai(*tab) && workspace.pane_for_tab(*tab) != Some(dock))
+        .collect();
+    for tab in strays {
+        workspace.move_tab_to_pane(tab, dock, None);
+    }
+    if let Some(active_ai) = active_ai
+        && workspace.pane_for_tab(active_ai) == Some(dock)
+    {
+        workspace.set_active_pane(dock);
+        workspace.set_active_tab(dock, active_ai);
+    } else if let Some(pane) = active_pane
+        && workspace.pane(pane).is_some()
+    {
+        workspace.set_active_pane(pane);
+    }
+    let after = serde_json::to_string(&workspace).ok();
+    before != after
+}
+
 /// Tab whose viewer supplies top-bar/status-bar page, zoom and progress values
 /// for a window. When no tab is focused these follow the document's main tab;
 /// with a focused tab they follow the window's active tab.
@@ -24145,20 +24214,17 @@ fn tabstrip_paint(
                 .show(|ui| {
                     ui.set_width(178.0);
                     ui.spacing_mut().item_spacing.y = 0.0;
+                    if can_close
+                        && menu_item(ui, pal, Some(Icon::X), "Close tab", None, None).clicked()
+                    {
+                        out.close = Some(*tab_id);
+                        ui.close();
+                    }
                     if can_duplicate
                         && menu_item(ui, pal, Some(Icon::Copy), "Duplicate tab", None, None)
                             .clicked()
                     {
                         out.duplicate = Some(*tab_id);
-                        ui.close();
-                    }
-                    if can_duplicate && can_close {
-                        menu_divider(ui, pal);
-                    }
-                    if can_close
-                        && menu_item(ui, pal, Some(Icon::X), "Close tab", None, None).clicked()
-                    {
-                        out.close = Some(*tab_id);
                         ui.close();
                     }
                 });
@@ -27101,6 +27167,101 @@ mod tests {
         assert_eq!(copy.viewer.last_scale, 1.25);
         // Unknown or non-PDF tabs never duplicate.
         assert!(duplicate_tab_in_popout(&mut tabs, &mut popout, &mut next_tab_id, 99).is_none());
+    }
+
+    #[test]
+    fn ai_chat_docks_at_the_far_right_even_when_a_left_pane_is_active() {
+        let is_ai = |tab: TabId| tab >= 90;
+        // Two PDF panes: the left one is active (the layout that used to put a
+        // new AI chat in the middle between the two PDFs).
+        let mut ws = Workspace::new();
+        ws.set_root_pane(1, 10);
+        ws.split_pane(1, DropZone::Right, 2).unwrap();
+        ws.add_tab(2, 20, None);
+        ws.set_active_pane(1);
+        let mut next_pane_id = 3;
+        let dock = ensure_ai_right_dock_pane(&mut ws, &mut next_pane_id, is_ai).unwrap();
+        assert_eq!(dock, 3);
+        assert_eq!(next_pane_id, 4);
+        assert!(ws.add_tab(dock, 99, None));
+        assert_eq!(ws.all_tabs(), vec![10, 20, 99]);
+        assert_eq!(ws.last_leaf(), Some(3));
+
+        // An AI-only pane that isn't rightmost is moved to the far right and
+        // the old AI pane collapses.
+        let mut ws = Workspace::new();
+        ws.set_root_pane(1, 99);
+        ws.split_pane(1, DropZone::Right, 2).unwrap();
+        ws.add_tab(2, 10, None);
+        let mut next_pane_id = 3;
+        let dock = ensure_ai_right_dock_pane(&mut ws, &mut next_pane_id, is_ai).unwrap();
+        assert_eq!(dock, 3);
+        assert_eq!(ws.last_leaf(), Some(3));
+        assert_eq!(ws.pane_for_tab(99), Some(3));
+        assert_eq!(ws.pane_for_tab(10), Some(2));
+        assert!(ws.pane(1).is_none());
+        assert_eq!(ws.all_tabs(), vec![10, 99]);
+
+        // An already rightmost AI-only pane is reused without a new pane.
+        let mut next_pane_id = 4;
+        let dock = ensure_ai_right_dock_pane(&mut ws, &mut next_pane_id, is_ai).unwrap();
+        assert_eq!(dock, 3);
+        assert_eq!(next_pane_id, 4);
+    }
+
+    #[test]
+    fn normalize_ai_dock_fixes_middle_ai_panes_and_mixed_panes() {
+        let is_ai = |tab: TabId| tab >= 90;
+        // PDF | AI | PDF becomes PDF | PDF | AI, keeping the active AI tab.
+        let mut ws = Workspace::new();
+        ws.set_root_pane(1, 10);
+        ws.split_pane(1, DropZone::Right, 2).unwrap();
+        ws.add_tab(2, 99, None);
+        ws.split_pane(2, DropZone::Right, 3).unwrap();
+        ws.add_tab(3, 20, None);
+        ws.set_active_tab(2, 99);
+        let mut next_pane_id = 4;
+        assert!(normalize_ai_dock_in_workspace(
+            &mut ws,
+            &mut next_pane_id,
+            is_ai
+        ));
+        assert_eq!(ws.all_tabs(), vec![10, 20, 99]);
+        assert_eq!(ws.last_leaf(), Some(4));
+        assert_eq!(ws.pane_for_tab(99), Some(4));
+        assert_eq!(ws.active_pane(), Some(4));
+        assert_eq!(ws.active_tab(), Some(99));
+        assert_eq!(next_pane_id, 5);
+        // Already normalized: no further change.
+        assert!(!normalize_ai_dock_in_workspace(
+            &mut ws,
+            &mut next_pane_id,
+            is_ai
+        ));
+
+        // An AI tab sharing a PDF pane moves to the right dock; the active PDF
+        // pane stays active.
+        let mut ws = Workspace::new();
+        ws.set_root_pane(1, 10);
+        ws.add_tab(1, 99, None);
+        ws.split_pane(1, DropZone::Right, 2).unwrap();
+        ws.add_tab(2, 20, None);
+        ws.set_active_tab(1, 10);
+        let mut next_pane_id = 3;
+        assert!(normalize_ai_dock_in_workspace(
+            &mut ws,
+            &mut next_pane_id,
+            is_ai
+        ));
+        assert_eq!(ws.all_tabs(), vec![10, 20, 99]);
+        assert_eq!(ws.pane_for_tab(99), Some(3));
+        assert_eq!(ws.active_pane(), Some(1));
+        assert_eq!(ws.active_tab(), Some(10));
+        assert!(!normalize_ai_dock_in_workspace(
+            &mut ws,
+            &mut next_pane_id,
+            is_ai
+        ));
     }
 
     #[test]

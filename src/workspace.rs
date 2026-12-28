@@ -436,6 +436,13 @@ impl Workspace {
         }
     }
 
+    /// Pane at the far-right edge of the main layout (last leaf in layout order).
+    pub fn last_leaf(&self) -> Option<PaneId> {
+        self.root
+            .as_ref()
+            .and_then(|root| root.leaves().last().copied())
+    }
+
     pub fn tab_count(&self) -> usize {
         self.all_tabs().len() + self.popouts.iter().map(|p| p.tabs.len()).sum::<usize>()
     }
