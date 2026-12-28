@@ -11119,12 +11119,6 @@ impl JpdfApp {
         ensure_ai_right_dock_pane(workspace, next_pane_id, |id| ai_tabs.contains_key(&id))
     }
 
-    fn pane_is_ai_only(&self, pane: PaneId) -> bool {
-        self.workspace.pane(pane).is_some_and(|pane| {
-            !pane.tabs.is_empty() && pane.tabs.iter().all(|id| self.ai_tabs.contains_key(id))
-        })
-    }
-
     /// Insert an AI tab into the far-right AI dock pane: reuse it when the
     /// rightmost pane already holds only AI tabs, otherwise split the rightmost
     /// pane on the right so the chat always docks at the workspace's right edge.
@@ -11149,16 +11143,12 @@ impl JpdfApp {
     }
 
     /// Dock an AI tab at the far-right AI pane, moving it out of a pane shared
-    /// with PDF tabs (or an AI pane that isn't the rightmost one). Pop-out AI
-    /// tabs stay in their window.
+    /// with PDF tabs (or an AI pane that isn't the rightmost full-height dock).
+    /// Pop-out AI tabs stay in their window.
     fn ai_ensure_tab_in_own_pane(&mut self, tab_id: TabId) {
-        let Some(crate::workspace::TabLocation::Pane(pane)) = self.workspace.locate_tab(tab_id)
-        else {
+        let Some(crate::workspace::TabLocation::Pane(_)) = self.workspace.locate_tab(tab_id) else {
             return;
         };
-        if self.workspace.last_leaf() == Some(pane) && self.pane_is_ai_only(pane) {
-            return;
-        }
         let Some(dock) = self.ensure_ai_right_dock() else {
             return;
         };
@@ -20555,30 +20545,75 @@ fn apply_viewer_action_to_viewer(viewer: &mut Viewer, action: ViewerAction) {
     }
 }
 
-/// Ensure the main workspace's AI chat dock sits at the far right edge: reuse
-/// the last leaf pane when it already holds only AI tabs, otherwise split that
-/// rightmost pane to the right into a fresh pane from `next_pane_id`. AI tabs
-/// in any other AI-only pane are moved into the dock so there is a single AI
-/// pane at the right edge. Returns the dock pane.
+fn pane_holds_only_ai(workspace: &Workspace, pane: PaneId, is_ai: &impl Fn(TabId) -> bool) -> bool {
+    workspace
+        .pane(pane)
+        .is_some_and(|pane| !pane.tabs.is_empty() && pane.tabs.iter().all(|tab| is_ai(*tab)))
+}
+
+/// If the main layout's right edge is a full-height column of AI-only tabs
+/// (following only second children through horizontal splits), return its pane.
+fn right_edge_ai_dock(workspace: &Workspace, is_ai: &impl Fn(TabId) -> bool) -> Option<PaneId> {
+    let mut node = workspace.root.as_ref()?;
+    loop {
+        match node {
+            LayoutNode::Pane(pane) => {
+                return pane_holds_only_ai(workspace, *pane, is_ai).then_some(*pane);
+            }
+            LayoutNode::Split { axis, second, .. } => {
+                if *axis != SplitAxis::Horizontal {
+                    return None;
+                }
+                node = second;
+            }
+        }
+    }
+}
+
+/// Ensure the main workspace's AI chat dock spans the full right edge as a
+/// full-height column: reuse an existing right-edge AI-only column, otherwise
+/// wrap the whole layout in a horizontal split with a new pane from
+/// `next_pane_id` on the far right. The new dock keeps the width of an existing
+/// AI-only pane being relocated, or takes half the rightmost pane's width when
+/// created fresh. AI tabs in any other AI-only pane are moved into the dock so
+/// those panes collapse. Returns the dock pane.
 fn ensure_ai_right_dock_pane(
     workspace: &mut Workspace,
     next_pane_id: &mut PaneId,
     is_ai: impl Fn(TabId) -> bool,
 ) -> Option<PaneId> {
-    let rightmost = workspace.last_leaf()?;
-    let ai_only = |pane: &Pane| !pane.tabs.is_empty() && pane.tabs.iter().all(|tab| is_ai(*tab));
-    let dock = if workspace.pane(rightmost).is_some_and(ai_only) {
-        rightmost
+    let dock = if let Some(dock) = right_edge_ai_dock(workspace, &is_ai) {
+        dock
     } else {
+        let existing_ai_pane = workspace
+            .all_tabs()
+            .into_iter()
+            .filter(|tab| is_ai(*tab))
+            .filter_map(|tab| workspace.pane_for_tab(tab))
+            .find(|pane| pane_holds_only_ai(workspace, *pane, &is_ai));
+        let existing_width = existing_ai_pane
+            .and_then(|pane| workspace.pane_width_fraction(pane))
+            .filter(|width| *width < 0.9);
+        let dock_width = existing_width.unwrap_or_else(|| {
+            workspace
+                .last_leaf()
+                .and_then(|pane| workspace.pane_width_fraction(pane))
+                .map(|width| width * 0.5)
+                .unwrap_or(0.5)
+        });
         let new_pane = *next_pane_id;
-        workspace.split_pane(rightmost, DropZone::Right, new_pane)?;
+        if !workspace.wrap_root_with_right_pane(new_pane, 1.0 - dock_width) {
+            return None;
+        }
         *next_pane_id += 1;
         new_pane
     };
     let strays: Vec<TabId> = workspace
         .panes
         .iter()
-        .filter(|(id, pane)| **id != dock && ai_only(pane))
+        .filter(|(id, pane)| {
+            **id != dock && !pane.tabs.is_empty() && pane.tabs.iter().all(|tab| is_ai(*tab))
+        })
         .flat_map(|(_, pane)| pane.tabs.iter().copied())
         .collect();
     for tab in strays {
@@ -27186,6 +27221,14 @@ mod tests {
         assert!(ws.add_tab(dock, 99, None));
         assert_eq!(ws.all_tabs(), vec![10, 20, 99]);
         assert_eq!(ws.last_leaf(), Some(3));
+        let layout = ws.layout(
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 600.0)),
+            0.0,
+        );
+        let ai = layout.pane_rect(3).unwrap();
+        assert!((ai.min.x - 750.0).abs() < 0.5, "{ai:?}");
+        assert!((ai.max.x - 1000.0).abs() < 0.5);
+        assert!(ai.min.y.abs() < 0.5 && (ai.max.y - 600.0).abs() < 0.5);
 
         // An AI-only pane that isn't rightmost is moved to the far right and
         // the old AI pane collapses.
@@ -27257,6 +27300,80 @@ mod tests {
         assert_eq!(ws.pane_for_tab(99), Some(3));
         assert_eq!(ws.active_pane(), Some(1));
         assert_eq!(ws.active_tab(), Some(10));
+        assert!(!normalize_ai_dock_in_workspace(
+            &mut ws,
+            &mut next_pane_id,
+            is_ai
+        ));
+    }
+
+    #[test]
+    fn ai_chat_docks_as_a_full_height_right_column_in_nested_layouts() {
+        let is_ai = |tab: TabId| tab >= 90;
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 600.0));
+        // left PDF | right column (top PDF / bottom PDF), bottom pane active.
+        let mut ws = Workspace::new();
+        ws.set_root_pane(1, 10);
+        ws.split_pane(1, DropZone::Right, 2).unwrap();
+        ws.add_tab(2, 20, None);
+        ws.split_pane(2, DropZone::Bottom, 3).unwrap();
+        ws.add_tab(3, 30, None);
+        ws.set_active_pane(3);
+        let mut next_pane_id = 4;
+        let dock = ensure_ai_right_dock_pane(&mut ws, &mut next_pane_id, is_ai).unwrap();
+        assert_eq!(dock, 4);
+        assert!(ws.add_tab(dock, 99, None));
+        assert_eq!(ws.all_tabs(), vec![10, 20, 30, 99]);
+        let layout = ws.layout(rect, 0.0);
+        let ai = layout.pane_rect(4).unwrap();
+        assert!((ai.min.x - 750.0).abs() < 0.5, "{ai:?}");
+        assert!((ai.max.x - 1000.0).abs() < 0.5);
+        assert!(
+            ai.min.y.abs() < 0.5 && (ai.max.y - 600.0).abs() < 0.5,
+            "AI dock spans the full workspace height: {ai:?}"
+        );
+        let top = layout.pane_rect(2).unwrap();
+        let bottom = layout.pane_rect(3).unwrap();
+        assert!(top.max.x <= ai.min.x + 0.5);
+        assert!(bottom.max.x <= ai.min.x + 0.5);
+    }
+
+    #[test]
+    fn normalize_ai_dock_lifts_a_bottom_row_ai_pane_to_full_height() {
+        let is_ai = |tab: TabId| tab >= 90;
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 600.0));
+        // Legacy nested layout: left PDF | (top PDF / (bottom PDF | AI)).
+        let mut ws = Workspace::new();
+        ws.set_root_pane(1, 10);
+        ws.split_pane(1, DropZone::Right, 2).unwrap();
+        ws.add_tab(2, 20, None);
+        ws.split_pane(2, DropZone::Bottom, 3).unwrap();
+        ws.add_tab(3, 30, None);
+        ws.split_pane(3, DropZone::Right, 4).unwrap();
+        ws.add_tab(4, 99, None);
+        ws.set_active_tab(4, 99);
+        let mut next_pane_id = 5;
+        assert!(normalize_ai_dock_in_workspace(
+            &mut ws,
+            &mut next_pane_id,
+            is_ai
+        ));
+        assert_eq!(next_pane_id, 6);
+        assert_eq!(ws.all_tabs(), vec![10, 20, 30, 99]);
+        assert_eq!(ws.pane_for_tab(99), Some(5));
+        assert_eq!(ws.active_pane(), Some(5));
+        assert_eq!(ws.active_tab(), Some(99));
+        let layout = ws.layout(rect, 0.0);
+        let ai = layout.pane_rect(5).unwrap();
+        assert!((ai.min.x - 750.0).abs() < 0.5, "{ai:?}");
+        assert!((ai.max.x - 1000.0).abs() < 0.5);
+        assert!(
+            ai.min.y.abs() < 0.5 && (ai.max.y - 600.0).abs() < 0.5,
+            "relocated AI dock spans the full workspace height: {ai:?}"
+        );
+        let top = layout.pane_rect(2).unwrap();
+        assert!(top.max.x <= ai.min.x + 0.5);
+        // Already docked at the right edge: no further change.
         assert!(!normalize_ai_dock_in_workspace(
             &mut ws,
             &mut next_pane_id,

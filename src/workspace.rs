@@ -443,6 +443,51 @@ impl Workspace {
             .and_then(|root| root.leaves().last().copied())
     }
 
+    /// Fraction of the main workspace width occupied by `pane` in the layout.
+    pub fn pane_width_fraction(&self, pane: PaneId) -> Option<f32> {
+        fn walk(node: &LayoutNode, target: PaneId) -> Option<f32> {
+            match node {
+                LayoutNode::Pane(id) => (*id == target).then_some(1.0),
+                LayoutNode::Split {
+                    axis,
+                    ratio,
+                    first,
+                    second,
+                } => {
+                    let ratio = ratio.clamp(MIN_RATIO, MAX_RATIO);
+                    match axis {
+                        SplitAxis::Horizontal => walk(first, target)
+                            .map(|width| width * ratio)
+                            .or_else(|| walk(second, target).map(|width| width * (1.0 - ratio))),
+                        SplitAxis::Vertical => walk(first, target).or_else(|| walk(second, target)),
+                    }
+                }
+            }
+        }
+        self.root.as_ref().and_then(|root| walk(root, pane))
+    }
+
+    /// Wrap the whole main layout in a horizontal split with a new full-height
+    /// pane on the far right. `ratio` is the existing layout's share of the
+    /// width; the new right pane takes the rest.
+    pub fn wrap_root_with_right_pane(&mut self, new_pane: PaneId, ratio: f32) -> bool {
+        if self.panes.contains_key(&new_pane) {
+            return false;
+        }
+        let Some(root) = self.root.take() else {
+            return false;
+        };
+        self.panes.insert(new_pane, Pane::new(new_pane));
+        self.root = Some(LayoutNode::Split {
+            axis: SplitAxis::Horizontal,
+            ratio: ratio.clamp(MIN_RATIO, MAX_RATIO),
+            first: Box::new(root),
+            second: Box::new(LayoutNode::Pane(new_pane)),
+        });
+        self.active_pane = Some(new_pane);
+        true
+    }
+
     pub fn tab_count(&self) -> usize {
         self.all_tabs().len() + self.popouts.iter().map(|p| p.tabs.len()).sum::<usize>()
     }

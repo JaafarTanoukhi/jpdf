@@ -329,11 +329,12 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 - The assistant answers the user's question first, then can teach richly with
   structured headings, worked reasoning, analogies, examples and visuals.
 - A native AI chat tab opens from the rail chat button, `C`, the selection bar
-  **Ask AI**, or the **Ask** region tool `R` in a single docked AI pane at the
-  far right edge of the workspace (not as a tab inside a PDF's pane and never
-  between PDF panes; saved layouts with a middle AI pane or AI tabs sharing a PDF
-  pane are docked right on restore); AI tabs can still be split or popped out,
-  and open tabs/conversations restore with the workspace.
+  **Ask AI**, or the **Ask** region tool `R` in a single full-height docked AI
+  column spanning the far right edge of the workspace (not as a tab inside a
+  PDF's pane, never between PDF panes, and never limited to a sub-row of a nested
+  split; saved layouts with a middle, nested or mixed AI pane are docked right on
+  restore); AI tabs can still be split or popped out, and open
+  tabs/conversations restore with the workspace.
   While an AI tab is active, the top bar shows the conversation title, undo/redo,
   AI text zoom (`− 100% +`, 60%–250%, `Ctrl`+`+`/`-`/`0`, `Ctrl`+wheel, persisted
   per tab) and full screen, with no page navigator or Marks; the status bar shows

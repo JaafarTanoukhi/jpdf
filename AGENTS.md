@@ -451,17 +451,24 @@ while a response is running). The tab-strip
 tab right after the source tab in the same pane (new conversation/session id,
 default model/effort, empty history/composer; tooltip "Start a new chat"), not
 a duplicate. Only restored duplicate saved tabs share a conversation id.
-Opening via those AI tools puts the AI tab in a single AI chat dock at the
-**far right edge** of the main workspace rather than in the active PDF pane or
-in the middle between PDF panes: `ensure_ai_right_dock_pane` reuses the last
-leaf pane (`Workspace::last_leaf`) when it already holds only AI tabs, otherwise
-splits that rightmost pane on its right 50/50 into a fresh pane, and moves AI
-tabs from any other AI-only pane into the dock so those panes collapse. An
-existing AI tab still sharing a pane with PDF tabs moves into the right dock
-(`ai_ensure_tab_in_own_pane`); the pane tab-strip `+` on a main-workspace AI tab
-also docks the source first and inserts the new tab after it in the dock.
-Restored workspaces are normalized through `normalize_ai_dock_in_workspace` so
-old middle-AI-pane or mixed layouts dock right without losing the active tab
+Opening via those AI tools puts the AI tab in a single **full-height AI chat
+dock spanning the far right edge** of the main workspace (never the active PDF
+pane, never between PDF panes, and never only inside one row/column of a nested
+split): `ensure_ai_right_dock_pane` reuses an existing right-edge AI-only column
+(a leaf reached by following only `second` children through horizontal splits),
+otherwise wraps the whole layout (`Workspace::wrap_root_with_right_pane`: new
+horizontal root split with the entire old workspace as `first`) into a fresh
+pane from `next_pane_id`. The relocated/new dock keeps the width of an existing
+AI-only pane being moved (unless it spans nearly the full width) or takes half
+of the rightmost pane's width (`Workspace::pane_width_fraction`) when created
+fresh, so the dock spans full height at roughly the same width. AI tabs from any
+other AI-only pane move into the dock so those panes collapse. An existing AI
+tab sharing a pane with PDF tabs or sitting in a nested/vertical sub-split moves
+into the right dock (`ai_ensure_tab_in_own_pane`); the pane tab-strip `+` on a
+main-workspace AI tab also docks the source first and inserts the new tab after
+it in the dock. Restored workspaces are normalized through
+`normalize_ai_dock_in_workspace` so old middle-AI-pane, bottom-row or mixed
+layouts become a full-height right column without losing the active tab
 (pop-out AI tabs stay in their pop-out windows). PDF-active panes keep the Open
 PDF in new tab picker, and pop-out AI strips hide `+`. There is no new-chat `+` near the model or in the composer; New chat
 lives at the bottom of the conversations popover and the tab-strip `+` on an AI
