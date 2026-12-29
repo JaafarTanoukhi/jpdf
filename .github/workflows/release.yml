@@ -152,36 +152,79 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          $tag = "v$env:RELEASE_VERSION"
+          git fetch --tags origin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $remoteTag = git ls-remote --tags origin "refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git add Cargo.toml Cargo.lock RELEASE_NOTES.md
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git diff --cached --quiet
-          if ($LASTEXITCODE -eq 1) {
-            git commit -m "chore: release v$env:RELEASE_VERSION"
+          if ($remoteTag) {
+            # An earlier publish attempt pushed the tag but failed while
+            # uploading release assets. Resume with the exact same artifacts.
+            git diff --cached --quiet "$tag^{commit}" -- Cargo.toml Cargo.lock RELEASE_NOTES.md
+            if ($LASTEXITCODE -ne 0) {
+              throw "Tag $tag already exists with different release files."
+            }
+            git switch -C release "$tag^{commit}"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } elseif ($LASTEXITCODE -ne 0) {
-            exit $LASTEXITCODE
+            git fetch origin master
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git switch -C master origin/master
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git merge-base --is-ancestor "$tag^{commit}" HEAD
+            if ($LASTEXITCODE -eq 1) {
+              git merge --no-edit release
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } elseif ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+            }
+            git switch release
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git push --atomic origin release master
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            git diff --cached --quiet
+            if ($LASTEXITCODE -eq 1) {
+              git commit -m "chore: release $tag"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } elseif ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+            }
+            git tag $tag
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git fetch origin master
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git switch -C master origin/master
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git merge --no-edit release
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git switch release
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git push --atomic origin release master $tag
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          git tag "v$env:RELEASE_VERSION"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git fetch origin master
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git switch -C master origin/master
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git merge --no-edit release
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git switch release
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git push --atomic origin release master "v$env:RELEASE_VERSION"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Publish release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ needs.build.outputs.version }}
         run: |
+          $tag = "v$env:RELEASE_VERSION"
           $assets = @("dist\jpdf.exe", "dist\jpdf-setup-$env:RELEASE_VERSION.exe")
           $patches = Get-ChildItem -LiteralPath 'dist' -Filter 'jpdf-patch-*.bin' -ErrorAction SilentlyContinue
           if ($patches) { $assets += $patches.FullName }
-          $ghArgs = @("release", "create", "v$env:RELEASE_VERSION") + $assets + @("--verify-tag", "--title", "jpdf v$env:RELEASE_VERSION", "--notes-file", "RELEASE_NOTES.md", "--latest")
-          & gh @ghArgs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            # Resume a release whose earlier asset upload failed.
+            $uploadArgs = @("release", "upload", $tag) + $assets + @("--clobber")
+            & gh @uploadArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $editArgs = @("release", "edit", $tag, "--title", "jpdf $tag", "--notes-file", "RELEASE_NOTES.md", "--latest")
+            & gh @editArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            $ghArgs = @("release", "create", $tag) + $assets + @("--verify-tag", "--title", "jpdf $tag", "--notes-file", "RELEASE_NOTES.md", "--latest")
+            & gh @ghArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

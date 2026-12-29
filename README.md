@@ -69,6 +69,9 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   folder, Import, grouping, reorder) are disabled by default and greyed with a
   hover hint until Settings → Library → **Allow changes inside folder shortcuts**
   is enabled; removing the shortcut card itself always only removes the `.lnk`.
+- Moving, renaming or grouping books and folders—or changing the Library
+  folder with content moved—keeps marks, progress, views, conversations and
+  saved layouts attached to each book.
 - All books lists every PDF recursively sorted by name; right-click there to
   switch back to folder view. Import PDFs/folders with a file picker that
   accepts several PDFs at once (each imported in one step) and a quick **Add

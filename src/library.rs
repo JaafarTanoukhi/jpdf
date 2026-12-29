@@ -202,11 +202,14 @@ pub fn write_library_root_marker(root: &Path) {
 /// Move everything inside `old_root` into `new_root` (used when changing the
 /// Library folder with "Move current content" checked). Falls back to
 /// copy+delete across volumes and renames conflicts uniquely.
-pub fn move_library_contents(old_root: &Path, new_root: &Path) -> Result<(), String> {
+pub fn move_library_contents(
+    old_root: &Path,
+    new_root: &Path,
+) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let old_abs = absolute(old_root);
     let new_abs = absolute(new_root);
     if same_path(&old_abs, &new_abs) {
-        return Ok(());
+        return Ok(Vec::new());
     }
     // Compare lexically-normalized absolute paths: canonicalizing the existing
     // folder but not the new one could turn a short (8.3) path into its long
@@ -215,41 +218,90 @@ pub fn move_library_contents(old_root: &Path, new_root: &Path) -> Result<(), Str
     if path_is_within(&new_abs, &old_abs) || path_is_within(&old_abs, &new_abs) {
         return Err("Choose a folder outside the current Library folder.".to_string());
     }
+    let created_new = !new_abs.exists();
     std::fs::create_dir_all(&new_abs)
         .map_err(|error| format!("Couldn't create {}: {error}", new_abs.display()))?;
     let read = match std::fs::read_dir(&old_abs) {
         Ok(read) => read,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(format!("Couldn't read {}: {error}", old_abs.display())),
     };
+    let mut moves: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
     for item in read {
-        let item = item.map_err(|error| format!("Couldn't read {}: {error}", old_abs.display()))?;
+        let finish = |moves: &mut Vec<(PathBuf, PathBuf, bool)>, error: String| {
+            for (src, dest, is_dir) in moves.drain(..).rev() {
+                let _ = move_path(&dest, &src, is_dir);
+            }
+            let _ = std::fs::remove_dir(&old_abs);
+            if created_new {
+                let _ = std::fs::remove_dir(&new_abs);
+            }
+            Err(error)
+        };
+        let item = match item {
+            Ok(item) => item,
+            Err(error) => {
+                return finish(
+                    &mut moves,
+                    format!("Couldn't read {}: {error}", old_abs.display()),
+                );
+            }
+        };
         let src = item.path();
         let name = item.file_name().to_string_lossy().to_string();
-        let is_dir = item
-            .file_type()
-            .map(|kind| kind.is_dir())
-            .unwrap_or_else(|_| src.is_dir());
+        let file_type = match item.file_type() {
+            Ok(kind) => kind,
+            Err(error) => {
+                return finish(
+                    &mut moves,
+                    format!("Couldn't inspect {}: {error}", src.display()),
+                );
+            }
+        };
+        if file_type.is_symlink() {
+            return finish(
+                &mut moves,
+                format!(
+                    "Couldn't move {}: symbolic links aren't supported.",
+                    src.display()
+                ),
+            );
+        }
+        let is_dir = file_type.is_dir();
         let mut dest = new_abs.join(&name);
         if dest.exists() {
             dest = unique_child(&new_abs, &name, is_dir);
         }
-        move_path(&src, &dest, is_dir)
-            .map_err(|error| format!("Couldn't move {}: {error}", src.display()))?;
+        if let Err(error) = move_path(&src, &dest, is_dir) {
+            return finish(
+                &mut moves,
+                format!("Couldn't move {}: {error}", src.display()),
+            );
+        }
+        moves.push((src, dest, is_dir));
     }
     let _ = std::fs::remove_dir(&old_abs);
-    Ok(())
+    Ok(moves
+        .into_iter()
+        .map(|(src, dest, _)| (src, dest))
+        .collect())
 }
 
 fn move_path(src: &Path, dest: &Path, is_dir: bool) -> Result<(), String> {
     match std::fs::rename(src, dest) {
         Ok(()) => Ok(()),
         Err(_) if is_dir => {
-            copy_tree(src, dest)?;
+            if let Err(error) = copy_tree(src, dest) {
+                let _ = std::fs::remove_dir_all(dest);
+                return Err(error);
+            }
             std::fs::remove_dir_all(src).map_err(|error| error.to_string())
         }
         Err(_) => {
-            std::fs::copy(src, dest).map_err(|error| error.to_string())?;
+            if let Err(error) = std::fs::copy(src, dest) {
+                let _ = std::fs::remove_file(dest);
+                return Err(error.to_string());
+            }
             std::fs::remove_file(src).map_err(|error| error.to_string())
         }
     }
@@ -315,7 +367,7 @@ pub fn is_pdf(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
 }
 
-fn is_lnk(path: &Path) -> bool {
+pub fn is_lnk(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
@@ -690,12 +742,17 @@ pub fn move_entry_into(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
         return Ok(dest);
     }
     if is_dir {
-        copy_tree(src, &dest)?;
+        if let Err(error) = copy_tree(src, &dest) {
+            let _ = std::fs::remove_dir_all(&dest);
+            return Err(error);
+        }
         std::fs::remove_dir_all(src)
             .map_err(|error| format!("Couldn't move {}: {error}", src.display()))?;
     } else {
-        std::fs::copy(src, &dest)
-            .map_err(|error| format!("Couldn't move {}: {error}", src.display()))?;
+        if let Err(error) = std::fs::copy(src, &dest) {
+            let _ = std::fs::remove_file(&dest);
+            return Err(format!("Couldn't move {}: {error}", src.display()));
+        }
         std::fs::remove_file(src)
             .map_err(|error| format!("Couldn't move {}: {error}", src.display()))?;
     }
@@ -816,7 +873,10 @@ pub fn copy_folder_into(src_dir: &Path, dest_dir: &Path) -> Result<PathBuf, Stri
         .map(|n| n.to_string_lossy().to_string())
         .ok_or_else(|| "The folder has no name.".to_string())?;
     let dest = unique_child(dest_dir, &name, true);
-    copy_tree(src_dir, &dest)?;
+    if let Err(error) = copy_tree(src_dir, &dest) {
+        let _ = std::fs::remove_dir_all(&dest);
+        return Err(error);
+    }
     Ok(dest)
 }
 
@@ -833,14 +893,25 @@ fn copy_tree(src: &Path, dest: &Path) -> Result<(), String> {
         let item = item.map_err(|error| format!("Couldn't read {}: {error}", src.display()))?;
         let path = item.path();
         let target = dest.join(item.file_name());
-        let Ok(kind) = item.file_type() else {
-            continue;
-        };
+        let kind = item
+            .file_type()
+            .map_err(|error| format!("Couldn't inspect {}: {error}", path.display()))?;
+        if kind.is_symlink() {
+            return Err(format!(
+                "Couldn't copy {}: symbolic links aren't supported.",
+                path.display()
+            ));
+        }
         if kind.is_dir() {
             copy_tree(&path, &target)?;
         } else if kind.is_file() {
             std::fs::copy(&path, &target)
                 .map_err(|error| format!("Couldn't copy {}: {error}", path.display()))?;
+        } else {
+            return Err(format!(
+                "Couldn't copy {}: unsupported file type.",
+                path.display()
+            ));
         }
     }
     Ok(())
@@ -1438,9 +1509,20 @@ mod tests {
         std::fs::write(old_root.join("Course").join("Week 1").join("B.pdf"), b"b").unwrap();
 
         assert!(move_library_contents(&old_root, &old_root.join("Nested")).is_err());
-        move_library_contents(&old_root, &new_root).unwrap();
+        // Existing destination names get a unique mapping that callers can use
+        // to rewrite paths without merging unrelated PDFs.
+        std::fs::create_dir_all(&new_root).unwrap();
+        std::fs::write(new_root.join("A.pdf"), b"existing").unwrap();
+        let moves = move_library_contents(&old_root, &new_root).unwrap();
+        let moved_a = moves
+            .iter()
+            .find(|(old, _)| old.file_name().is_some_and(|name| name == "A.pdf"))
+            .map(|(_, new)| new.clone())
+            .unwrap();
+        assert_eq!(moved_a.file_name().unwrap(), "A (2).pdf");
         assert!(!old_root.exists());
-        assert_eq!(std::fs::read(new_root.join("A.pdf")).unwrap(), b"a");
+        assert_eq!(std::fs::read(new_root.join("A.pdf")).unwrap(), b"existing");
+        assert_eq!(std::fs::read(&moved_a).unwrap(), b"a");
         assert_eq!(
             std::fs::read(new_root.join("Course").join("Week 1").join("B.pdf")).unwrap(),
             b"b"

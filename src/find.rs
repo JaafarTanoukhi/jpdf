@@ -58,6 +58,185 @@ pub struct FindMatchRef {
     pub local: usize,
 }
 
+/// Compact match index: per-tab, per-unit counts instead of one struct per
+/// occurrence. A single-character query over a long book no longer allocates
+/// millions of match entries.
+#[derive(Clone, Debug)]
+pub struct FindMatchGroup {
+    tab: TabId,
+    counts: FindMatchCounts,
+}
+
+#[derive(Clone, Debug)]
+enum FindMatchCounts {
+    Pdf(Vec<usize>),
+    Ai(Vec<(usize, usize)>),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FindMatchIndex {
+    groups: Vec<FindMatchGroup>,
+    total: usize,
+}
+
+impl FindMatchIndex {
+    pub fn push_pdf(&mut self, tab: TabId, counts: Vec<usize>) {
+        self.total += counts.iter().sum::<usize>();
+        self.groups.push(FindMatchGroup {
+            tab,
+            counts: FindMatchCounts::Pdf(counts),
+        });
+    }
+
+    pub fn push_ai(&mut self, tab: TabId, counts: Vec<(usize, usize)>) {
+        self.total += counts.iter().map(|(_, count)| count).sum::<usize>();
+        self.groups.push(FindMatchGroup {
+            tab,
+            counts: FindMatchCounts::Ai(counts),
+        });
+    }
+
+    pub fn update_pdf_count(&mut self, tab: TabId, unit: usize, count: usize) -> bool {
+        let Some(group) = self.groups.iter_mut().find(|group| group.tab == tab) else {
+            return false;
+        };
+        let FindMatchCounts::Pdf(counts) = &mut group.counts else {
+            return false;
+        };
+        let Some(slot) = counts.get_mut(unit) else {
+            return false;
+        };
+        if *slot == count {
+            return false;
+        }
+        self.total = self.total.saturating_sub(*slot).saturating_add(count);
+        *slot = count;
+        true
+    }
+
+    pub fn len(&self) -> usize {
+        self.total
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.groups.clear();
+        self.total = 0;
+    }
+
+    pub fn get(&self, mut index: usize) -> Option<FindMatchRef> {
+        if index >= self.total {
+            return None;
+        }
+        for group in &self.groups {
+            match &group.counts {
+                FindMatchCounts::Pdf(counts) => {
+                    for (unit, &count) in counts.iter().enumerate() {
+                        if index < count {
+                            return Some(FindMatchRef {
+                                tab: group.tab,
+                                unit,
+                                local: index,
+                            });
+                        }
+                        index -= count;
+                    }
+                }
+                FindMatchCounts::Ai(counts) => {
+                    for &(unit, count) in counts {
+                        if index < count {
+                            return Some(FindMatchRef {
+                                tab: group.tab,
+                                unit,
+                                local: index,
+                            });
+                        }
+                        index -= count;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn position_of(&self, target: &FindMatchRef) -> Option<usize> {
+        let mut offset = 0;
+        for group in &self.groups {
+            match &group.counts {
+                FindMatchCounts::Pdf(counts) => {
+                    if group.tab == target.tab
+                        && target.unit < counts.len()
+                        && target.local < counts[target.unit]
+                    {
+                        return Some(
+                            offset + counts[..target.unit].iter().sum::<usize>() + target.local,
+                        );
+                    }
+                    offset += counts.iter().sum::<usize>();
+                }
+                FindMatchCounts::Ai(counts) => {
+                    if group.tab == target.tab {
+                        for &(unit, count) in counts {
+                            if unit == target.unit && target.local < count {
+                                return Some(offset + target.local);
+                            }
+                            offset += count;
+                        }
+                    } else {
+                        offset += counts.iter().map(|(_, count)| count).sum::<usize>();
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub fn from_refs(refs: &[FindMatchRef]) -> Self {
+        let mut index = FindMatchIndex::default();
+        for found in refs {
+            if let Some(group) = index.groups.iter_mut().find(|group| group.tab == found.tab) {
+                match &mut group.counts {
+                    FindMatchCounts::Pdf(counts) => {
+                        if counts.len() <= found.unit {
+                            counts.resize(found.unit + 1, 0);
+                        }
+                        counts[found.unit] = counts[found.unit].max(found.local + 1);
+                    }
+                    FindMatchCounts::Ai(counts) => {
+                        if !counts.iter().any(|(unit, _)| *unit == found.unit) {
+                            counts.push((found.unit, found.local + 1));
+                        }
+                    }
+                }
+            } else if refs.len() == 1 || found.unit == 0 {
+                index.push_pdf(found.tab, vec![found.local + 1]);
+            } else {
+                index.push_pdf(found.tab, vec![0; found.unit + 1]);
+                if let Some(group) = index.groups.last_mut()
+                    && let FindMatchCounts::Pdf(counts) = &mut group.counts
+                {
+                    counts[found.unit] = found.local + 1;
+                }
+            }
+            index.total = index.total.max(found.local + 1);
+        }
+        // Recompute totals from the groups so multi-unit fixtures are exact.
+        index.total = index
+            .groups
+            .iter()
+            .map(|group| match &group.counts {
+                FindMatchCounts::Pdf(counts) => counts.iter().sum::<usize>(),
+                FindMatchCounts::Ai(counts) => counts.iter().map(|(_, c)| c).sum::<usize>(),
+            })
+            .sum();
+        index
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PdfPageFind {
     /// Lowercased whitespace-collapsed search text once extracted.
@@ -196,7 +375,7 @@ pub struct FindState {
     pub input_focused: bool,
     pub current: usize,
     pub current_ref: Option<FindMatchRef>,
-    pub matches: Vec<FindMatchRef>,
+    pub matches: FindMatchIndex,
     pub targets: Vec<TabId>,
     pub target_hint: FindHintKind,
     pub corpora: HashMap<u64, PdfCorpus>,
@@ -267,7 +446,7 @@ impl FindState {
         let len = self.matches.len() as isize;
         let next = (self.current as isize + delta).rem_euclid(len) as usize;
         self.current = next;
-        self.current_ref = Some(self.matches[next].clone());
+        self.current_ref = self.matches.get(next);
         self.reveal = self.current_ref.clone();
     }
 
@@ -315,15 +494,15 @@ impl FindState {
             self.reveal = None;
             return;
         }
-        if let Some(current) = self.current_ref.clone()
-            && let Some(position) = self.matches.iter().position(|found| *found == current)
+        if let Some(current) = &self.current_ref
+            && let Some(position) = self.matches.position_of(current)
         {
             self.current = position;
             return;
         }
         self.current = 0;
-        self.current_ref = Some(self.matches[0].clone());
-        self.reveal = Some(self.matches[0].clone());
+        self.current_ref = self.matches.get(0);
+        self.reveal = self.current_ref.clone();
     }
 }
 
@@ -611,7 +790,7 @@ mod tests {
             let mut state = FindState {
                 open: true,
                 normalized_query: "needle".to_string(),
-                matches: vec![
+                matches: FindMatchIndex::from_refs(&[
                     FindMatchRef {
                         tab: 1,
                         unit: 0,
@@ -622,7 +801,7 @@ mod tests {
                         unit: 1,
                         local: 0,
                     },
-                ],
+                ]),
                 ..Default::default()
             };
             state.fix_current();
@@ -686,11 +865,33 @@ mod tests {
     }
 
     #[test]
+    fn compact_match_index_resolves_units_and_keeps_memory_bounded() {
+        let counts = vec![500usize; 2_000];
+        let mut index = FindMatchIndex::default();
+        index.push_pdf(7, counts);
+        assert_eq!(index.len(), 1_000_000);
+        let first = index.get(500).unwrap();
+        assert_eq!((first.tab, first.unit, first.local), (7, 1, 0));
+        let last = index.get(999_999).unwrap();
+        assert_eq!((last.tab, last.unit, last.local), (7, 1999, 499));
+        assert!(index.get(1_000_000).is_none());
+        assert_eq!(index.position_of(&last), Some(999_999));
+        assert!(index.update_pdf_count(7, 1, 2));
+        assert_eq!(index.len(), 999_502);
+        assert_eq!(index.get(500).unwrap().local, 0);
+        // Counts only, not one struct per occurrence.
+        match &index.groups[0].counts {
+            FindMatchCounts::Pdf(counts) => assert_eq!(counts.len(), 2_000),
+            FindMatchCounts::Ai(_) => panic!("expected PDF counts"),
+        }
+    }
+
+    #[test]
     fn stepping_wraps_and_reveals_current_match() {
         let mut state = FindState {
             open: true,
             normalized_query: "x".to_string(),
-            matches: vec![
+            matches: FindMatchIndex::from_refs(&[
                 FindMatchRef {
                     tab: 1,
                     unit: 0,
@@ -701,7 +902,7 @@ mod tests {
                     unit: 0,
                     local: 1,
                 },
-            ],
+            ]),
             ..Default::default()
         };
         state.fix_current();

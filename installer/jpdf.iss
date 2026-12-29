@@ -244,6 +244,59 @@ begin
   end;
 end;
 
+function NormalizePath(const Value: String): String;
+begin
+  Result := Lowercase(RemoveQuotes(Trim(Value)));
+  while (Length(Result) > 3) and (Result[Length(Result)] = '\') do
+    Delete(Result, Length(Result), 1);
+end;
+
+procedure DeleteTreeExcept(const Dir, Keep: String);
+var
+  FindRec: TFindRec;
+  Full, NormFull: String;
+begin
+  if FindFirst(AddBackslash(Dir) + '*', FindRec) then
+  begin
+    try
+      repeat
+        if (FindRec.Name <> '.') and (FindRec.Name <> '..') then
+        begin
+          Full := AddBackslash(Dir) + FindRec.Name;
+          NormFull := NormalizePath(Full);
+          if (NormFull <> Keep) and (Pos(Keep + '\', NormFull) <> 1) then
+          begin
+            if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
+            begin
+              DeleteTreeExcept(Full, Keep);
+              RemoveDir(Full);
+            end
+            else
+              DeleteFile(Full);
+          end;
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+end;
+
+procedure DeleteAppDataSafely(const DataDir, KeepLibrary: String);
+var
+  Parent, Keep: String;
+begin
+  Parent := NormalizePath(DataDir);
+  Keep := NormalizePath(KeepLibrary);
+  // A Library equal to app data wins over app-data deletion. Otherwise the
+  // entire Library subtree is preserved, even when nested inside app data.
+  if Parent <> Keep then
+  begin
+    DeleteTreeExcept(DataDir, Keep);
+    RemoveDir(DataDir);
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   // Silent uninstalls skip InitializeUninstall's dialog, leaving both flags
@@ -251,7 +304,7 @@ begin
   if CurUninstallStep = usUninstall then
   begin
     if RemoveAppData then
-      DelTree(ExpandConstant('{userappdata}\jpdf'), True, True, True);
+      DeleteAppDataSafely(ExpandConstant('{userappdata}\jpdf'), LibraryFolderToDelete);
     if RemoveLibraryFolder and (Length(LibraryFolderToDelete) > 3) then
       DelTree(LibraryFolderToDelete, True, True, True);
   end;

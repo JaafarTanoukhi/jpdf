@@ -28,6 +28,13 @@ pub enum SaveStatus {
 /// Shared mark history binding routed from the document into the app timeline.
 type SharedHistory = Option<(Rc<RefCell<History>>, Weak<RefCell<Document>>)>;
 
+/// Marks plus their unconfirmed AI status; undo must not confirm pending marks.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MarksSnapshot {
+    pub annotations: Vec<Annotation>,
+    pending_ai_marks: HashSet<String>,
+}
+
 pub struct CachedTexture {
     pub handle: TextureHandle,
     pub bytes: usize,
@@ -59,6 +66,7 @@ pub struct Document {
     textures: HashMap<RenderKey, CachedTexture>,
     texture_clock: u64,
     texture_bytes: usize,
+    cache_budget_bytes: usize,
     failed_pages: HashMap<RenderKey, String>,
     text_pages: HashMap<usize, Arc<TextPage>>,
     /// Insertion order of `text_pages` for evicting the oldest layers.
@@ -101,6 +109,7 @@ impl Document {
             textures: HashMap::new(),
             texture_clock: 0,
             texture_bytes: 0,
+            cache_budget_bytes: 256 * 1024 * 1024,
             failed_pages: HashMap::new(),
             text_pages: HashMap::new(),
             text_order: VecDeque::new(),
@@ -164,40 +173,57 @@ impl Document {
         self.shared_history = Some((history, weak));
     }
 
-    pub fn snapshot(&self) -> Vec<Annotation> {
-        self.annotations.clone()
+    pub fn snapshot(&self) -> MarksSnapshot {
+        MarksSnapshot {
+            annotations: self.annotations.clone(),
+            pending_ai_marks: self.pending_ai_marks.clone(),
+        }
     }
 
-    pub fn push_undo(&mut self, previous: Vec<Annotation>) {
+    pub fn push_undo(&mut self, previous: MarksSnapshot) {
         if let Some((history, weak)) = &self.shared_history {
-            history.borrow_mut().record_marks(weak.clone(), previous);
+            history
+                .borrow_mut()
+                .record_marks(weak.clone(), self.path.clone(), previous);
         }
     }
 
     pub fn record_history(&mut self) {
-        let snapshot = self.annotations.clone();
+        let snapshot = self.snapshot();
         self.push_undo(snapshot);
     }
 
-    /// Replace the annotations for an app-history undo/redo step, marking
-    /// every affected page dirty. Returns the previous annotations.
-    pub fn replace_annotations_for_history(
-        &mut self,
-        annotations: Vec<Annotation>,
-    ) -> Vec<Annotation> {
-        let current = std::mem::replace(&mut self.annotations, annotations);
-        self.after_history_change(&current);
-        current
+    /// Replace marks and pending status for an app-history undo/redo step,
+    /// marking every affected page dirty. Returns the previous snapshot.
+    pub fn replace_annotations_for_history(&mut self, snapshot: MarksSnapshot) -> MarksSnapshot {
+        let previous_annotations = std::mem::replace(&mut self.annotations, snapshot.annotations);
+        let previous_pending =
+            std::mem::replace(&mut self.pending_ai_marks, snapshot.pending_ai_marks);
+        self.after_history_change(&previous_annotations, &previous_pending);
+        MarksSnapshot {
+            annotations: previous_annotations,
+            pending_ai_marks: previous_pending,
+        }
     }
 
-    fn after_history_change(&mut self, other: &[Annotation]) {
+    fn after_history_change(&mut self, other: &[Annotation], other_pending: &HashSet<String>) {
         let mut pages: HashSet<usize> = self.annotations.iter().map(|a| a.page).collect();
         pages.extend(other.iter().map(|a| a.page));
         for page in pages {
             let old: Vec<&Annotation> = other.iter().filter(|a| a.page == page).collect();
             let new: Vec<&Annotation> =
                 self.annotations.iter().filter(|a| a.page == page).collect();
-            if old != new {
+            let old_pending: Vec<&Annotation> = old
+                .iter()
+                .copied()
+                .filter(|a| other_pending.contains(&a.id))
+                .collect();
+            let new_pending: Vec<&Annotation> = new
+                .iter()
+                .copied()
+                .filter(|a| self.pending_ai_marks.contains(&a.id))
+                .collect();
+            if old != new || old_pending != new_pending {
                 self.mark_page_dirty(page);
             }
         }
@@ -372,6 +398,15 @@ impl Document {
     // Render results and caches
     // ---------------------------------------------------------------------
 
+    pub fn set_cache_budget(&mut self, budget_bytes: usize) {
+        self.cache_budget_bytes = budget_bytes.max(16 * 1024 * 1024);
+        self.evict_textures(self.cache_budget_bytes);
+    }
+
+    pub fn cache_budget_bytes(&self) -> usize {
+        self.cache_budget_bytes
+    }
+
     pub fn on_page_rendered(
         &mut self,
         ctx: &Context,
@@ -379,6 +414,7 @@ impl Document {
         result: Result<RenderedPage, String>,
         budget_bytes: usize,
     ) {
+        self.set_cache_budget(budget_bytes);
         match result {
             Ok(page) => {
                 self.failed_pages.remove(&key);
@@ -627,5 +663,36 @@ mod tests {
         assert!(removed);
         assert_eq!(doc.annotations.len(), 1);
         assert_eq!(doc.persisted_annotations_on_page(1).len(), 1);
+    }
+
+    #[test]
+    fn undoing_discarded_pending_ai_mark_keeps_it_unconfirmed() {
+        let doc = Rc::new(RefCell::new(test_document()));
+        let history = Rc::new(RefCell::new(History::new(Default::default())));
+        doc.borrow_mut()
+            .attach_history(history.clone(), Rc::downgrade(&doc));
+        let mark = Annotation {
+            id: "ai-pending".to_string(),
+            page: 1,
+            color: MarkColor::Yellow,
+            kind: AnnotationKind::Highlight {
+                rects: vec![NormRect::new(0.1, 0.2, 0.3, 0.05)],
+                text: "Term".to_string(),
+            },
+        };
+        assert!(doc.borrow_mut().add_pending_ai_annotation(mark));
+        assert!(
+            doc.borrow_mut()
+                .remove_ai_annotations(&["ai-pending".to_string()])
+        );
+        assert!(doc.borrow().persisted_annotations_on_page(1).is_empty());
+        let Some(crate::history::HistoryEntry::Marks { before, .. }) =
+            history.borrow_mut().pop_undo()
+        else {
+            panic!("expected mark history");
+        };
+        doc.borrow_mut().replace_annotations_for_history(before);
+        assert_eq!(doc.borrow().annotations.len(), 1);
+        assert!(doc.borrow().persisted_annotations_on_page(1).is_empty());
     }
 }

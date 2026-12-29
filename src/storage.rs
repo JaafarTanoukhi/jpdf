@@ -948,10 +948,25 @@ impl Storage {
                  WHERE id = ?1",
                 params![id, new_path, title, page_count.max(1) as i64],
             )?;
-            tx.execute(
-                "UPDATE book_layouts SET path = ?2 WHERE path = ?1",
-                params![old_path, new_path],
-            )?;
+            let layout: Option<String> = tx
+                .query_row(
+                    "SELECT layout FROM book_layouts WHERE path = ?1",
+                    params![old_path],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(raw) = layout {
+                let pair = [(old_path.to_string(), new_path.to_string())];
+                let updated = rewrite_saved_layout_paths(&raw, &pair);
+                tx.execute(
+                    "DELETE FROM book_layouts WHERE path = ?1 AND path != ?2",
+                    params![new_path, old_path],
+                )?;
+                tx.execute(
+                    "UPDATE book_layouts SET path = ?2, layout = ?3 WHERE path = ?1",
+                    params![old_path, new_path, updated],
+                )?;
+            }
             tx.execute(
                 "UPDATE ai_conversations SET book_path = ?2 WHERE book_path = ?1",
                 params![old_path, new_path],
@@ -998,24 +1013,25 @@ impl Storage {
     /// Rewrite stored book/layout/conversation paths after the Library folder
     /// was moved from `old_root` to `new_root`.
     pub fn move_library_paths(&self, old_root: &Path, new_root: &Path) -> rusqlite::Result<()> {
-        fn replace_prefix(path: &str, old: &str, new: &str) -> Option<String> {
-            if path.len() < old.len()
-                || !path.is_char_boundary(old.len())
-                || !path[..old.len()].eq_ignore_ascii_case(old)
-            {
-                return None;
-            }
-            let rest = &path[old.len()..];
-            if rest.is_empty() {
-                return Some(new.to_string());
-            }
-            if rest.starts_with('\\') || rest.starts_with('/') {
-                return Some(format!("{new}{rest}"));
-            }
-            None
+        self.move_paths(&[(normalize_path(old_root), normalize_path(new_root))])
+    }
+
+    /// Rewrite stored paths for moved or renamed files and folders. Each pair
+    /// maps an old normalized path prefix to its actual destination.
+    pub fn move_paths(&self, mappings: &[(String, String)]) -> rusqlite::Result<()> {
+        let pairs: Vec<(String, String)> = mappings
+            .iter()
+            .map(|(old, new)| {
+                (
+                    normalize_path(std::path::Path::new(old)),
+                    normalize_path(std::path::Path::new(new)),
+                )
+            })
+            .filter(|(old, new)| !old.eq_ignore_ascii_case(new))
+            .collect();
+        if pairs.is_empty() {
+            return Ok(());
         }
-        let old_prefix = normalize_path(old_root);
-        let new_prefix = normalize_path(new_root);
         let tx = self.conn.unchecked_transaction()?;
         let book_rows: Vec<(i64, String)> = {
             let mut stmt = tx.prepare("SELECT id, path FROM books")?;
@@ -1023,23 +1039,34 @@ impl Storage {
             rows.filter_map(|row| row.ok()).collect()
         };
         for (id, path) in book_rows {
-            if let Some(updated) = replace_prefix(&path, &old_prefix, &new_prefix) {
+            if let Some(updated) = replace_stored_prefix(&path, &pairs) {
+                // The file moved to a fresh path; any other record still
+                // stored there belongs to a deleted/replaced file.
+                tx.execute(
+                    "DELETE FROM books WHERE path = ?1 AND id != ?2",
+                    params![updated, id],
+                )?;
                 tx.execute(
                     "UPDATE books SET path = ?2 WHERE id = ?1",
                     params![id, updated],
                 )?;
             }
         }
-        let layout_rows: Vec<String> = {
-            let mut stmt = tx.prepare("SELECT path FROM book_layouts")?;
-            let rows = stmt.query_map([], |row| row.get(0))?;
+        let layout_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT path, layout FROM book_layouts")?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
             rows.filter_map(|row| row.ok()).collect()
         };
-        for path in layout_rows {
-            if let Some(updated) = replace_prefix(&path, &old_prefix, &new_prefix) {
+        for (path, layout) in layout_rows {
+            if let Some(updated) = replace_stored_prefix(&path, &pairs) {
+                let layout = rewrite_saved_layout_paths(&layout, &pairs);
                 tx.execute(
-                    "UPDATE book_layouts SET path = ?2 WHERE path = ?1",
-                    params![path, updated],
+                    "DELETE FROM book_layouts WHERE path = ?1 AND path != ?2",
+                    params![updated, path],
+                )?;
+                tx.execute(
+                    "UPDATE book_layouts SET path = ?2, layout = ?3 WHERE path = ?1",
+                    params![path, updated, layout],
                 )?;
             }
         }
@@ -1062,8 +1089,7 @@ impl Storage {
             };
             let mut changed = false;
             for item in groups.iter_mut().flat_map(|group| group.marks.iter_mut()) {
-                if let Some(updated) = replace_prefix(&item.document_path, &old_prefix, &new_prefix)
-                {
+                if let Some(updated) = replace_stored_prefix(&item.document_path, &pairs) {
                     item.document_path = updated;
                     changed = true;
                 }
@@ -1077,7 +1103,7 @@ impl Storage {
             }
         }
         for (id, path) in conversation_rows {
-            if let Some(updated) = replace_prefix(&path, &old_prefix, &new_prefix) {
+            if let Some(updated) = replace_stored_prefix(&path, &pairs) {
                 tx.execute(
                     "UPDATE ai_conversations SET book_path = ?2 WHERE id = ?1",
                     params![id, updated],
@@ -1439,6 +1465,51 @@ fn bounded_snippet(raw: &str, truncated_start: bool, truncated_end: bool) -> Str
         collapsed.push('…');
     }
     collapsed
+}
+
+fn replace_stored_prefix(path: &str, mappings: &[(String, String)]) -> Option<String> {
+    mappings.iter().find_map(|(old, new)| {
+        if path.len() < old.len()
+            || !path.is_char_boundary(old.len())
+            || !path[..old.len()].eq_ignore_ascii_case(old)
+        {
+            return None;
+        }
+        let rest = &path[old.len()..];
+        if rest.is_empty() {
+            return Some(new.to_string());
+        }
+        (rest.starts_with('\\') || rest.starts_with('/')).then(|| format!("{new}{rest}"))
+    })
+}
+
+fn rewrite_saved_layout_paths(raw: &str, mappings: &[(String, String)]) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return raw.to_string();
+    };
+    let Some(tabs) = value.get_mut("tabs").and_then(|tabs| tabs.as_array_mut()) else {
+        return raw.to_string();
+    };
+    let mut changed = false;
+    for tab in tabs {
+        let Some(object) = tab.as_object_mut() else {
+            continue;
+        };
+        let Some(updated) = object
+            .get("path")
+            .and_then(|path| path.as_str())
+            .and_then(|path| replace_stored_prefix(path, mappings))
+        else {
+            continue;
+        };
+        object.insert("path".to_string(), serde_json::Value::String(updated));
+        changed = true;
+    }
+    if changed {
+        value.to_string()
+    } else {
+        raw.to_string()
+    }
 }
 
 /// Normalize a path string for library lookups (absolute, forward slashes kept as-is).
@@ -1977,7 +2048,8 @@ mod tests {
         let new = r"C:\Library\Book.pdf";
         let b = s.touch_book(old, "Book", 10).unwrap();
         s.save_progress(b.id, 7).unwrap();
-        s.save_book_layout(old, r#"{"v":3}"#).unwrap();
+        s.save_book_layout(old, r#"{"v":3,"tabs":[{"path":"C:\\Outside\\Book.pdf"}]}"#)
+            .unwrap();
         let conversation = AiConversationRecord {
             id: "conv_rekey".to_string(),
             book_path: old.to_string(),
@@ -2005,7 +2077,10 @@ mod tests {
         assert_eq!(s.book_by_path(new).unwrap().id, b.id);
         assert_eq!(
             s.book_layouts(),
-            vec![(new.to_string(), r#"{"v":3}"#.to_string())]
+            vec![(
+                new.to_string(),
+                r#"{"tabs":[{"path":"C:\\Library\\Book.pdf"}],"v":3}"#.to_string()
+            )]
         );
         assert_eq!(s.ai_conversation("conv_rekey").unwrap().book_path, new);
 
@@ -2026,9 +2101,15 @@ mod tests {
         let old = r"C:\OldLibrary";
         let new = r"C:\NewLibrary";
         let moved = s.touch_book(r"C:\OldLibrary\Sub\A.pdf", "A", 2).unwrap();
-        let sibling = s.touch_book(r"C:\OldLibrary2\B.pdf", "B", 2).unwrap();
-        s.save_book_layout(r"C:\OldLibrary\Sub\A.pdf", "{}")
+        let stale = s
+            .touch_book(r"C:\NewLibrary\Sub\A.pdf", "Stale", 1)
             .unwrap();
+        let sibling = s.touch_book(r"C:\OldLibrary2\B.pdf", "B", 2).unwrap();
+        s.save_book_layout(
+            r"C:\OldLibrary\Sub\A.pdf",
+            r#"{"tabs":[{"path":"C:\\OldLibrary\\Sub\\A.pdf"}]}"#,
+        )
+        .unwrap();
         s.insert_ai_conversation(&AiConversationRecord {
             id: "conv_move".to_string(),
             book_path: r"C:\OldLibrary\Sub\A.pdf".to_string(),
@@ -2048,9 +2129,13 @@ mod tests {
             s.book_by_id(moved.id).unwrap().path,
             r"C:\NewLibrary\Sub\A.pdf"
         );
+        assert!(s.book_by_id(stale.id).is_none());
         assert_eq!(
             s.book_layouts(),
-            vec![(r"C:\NewLibrary\Sub\A.pdf".to_string(), "{}".to_string())]
+            vec![(
+                r"C:\NewLibrary\Sub\A.pdf".to_string(),
+                r#"{"tabs":[{"path":"C:\\NewLibrary\\Sub\\A.pdf"}]}"#.to_string()
+            )]
         );
         assert_eq!(
             s.ai_conversation("conv_move").unwrap().book_path,

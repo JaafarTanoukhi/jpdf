@@ -512,6 +512,9 @@ pub struct ImageTextureCache {
     receivers: Vec<ImageDecodeReceiver>,
     active: usize,
     byte_total: usize,
+    sizes: HashMap<u64, [usize; 2]>,
+    wanted: HashMap<u64, u64>,
+    frame: u64,
 }
 
 const MAX_CACHED_AI_IMAGES: usize = 24;
@@ -555,11 +558,21 @@ impl ImageTextureCache {
         }
     }
 
+    fn still_wanted(&self, key: u64) -> bool {
+        self.wanted
+            .get(&key)
+            .is_some_and(|frame| self.frame.saturating_sub(*frame) <= 2)
+    }
+
     fn start_queued(&mut self, ctx: &egui::Context) {
         while self.active < MAX_AI_IMAGE_DECODERS {
             let Some((key, image)) = self.queue.pop_front() else {
                 break;
             };
+            if !self.still_wanted(key) {
+                self.pending.remove(&key);
+                continue;
+            }
             let (tx, rx) = mpsc::channel();
             let wake = ctx.clone();
             match std::thread::Builder::new()
@@ -581,9 +594,30 @@ impl ImageTextureCache {
         }
     }
 
-    /// Upload finished background decodes (called once per UI frame; safe to
-    /// call again from `image_texture`).
+    /// Advance one UI frame and upload finished visible decodes.
     pub fn poll(&mut self, ctx: &egui::Context) {
+        self.frame = self.frame.wrapping_add(1);
+        let mut dropped = Vec::new();
+        let frame = self.frame;
+        self.queue.retain(|(key, _)| {
+            let keep = self
+                .wanted
+                .get(key)
+                .is_some_and(|last| frame.saturating_sub(*last) <= 2);
+            if !keep {
+                dropped.push(*key);
+            }
+            keep
+        });
+        for key in dropped {
+            self.pending.remove(&key);
+        }
+        self.wanted
+            .retain(|_, last| frame.saturating_sub(*last) <= 2);
+        self.poll_completions(ctx);
+    }
+
+    fn poll_completions(&mut self, ctx: &egui::Context) {
         let mut index = 0;
         while index < self.receivers.len() {
             let state = match self.receivers[index].1.try_recv() {
@@ -598,9 +632,15 @@ impl ImageTextureCache {
             self.receivers.remove(index);
             self.active = self.active.saturating_sub(1);
             self.pending.remove(&key);
-            let handle = decoded
-                .map(|image| ctx.load_texture(texture_name(key), image, TextureOptions::LINEAR));
-            self.insert(key, handle);
+            if let Some(image) = &decoded {
+                self.sizes.insert(key, image.resolution());
+            }
+            if self.still_wanted(key) {
+                let handle = decoded.map(|image| {
+                    ctx.load_texture(texture_name(key), image, TextureOptions::LINEAR)
+                });
+                self.insert(key, handle);
+            }
             self.start_queued(ctx);
         }
     }
@@ -637,7 +677,8 @@ fn decode_image(image: &ImageAttachment) -> Option<egui::ColorImage> {
     let decoded = reader.decode().ok()?;
     let width = decoded.width() as usize;
     let height = decoded.height() as usize;
-    if width == 0 || height == 0 || width as u64 * height as u64 > 32_000_000 {
+    // Same 16 MP ceiling as PDF page renders bounds a single texture to 64 MB.
+    if width == 0 || height == 0 || width as u64 * height as u64 > 16_000_000 {
         return None;
     }
     let rgba = decoded.into_rgba8();
@@ -656,8 +697,9 @@ pub fn image_texture(
     cache: &mut ImageTextureCache,
     image: &ImageAttachment,
 ) -> Option<TextureHandle> {
-    cache.poll(ctx);
+    cache.poll_completions(ctx);
     let key = image.hash;
+    cache.wanted.insert(key, cache.frame);
     if let Some(entry) = cache.get(key) {
         return entry;
     }
@@ -669,6 +711,14 @@ pub fn image_texture(
     None
 }
 
+fn thumbnail_display_size(source: [usize; 2], max_width: f32, max_height: f32) -> egui::Vec2 {
+    let size = egui::vec2(source[0].max(1) as f32, source[1].max(1) as f32);
+    let scale = (max_width / size.x)
+        .min(max_height / size.y)
+        .clamp(0.05, 1.0);
+    size * scale
+}
+
 pub fn paint_image_thumbnail(
     ui: &mut Ui,
     ctx: &egui::Context,
@@ -677,14 +727,19 @@ pub fn paint_image_thumbnail(
     max_width: f32,
     max_height: f32,
 ) -> bool {
+    // Reserve the thumbnail's box even before decoding so offscreen images
+    // keep stable scroll geometry without requesting textures.
+    let known = cache.sizes.get(&image.hash).copied();
+    let source = known.unwrap_or([1200, 900]);
+    let display = thumbnail_display_size(source, max_width, max_height);
+    let (rect, _) = ui.allocate_exact_size(display, Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return false;
+    }
     if let Some(texture) = image_texture(ctx, cache, image) {
-        let size = texture.resolution_vec2();
-        let scale = (max_width / size.x.max(1.0))
-            .min(max_height / size.y.max(1.0))
-            .clamp(0.05, 1.0);
-        let display = size * scale;
-        let response = ui.add(
-            egui::Image::new(egui::load::SizedTexture::new(texture.id(), display))
+        let response = ui.put(
+            rect,
+            egui::Image::new(egui::load::SizedTexture::new(texture.id(), rect.size()))
                 .corner_radius(2.0)
                 .sense(Sense::click()),
         );
@@ -693,18 +748,17 @@ pub fn paint_image_thumbnail(
             .on_hover_text("View image")
             .clicked()
     } else {
+        let pal = theme::active_palette(ctx);
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, CornerRadius::same(2), pal.surface_alt);
         let label = format!("{} · {}", image.name, format_bytes(image.approx_bytes()));
-        egui::Frame::NONE
-            .fill(theme::active_palette(ctx).surface_alt)
-            .corner_radius(2.0)
-            .inner_margin(egui::Margin::symmetric(8, 4))
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new(label)
-                        .font(theme::fonts::ui(11.5))
-                        .color(theme::active_palette(ctx).muted),
-                );
-            });
+        let galley = painter.layout(
+            label,
+            theme::fonts::ui(11.5),
+            pal.muted,
+            (rect.width() - 16.0).max(1.0),
+        );
+        painter.galley(rect.center() - galley.size() * 0.5, galley, pal.muted);
         false
     }
 }
@@ -5158,6 +5212,26 @@ mod tests {
                 .iter()
                 .any(|entry| matches!(entry, ChatEntry::Assistant { text, .. } if text == "Here is the figure."))
         );
+    }
+
+    #[test]
+    fn stale_queued_image_decodes_are_released() {
+        let ctx = egui::Context::default();
+        let mut cache = ImageTextureCache::default();
+        let gif = ImageAttachment::new(
+            "pixel.gif",
+            "image/gif",
+            "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+        );
+        cache.frame = 10;
+        cache.wanted.insert(gif.hash, 1);
+        cache.pending.insert(gif.hash);
+        cache.queue.push_back((gif.hash, gif.clone()));
+        cache.poll(&ctx);
+        assert!(cache.queue.is_empty());
+        assert!(!cache.pending.contains(&gif.hash));
+        // A later visible pass can request the same image again.
+        assert!(cache.pending.insert(gif.hash));
     }
 
     #[test]

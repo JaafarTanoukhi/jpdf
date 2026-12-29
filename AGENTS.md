@@ -156,8 +156,12 @@ var is set): real subfolders, PDF copies and Windows `.lnk` shortcuts (small
 shortcut badge; unsupported files ignored). Changing the Library folder opens a
 confirmation dialog (`No` / `Yes` plus a `Move current content to the new path`
 checkbox); moving rewrites stored book/layout/conversation paths and rekeys
-open documents so progress, marks and views follow the books. The chosen path
-is written to `%APPDATA%\jpdf\library-path.txt` for the uninstaller. External
+open documents, layouts, AI references and undo history so progress, marks and
+views follow the books. Moves, grouping and folder renames inside the Library
+also rekey those records using the actual destination when a name collision
+appends " (2)"; cross-volume moves reject unsupported entries and roll back on
+failure. The chosen path is written to `%APPDATA%\jpdf\library-path.txt` for
+the uninstaller. External
 Explorer changes are picked up automatically (~800 ms while the Library page is
 visible) and via Refresh. Manual Refresh (Library and tab-picker) and automatic
 external-change refreshes hide the grid items (header stays) for a 100 ms
@@ -1786,7 +1790,9 @@ The installer is part of the product; keep it in sync with the app.
   is **unchecked by default** — plus Uninstall (default) / Cancel;
   `CurUninstallStepChanged(usUninstall)` deletes only what was checked. Silent
   uninstalls (`UninstallSilent`) skip the form and delete neither app data nor
-  the Library folder. The Library folder is never deleted unless explicitly checked.
+  the Library folder. The Library folder is never deleted unless explicitly
+  checked; deleting app data preserves a custom Library nested inside it (or
+  equal to it) while the Library checkbox is unchecked.
 - **Icon pipeline:** edit `src/icon.rs`, run `cargo run --release --example gen_icon`
   (writes `assets/jpdf.ico`: DIB entries 16–128 px + PNG 256 px), commit the `.ico`,
   rebuild release (build.rs embeds icon + version fields) and rebuild the installer

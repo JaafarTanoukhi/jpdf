@@ -30,7 +30,7 @@ use crate::covers::CoverLoader;
 use crate::document::Document;
 use crate::engine::{self, OutlineEntry, RenderManager, RenderResult};
 use crate::find::{
-    AiFindPaint, AiTabCache, FindHintKind, FindMatchRef, FindState, FindWindow, PdfCorpus,
+    AiFindPaint, AiTabCache, FindHintKind, FindMatchIndex, FindState, FindWindow, PdfCorpus,
     ai_visible_texts, find_bar_ui,
 };
 use crate::history::{
@@ -77,7 +77,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -112,7 +112,7 @@ enum AppCmd {
 }
 
 /// One breadcrumb/navigation segment in the folder-backed Library.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct LibrarySegment {
     name: String,
     path: PathBuf,
@@ -129,7 +129,7 @@ enum LibraryView {
 }
 
 /// One book in the All books view with the folder path that contains it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct LibraryBookItem {
     entry: LibraryEntry,
     nav: Vec<LibrarySegment>,
@@ -2011,6 +2011,24 @@ pub struct TabsHistoryState {
 }
 
 impl TabsHistoryState {
+    pub(crate) fn remap_paths(&mut self, mappings: &[(String, String)]) {
+        for tab in &mut self.pdf_tabs {
+            for (old, new) in mappings {
+                if let Some(updated) = replace_library_path_prefix(&tab.path, old, new) {
+                    tab.path = updated;
+                    tab.in_library = true;
+                }
+            }
+        }
+        for (_, tab) in &mut self.ai_tabs {
+            for (old, new) in mappings {
+                if let Some(updated) = replace_library_path_prefix(&tab.book_path, old, new) {
+                    tab.book_path = updated;
+                }
+            }
+        }
+    }
+
     pub(crate) fn structurally_equal(&self, other: &Self) -> bool {
         let hidden_equal = match (&self.hidden_ai, &other.hidden_ai) {
             (None, None) => true,
@@ -2523,64 +2541,16 @@ impl JpdfApp {
         let new_path = PathBuf::from(&new_norm);
         let mut records_error: Option<String> = None;
         if move_content {
-            if let Err(error) = library::move_library_contents(Path::new(&old_norm), &new_path) {
-                self.set_toast(error);
-                return;
-            }
-            if let Err(error) = self
-                .storage
-                .move_library_paths(Path::new(&old_norm), Path::new(&new_norm))
-            {
-                records_error = Some(format!(
-                    "Library files moved, but book records couldn't be updated: {error}"
-                ));
-            }
-            let document_keys: Vec<String> = self.documents.keys().cloned().collect();
-            for key in document_keys {
-                if let Some(updated) = replace_library_path_prefix(&key, &old_norm, &new_norm)
-                    && let Some(doc) = self.documents.remove(&key)
-                {
-                    {
-                        let mut doc_ref = doc.borrow_mut();
-                        doc_ref.path = updated.clone();
-                        doc_ref.title = crate::storage::title_from_path(&updated);
-                    }
-                    self.documents.insert(updated, doc);
+            let moves = match library::move_library_contents(Path::new(&old_norm), &new_path) {
+                Ok(moves) => moves,
+                Err(error) => {
+                    self.set_toast(error);
+                    return;
                 }
-            }
-            let layout_keys: Vec<String> = self.book_layouts.keys().cloned().collect();
-            for key in layout_keys {
-                if let Some(updated) = replace_library_path_prefix(&key, &old_norm, &new_norm)
-                    && let Some(layout) = self.book_layouts.remove(&key)
-                {
-                    self.book_layouts.insert(updated, layout);
-                }
-            }
-            for tab in self.ai_tabs.values_mut() {
-                if let Some(updated) =
-                    replace_library_path_prefix(&tab.book_path, &old_norm, &new_norm)
-                {
-                    tab.book_path = updated;
-                }
-            }
-            let mut moved_conversations: Vec<String> = Vec::new();
-            for (conversation_id, groups) in self.ai_mark_proposals.iter_mut() {
-                let mut changed = false;
-                for item in groups.iter_mut().flat_map(|group| group.marks.iter_mut()) {
-                    if let Some(updated) =
-                        replace_library_path_prefix(&item.document_path, &old_norm, &new_norm)
-                    {
-                        item.document_path = updated;
-                        changed = true;
-                    }
-                }
-                if changed {
-                    moved_conversations.push(conversation_id.clone());
-                }
-            }
-            for conversation_id in moved_conversations {
-                self.ai_save_mark_proposals(&conversation_id);
-            }
+            };
+            records_error = self.remap_book_paths(&moves).map(|error| {
+                format!("Library files moved, but some records weren't updated: {error}")
+            });
         } else {
             for doc in self.documents.values() {
                 let mut doc = doc.borrow_mut();
@@ -2643,6 +2613,7 @@ impl JpdfApp {
     }
 
     fn refresh_library(&mut self) {
+        self.library.records_loaded = false;
         let _ = refresh_library_browser(&mut self.library, self.settings.recents_enabled);
     }
 
@@ -2655,8 +2626,10 @@ impl JpdfApp {
 
     fn refresh_all_library_browsers(&mut self) {
         let recents_enabled = self.settings.recents_enabled;
+        self.library.records_loaded = false;
         let _ = refresh_library_browser(&mut self.library, recents_enabled);
         if let Some(picker) = self.tab_picker.as_mut() {
+            picker.browser.records_loaded = false;
             let _ = refresh_library_browser(&mut picker.browser, recents_enabled);
         }
     }
@@ -2903,10 +2876,140 @@ impl JpdfApp {
         ctx.request_repaint();
     }
 
+    /// Follow moved/renamed Library files and folders in SQLite, open
+    /// documents, saved layouts, AI references, covers and undo history.
+    fn remap_book_paths(&mut self, moves: &[(PathBuf, PathBuf)]) -> Option<String> {
+        let pairs: Vec<(String, String)> = moves
+            .iter()
+            .map(|(old, new)| {
+                (
+                    crate::storage::normalize_path(old),
+                    crate::storage::normalize_path(new),
+                )
+            })
+            .filter(|(old, new)| !old.eq_ignore_ascii_case(new))
+            .collect();
+        if pairs.is_empty() {
+            return None;
+        }
+        let mut error = self.storage.move_paths(&pairs).err().map(|e| e.to_string());
+        let remap = |value: &str| {
+            pairs
+                .iter()
+                .find_map(|(old, new)| replace_library_path_prefix(value, old, new))
+        };
+        let document_keys: Vec<(String, String)> = self
+            .documents
+            .keys()
+            .filter_map(|key| remap(key).map(|updated| (key.clone(), updated)))
+            .collect();
+        for (old, new) in document_keys {
+            if let Some(doc) = self.documents.remove(&old) {
+                {
+                    let mut doc_ref = doc.borrow_mut();
+                    doc_ref.path = new.clone();
+                    doc_ref.title = crate::storage::title_from_path(&new);
+                    doc_ref.in_library = true;
+                }
+                self.documents.insert(new, doc);
+            }
+        }
+        let layout_keys: Vec<(String, String)> = self
+            .book_layouts
+            .keys()
+            .filter_map(|key| remap(key).map(|updated| (key.clone(), updated)))
+            .collect();
+        for (old, new) in layout_keys {
+            if let Some(mut layout) = self.book_layouts.remove(&old) {
+                for tab in &mut layout.tabs {
+                    tab.path = new.clone();
+                }
+                self.book_layouts.insert(new, layout);
+            }
+        }
+        let cover_keys: Vec<(String, String)> = self
+            .cover_textures
+            .keys()
+            .filter_map(|key| remap(key).map(|updated| (key.clone(), updated)))
+            .collect();
+        for (old, new) in cover_keys {
+            if let Some(cover) = self.cover_textures.remove(&old) {
+                self.cover_textures.insert(new, cover);
+            }
+        }
+        // In-flight cover jobs still read the old path; let them finish (they
+        // will be dropped for a missing file) and request the new path again.
+        self.covers_requested.retain(|key| remap(key).is_none());
+        let chapter_keys: Vec<(String, String)> = self
+            .chapters_expanded
+            .keys()
+            .filter_map(|key| remap(key).map(|updated| (key.clone(), updated)))
+            .collect();
+        for (old, new) in chapter_keys {
+            if let Some(expanded) = self.chapters_expanded.remove(&old) {
+                self.chapters_expanded.insert(new, expanded);
+            }
+        }
+        for ui in self.popout_ui.values_mut() {
+            let keys: Vec<(String, String)> = ui
+                .chapters_expanded
+                .keys()
+                .filter_map(|key| remap(key).map(|updated| (key.clone(), updated)))
+                .collect();
+            for (old, new) in keys {
+                if let Some(expanded) = ui.chapters_expanded.remove(&old) {
+                    ui.chapters_expanded.insert(new, expanded);
+                }
+            }
+        }
+        for tab in self.ai_tabs.values_mut() {
+            if let Some(updated) = remap(&tab.book_path) {
+                tab.book_path = updated;
+            }
+        }
+        if let Some(picker) = self.tab_picker.as_mut()
+            && let TabPickerMode::AddToLibrary { path } = &mut picker.mode
+            && let Some(updated) = remap(&path.to_string_lossy())
+        {
+            *path = PathBuf::from(updated);
+        }
+        let mut moved_conversations: Vec<String> = Vec::new();
+        for (conversation_id, groups) in self.ai_mark_proposals.iter_mut() {
+            let mut changed = false;
+            for item in groups.iter_mut().flat_map(|group| group.marks.iter_mut()) {
+                if let Some(updated) = remap(&item.document_path) {
+                    item.document_path = updated;
+                    changed = true;
+                }
+            }
+            if changed {
+                moved_conversations.push(conversation_id.clone());
+            }
+        }
+        for conversation_id in moved_conversations {
+            self.ai_save_mark_proposals(&conversation_id);
+        }
+        self.history.borrow_mut().remap_paths(&pairs);
+        self.workspace_dirty = true;
+        error.take()
+    }
+
     /// Move in-memory layout/conversation references after a book record was
     /// rekeyed from one path to another.
+    fn remap_tab_history(&mut self, old_key: &str, new_key: &str) {
+        self.history
+            .borrow_mut()
+            .remap_paths(&[(old_key.to_string(), new_key.to_string())]);
+    }
+
     fn move_book_path_references(&mut self, source_key: &str, target_key: &str) {
-        if let Some(layout) = self.book_layouts.remove(source_key) {
+        self.remap_tab_history(source_key, target_key);
+        if let Some(mut layout) = self.book_layouts.remove(source_key) {
+            for tab in &mut layout.tabs {
+                if tab.path.eq_ignore_ascii_case(source_key) {
+                    tab.path = target_key.to_string();
+                }
+            }
             self.book_layouts.insert(target_key.to_string(), layout);
         }
         for tab in self.ai_tabs.values_mut() {
@@ -3059,6 +3162,13 @@ impl JpdfApp {
         if let Some(old_file_name) = old_file_name {
             library::rename_in_folder_order(parent, &old_file_name, &file_name);
         }
+        if !shortcut
+            && let Some(error) = self.remap_book_paths(&[(path.to_path_buf(), dest.clone())])
+        {
+            self.set_toast(format!(
+                "Renamed, but some book records weren't updated: {error}"
+            ));
+        }
         self.invalidate_library_previews();
         self.refresh_all_library_browsers();
         Ok(dest)
@@ -3118,15 +3228,19 @@ impl JpdfApp {
         }
         let mut moved_count = 0usize;
         let mut first_error: Option<String> = None;
+        let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
         for src in srcs {
             let moved = !library::is_same_parent(src, dest_dir);
             match library::move_entry_into(src, dest_dir) {
-                Ok(_) => {
+                Ok(dest) => {
                     if moved {
                         if let (Some(parent), Some(file_name)) = (src.parent(), src.file_name()) {
                             library::remove_from_folder_order(parent, &file_name.to_string_lossy());
                         }
                         moved_count += 1;
+                        if !library::is_lnk(src) {
+                            moves.push((src.clone(), dest));
+                        }
                     }
                 }
                 Err(error) => {
@@ -3135,6 +3249,11 @@ impl JpdfApp {
                     }
                 }
             }
+        }
+        if let Some(error) = self.remap_book_paths(&moves) {
+            first_error.get_or_insert(format!(
+                "Moved, but some book records weren't updated: {error}"
+            ));
         }
         if moved_count > 0 {
             self.invalidate_library_previews();
@@ -3152,6 +3271,16 @@ impl JpdfApp {
     fn group_library_items_in(&mut self, parent: &Path, items: &[PathBuf]) -> Option<PathBuf> {
         match library::group_entries_into_new_folder(parent, items) {
             Ok(folder) => {
+                let moves: Vec<(PathBuf, PathBuf)> = items
+                    .iter()
+                    .filter(|src| !library::is_lnk(src))
+                    .filter_map(|src| src.file_name().map(|name| (src.clone(), folder.join(name))))
+                    .collect();
+                if let Some(error) = self.remap_book_paths(&moves) {
+                    self.set_toast(format!(
+                        "Grouped, but some book records weren't updated: {error}"
+                    ));
+                }
                 self.invalidate_library_previews();
                 self.refresh_all_library_browsers();
                 Some(folder)
@@ -3947,12 +4076,15 @@ impl JpdfApp {
                 self.ai_finish_hidden_turn(ctx, HiddenTurnOutcome::Cancelled);
             }
             self.ai_pending_crops.retain(|crop| crop.tab_id != tab_id);
+            self.ai_pending_attachments
+                .retain(|pending| pending.tab_id != tab_id);
             if !self
                 .ai_tabs
                 .values()
                 .any(|other| other.conversation_id == tab.conversation_id)
             {
                 self.ai_unspawn_pending_marks(&tab.conversation_id);
+                self.ai_evict_conversation_workflows(&tab.conversation_id);
             }
             self.workspace.remove_tab(tab_id);
             self.ai_prune_hidden_tab(tab_id);
@@ -5782,15 +5914,20 @@ impl JpdfApp {
                     self.ai_finish_hidden_turn(ctx, HiddenTurnOutcome::Cancelled);
                 }
                 self.ai_pending_crops.retain(|crop| crop.tab_id != *id);
+                self.ai_pending_attachments
+                    .retain(|pending| pending.tab_id != *id);
                 if !self
                     .ai_tabs
                     .values()
                     .any(|other| other.conversation_id == old.conversation_id)
                 {
                     self.ai_unspawn_pending_marks(&old.conversation_id);
+                    self.ai_evict_conversation_workflows(&old.conversation_id);
                 }
             }
             if !self.ai_tabs.contains_key(id) {
+                self.ai_load_workflow_states(&record.conversation_id);
+                self.ai_load_mark_proposals(&record.conversation_id);
                 self.ai_tabs
                     .insert(*id, AiTab::from_history(record.clone()));
             }
@@ -12434,6 +12571,7 @@ impl JpdfApp {
                     .any(|other| other.conversation_id == old_conversation)
             {
                 self.ai_unspawn_pending_marks(&old_conversation);
+                self.ai_evict_conversation_workflows(&old_conversation);
             }
             self.zoom_focus = Some(tab_id);
             self.workspace_dirty = true;
@@ -12479,6 +12617,7 @@ impl JpdfApp {
             .any(|other| other.conversation_id == old_conversation)
         {
             self.ai_unspawn_pending_marks(&old_conversation);
+            self.ai_evict_conversation_workflows(&old_conversation);
         }
         self.zoom_focus = Some(tab_id);
         self.workspace_dirty = true;
@@ -14405,24 +14544,13 @@ impl JpdfApp {
         }
     }
 
-    fn ai_drop_conversation_workflows(&mut self, conversation_id: &str) {
+    /// Release in-memory workflow state for a conversation with no open tabs.
+    /// Persisted rows stay in SQLite and reload when the conversation reopens.
+    fn ai_evict_conversation_workflows(&mut self, conversation_id: &str) {
+        self.ai_cancel_quiz_prefetches_for_conversation(conversation_id);
         self.ai_workflows_loaded.remove(conversation_id);
         self.ai_pending_workflows.remove(conversation_id);
         self.ai_presentation_drafts.remove(conversation_id);
-        let deck_ids: Vec<String> = self
-            .ai_tabs
-            .values()
-            .filter(|tab| tab.conversation_id == conversation_id)
-            .flat_map(|tab| {
-                tab.entries.iter().filter_map(|entry| match entry {
-                    ChatEntry::Presentation(deck) => Some(deck.id.clone()),
-                    _ => None,
-                })
-            })
-            .collect();
-        for deck_id in deck_ids {
-            self.ai_presentation_progress.remove(&deck_id);
-        }
         let stale_presentations: Vec<String> = self
             .ai_quiz_setups
             .iter()
@@ -14446,6 +14574,22 @@ impl JpdfApp {
             self.ai_quiz_prefetch_errors.remove(id);
             self.ai_quiz_review_open.remove(id);
         }
+        let live_decks: HashSet<String> = self
+            .ai_tabs
+            .values()
+            .flat_map(|tab| {
+                tab.entries.iter().filter_map(|entry| match entry {
+                    ChatEntry::Presentation(deck) => Some(deck.id.clone()),
+                    _ => None,
+                })
+            })
+            .collect();
+        self.ai_presentation_progress
+            .retain(|deck_id, _| live_decks.contains(deck_id));
+    }
+
+    fn ai_drop_conversation_workflows(&mut self, conversation_id: &str) {
+        self.ai_evict_conversation_workflows(conversation_id);
         if self
             .ai_active_presentation
             .as_ref()
@@ -15318,7 +15462,13 @@ impl JpdfApp {
         let active_ids: Vec<String> = self
             .ai_quiz_attempts
             .iter()
-            .filter(|(_, attempt)| attempt.status == QuizAttemptStatus::Active)
+            .filter(|(_, attempt)| {
+                attempt.status == QuizAttemptStatus::Active
+                    && self
+                        .ai_tabs
+                        .values()
+                        .any(|tab| tab.conversation_id == attempt.conversation_id)
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for attempt_id in active_ids {
@@ -15339,23 +15489,27 @@ impl JpdfApp {
                 }
                 continue;
             }
-            let Some(attempt) = self.ai_quiz_attempts.get(&attempt_id).cloned() else {
+            let Some((auto_advance, waiting_next, pending)) =
+                self.ai_quiz_attempts.get(&attempt_id).and_then(|attempt| {
+                    if attempt.questions.is_empty()
+                        || attempt.current + 1 != attempt.questions.len()
+                    {
+                        return None;
+                    }
+                    let question = attempt.current_question()?;
+                    let auto_advance = matches!(
+                        question.verdict,
+                        Some(QuizVerdict::Correct | QuizVerdict::Skipped)
+                    );
+                    let waiting_next = attempt.pending
+                        && (auto_advance
+                            || question.revealed
+                            || matches!(question.verdict, Some(QuizVerdict::Wrong)));
+                    Some((auto_advance, waiting_next, attempt.pending))
+                })
+            else {
                 continue;
             };
-            if attempt.questions.is_empty() || attempt.current + 1 != attempt.questions.len() {
-                continue;
-            }
-            let Some(question) = attempt.current_question() else {
-                continue;
-            };
-            let auto_advance = matches!(
-                question.verdict,
-                Some(QuizVerdict::Correct | QuizVerdict::Skipped)
-            );
-            let waiting_next = attempt.pending
-                && (auto_advance
-                    || question.revealed
-                    || matches!(question.verdict, Some(QuizVerdict::Wrong)));
             if auto_advance || waiting_next {
                 if let Some(next_question) = self.ai_quiz_prefetched.remove(&attempt_id) {
                     let Some(stored) = self.ai_quiz_attempts.get_mut(&attempt_id) else {
@@ -15390,9 +15544,7 @@ impl JpdfApp {
                     }
                     continue;
                 }
-                if !attempt.pending
-                    && let Some(stored) = self.ai_quiz_attempts.get_mut(&attempt_id)
-                {
+                if !pending && let Some(stored) = self.ai_quiz_attempts.get_mut(&attempt_id) {
                     stored.pending = true;
                     let updated = stored.clone();
                     self.ai_save_quiz_attempt(&updated);
@@ -17477,6 +17629,11 @@ impl JpdfApp {
             max_width: Some(1400),
             reply: tx,
         });
+        // A standalone region crop keeps the parsed PDF in the worker cache;
+        // release it after this FIFO job unless a conversation turn shares it.
+        if !self.ai_tabs.values().any(AiTab::running) {
+            self.ai_pdf.request(PdfJob::ClearCache);
+        }
     }
 
     fn ai_handle_ask_selection(
@@ -21242,32 +21399,19 @@ impl JpdfApp {
     }
 
     fn find_rebuild_matches(&mut self) {
-        let mut matches = Vec::new();
+        let mut matches = FindMatchIndex::default();
         if !self.find.normalized_query.is_empty() {
             for tab_id in self.find.targets.clone() {
                 if let Some(tab) = self.tabs.get(&tab_id) {
                     let generation = tab.doc.borrow().generation;
                     if let Some(corpus) = self.find.corpora.get(&generation) {
-                        for (page, slot) in corpus.pages.iter().enumerate() {
-                            for local in 0..slot.match_count {
-                                matches.push(FindMatchRef {
-                                    tab: tab_id,
-                                    unit: page,
-                                    local,
-                                });
-                            }
-                        }
+                        matches.push_pdf(
+                            tab_id,
+                            corpus.pages.iter().map(|slot| slot.match_count).collect(),
+                        );
                     }
                 } else if let Some(cache) = self.find.ai_cache.get(&tab_id) {
-                    for &(entry, count) in &cache.counts {
-                        for local in 0..count {
-                            matches.push(FindMatchRef {
-                                tab: tab_id,
-                                unit: entry,
-                                local,
-                            });
-                        }
-                    }
+                    matches.push_ai(tab_id, cache.counts.clone());
                 }
             }
         }
@@ -21351,7 +21495,25 @@ impl JpdfApp {
             .get_mut(&generation)
             .is_some_and(|corpus| corpus.capture(page, text, &query));
         if changed {
-            self.find_rebuild_matches();
+            let count = self
+                .find
+                .corpora
+                .get(&generation)
+                .and_then(|corpus| corpus.pages.get(page))
+                .map_or(0, |slot| slot.match_count);
+            let tabs: Vec<TabId> = self
+                .tabs
+                .iter()
+                .filter(|(_, tab)| tab.doc.borrow().generation == generation)
+                .map(|(tab_id, _)| *tab_id)
+                .collect();
+            let mut updated = false;
+            for tab_id in tabs {
+                updated |= self.find.matches.update_pdf_count(tab_id, page, count);
+            }
+            if updated && self.find.current_ref.is_none() && !self.find.matches.is_empty() {
+                self.find.fix_current();
+            }
         }
         changed
     }
@@ -21387,6 +21549,9 @@ impl eframe::App for JpdfApp {
             self.window_icon_dark = Some(pal.dark);
         }
         let budget = self.settings.cache_budget_mb as usize * 1024 * 1024;
+        for doc in self.documents.values() {
+            doc.borrow_mut().set_cache_budget(budget);
+        }
 
         // Collect finished engine work before clearing the desired sets for
         // this frame; uploads land in the shared per-document texture cache.
@@ -22129,6 +22294,21 @@ fn popout_visible_tabs(popout: &Popout) -> Vec<TabId> {
     popout.active.into_iter().collect()
 }
 
+fn resolve_mark_doc(
+    weak: &Weak<RefCell<Document>>,
+    path: &str,
+    tabs: &HashMap<TabId, Tab>,
+) -> Option<Rc<RefCell<Document>>> {
+    weak.upgrade().or_else(|| {
+        tabs.values()
+            .find(|tab| {
+                let doc = tab.doc.borrow();
+                !doc.path.is_empty() && doc.path.eq_ignore_ascii_case(path)
+            })
+            .map(|tab| tab.doc.clone())
+    })
+}
+
 /// Apply one undo entry. Returns the matching redo entry, or `None` when the
 /// entry no longer has live targets (e.g. its document/tab was closed).
 fn undo_history_entry(
@@ -22139,8 +22319,10 @@ fn undo_history_entry(
     current_popout: Option<&mut Popout>,
 ) -> Option<HistoryEntry> {
     match entry {
-        HistoryEntry::Marks { doc, before, .. } => {
-            let doc_rc = doc.upgrade()?;
+        HistoryEntry::Marks {
+            doc, path, before, ..
+        } => {
+            let doc_rc = resolve_mark_doc(&doc, &path, tabs)?;
             let current = doc_rc
                 .borrow_mut()
                 .replace_annotations_for_history(before.clone());
@@ -22151,6 +22333,7 @@ fn undo_history_entry(
             }
             Some(HistoryEntry::Marks {
                 doc,
+                path,
                 before,
                 after: Some(current),
             })
@@ -22186,8 +22369,10 @@ fn redo_history_entry(
     current_popout: Option<&mut Popout>,
 ) -> Option<HistoryEntry> {
     match entry {
-        HistoryEntry::Marks { doc, after, .. } => {
-            let doc_rc = doc.upgrade()?;
+        HistoryEntry::Marks {
+            doc, path, after, ..
+        } => {
+            let doc_rc = resolve_mark_doc(&doc, &path, tabs)?;
             let target = after?;
             let current = doc_rc.borrow_mut().replace_annotations_for_history(target);
             for tab in tabs.values_mut() {
@@ -22197,6 +22382,7 @@ fn redo_history_entry(
             }
             Some(HistoryEntry::Marks {
                 doc,
+                path,
                 before: current,
                 after: None,
             })
@@ -22827,10 +23013,18 @@ fn refresh_library_browser(browser: &mut LibraryBrowserState, recents_enabled: b
         .folder_previews
         .retain(|path, _| folder_paths.contains(path));
     browser.entries = entries;
-    browser.records.clear();
-    browser.records_loaded = false;
-    if browser.view == LibraryView::AllBooks {
-        browser.all_books = build_all_books_list(recents_enabled);
+    let all_books_changed = if browser.view == LibraryView::AllBooks {
+        let all_books = build_all_books_list(recents_enabled);
+        let changed = all_books != browser.all_books;
+        browser.all_books = all_books;
+        changed
+    } else {
+        false
+    };
+    let changed = entries_changed || all_books_changed;
+    if changed {
+        browser.records.clear();
+        browser.records_loaded = false;
     }
     let valid: HashSet<PathBuf> = if browser.view == LibraryView::AllBooks {
         browser
@@ -22853,7 +23047,7 @@ fn refresh_library_browser(browser: &mut LibraryBrowserState, recents_enabled: b
     {
         browser.selection_anchor = None;
     }
-    entries_changed
+    changed
 }
 
 /// Painted geometry of one folder card, used for drag-drop hit testing,

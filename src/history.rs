@@ -3,8 +3,7 @@
 //! selection state. One chronological stack is kept for the app session;
 //! actions recorded for all tabs are undone on all of those tabs.
 
-use crate::document::Document;
-use crate::model::Annotation;
+use crate::document::{Document, MarksSnapshot};
 use crate::viewer::ViewSnapshot;
 use crate::workspace::{PaneId, Popout, PopoutId, TabId, Workspace};
 use serde::{Deserialize, Serialize};
@@ -209,17 +208,37 @@ impl SelectionSnapshot {
             workspace.active_pane = None;
         }
         for &(popout_id, active) in &self.popout_active {
-            if let Some(popout) = workspace.popouts.iter_mut().find(|p| p.id == popout_id)
+            // Restored pop-outs get fresh ids; match them by their active tab.
+            let index = workspace
+                .popouts
+                .iter()
+                .position(|p| p.id == popout_id)
+                .or_else(|| {
+                    active.and_then(|tab| {
+                        workspace.popouts.iter().position(|p| p.tabs.contains(&tab))
+                    })
+                });
+            if let Some(popout) = index.and_then(|i| workspace.popouts.get_mut(i))
                 && (active.is_none() || active.is_some_and(|tab| popout.tabs.contains(&tab)))
             {
                 popout.active = active;
             }
         }
-        if let Some(popout) = current_popout.as_deref_mut()
-            && let Some(&(_, active)) = self.popout_active.iter().find(|(id, _)| *id == popout.id)
-            && (active.is_none() || active.is_some_and(|tab| popout.tabs.contains(&tab)))
-        {
-            popout.active = active;
+        if let Some(popout) = current_popout.as_deref_mut() {
+            let recorded = self
+                .popout_active
+                .iter()
+                .find(|(id, _)| *id == popout.id)
+                .or_else(|| {
+                    self.popout_active
+                        .iter()
+                        .find(|(_, active)| active.is_some_and(|tab| popout.tabs.contains(&tab)))
+                });
+            if let Some(&(_, active)) = recorded
+                && (active.is_none() || active.is_some_and(|tab| popout.tabs.contains(&tab)))
+            {
+                popout.active = active;
+            }
         }
         let focus_valid = match self.zoom_focus {
             None => true,
@@ -256,8 +275,11 @@ pub enum HistoryEntry {
     /// `after` is captured when the entry is undone so redo can replay it.
     Marks {
         doc: Weak<RefCell<Document>>,
-        before: Vec<Annotation>,
-        after: Option<Vec<Annotation>>,
+        /// Stable book path used to rebind after the document is closed and
+        /// restored by undoing a tab close.
+        path: String,
+        before: MarksSnapshot,
+        after: Option<MarksSnapshot>,
     },
     /// View snapshot changes for the exact set of tabs affected by one action.
     View {
@@ -352,16 +374,50 @@ impl History {
     }
 
     /// Record a shared mark edit (called by `Document::record_history`).
-    pub fn record_marks(&mut self, doc: Weak<RefCell<Document>>, before: Vec<Annotation>) {
+    pub fn record_marks(
+        &mut self,
+        doc: Weak<RefCell<Document>>,
+        path: String,
+        before: MarksSnapshot,
+    ) {
         if !self.categories.marks {
             self.close_pending();
             return;
         }
         self.push_new(HistoryEntry::Marks {
             doc,
+            path,
             before,
             after: None,
         });
+    }
+
+    pub fn remap_paths(&mut self, mappings: &[(String, String)]) {
+        fn replace(path: &mut String, mappings: &[(String, String)]) {
+            for (old, new) in mappings {
+                if path.len() < old.len()
+                    || !path.is_char_boundary(old.len())
+                    || !path[..old.len()].eq_ignore_ascii_case(old)
+                {
+                    continue;
+                }
+                let rest = path[old.len()..].to_string();
+                if rest.is_empty() || rest.starts_with('\\') || rest.starts_with('/') {
+                    *path = format!("{new}{rest}");
+                    return;
+                }
+            }
+        }
+        for entry in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            match entry {
+                HistoryEntry::Marks { path, .. } => replace(path, mappings),
+                HistoryEntry::Tabs { before, after } => {
+                    before.remap_paths(mappings);
+                    after.remap_paths(mappings);
+                }
+                HistoryEntry::View { .. } | HistoryEntry::Selection { .. } => {}
+            }
+        }
     }
 
     pub fn record_view(
@@ -461,5 +517,58 @@ impl History {
         if self.undo.len() > MAX_HISTORY_STEPS {
             self.undo.remove(0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_restore_matches_recreated_popout_by_active_tab() {
+        let mut workspace = Workspace::new();
+        let pane = 1;
+        workspace.set_root_pane(pane, 10);
+        workspace.add_popout(Popout::new(
+            4,
+            vec![20, 21],
+            Some(21),
+            0.0,
+            0.0,
+            640.0,
+            480.0,
+        ));
+        let snapshot = SelectionSnapshot::capture(&workspace, Some(21), None);
+        // Undo of closing a pop-out recreates it with a fresh id.
+        let mut recreated = Workspace::new();
+        recreated.set_root_pane(pane, 10);
+        recreated.add_popout(Popout::new(
+            9,
+            vec![20, 21],
+            Some(20),
+            0.0,
+            0.0,
+            640.0,
+            480.0,
+        ));
+        let mut focus = None;
+        snapshot.restore(&mut recreated, &mut focus, None);
+        assert_eq!(recreated.popout(9).unwrap().active, Some(21));
+        assert_eq!(focus, Some(21));
+    }
+
+    #[test]
+    fn remap_paths_rewrites_open_and_closed_mark_history() {
+        let mut history = History::default();
+        history.record_marks(
+            Weak::new(),
+            r"C:\Lib\Book.pdf".to_string(),
+            MarksSnapshot::default(),
+        );
+        history.remap_paths(&[(r"C:\Lib".to_string(), r"C:\Library".to_string())]);
+        let Some(HistoryEntry::Marks { path, .. }) = history.pop_undo() else {
+            panic!("expected mark entry");
+        };
+        assert_eq!(path, r"C:\Library\Book.pdf");
     }
 }

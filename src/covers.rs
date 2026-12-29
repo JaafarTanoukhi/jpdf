@@ -10,8 +10,15 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-/// Target width of a rendered cover in pixels (height follows the page aspect).
+/// Cover bounds in pixels; tall or huge first pages must stay thumbnail-sized.
 const COVER_WIDTH: f32 = 320.0;
+const COVER_HEIGHT: f32 = 480.0;
+
+fn cover_scale(width: f32, height: f32) -> f32 {
+    (COVER_WIDTH / width)
+        .min(COVER_HEIGHT / height)
+        .clamp(1.0e-4, 8.0)
+}
 
 /// What a background render of a cover is for.
 pub struct CoverResult {
@@ -64,7 +71,7 @@ impl CoverLoader {
                     if !(width.is_finite() && height.is_finite() && width > 1.0 && height > 1.0) {
                         continue;
                     }
-                    let scale = (COVER_WIDTH / width).clamp(0.02, 8.0);
+                    let scale = cover_scale(width, height);
                     // Fresh cache per book (one page is rendered per document).
                     let cache = RenderCache::new();
                     let pixmap = render(
@@ -118,5 +125,25 @@ impl CoverLoader {
     /// Non-blocking poll for a finished cover.
     pub fn try_recv(&self) -> Option<CoverResult> {
         self.results.try_recv().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cover_scale_respects_both_dimensions() {
+        for (width, height) in [
+            (612.0, 792.0),
+            (100.0, 10_000.0),
+            (10_000.0, 100.0),
+            (200_000.0, 200_000.0),
+        ] {
+            let scale = cover_scale(width, height);
+            assert!(width * scale <= COVER_WIDTH + 0.01);
+            assert!(height * scale <= COVER_HEIGHT + 0.01);
+            assert!(width * scale >= 0.1 && height * scale >= 0.1);
+        }
     }
 }

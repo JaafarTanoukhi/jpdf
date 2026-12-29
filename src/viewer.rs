@@ -7,8 +7,8 @@
 //! bitmap (or nearest cached one) is stretched as a preview while zooming.
 
 use crate::ai::overlay::{OverlayKind, OverlayMark};
-use crate::document::Document;
 pub use crate::document::SaveStatus;
+use crate::document::{Document, MarksSnapshot};
 use crate::engine::text::{PageRect, TextPage, TextSelection};
 use crate::engine::{DocumentInfo, PageInfo, RenderKey, render_target};
 use crate::icons::{Icon, paint_icon};
@@ -33,6 +33,30 @@ use std::time::{Duration, Instant};
 
 pub const PAGE_GAP: f32 = 12.0;
 pub const PAGE_PAD: f32 = 20.0;
+
+/// Pick the nearest pages whose textures fit together in the cache budget.
+/// Overscan pages are optional; one oversized page is still allowed so a
+/// single page larger than the configured budget stays readable.
+fn plan_page_renders(
+    candidates: &[(RenderKey, f32, i64, u64)],
+    budget_bytes: usize,
+) -> HashSet<RenderKey> {
+    let budget = (budget_bytes as u64).max(16 * 1024 * 1024);
+    let mut ordered: Vec<_> = candidates.iter().collect();
+    ordered.sort_by_key(|(_, _, priority, _)| *priority);
+    let mut selected = HashSet::new();
+    let mut planned = 0u64;
+    for (key, _, _, bytes) in ordered {
+        if selected.contains(key) {
+            continue;
+        }
+        if selected.is_empty() || planned.saturating_add(*bytes) <= budget {
+            selected.insert(*key);
+            planned = planned.saturating_add(*bytes);
+        }
+    }
+    selected
+}
 pub const SCROLLBAR_GUTTER: f32 = 14.0;
 const OVERSCAN_FRACTION: f32 = 0.75;
 const ZOOM_DEBOUNCE: Duration = Duration::from_millis(140);
@@ -341,7 +365,7 @@ pub struct Viewer {
     pan_drag: Option<PanDrag>,
 
     /// Snapshot for a right-click erase gesture in progress (per view).
-    erase_history_pending: Option<Vec<Annotation>>,
+    erase_history_pending: Option<MarksSnapshot>,
 
     // Engine I/O for this view.
     requests: Vec<EngineRequest>,
@@ -2148,8 +2172,11 @@ impl Viewer {
         let mut requested_pages: Vec<(RenderKey, f32, i64)> = Vec::new();
         let mut text_requests: Vec<(usize, i64)> = Vec::new();
         let mut page_keys: Vec<(usize, RenderKey)> = Vec::with_capacity(visible.len());
+        let mut render_candidates: Vec<(RenderKey, f32, i64, u64)> =
+            Vec::with_capacity(visible.len());
         self.desired_pages.clear();
         self.desired_text_pages.clear();
+        let cache_budget = doc_rc.borrow().cache_budget_bytes();
 
         {
             let doc = doc_rc.borrow();
@@ -2161,27 +2188,20 @@ impl Viewer {
                     px_h,
                 };
                 let on_screen = geom.rect.intersects(stage);
-                self.desired_pages.insert(key);
                 if on_screen && (self.tool == Tool::Select || find_active) {
                     self.desired_text_pages.insert(geom.page);
                 }
                 page_keys.push((geom.page, key));
-                if !doc.has_texture(&key)
-                    && !doc.has_failed_page(&key)
-                    && !zoom_settling
-                    && !requested_pages.iter().any(|(k, _, _)| *k == key)
-                {
-                    let center = geom.rect.center();
-                    let offscreen = if horizontal_scroll {
-                        geom.rect.max.x < stage.min.x || geom.rect.min.x > stage.max.x
-                    } else {
-                        geom.rect.max.y < stage.min.y || geom.rect.min.y > stage.max.y
-                    };
-                    let priority = ((center - focus_point).length()
-                        + if offscreen { 2500.0 } else { 0.0 })
-                        as i64;
-                    requested_pages.push((key, eff_scale, priority));
-                }
+                let center = geom.rect.center();
+                let offscreen = if horizontal_scroll {
+                    geom.rect.max.x < stage.min.x || geom.rect.min.x > stage.max.x
+                } else {
+                    geom.rect.max.y < stage.min.y || geom.rect.min.y > stage.max.y
+                };
+                let priority =
+                    ((center - focus_point).length() + if offscreen { 2500.0 } else { 0.0 }) as i64;
+                let bytes = px_w as u64 * px_h as u64 * 4;
+                render_candidates.push((key, eff_scale, priority, bytes));
                 let page = geom.page;
                 if on_screen
                     && (self.tool == Tool::Select || find_active)
@@ -2194,6 +2214,20 @@ impl Viewer {
                     // Text layers are only needed for selection; always let page
                     // renders (including overscan prefetch) finish first.
                     text_requests.push((page, (dist + 3000.0) as i64));
+                }
+            }
+            let desired = plan_page_renders(&render_candidates, cache_budget);
+            for (key, scale, priority, _) in render_candidates {
+                if !desired.contains(&key) {
+                    continue;
+                }
+                self.desired_pages.insert(key);
+                if !doc.has_texture(&key)
+                    && !doc.has_failed_page(&key)
+                    && !zoom_settling
+                    && !requested_pages.iter().any(|(k, _, _)| *k == key)
+                {
+                    requested_pages.push((key, scale, priority));
                 }
             }
         }
@@ -2520,7 +2554,7 @@ impl Viewer {
 
         // Right-click hold acts as an eraser; the whole gesture is one undo step.
         if secondary_pressed && press_on_page {
-            self.erase_history_pending = Some(doc_rc.borrow().annotations.clone());
+            self.erase_history_pending = Some(doc_rc.borrow().snapshot());
             self.selected_mark = None;
             self.mark_edit_mode = false;
             self.mark_bar_rect = None;
@@ -4265,7 +4299,10 @@ mod tests {
 
     fn undo_marks(history: &Rc<RefCell<History>>) {
         let mut history = history.borrow_mut();
-        let Some(HistoryEntry::Marks { doc, before, .. }) = history.pop_undo() else {
+        let Some(HistoryEntry::Marks {
+            doc, path, before, ..
+        }) = history.pop_undo()
+        else {
             return;
         };
         let Some(doc) = doc.upgrade() else {
@@ -4276,6 +4313,7 @@ mod tests {
             .replace_annotations_for_history(before.clone());
         history.push_redo(HistoryEntry::Marks {
             doc: Rc::downgrade(&doc),
+            path,
             before,
             after: Some(current),
         });
@@ -4285,6 +4323,7 @@ mod tests {
         let mut history = history.borrow_mut();
         let Some(HistoryEntry::Marks {
             doc,
+            path,
             after: Some(after),
             ..
         }) = history.pop_redo()
@@ -4297,6 +4336,7 @@ mod tests {
         let current = doc.borrow_mut().replace_annotations_for_history(after);
         history.push_undo_from_redo(HistoryEntry::Marks {
             doc: Rc::downgrade(&doc),
+            path,
             before: current,
             after: None,
         });
@@ -4847,6 +4887,46 @@ mod tests {
             per_layout_ms <= MAX_MS_PER_LAYOUT,
             "laying out {PAGES} pages took {per_layout_ms:.3} ms per frame (budget {MAX_MS_PER_LAYOUT} ms) — layout regression?"
         );
+    }
+
+    #[test]
+    fn render_plan_never_thrashes_oversized_pages() {
+        let bytes = 40 * 1024 * 1024;
+        let first = RenderKey {
+            page: 0,
+            px_w: 3162,
+            px_h: 3162,
+        };
+        let second = RenderKey {
+            page: 1,
+            px_w: 3162,
+            px_h: 3162,
+        };
+        let candidates = vec![(second, 1.0, 20, bytes), (first, 1.0, 10, bytes)];
+        let chosen = plan_page_renders(&candidates, 64 * 1024 * 1024);
+        assert_eq!(chosen.len(), 1);
+        assert!(chosen.contains(&first));
+        // Moving focus swaps the chosen page instead of asking for both forever.
+        let candidates = vec![(first, 1.0, 20, bytes), (second, 1.0, 10, bytes)];
+        let chosen = plan_page_renders(&candidates, 64 * 1024 * 1024);
+        assert_eq!(chosen, HashSet::from([second]));
+        // Normal pages share the budget.
+        let small = 4 * 1024 * 1024;
+        let keys: Vec<_> = (0..6)
+            .map(|page| {
+                (
+                    RenderKey {
+                        page,
+                        px_w: 1024,
+                        px_h: 1024,
+                    },
+                    1.0,
+                    page as i64,
+                    small,
+                )
+            })
+            .collect();
+        assert_eq!(plan_page_renders(&keys, 16 * 1024 * 1024).len(), 4);
     }
 
     #[test]
