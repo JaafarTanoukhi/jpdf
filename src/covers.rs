@@ -15,9 +15,7 @@ const COVER_WIDTH: f32 = 320.0;
 const COVER_HEIGHT: f32 = 480.0;
 
 fn cover_scale(width: f32, height: f32) -> f32 {
-    (COVER_WIDTH / width)
-        .min(COVER_HEIGHT / height)
-        .clamp(1.0e-4, 8.0)
+    (COVER_WIDTH / width).min(COVER_HEIGHT / height).min(8.0)
 }
 
 /// What a background render of a cover is for.
@@ -139,8 +137,11 @@ mod tests {
             (100.0, 10_000.0),
             (10_000.0, 100.0),
             (200_000.0, 200_000.0),
+            (10_000_000.0, 10_000_000.0),
+            (100_000_000.0, 200_000.0),
         ] {
             let scale = cover_scale(width, height);
+            assert!(scale.is_finite() && scale > 0.0);
             assert!(width * scale <= COVER_WIDTH + 0.01);
             assert!(height * scale <= COVER_HEIGHT + 0.01);
             assert!(width * scale >= 0.1 && height * scale >= 0.1);

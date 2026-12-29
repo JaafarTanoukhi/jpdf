@@ -1037,9 +1037,10 @@ impl Storage {
             tx.execute("DELETE FROM books WHERE path = ?1", params![path])?;
         }
         for (id, path) in books {
+            let title = title_from_path(&path);
             tx.execute(
-                "UPDATE books SET path = ?2 WHERE id = ?1",
-                params![id, path],
+                "UPDATE books SET path = ?2, title = ?3 WHERE id = ?1",
+                params![id, path, title],
             )?;
         }
         let layout_rows: Vec<(String, String)> = {
@@ -1073,9 +1074,10 @@ impl Storage {
         Self::move_ai_document_paths(&tx, pairs)?;
         for (id, path) in conversation_rows {
             if let Some(updated) = replace_stored_prefix(&path, pairs) {
+                let title = title_from_path(&updated);
                 tx.execute(
-                    "UPDATE ai_conversations SET book_path = ?2 WHERE id = ?1",
-                    params![id, updated],
+                    "UPDATE ai_conversations SET book_path = ?2, book_title = ?3 WHERE id = ?1",
+                    params![id, updated, title],
                 )?;
             }
         }
@@ -1596,6 +1598,27 @@ pub fn normalize_path(path: &Path) -> String {
     let text = absolute.to_string_lossy().into_owned();
     // Strip the Windows verbatim prefix (`\\?\C:\...`) so paths look normal and
     // match what file dialogs / drag-and-drop give us.
+    if let Some(stripped) = text.strip_prefix(r"\\?\")
+        && stripped.as_bytes().get(1) == Some(&b':')
+    {
+        return stripped.to_string();
+    }
+    text
+}
+
+/// Normalize a path without resolving it on disk. Use for the source side of a
+/// move or rename that already happened: on Windows a case-only rename leaves
+/// the old spelling resolvable, so canonicalize would return the new casing
+/// instead of the stored old key.
+pub fn normalize_lexical_path(path: &Path) -> String {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let text = absolute.to_string_lossy().into_owned();
     if let Some(stripped) = text.strip_prefix(r"\\?\")
         && stripped.as_bytes().get(1) == Some(&b':')
     {
@@ -2218,6 +2241,32 @@ mod tests {
     }
 
     #[test]
+    fn move_paths_refreshes_book_and_conversation_titles() {
+        let s = Storage::open_in_memory().unwrap();
+        let old = r"C:\Library\Old.pdf";
+        let new = r"C:\Library\New.pdf";
+        let book = s.touch_book(old, "Old", 3).unwrap();
+        s.insert_ai_conversation(&AiConversationRecord {
+            id: "conv_title".to_string(),
+            book_path: old.to_string(),
+            book_title: "Old".to_string(),
+            title: "Chat".to_string(),
+            provider: "chatgpt".to_string(),
+            model: "gpt".to_string(),
+            effort: String::new(),
+            session_id: "ses".to_string(),
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+        s.move_paths(&[(old.to_string(), new.to_string())]).unwrap();
+        assert_eq!(s.book_by_id(book.id).unwrap().title, "New");
+        let conversation = s.ai_conversation("conv_title").unwrap();
+        assert_eq!(conversation.book_path, new);
+        assert_eq!(conversation.book_title, "New");
+    }
+
+    #[test]
     fn overlapping_moves_keep_both_book_ids_layouts_and_marks() {
         let mut s = Storage::open_in_memory().unwrap();
         let a = r"C:\Library\A.pdf";
@@ -2306,6 +2355,10 @@ mod tests {
     fn normalize_path_strips_verbatim_prefix() {
         let p = normalize_path(Path::new(r"\\?\C:\Books\Math.pdf"));
         assert_eq!(p, r"C:\Books\Math.pdf");
+        assert_eq!(
+            normalize_lexical_path(Path::new(r"\\?\C:\Books\Book.pdf")),
+            r"C:\Books\Book.pdf"
+        );
     }
 
     #[test]

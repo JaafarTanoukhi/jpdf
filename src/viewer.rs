@@ -2294,13 +2294,6 @@ impl Viewer {
                         target: None,
                     });
                 self.desired_pages.insert(key);
-                if !zoom_settling {
-                    self.requests.push(EngineRequest::Render {
-                        key,
-                        scale: eff_scale,
-                        priority,
-                    });
-                }
                 let page = geom.page;
                 if on_screen
                     && (self.tool == Tool::Select || find_active)
@@ -2316,6 +2309,26 @@ impl Viewer {
                 }
             }
             plan_document_renders(&mut doc);
+            if !zoom_settling {
+                // Every view of this document contributes to the shared plan;
+                // request any desired uncached target, including pages whose
+                // target was rescaled by another visible pane.
+                for (&key, candidate) in &doc.render_candidates {
+                    let Some((target, _)) = candidate.target else {
+                        continue;
+                    };
+                    if doc.desired_render.contains(&target)
+                        && !doc.has_texture(&target)
+                        && !doc.has_failed_page(&target)
+                    {
+                        self.requests.push(EngineRequest::Render {
+                            key,
+                            scale: candidate.scale,
+                            priority: candidate.priority,
+                        });
+                    }
+                }
+            }
             doc.desired_text_pages
                 .extend(self.desired_text_pages.iter().copied());
         }

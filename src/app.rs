@@ -68,8 +68,8 @@ use crate::workspace::{
 };
 use eframe::egui::text::LayoutJob;
 use eframe::egui::{
-    Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Key, KeyboardShortcut, Layout,
-    Margin, Modifiers, Order, Popup, PopupCloseBehavior, PopupKind, Pos2, Rect, RectAlign,
+    Align, Align2, Color32, CornerRadius, CursorIcon, Event, Frame, Id, Key, KeyboardShortcut,
+    Layout, Margin, Modifiers, Order, Popup, PopupCloseBehavior, PopupKind, Pos2, Rect, RectAlign,
     Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
     UiBuilder, Vec2, ViewportBuilder, ViewportCommand, ViewportId, pos2, vec2,
 };
@@ -1948,6 +1948,8 @@ struct AiTabHistory {
     mention_suppressed: bool,
 }
 
+type ParsedAiHistory = (Arc<Vec<serde_json::Value>>, Arc<Vec<ChatEntry>>);
+
 /// Per-document chapters panel state for one window: the expanded entry set
 /// plus a cached flattened list of currently visible entry indices (rebuilt
 /// only when expansion or the document outline changes).
@@ -2038,9 +2040,20 @@ impl TabsHistoryState {
         for (_, tab) in &mut self.ai_tabs {
             for (old, new) in mappings {
                 if let Some(updated) = replace_library_path_prefix(&tab.book_path, old, new) {
+                    if updated != tab.book_path {
+                        tab.book_title = crate::storage::title_from_path(&updated);
+                    }
                     tab.book_path = updated;
                 }
             }
+            let mut history = (*tab.history).clone();
+            if crate::storage::remap_presentation_history(&mut history, mappings) {
+                tab.history = Arc::new(history);
+                tab.entries = Arc::new(ai_ui::parse_history(&tab.history));
+            }
+        }
+        if let Some(active) = &mut self.active_presentation {
+            remap_active_presentation_path(active, mappings);
         }
     }
 
@@ -2903,11 +2916,11 @@ impl JpdfApp {
             .iter()
             .map(|(old, new)| {
                 (
-                    crate::storage::normalize_path(old),
+                    crate::storage::normalize_lexical_path(old),
                     crate::storage::normalize_path(new),
                 )
             })
-            .filter(|(old, new)| !old.eq_ignore_ascii_case(new))
+            .filter(|(old, new)| old != new)
             .collect();
         if pairs.is_empty() {
             return None;
@@ -2984,9 +2997,11 @@ impl JpdfApp {
         }
         for tab in self.ai_tabs.values_mut() {
             if let Some(updated) = remap(&tab.book_path) {
+                tab.book_title = crate::storage::title_from_path(&updated);
                 tab.book_path = updated;
             }
         }
+        self.remap_ai_document_state(&pairs);
         if let Some(picker) = self.tab_picker.as_mut()
             && let TabPickerMode::AddToLibrary { path } = &mut picker.mode
             && let Some(updated) = remap(&path.to_string_lossy())
@@ -3014,6 +3029,47 @@ impl JpdfApp {
         error.take()
     }
 
+    /// Rewrite in-memory AI presentation targets/history/drafts and pending
+    /// highlight paths alongside the SQLite path rewrite.
+    fn remap_ai_document_state(&mut self, mappings: &[(String, String)]) {
+        for draft in self.ai_presentation_drafts.values_mut() {
+            remap_presentation_draft_path(draft, mappings);
+        }
+        for pending in &mut self.ai_pending_highlights {
+            if let Some(updated) = remap_library_path_value(&pending.document_path, mappings) {
+                pending.document_path = updated;
+            }
+        }
+        if let Some(active) = &mut self.ai_active_presentation {
+            remap_active_presentation_path(active, mappings);
+        }
+        let mut remapped: HashMap<(String, usize), ParsedAiHistory> = HashMap::new();
+        for tab in self.ai_tabs.values_mut() {
+            if let Some(WorkflowTurnCtx::Presentation { draft: Some(draft) }) =
+                tab.workflow_turn.as_mut()
+            {
+                remap_presentation_draft_path(draft, mappings);
+            }
+            let key = (
+                tab.conversation_id.clone(),
+                Arc::as_ptr(&tab.history) as usize,
+            );
+            if let Some((history, entries)) = remapped.get(&key) {
+                tab.history = Arc::clone(history);
+                tab.entries = Arc::clone(entries);
+                continue;
+            }
+            let mut history = (*tab.history).clone();
+            if crate::storage::remap_presentation_history(&mut history, mappings) {
+                let history = Arc::new(history);
+                let entries = Arc::new(ai_ui::parse_history(&history));
+                tab.history = Arc::clone(&history);
+                tab.entries = Arc::clone(&entries);
+                remapped.insert(key, (history, entries));
+            }
+        }
+    }
+
     /// Move in-memory layout/conversation references after a book record was
     /// rekeyed from one path to another.
     fn remap_tab_history(&mut self, old_key: &str, new_key: &str) {
@@ -3035,8 +3091,10 @@ impl JpdfApp {
         for tab in self.ai_tabs.values_mut() {
             if tab.book_path.eq_ignore_ascii_case(source_key) {
                 tab.book_path = target_key.to_string();
+                tab.book_title = crate::storage::title_from_path(target_key);
             }
         }
+        self.remap_ai_document_state(&[(source_key.to_string(), target_key.to_string())]);
         let mut updated_conversations: Vec<String> = Vec::new();
         for (conversation_id, groups) in self.ai_mark_proposals.iter_mut() {
             let mut changed = false;
@@ -3972,6 +4030,21 @@ impl JpdfApp {
         Ok(())
     }
 
+    fn load_deferred_doc_or_close(&mut self, doc: Rc<RefCell<Document>>) {
+        if let Err(error) = self.load_deferred_document(&doc) {
+            let ids: Vec<_> = self
+                .tabs
+                .iter()
+                .filter_map(|(&id, tab)| Rc::ptr_eq(&tab.doc, &doc).then_some(id))
+                .collect();
+            drop(doc);
+            for id in ids {
+                self.close_tab_inner(id);
+            }
+            self.set_toast(error);
+        }
+    }
+
     fn load_visible_pdfs(&mut self) {
         loop {
             let next = self
@@ -3985,19 +4058,29 @@ impl JpdfApp {
                 .find(|tab| tab.doc.borrow().is_deferred())
                 .map(|tab| tab.doc.clone());
             let Some(doc) = next else { break };
-            if let Err(error) = self.load_deferred_document(&doc) {
-                let ids: Vec<_> = self
-                    .tabs
-                    .iter()
-                    .filter_map(|(&id, tab)| Rc::ptr_eq(&tab.doc, &doc).then_some(id))
-                    .collect();
-                drop(doc);
-                for id in ids {
-                    self.close_tab_inner(id);
+            // Removing a missing PDF can expose another deferred tab.
+            self.load_deferred_doc_or_close(doc);
+        }
+    }
+
+    /// Turning an on-demand loading switch off materializes every restored
+    /// deferred document, including hidden tabs.
+    fn load_all_deferred_documents(&mut self) {
+        let mut seen: HashSet<usize> = HashSet::new();
+        let docs: Vec<Rc<RefCell<Document>>> = self
+            .tabs
+            .values()
+            .filter_map(|tab| {
+                let doc = tab.doc.clone();
+                if doc.borrow().is_deferred() && seen.insert(Rc::as_ptr(&doc) as usize) {
+                    Some(doc)
+                } else {
+                    None
                 }
-                self.set_toast(error);
-                // Removing a missing PDF can expose another deferred tab.
-            }
+            })
+            .collect();
+        for doc in docs {
+            self.load_deferred_doc_or_close(doc);
         }
     }
 
@@ -4996,7 +5079,7 @@ impl JpdfApp {
     }
 
     fn save_workspace(&mut self) {
-        if matches!(self.launch, Launch::Detached(_)) {
+        if matches!(self.launch, Launch::Detached(_) | Launch::Library) {
             return;
         }
         if !self.launch.free() && !self.settings.remember_tabs {
@@ -5313,7 +5396,6 @@ impl JpdfApp {
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
             }
         }
-        self.load_visible_pdfs();
         self.find_sync(ctx);
     }
 
@@ -5682,6 +5764,14 @@ impl JpdfApp {
         if dialog.closable() && (close_requested || modal_should_close) {
             self.close_update_dialog();
         }
+    }
+
+    fn app_modal_blocks_shortcuts(&self) -> bool {
+        self.update_dialog.is_some()
+            || self.ai_modal_open()
+            || self.ai_image_lightbox_in_main()
+            || self.library_dialog.is_some()
+            || self.tab_picker.is_some()
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -9828,6 +9918,11 @@ impl JpdfApp {
                     .borrow_mut()
                     .set_categories(self.settings.undo_categories);
             }
+            if (before.lazy_free_tabs && !self.settings.lazy_free_tabs)
+                || (before.lazy_library_tabs && !self.settings.lazy_library_tabs)
+            {
+                self.load_all_deferred_documents();
+            }
             if self.settings.remember_tabs != before.remember_tabs {
                 if !self.settings.remember_tabs {
                     self.book_layouts.clear();
@@ -10399,11 +10494,8 @@ impl JpdfApp {
     /// Close every closable tab in `candidates` except `keep` as one undoable
     /// step. `keep` (the right-clicked tab for Close other tabs) becomes active
     /// in its pane or pop-out window when it survives.
-    fn close_tabs_batch(&mut self, keep: Option<TabId>, candidates: Vec<TabId>) -> bool {
-        let targets: Vec<TabId> = candidates
-            .into_iter()
-            .filter(|id| Some(*id) != keep && self.tab_can_close(*id))
-            .collect();
+    fn close_tabs_batch(&mut self, keep: Option<TabId>, mut targets: Vec<TabId>) -> bool {
+        targets.retain(|id| Some(*id) != keep && self.tab_can_close(*id));
         if targets.is_empty() {
             return false;
         }
@@ -10468,13 +10560,23 @@ impl JpdfApp {
         let Some(location) = self.workspace.locate_tab(target) else {
             return false;
         };
+        if let Some(current_id) = current_popout
+            && !matches!(location, TabLocation::Popout(id) if id == current_id)
+            && let Some(pui) = self.popout_ui.get_mut(&current_id)
+        {
+            pui.page_input = None;
+            pui.open_menu = None;
+        }
         let before = SelectionSnapshot::capture(&self.workspace, self.zoom_focus, None);
         match location {
             TabLocation::Pane(pane) => {
                 self.workspace.set_active_pane(pane);
                 self.workspace.set_active_tab(pane, target);
                 self.zoom_focus = Some(target);
+                self.show_library = false;
+                self.home_page = HomePage::Library;
                 if current_popout.is_some() {
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
             }
@@ -10489,10 +10591,9 @@ impl JpdfApp {
                     pui.open_menu = None;
                 }
                 if current_popout != Some(popout_id) {
-                    ctx.send_viewport_cmd_to(
-                        ViewportId::from_hash_of(("jpdf-popout-window", popout_id)),
-                        ViewportCommand::Focus,
-                    );
+                    let viewport_id = ViewportId::from_hash_of(("jpdf-popout-window", popout_id));
+                    ctx.send_viewport_cmd_to(viewport_id, ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd_to(viewport_id, ViewportCommand::Focus);
                 }
             }
         }
@@ -10626,7 +10727,9 @@ impl JpdfApp {
         };
         let robot_overlays = self.ai_active_presentation_overlays();
         let history = self.history.clone();
-        let selection_before = SelectionSnapshot::capture(&self.workspace, self.zoom_focus, None);
+        let pointer_interaction = ui.input(|i| i.pointer.any_pressed() || i.pointer.any_released());
+        let selection_before = (pointer_interaction || self.tab_drag.is_some())
+            .then(|| SelectionSnapshot::capture(&self.workspace, self.zoom_focus, None));
         let mut selection_interaction = false;
         let mut structural_change = false;
         let mut clicked_strip_pane: Option<PaneId> = None;
@@ -10666,28 +10769,30 @@ impl JpdfApp {
 
         for pane_layout in &layout.panes {
             let pane_id = pane_layout.pane;
-            let Some(pane) = self.workspace.pane(pane_id).cloned() else {
-                continue;
-            };
             let pane_rect = pane_layout.rect;
             if pane_rect.width() < 2.0 || pane_rect.height() < 2.0 {
                 continue;
             }
+            let (pane_active, entries) = {
+                let Some(pane) = self.workspace.pane(pane_id) else {
+                    continue;
+                };
+                (pane.active, self.tab_entries(&pane.tabs))
+            };
             let strip_h = metrics::TABSTRIP_HEIGHT.min(pane_rect.height());
             let strip_rect = Rect::from_min_size(pane_rect.min, vec2(pane_rect.width(), strip_h));
             let stage_rect =
                 Rect::from_min_max(pos2(pane_rect.min.x, strip_rect.max.y), pane_rect.max);
             let accent_active = self
                 .zoom_focus
-                .is_some_and(|focus| pane.active == Some(focus));
-            let entries = self.tab_entries(&pane.tabs);
-            let pane_active_is_ai = pane.active.is_some_and(|id| self.ai_tabs.contains_key(&id));
+                .is_some_and(|focus| pane_active == Some(focus));
+            let pane_active_is_ai = pane_active.is_some_and(|id| self.ai_tabs.contains_key(&id));
             let out = tabstrip_paint(
                 ui,
                 pal,
                 strip_rect,
                 &entries,
-                pane.active,
+                pane_active,
                 accent_active,
                 true,
                 pane_active_is_ai,
@@ -10695,7 +10800,7 @@ impl JpdfApp {
                 false,
                 Id::unique(("jpdf-strip", pane_id)),
             );
-            pane_tab_rects.push((pane_id, out.tab_rects.clone()));
+            pane_tab_rects.push((pane_id, out.tab_rects));
 
             if out.empty_clicked {
                 let before = self.zoom_focus;
@@ -10799,9 +10904,9 @@ impl JpdfApp {
             let allow_local_zoom = self.zoom_focus == Some(active_tab_id);
             if selection_interaction && !structural_change {
                 let after = SelectionSnapshot::capture(&self.workspace, self.zoom_focus, None);
-                history
-                    .borrow_mut()
-                    .record_selection(selection_before.clone(), after);
+                if let Some(before) = selection_before.clone() {
+                    history.borrow_mut().record_selection(before, after);
+                }
                 selection_interaction = false;
             }
             if stage_rect.width() >= 1.0 && stage_rect.height() >= 1.0 {
@@ -10817,9 +10922,9 @@ impl JpdfApp {
                     self.ai_stage_ui(&mut child, pal, active_tab_id, None);
                 } else if let Some(tab) = self.tabs.get_mut(&active_tab_id) {
                     let find_query = if self.find.is_target(active_tab_id) {
-                        self.find.query.clone()
+                        self.find.query.as_str()
                     } else {
-                        String::new()
+                        ""
                     };
                     let find_current = self.find.current_for_tab(active_tab_id);
                     let pdf_reveal = self
@@ -10830,7 +10935,7 @@ impl JpdfApp {
                     if pdf_reveal.is_some() {
                         self.find.reveal = None;
                     }
-                    tab.viewer.set_find(&find_query, find_current);
+                    tab.viewer.set_find(find_query, find_current);
                     if let Some(reveal) = pdf_reveal {
                         tab.viewer.reveal_find_match(reveal.unit, reveal.local);
                     }
@@ -10981,11 +11086,12 @@ impl JpdfApp {
         {
             paint_tab_ghost(&ctx, pal, &title, drag.pointer, drag.grab_x);
         }
-        if selection_interaction && !structural_change {
+        if selection_interaction
+            && !structural_change
+            && let Some(before) = selection_before
+        {
             let after = SelectionSnapshot::capture(&self.workspace, self.zoom_focus, None);
-            history
-                .borrow_mut()
-                .record_selection(selection_before, after);
+            history.borrow_mut().record_selection(before, after);
         }
         cmd
     }
@@ -11069,8 +11175,9 @@ impl JpdfApp {
                     self.dock_popout(id);
                 } else {
                     self.workspace.add_popout(popout);
-                    if let Some(forward) = outcome.cycle_tab.take() {
-                        self.cycle_workspace_tab(ctx, Some(id), forward);
+                    if let Some(forward) = outcome.cycle_tab.take()
+                        && self.cycle_workspace_tab(ctx, Some(id), forward)
+                    {
                         outcome.changed = true;
                     }
                     for action in outcome.actions {
@@ -11166,6 +11273,7 @@ impl JpdfApp {
         let ai_available = self.ai_state.any_provider_connected();
         let ai_chat_active = self.ai_chat_tabs_visible()
             || popout.tabs.iter().any(|id| self.ai_tabs.contains_key(id));
+        let modal_blocks_shortcuts = self.app_modal_blocks_shortcuts();
         let JpdfApp {
             tabs,
             ai_tabs,
@@ -11211,8 +11319,10 @@ impl JpdfApp {
                 pui.chapters_open = false;
             }
         }
-        let selection_before =
-            SelectionSnapshot::capture(workspace, *zoom_focus, Some((popout.id, popout.active)));
+        let pointer_interaction = ui.input(|i| i.pointer.any_pressed() || i.pointer.any_released());
+        let selection_before = (pointer_interaction || tab_drag.is_some()).then(|| {
+            SelectionSnapshot::capture(workspace, *zoom_focus, Some((popout.id, popout.active)))
+        });
         let mut selection_interaction = false;
         let mut structural_change = false;
 
@@ -11378,7 +11488,7 @@ impl JpdfApp {
             });
 
         // Keyboard handling for the focused pop-out window.
-        if let Some(forward) = consume_tab_cycle_shortcut(&ctx) {
+        if !modal_blocks_shortcuts && let Some(forward) = consume_tab_cycle_shortcut(&ctx) {
             outcome.cycle_tab = Some(forward);
         }
         if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F)))
@@ -11737,16 +11847,16 @@ impl JpdfApp {
                     && let Some(tab) = tabs.get_mut(&tab_id)
                 {
                     let find_query = if find.is_target(tab_id) {
-                        find.query.clone()
+                        find.query.as_str()
                     } else {
-                        String::new()
+                        ""
                     };
                     let find_current = find.current_for_tab(tab_id);
                     let pdf_reveal = find.reveal.clone().filter(|reveal| reveal.tab == tab_id);
                     if pdf_reveal.is_some() {
                         find.reveal = None;
                     }
-                    tab.viewer.set_find(&find_query, find_current);
+                    tab.viewer.set_find(find_query, find_current);
                     if let Some(reveal) = pdf_reveal {
                         tab.viewer.reveal_find_match(reveal.unit, reveal.local);
                     }
@@ -11756,9 +11866,9 @@ impl JpdfApp {
                             *zoom_focus,
                             Some((popout.id, popout.active)),
                         );
-                        history
-                            .borrow_mut()
-                            .record_selection(selection_before.clone(), after);
+                        if let Some(before) = selection_before.clone() {
+                            history.borrow_mut().record_selection(before, after);
+                        }
                         selection_interaction = false;
                     }
                     let allow = *zoom_focus == Some(tab_id);
@@ -11790,9 +11900,9 @@ impl JpdfApp {
                         *zoom_focus,
                         Some((popout.id, popout.active)),
                     );
-                    history
-                        .borrow_mut()
-                        .record_selection(selection_before.clone(), after);
+                    if let Some(before) = selection_before.clone() {
+                        history.borrow_mut().record_selection(before, after);
+                    }
                     selection_interaction = false;
                 }
             });
@@ -11888,11 +11998,14 @@ impl JpdfApp {
             outcome.close_requested = true;
             return;
         }
-        let selection_before = SelectionSnapshot::capture(
-            &self.workspace,
-            self.zoom_focus,
-            Some((popout.id, popout.active)),
-        );
+        let pointer_interaction = ui.input(|i| i.pointer.any_pressed() || i.pointer.any_released());
+        let selection_before = pointer_interaction.then(|| {
+            SelectionSnapshot::capture(
+                &self.workspace,
+                self.zoom_focus,
+                Some((popout.id, popout.active)),
+            )
+        });
         let mut selection_interaction = false;
         let mut activate = None;
         let mut close = None;
@@ -11942,15 +12055,13 @@ impl JpdfApp {
             outcome.changed = true;
             selection_interaction = true;
         }
-        if selection_interaction {
+        if selection_interaction && let Some(before) = selection_before {
             let after = SelectionSnapshot::capture(
                 &self.workspace,
                 self.zoom_focus,
                 Some((popout.id, popout.active)),
             );
-            self.history
-                .borrow_mut()
-                .record_selection(selection_before, after);
+            self.history.borrow_mut().record_selection(before, after);
         }
         // Queue structural actions until the popout is back in the workspace
         // (show_popouts re-adds it before applying actions) so Tabs undo
@@ -11992,7 +12103,10 @@ impl JpdfApp {
         if !dropped.is_empty() {
             self.ai_attach_files_to_tab(active, &dropped);
         }
-        if !lightbox_open && let Some(forward) = consume_tab_cycle_shortcut(&ctx) {
+        if !lightbox_open
+            && !self.app_modal_blocks_shortcuts()
+            && let Some(forward) = consume_tab_cycle_shortcut(&ctx)
+        {
             outcome.cycle_tab = Some(forward);
         }
         if !lightbox_open
@@ -21835,24 +21949,31 @@ impl JpdfApp {
             return (Vec::new(), false);
         }
         let mut requests = Vec::new();
-        let normalized_query = self.find.normalized_query.clone();
-        let targets = self.find.targets.clone();
         let mut dirty = false;
-        for tab_id in targets {
-            let Some(tab) = self.tabs.get(&tab_id) else {
-                continue;
-            };
-            let doc_rc = tab.doc.clone();
-            let generation = doc_rc.borrow().generation;
-            let mut doc = doc_rc.borrow_mut();
-            let page_count = doc.info.pages.len();
-            let Some(corpus) = self.find.corpora.get_mut(&generation) else {
-                continue;
-            };
-            if corpus.pages.len() != page_count {
-                continue;
+        {
+            let tabs = &self.tabs;
+            let FindState {
+                normalized_query,
+                targets,
+                corpora,
+                ..
+            } = &mut self.find;
+            for &tab_id in targets.iter() {
+                let Some(tab) = tabs.get(&tab_id) else {
+                    continue;
+                };
+                let doc_rc = tab.doc.clone();
+                let generation = doc_rc.borrow().generation;
+                let mut doc = doc_rc.borrow_mut();
+                let page_count = doc.info.pages.len();
+                let Some(corpus) = corpora.get_mut(&generation) else {
+                    continue;
+                };
+                if corpus.pages.len() != page_count {
+                    continue;
+                }
+                dirty |= corpus.prepare_text_requests(&mut doc, normalized_query, &mut requests);
             }
-            dirty |= corpus.prepare_text_requests(&mut doc, &normalized_query, &mut requests);
         }
         if dirty {
             self.find_rebuild_matches();
@@ -21893,12 +22014,8 @@ impl JpdfApp {
                 .filter(|(_, tab)| tab.doc.borrow().generation == generation)
                 .map(|(tab_id, _)| *tab_id)
                 .collect();
-            let mut updated = false;
             for tab_id in tabs {
-                updated |= self.find.matches.update_pdf_count(tab_id, page, count);
-            }
-            if updated && self.find.current_ref.is_none() && !self.find.matches.is_empty() {
-                self.find.fix_current();
+                self.find.update_pdf_count(tab_id, page, count);
             }
         }
         changed
@@ -21917,8 +22034,8 @@ impl eframe::App for JpdfApp {
             self.ai_state.go_models_open = false;
         }
         self.close_pending_history(&ctx);
-        self.tick(&ctx);
         let had_tabs = !self.workspace.is_empty() || !self.workspace.popouts.is_empty();
+        self.tick(&ctx);
         self.handle_shortcuts(&ctx);
         self.load_visible_pdfs();
 
@@ -21936,8 +22053,11 @@ impl eframe::App for JpdfApp {
             self.window_icon_dark = Some(pal.dark);
         }
         let budget = self.settings.cache_budget_mb as usize * 1024 * 1024;
+        let effective_budget = budget.max(16 * 1024 * 1024);
         for doc in self.documents.values() {
-            doc.borrow_mut().set_cache_budget(budget);
+            if doc.borrow().cache_budget_bytes() != effective_budget {
+                doc.borrow_mut().set_cache_budget(budget);
+            }
         }
 
         // Collect finished engine work before clearing the desired sets for
@@ -23345,6 +23465,34 @@ fn collect_cover_requests(
     }
 }
 
+fn remap_library_path_value(value: &str, mappings: &[(String, String)]) -> Option<String> {
+    mappings.iter().find_map(|(old, new)| {
+        replace_library_path_prefix(value, old, new).filter(|updated| updated != value)
+    })
+}
+
+fn remap_presentation_draft_path(
+    draft: &mut PresentationDraft,
+    mappings: &[(String, String)],
+) -> bool {
+    let Some(updated) = remap_library_path_value(&draft.document_path, mappings) else {
+        return false;
+    };
+    draft.document_path = updated;
+    true
+}
+
+fn remap_active_presentation_path(
+    active: &mut ActivePresentation,
+    mappings: &[(String, String)],
+) -> bool {
+    let Some(updated) = remap_library_path_value(&active.deck.document_path, mappings) else {
+        return false;
+    };
+    Arc::make_mut(&mut active.deck).document_path = updated;
+    true
+}
+
 fn replace_library_path_prefix(value: &str, old_prefix: &str, new_prefix: &str) -> Option<String> {
     if value.len() < old_prefix.len()
         || !value.is_char_boundary(old_prefix.len())
@@ -24230,6 +24378,7 @@ fn library_browser_ui(
 ) -> LibraryUiActions {
     let mut actions = LibraryUiActions::default();
     let ctx = ui.ctx().clone();
+    let any_popup_open = Popup::is_any_open(&ctx);
     let refresh_flashing = match browser.refresh_flash_until {
         Some(until) => {
             let now = Instant::now();
@@ -24898,7 +25047,12 @@ fn library_browser_ui(
                         }
                     }
 
-                    if !had_inline_edit && library_context_menu_available(&selected) {
+                    if !had_inline_edit
+                        && (response.secondary_clicked()
+                            || (any_popup_open
+                                && Popup::is_id_open(&ctx, Popup::default_response_id(&response))))
+                        && library_context_menu_available(&selected)
+                    {
                         Popup::context_menu(&response)
                             .frame(popover_frame(pal))
                             .layout(Layout::top_down_justified(Align::Min))
@@ -25196,7 +25350,12 @@ fn library_browser_ui(
                         }
                     }
 
-                    if !had_inline_edit && library_context_menu_available(&selected) {
+                    if !had_inline_edit
+                        && (response.secondary_clicked()
+                            || (any_popup_open
+                                && Popup::is_id_open(&ctx, Popup::default_response_id(&response))))
+                        && library_context_menu_available(&selected)
+                    {
                         Popup::context_menu(&response)
                             .frame(popover_frame(pal))
                             .layout(Layout::top_down_justified(Align::Min))
@@ -25507,7 +25666,11 @@ fn library_browser_ui(
     }
 
     // Empty-space context menu.
-    if !had_inline_edit {
+    if !had_inline_edit
+        && (bg_response.secondary_clicked()
+            || (any_popup_open
+                && Popup::is_id_open(&ctx, Popup::default_response_id(&bg_response))))
+    {
         Popup::context_menu(&bg_response)
             .frame(popover_frame(pal))
             .layout(Layout::top_down_justified(Align::Min))
@@ -25970,19 +26133,50 @@ fn tab_entries_for(
 }
 
 /// True when Ctrl+Tab (forward) or Ctrl+Shift+Tab (backward) was pressed.
-/// Check the Shift variant first: egui shortcut matching ignores extra Shift.
+/// Avoids taking a write lock and scanning the event list on frames without a
+/// modified Tab press; extra Alt does not match.
 fn consume_tab_cycle_shortcut(ctx: &egui::Context) -> Option<bool> {
+    let tab_pressed = ctx.input(|input| {
+        input.events.iter().any(|event| {
+            matches!(
+                event,
+                Event::Key {
+                    key: Key::Tab,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.command
+            )
+        })
+    });
+    if !tab_pressed {
+        return None;
+    }
     ctx.input_mut(|input| {
-        if input.consume_shortcut(&KeyboardShortcut::new(
-            Modifiers::COMMAND | Modifiers::SHIFT,
-            Key::Tab,
-        )) {
-            Some(false)
-        } else if input.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Tab)) {
-            Some(true)
-        } else {
-            None
-        }
+        let mut result = None;
+        input.events.retain(|event| {
+            let Event::Key {
+                key: Key::Tab,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            else {
+                return true;
+            };
+            if modifiers.matches_exact(Modifiers::COMMAND | Modifiers::SHIFT) {
+                result = Some(false);
+                false
+            } else if modifiers.matches_exact(Modifiers::COMMAND) {
+                if result.is_none() {
+                    result = Some(true);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        result
     })
 }
 
@@ -26164,10 +26358,6 @@ fn tabstrip_paint(
         empty_clicked: false,
         tab_rects: Vec::new(),
     };
-    let closable_count = entries
-        .iter()
-        .filter(|entry| tab_menu_actions(entry.kind, entry.is_main, entries.len()).close)
-        .count();
     if strip_rect.width() <= 1.0 || strip_rect.height() <= 1.0 {
         return out;
     }
@@ -26187,6 +26377,7 @@ fn tabstrip_paint(
     let tab_y = strip_rect.center().y - tab_h * 0.5;
     let close_size = metrics::TAB_CLOSE_SIZE;
     let mut x = strip_rect.min.x + 4.0;
+    let any_popup_open = Popup::is_any_open(ui.ctx());
 
     for (entry, width) in entries.iter().zip(widths.iter()) {
         let tab_id = &entry.id;
@@ -26240,50 +26431,66 @@ fn tabstrip_paint(
                 .unwrap_or(width * 0.5);
             out.drag_started = Some((*tab_id, grab_x));
         }
-        let actions = tab_menu_actions(kind, is_main, closable_count);
-        if actions.duplicate || actions.close || actions.close_others || actions.close_all {
-            Popup::context_menu(&tab_resp)
-                .frame(popover_frame(pal))
-                .layout(Layout::top_down_justified(Align::Min))
-                .width(190.0)
-                .show(|ui| {
-                    ui.set_width(178.0);
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    if actions.close
-                        && menu_item(ui, pal, Some(Icon::X), "Close tab", None, None).clicked()
-                    {
-                        out.close = Some(*tab_id);
-                        ui.close();
-                    }
-                    if actions.close_others
-                        && menu_item(
-                            ui,
-                            pal,
-                            Some(Icon::CloseOthers),
-                            "Close other tabs",
-                            None,
-                            None,
-                        )
-                        .clicked()
-                    {
-                        out.close_others = Some(*tab_id);
-                        ui.close();
-                    }
-                    if actions.close_all
-                        && menu_item(ui, pal, Some(Icon::CloseAll), "Close all tabs", None, None)
+        let menu_active = tab_resp.secondary_clicked()
+            || (any_popup_open
+                && Popup::is_id_open(ui.ctx(), Popup::default_response_id(&tab_resp)));
+        if menu_active && !is_robot {
+            let closable_count = entries
+                .iter()
+                .filter(|entry| tab_context_actions(entry.kind, entry.is_main).1)
+                .count();
+            let actions = tab_menu_actions(kind, is_main, closable_count);
+            if actions.duplicate || actions.close || actions.close_others || actions.close_all {
+                Popup::context_menu(&tab_resp)
+                    .frame(popover_frame(pal))
+                    .layout(Layout::top_down_justified(Align::Min))
+                    .width(190.0)
+                    .show(|ui| {
+                        ui.set_width(178.0);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        if actions.close
+                            && menu_item(ui, pal, Some(Icon::X), "Close tab", None, None).clicked()
+                        {
+                            out.close = Some(*tab_id);
+                            ui.close();
+                        }
+                        if actions.close_others
+                            && menu_item(
+                                ui,
+                                pal,
+                                Some(Icon::CloseOthers),
+                                "Close other tabs",
+                                None,
+                                None,
+                            )
                             .clicked()
-                    {
-                        out.close_all = true;
-                        ui.close();
-                    }
-                    if actions.duplicate
-                        && menu_item(ui, pal, Some(Icon::Copy), "Duplicate tab", None, None)
+                        {
+                            out.close_others = Some(*tab_id);
+                            ui.close();
+                        }
+                        if actions.close_all
+                            && menu_item(
+                                ui,
+                                pal,
+                                Some(Icon::CloseAll),
+                                "Close all tabs",
+                                None,
+                                None,
+                            )
                             .clicked()
-                    {
-                        out.duplicate = Some(*tab_id);
-                        ui.close();
-                    }
-                });
+                        {
+                            out.close_all = true;
+                            ui.close();
+                        }
+                        if actions.duplicate
+                            && menu_item(ui, pal, Some(Icon::Copy), "Duplicate tab", None, None)
+                                .clicked()
+                        {
+                            out.duplicate = Some(*tab_id);
+                            ui.close();
+                        }
+                    });
+            }
         }
 
         // Paint the tab surface/state.
@@ -26442,6 +26649,8 @@ fn tabstrip_paint(
     let other_action = out.activate.is_some()
         || out.duplicate.is_some()
         || out.close.is_some()
+        || out.close_others.is_some()
+        || out.close_all
         || out.open_dialog
         || out.drag_started.is_some()
         || out.popout.is_some()
@@ -28177,10 +28386,15 @@ mod tests {
                 assert!(app.cycle_workspace_tab(ctx, None, true));
                 assert_eq!(app.workspace.popout(1).unwrap().active, Some(ids[5]));
                 assert_eq!(app.zoom_focus, Some(ids[5]));
-                // Forward from the pop-out wraps to the top-left pane's first tab.
+                // Forward from the pop-out wraps to the top-left pane's first
+                // tab and leaves the Library when the main window was there.
+                app.show_library = true;
+                app.home_page = HomePage::Settings;
                 assert!(app.cycle_workspace_tab(ctx, Some(1), true));
                 assert_eq!(app.workspace.active_pane(), Some(1));
                 assert_eq!(app.workspace.active_tab(), Some(ids[0]));
+                assert!(!app.show_library);
+                assert_eq!(app.home_page, HomePage::Library);
                 // Backward from the first tab wraps to the pop-out tab.
                 assert!(app.cycle_workspace_tab(ctx, None, false));
                 assert_eq!(app.workspace.popout(1).unwrap().active, Some(ids[5]));
@@ -28205,7 +28419,7 @@ mod tests {
             |ctx| {
                 let cc = eframe::CreationContext::_new_kittest(ctx.clone());
                 let dir = crate::storage::data_dir();
-                let paths: Vec<PathBuf> = (0..5)
+                let paths: Vec<PathBuf> = (0..7)
                     .map(|index| dir.join(format!("External/Close {index}.pdf")))
                     .collect();
                 for path in &paths {
@@ -28227,6 +28441,15 @@ mod tests {
                 ws.split_pane(1, DropZone::Right, 2).unwrap();
                 ws.add_tab(2, ids[3], None);
                 ws.add_tab(2, ids[4], None);
+                ws.add_popout(Popout::new(
+                    1,
+                    vec![ids[5], ids[6]],
+                    Some(ids[5]),
+                    20.0,
+                    30.0,
+                    640.0,
+                    480.0,
+                ));
                 ws.set_active_pane(1);
                 ws.set_active_tab(1, ids[1]);
                 app.workspace = ws;
@@ -28261,6 +28484,216 @@ mod tests {
                 assert!(app.tabs.contains_key(&ids[3]));
                 assert!(app.tabs.contains_key(&ids[4]));
                 assert_eq!(app.workspace.pane(2).unwrap().tabs, vec![ids[3], ids[4]]);
+
+                // Closing all tabs in the pop-out removes the pop-out window;
+                // one undo restores its tabs, active tab and bounds.
+                assert!(app.close_tabs_batch(None, vec![ids[5], ids[6]]));
+                assert!(app.workspace.popouts.is_empty());
+                assert!(!app.tabs.contains_key(&ids[5]));
+                assert!(!app.tabs.contains_key(&ids[6]));
+                assert!(app.undo_history_action(ctx));
+                assert_eq!(app.workspace.popouts.len(), 1);
+                let restored = &app.workspace.popouts[0];
+                assert_eq!(restored.tabs, vec![ids[5], ids[6]]);
+                assert_eq!(restored.active, Some(ids[5]));
+                assert_eq!(
+                    (restored.x, restored.y, restored.width, restored.height),
+                    (20.0, 30.0, 640.0, 480.0)
+                );
+                assert!(app.tabs.contains_key(&ids[5]));
+                assert!(app.tabs.contains_key(&ids[6]));
+
+                // Close other tabs in a pop-out keeps the right-clicked tab
+                // active and leaves a one-tab window; undo restores both.
+                let popout_id = app.workspace.popouts[0].id;
+                assert!(app.close_tabs_batch(Some(ids[6]), vec![ids[5], ids[6]]));
+                let popout = app.workspace.popout(popout_id).unwrap();
+                assert_eq!(popout.tabs, vec![ids[6]]);
+                assert_eq!(popout.active, Some(ids[6]));
+                assert_eq!(app.zoom_focus, Some(ids[6]));
+                assert!(!app.tabs.contains_key(&ids[5]));
+                assert!(app.undo_history_action(ctx));
+                let restored = &app.workspace.popouts[0];
+                assert_eq!(restored.tabs, vec![ids[5], ids[6]]);
+                assert_eq!(restored.active, Some(ids[5]));
+                assert!(app.tabs.contains_key(&ids[5]));
+            },
+        );
+    }
+
+    #[test]
+    fn library_launch_never_overwrites_regular_workspace() {
+        run_isolated_app_test(
+            "app::tests::library_launch_never_overwrites_regular_workspace",
+            |ctx| {
+                let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+                let dir = crate::storage::data_dir();
+                let path = dir.join("External/Library Window.pdf");
+                write_test_pdf(&path);
+                let sentinel = b"{\"keep\":\"regular workspace\"}";
+                std::fs::write(JpdfApp::workspace_file_path(), sentinel).unwrap();
+                let mut app = JpdfApp::new(&cc, Launch::Library, vec![]);
+                app.open_path(ctx, &path);
+                app.save_workspace();
+                assert_eq!(
+                    std::fs::read(JpdfApp::workspace_file_path()).unwrap(),
+                    sentinel
+                );
+                app.on_exit();
+                assert_eq!(
+                    std::fs::read(JpdfApp::workspace_file_path()).unwrap(),
+                    sentinel
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn case_only_library_rename_remaps_db_and_open_document() {
+        run_isolated_app_test(
+            "app::tests::case_only_library_rename_remaps_db_and_open_document",
+            |ctx| {
+                let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+                let dir = crate::storage::data_dir();
+                let old = dir.join("External").join("Book.pdf");
+                write_test_pdf(&old);
+                let (_tx, rx) = std::sync::mpsc::channel();
+                let mut app = JpdfApp::new(&cc, Launch::Explorer(rx), vec![]);
+                app.open_path(ctx, &old);
+                let old_key = crate::storage::normalize_path(&old);
+                let book = app.storage.book_by_path(&old_key).unwrap();
+                let tab_id = tab_id_for_path(&app, &old);
+                let new = old.with_file_name("book.pdf");
+                let temp = old.with_file_name("rename-temp.pdf");
+                std::fs::rename(&old, &temp).unwrap();
+                std::fs::rename(&temp, &new).unwrap();
+                assert!(
+                    app.remap_book_paths(&[(old.clone(), new.clone())])
+                        .is_none()
+                );
+                let new_key = crate::storage::normalize_path(&new);
+                assert!(new_key.ends_with("book.pdf"));
+                assert_ne!(old_key, new_key);
+                assert!(app.storage.book_by_path(&old_key).is_none());
+                assert_eq!(app.storage.book_by_path(&new_key).unwrap().id, book.id);
+                assert_eq!(app.storage.book_by_path(&new_key).unwrap().title, "book");
+                let tab = app.tabs.get(&tab_id).unwrap();
+                assert_eq!(tab.doc.borrow().path, new_key);
+                assert_eq!(tab.doc.borrow().title, "book");
+            },
+        );
+    }
+
+    #[test]
+    fn remap_ai_document_state_rewrites_presentations_and_drafts() {
+        run_isolated_app_test(
+            "app::tests::remap_ai_document_state_rewrites_presentations_and_drafts",
+            |ctx| {
+                let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+                let (_tx, rx) = std::sync::mpsc::channel();
+                let mut app = JpdfApp::new(&cc, Launch::Explorer(rx), vec![]);
+                let old = r"C:\Library\Book.pdf".to_string();
+                let new = r"C:\Library\Renamed.pdf".to_string();
+                let deck = crate::ai::workflow::PresentationDeck {
+                    id: "deck-1".to_string(),
+                    title: "Deck".to_string(),
+                    document_path: old.clone(),
+                    document_title: "Book".to_string(),
+                    slides: Vec::new(),
+                    created_at: 1,
+                };
+                let mut tab = make_ai_tab("conv_1", &old, "Chat");
+                tab.history = Arc::new(vec![crate::ai::workflow::presentation_history_item(&deck)]);
+                tab.entries = Arc::new(ai_ui::parse_history(&tab.history));
+                let draft = PresentationDraft {
+                    id: "draft-1".to_string(),
+                    title: "Draft".to_string(),
+                    document_path: old.clone(),
+                    document_title: "Book".to_string(),
+                    slides: Vec::new(),
+                };
+                tab.workflow_turn = Some(WorkflowTurnCtx::Presentation {
+                    draft: Some(draft.clone()),
+                });
+                app.ai_tabs.insert(10, tab);
+                app.ai_presentation_drafts
+                    .insert("conv_1".to_string(), draft);
+                app.ai_active_presentation = Some(ActivePresentation {
+                    deck: Arc::new(deck),
+                    conversation_id: "conv_1".to_string(),
+                    tab_id: 10,
+                    previous_focus: PreviousFocus {
+                        pane: None,
+                        tab: None,
+                        zoom_focus: None,
+                    },
+                });
+                app.remap_ai_document_state(&[(old, new.clone())]);
+                assert_eq!(app.ai_presentation_drafts["conv_1"].document_path, new);
+                let tab = app.ai_tabs.get(&10).unwrap();
+                match &tab.workflow_turn {
+                    Some(WorkflowTurnCtx::Presentation { draft: Some(draft) }) => {
+                        assert_eq!(draft.document_path, new)
+                    }
+                    _ => panic!("presentation workflow draft missing"),
+                }
+                assert_eq!(
+                    tab.history[0]["deck"]["document_path"].as_str(),
+                    Some(new.as_str())
+                );
+                assert!(matches!(
+                    tab.entries.first(),
+                    Some(ChatEntry::Presentation(deck)) if deck.document_path == new
+                ));
+                assert_eq!(
+                    app.ai_active_presentation
+                        .as_ref()
+                        .unwrap()
+                        .deck
+                        .document_path,
+                    new
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn disabling_on_demand_loading_materializes_every_deferred_tab() {
+        run_isolated_app_test(
+            "app::tests::disabling_on_demand_loading_materializes_every_deferred_tab",
+            |ctx| {
+                let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+                let dir = crate::storage::data_dir();
+                let paths: Vec<PathBuf> = (0..5)
+                    .map(|index| dir.join(format!("External/Lazy {index}.pdf")))
+                    .collect();
+                for path in &paths {
+                    write_test_pdf(path);
+                }
+                let (_tx1, rx1) = std::sync::mpsc::channel();
+                let mut app = JpdfApp::new(&cc, Launch::Explorer(rx1), vec![]);
+                for path in &paths {
+                    app.open_path(ctx, path);
+                }
+                app.save_workspace();
+                let (_tx2, rx2) = std::sync::mpsc::channel();
+                let mut resumed = JpdfApp::new(&cc, Launch::Explorer(rx2), vec![]);
+                assert_eq!(resumed.tabs.len(), 5);
+                assert!(
+                    resumed
+                        .documents
+                        .values()
+                        .all(|doc| doc.borrow().is_deferred())
+                );
+                resumed.load_all_deferred_documents();
+                assert!(
+                    resumed
+                        .documents
+                        .values()
+                        .all(|doc| !doc.borrow().is_deferred()
+                            && resumed.engine.is_generation_open(doc.borrow().generation))
+                );
+                assert_eq!(resumed.tabs.len(), 5);
             },
         );
     }
@@ -29771,7 +30204,8 @@ mod tests {
 
     #[test]
     fn tab_context_menu_actions_follow_tab_kind_and_main_crown() {
-        // Main PDF tab: Duplicate only (never close).
+        // Main PDF tab: Duplicate only, never Close tab (bulk close items are
+        // gated separately by the strip's closable count).
         assert_eq!(tab_context_actions(TabEntryKind::Pdf, true), (true, false));
         // Side PDF tab: Duplicate and Close.
         assert_eq!(tab_context_actions(TabEntryKind::Pdf, false), (true, true));
@@ -29798,6 +30232,12 @@ mod tests {
         assert!(!main_alone.close && !main_alone.close_others && !main_alone.close_all);
         let robot = tab_menu_actions(TabEntryKind::Robot, false, 3);
         assert!(!robot.duplicate && !robot.close && !robot.close_others && !robot.close_all);
+        let ai_multi = tab_menu_actions(TabEntryKind::Ai, false, 2);
+        assert!(
+            !ai_multi.duplicate && ai_multi.close && ai_multi.close_others && ai_multi.close_all
+        );
+        let ai_alone = tab_menu_actions(TabEntryKind::Ai, false, 1);
+        assert!(ai_alone.close && ai_alone.close_all && !ai_alone.close_others);
     }
 
     #[test]
@@ -29840,6 +30280,7 @@ mod tests {
         let _ = run(Modifiers::COMMAND | Modifiers::SHIFT);
         assert_eq!(run(Modifiers::COMMAND), Some(true));
         assert_eq!(run(Modifiers::COMMAND | Modifiers::SHIFT), Some(false));
+        assert_eq!(run(Modifiers::COMMAND | Modifiers::ALT), None);
         assert_eq!(run(Modifiers::NONE), None);
     }
 

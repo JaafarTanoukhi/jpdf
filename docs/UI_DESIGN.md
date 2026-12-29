@@ -476,7 +476,8 @@ all-caps); concrete numerals for page counts.
   on demand** is on (default), restoring creates metadata-only tabs: the
   requested PDF and active PDFs of visible pane splits/pop-outs load before
   first paint, and each hidden tab loads when selected. Turning the switch off
-  loads every restored PDF at startup. Book progress, marks and views remain
+  loads every restored PDF immediately, including tabs already restored as
+  deferred. Book progress, marks and views remain
   shared and saved; detached windows save only book state. The crown, pop-out
   and regular session rules below describe regular windows.
 

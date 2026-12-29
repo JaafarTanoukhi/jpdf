@@ -198,10 +198,11 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   Right-click a tab for its small context menu (only on the tab itself, never on
   the page): PDF side tabs and AI tabs offer **Close tab**, **Close other tabs**
   (when another closable tab is in the strip) and **Close all tabs** above
-  **Duplicate tab** (PDF only); the crowned main tab offers Duplicate tab, Close
-  other tabs and Close all tabs but never Close tab, and the AI presentation tab
-  has no menu. Bulk closes affect only that pane or pop-out tab strip, skip the
-  unclosable main/robot tabs, and undo as one step. Duplicate opens a copy next
+  **Duplicate tab** (PDF only); the crowned main tab offers Close other tabs and
+  Close all tabs when the strip has closable tabs, then Duplicate tab, but never
+  Close tab; the AI presentation tab has no menu. Bulk closes affect only that
+  pane or pop-out tab strip, skip the unclosable main/robot tabs, and undo as
+  one step. Duplicate opens a copy next
   to the source in the same pane or pop-out at the same page, zoom, layout,
   rotation and scroll position, sharing the same in-memory document; the copy is
   always a regular closable side tab. Drag a pop-out tab outside its window (or

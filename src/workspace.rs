@@ -446,18 +446,35 @@ impl Workspace {
     /// built as two side-by-side vertical columns still reads row by row
     /// (top-left, top-right, bottom-left, bottom-right).
     pub fn pane_reading_order(&self) -> Vec<PaneId> {
-        let mut panes = self
-            .layout(Rect::from_min_size(Pos2::ZERO, vec2(1.0, 1.0)), 0.0)
-            .panes;
-        panes.sort_by(|a, b| {
-            a.rect
-                .min
-                .y
-                .total_cmp(&b.rect.min.y)
-                .then_with(|| a.rect.min.x.total_cmp(&b.rect.min.x))
-                .then_with(|| a.pane.cmp(&b.pane))
-        });
-        panes.into_iter().map(|pane| pane.pane).collect()
+        let Some(root) = &self.root else {
+            return Vec::new();
+        };
+        let mut panes = Vec::new();
+        collect_pane_positions(
+            root,
+            Rect::from_min_size(Pos2::ZERO, vec2(1.0, 1.0)),
+            &mut panes,
+        );
+        // Pane and pop-out counts are small: a short insertion sort avoids
+        // monomorphizing two separate generic stable-sort routines.
+        for index in 1..panes.len() {
+            let mut slot = index;
+            while slot > 0 {
+                let (a, b) = (&panes[slot], &panes[slot - 1]);
+                let ord =
+                    a.1.y
+                        .total_cmp(&b.1.y)
+                        .then_with(|| a.1.x.total_cmp(&b.1.x))
+                        .then_with(|| a.0.cmp(&b.0));
+                if ord.is_lt() {
+                    panes.swap(slot - 1, slot);
+                    slot -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        panes.into_iter().map(|(pane, _)| pane).collect()
     }
 
     /// All tabs in Ctrl+Tab order: every main-pane tab strip in comic reading
@@ -465,12 +482,6 @@ impl Workspace {
     /// related pop-out windows after the main workspace (top-left to
     /// bottom-right by window position, strip order inside each window).
     pub fn cycle_tab_order(&self) -> Vec<TabId> {
-        self.cycle_tab_order_with(None)
-    }
-
-    /// Like [`Self::cycle_tab_order`], optionally including a pop-out that is
-    /// temporarily removed from `popouts` while its viewport is being painted.
-    pub fn cycle_tab_order_with(&self, extra_popout: Option<&Popout>) -> Vec<TabId> {
         let mut order = Vec::new();
         for pane_id in self.pane_reading_order() {
             if let Some(pane) = self.panes.get(&pane_id) {
@@ -478,16 +489,22 @@ impl Workspace {
             }
         }
         let mut popouts: Vec<&Popout> = self.popouts.iter().collect();
-        if let Some(extra) = extra_popout
-            && !self.popouts.iter().any(|popout| popout.id == extra.id)
-        {
-            popouts.push(extra);
+        for index in 1..popouts.len() {
+            let mut slot = index;
+            while slot > 0 {
+                let (a, b) = (popouts[slot], popouts[slot - 1]);
+                let ord =
+                    a.y.total_cmp(&b.y)
+                        .then_with(|| a.x.total_cmp(&b.x))
+                        .then_with(|| a.id.cmp(&b.id));
+                if ord.is_lt() {
+                    popouts.swap(slot - 1, slot);
+                    slot -= 1;
+                } else {
+                    break;
+                }
+            }
         }
-        popouts.sort_by(|a, b| {
-            a.y.total_cmp(&b.y)
-                .then_with(|| a.x.total_cmp(&b.x))
-                .then_with(|| a.id.cmp(&b.id))
-        });
         for popout in popouts {
             order.extend(popout.tabs.iter().copied());
         }
@@ -1034,6 +1051,48 @@ impl Workspace {
     }
 }
 
+fn collect_pane_positions(node: &LayoutNode, rect: Rect, out: &mut Vec<(PaneId, Pos2)>) {
+    match node {
+        LayoutNode::Pane(pane) => out.push((*pane, rect.min)),
+        LayoutNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } => {
+            let ratio = ratio.clamp(MIN_RATIO, MAX_RATIO);
+            match axis {
+                SplitAxis::Horizontal => {
+                    let split_x = rect.min.x + rect.width().max(0.0) * ratio;
+                    collect_pane_positions(
+                        first,
+                        Rect::from_min_max(rect.min, pos2(split_x, rect.max.y)),
+                        out,
+                    );
+                    collect_pane_positions(
+                        second,
+                        Rect::from_min_max(pos2(split_x, rect.min.y), rect.max),
+                        out,
+                    );
+                }
+                SplitAxis::Vertical => {
+                    let split_y = rect.min.y + rect.height().max(0.0) * ratio;
+                    collect_pane_positions(
+                        first,
+                        Rect::from_min_max(rect.min, pos2(rect.max.x, split_y)),
+                        out,
+                    );
+                    collect_pane_positions(
+                        second,
+                        Rect::from_min_max(pos2(rect.min.x, split_y), rect.max),
+                        out,
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn layout_node(
     node: &LayoutNode,
     rect: Rect,
@@ -1138,14 +1197,6 @@ mod tests {
         ));
         ws.add_popout(Popout::new(2, vec![8], Some(8), 20.0, 10.0, 500.0, 300.0));
         assert_eq!(ws.cycle_tab_order(), vec![1, 2, 4, 3, 5, 8, 6, 7]);
-
-        // The pop-out currently being painted is outside `ws.popouts`.
-        let extra = ws.remove_popout(1).unwrap();
-        assert_eq!(ws.cycle_tab_order(), vec![1, 2, 4, 3, 5, 8]);
-        assert_eq!(
-            ws.cycle_tab_order_with(Some(&extra)),
-            vec![1, 2, 4, 3, 5, 8, 6, 7]
-        );
     }
 
     #[test]

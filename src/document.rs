@@ -429,8 +429,12 @@ impl Document {
     // ---------------------------------------------------------------------
 
     pub fn set_cache_budget(&mut self, budget_bytes: usize) {
-        self.cache_budget_bytes = budget_bytes.max(16 * 1024 * 1024);
-        self.evict_textures(self.cache_budget_bytes);
+        let budget = budget_bytes.max(16 * 1024 * 1024);
+        if self.cache_budget_bytes == budget {
+            return;
+        }
+        self.cache_budget_bytes = budget;
+        self.evict_textures(budget);
     }
 
     pub fn cache_budget_bytes(&self) -> usize {

@@ -102,7 +102,7 @@ checkout.
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo check --all-targets          # must finish with 0 warnings
-cargo test -- --test-threads=1     # 327 tests: 308 lib + 8 engine + 8 perf + 3 real books
+cargo test -- --test-threads=1     # 367 tests: 347 lib + 1 binary + 8 engine + 8 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 8 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -277,7 +277,8 @@ session; closing the last tab exits. Ctrl+O and drops add or focus locally,
 `+` always adds. Dragging one PDF out opens an independent uncrowned process
 with its page and view; detached windows never restore or modify the Free
 Workspace session and save only book progress, views and marks. The wordmark
-launches a separate Library. Settings → Memory has **Load Free Workspace tabs
+launches a separate `--library` Library window that never reads or writes the
+regular `workspace.json`. Settings → Memory has **Load Free Workspace tabs
 on demand** (default on) and **Load Library tabs on demand** (default off):
 restored PDFs start as metadata-only `Document::deferred` tabs; before first
 paint the requested/active PDF of each visible main pane and pop-out is loaded
@@ -323,11 +324,12 @@ Dragging a pop-out tab outside its window docks it back, and
 closing a pop-out docks main tabs back while closing side tabs. Right-clicking a
 tab itself (never the page stage) opens a 190 px `popover_frame` context menu
 (`Popup::context_menu`, plain labels, icons): PDF side tabs and AI tabs offer
-**Close tab**, **Close other tabs** (when another closable tab is in the strip)
-and **Close all tabs** above **Duplicate tab** (PDF only), with no divider
-between them; the crowned main tab offers **Duplicate tab**, **Close other
-tabs** and **Close all tabs** but never Close tab; the robot presentation tab
-has no menu (`tab_context_actions` / `tab_menu_actions`). Close other tabs
+**Close tab**, **Close other tabs** (when another closable tab is in the strip),
+**Close all tabs** (when any closable tab is in the strip) and, for PDF tabs,
+**Duplicate tab**, with no divider between them; the crowned main tab offers
+**Close other tabs** and **Close all tabs** when the strip has closable tabs,
+then **Duplicate tab**, but never **Close tab**; the robot presentation tab has
+no menu (`tab_context_actions` / `tab_menu_actions`). Close other tabs
 keeps the right-clicked tab and makes it active; bulk closes are scoped to the
 originating pane or pop-out tab strip, skip main/robot tabs, and undo as one
 step (`close_tabs_batch`, `PopoutAction::CloseTabs`). `Ctrl`+`Tab` /
@@ -1293,9 +1295,12 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   accent border) to split left/right/top/bottom, drop outside the window to pop out
   (refused for the last tab left in the main workspace so at least one tab always
   stays in the main window; restored layouts also bring one tab back to main).
-  Right-clicking a tab itself opens its context menu (main tab: Duplicate tab
-  only; side PDF tab: Close tab above Duplicate tab with no divider; AI chat tab:
-  Close tab only; robot presentation tab: no menu; same in pop-outs), and Duplicate copies
+  Right-clicking a tab itself opens its context menu (side PDF tab: Close tab,
+  Close other tabs when another closable tab is in the strip, Close all tabs,
+  Duplicate tab; AI chat tab: Close tab, Close other tabs, Close all tabs; crowned
+  main tab: Close other tabs and Close all tabs when closable tabs exist, then
+  Duplicate tab, never Close tab; robot presentation tab: no menu; same in
+  pop-outs), and Duplicate copies
   the view next to the source in the same pane/pop-out as a regular side tab
   over the shared document. Pop-out windows are `show_viewport_immediate` OS windows
   with the same 32 px tab strip, top bar (title, page navigator, undo/redo, zoom
