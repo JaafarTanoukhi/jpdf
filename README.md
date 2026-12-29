@@ -73,7 +73,13 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   switch back to folder view. Import PDFs/folders with a file picker that
   accepts several PDFs at once (each imported in one step) and a quick **Add
   shortcut / Copy** prompt (or pick a default in Settings → Library).
-- **Quick open** (`Ctrl`+`O`, drop, or double-clicking a PDF in Windows): a PDF
+- **Free Workspace:** opening PDFs from Windows Explorer or passing PDF paths
+  to `jpdf.exe` brings them together in one window. Reopening a file focuses
+  its tab. All PDF tabs are closable. Drag one out to read it independently.
+  `Ctrl`+`O` and PDF drops add or focus files locally; `+` always adds a tab.
+  The wordmark opens a separate Library window. Closing the last tab exits.
+  Reading progress, marks and views are saved; the tab layout is temporary.
+- **Quick open in a regular window** (`Ctrl`+`O` or drop): a PDF
   already in the Library (stored there or the target of a non-Recents Library
   shortcut) opens exactly like double-clicking it in the Library. External PDFs
   replace the workspace with a single crowned tab ignoring Remember tabs and
@@ -81,7 +87,7 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   switch while the real folder stays intact), and show an **Add to Library**
   button in the top bar next to the title (hidden when the file is already in
   the Library). Clicking it opens the Library browser popup to choose a folder
-  and **Add here** imports it and opens it exactly like a Library card (in Copy
+  and **Add here** imports it in place, keeping tabs and splits (in Copy
   mode the open book's page, view, marks, progress and conversations are rebound
   to the copied Library file; Remember tabs/splits then track it). Multiple
   jpdf instances can run side by side.
@@ -117,7 +123,7 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   and monthly usage meters when connected. Each provider panel has a **Models**
   multi-pick (same checkbox dropdown as Undo/Redo applies on) that chooses which
   of that provider's models appear in the composer and Default model pickers.
-- Drop a PDF anywhere or use `Ctrl`+`O` (Quick open: Library books open like
+- In a regular window, drop a PDF or use `Ctrl`+`O` (Library books open like
   double-clicking them in the Library; external PDFs replace the workspace with
   a single crowned tab ignoring Remember tabs/splits, add a Recents shortcut and
   show the top-bar Add to Library button).
@@ -142,7 +148,7 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   ribbon show the main tab's page/% so other documents' tabs stay put until
   explicitly focused. A pop-out window scopes commands to its own tabs when
   focus is in another window.
-- **Main tab:** the workspace has one crowned main tab (the first tab opened;
+- **Main tab:** a regular workspace has one crowned main tab (the first tab opened;
   crown icon in the close slot, non-clickable, hover tooltip "Main Tab", no close
   button and it cannot be popped away permanently). Every later tab, including
   tabs for other PDFs, is a closable side tab. Each PDF's first tab alone writes

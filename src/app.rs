@@ -397,6 +397,7 @@ struct PopoutUi {
 
 #[derive(Default)]
 struct PopoutOutcome {
+    add_to_library: Option<PathBuf>,
     close_requested: bool,
     actions: Vec<PopoutAction>,
     changed: bool,
@@ -2127,6 +2128,19 @@ const WORKSPACE_SAVE_DELAY: Duration = Duration::from_millis(350);
 /// showing the refreshed grid again.
 const LIBRARY_REFRESH_FLASH: Duration = Duration::from_millis(100);
 
+pub enum Launch {
+    Normal,
+    Library,
+    Explorer(std::sync::mpsc::Receiver<Vec<PathBuf>>),
+    Detached(Option<ViewerConfig>),
+}
+
+impl Launch {
+    fn free(&self) -> bool {
+        matches!(self, Self::Explorer(_) | Self::Detached(_))
+    }
+}
+
 pub struct JpdfApp {
     storage: Storage,
     settings: Settings,
@@ -2241,7 +2255,8 @@ pub struct JpdfApp {
     chapters_expanded: HashMap<String, ChapterExpansion>,
     fullscreen: bool,
     toast: Option<(String, Instant)>,
-    initial_file: Option<PathBuf>,
+    launch: Launch,
+    initial_files: Vec<PathBuf>,
     open_menu: Option<MenuId>,
     page_input: Option<PageInput>,
     bookmark_drag: bool,
@@ -2272,7 +2287,11 @@ pub struct JpdfApp {
 }
 
 impl JpdfApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial_file: Option<PathBuf>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        launch: Launch,
+        initial_files: Vec<PathBuf>,
+    ) -> Self {
         // Bundled Source Sans 3 (regular/semibold/bold) + Consolas for hints.
         theme::install_fonts(&cc.egui_ctx);
         let mut toast: Option<(String, Instant)> = None;
@@ -2417,7 +2436,8 @@ impl JpdfApp {
             chapters_expanded: HashMap::new(),
             fullscreen: false,
             toast,
-            initial_file,
+            launch,
+            initial_files,
             open_menu: None,
             page_input: None,
             bookmark_drag: false,
@@ -2437,9 +2457,12 @@ impl JpdfApp {
             window_icon_dark: None,
         };
         app.init_library();
+        if app.launch.free() {
+            return app;
+        }
         if app.settings.remember_tabs {
             app.load_book_layouts();
-            if app.settings.reopen_last_session {
+            if app.settings.reopen_last_session && matches!(app.launch, Launch::Normal) {
                 app.restore_workspace();
             } else {
                 // Default launch: always start in the Library.
@@ -2814,8 +2837,7 @@ impl JpdfApp {
         self.open_path_inner(ctx, &target, false);
     }
 
-    /// Open an imported PDF exactly as if its Library card was double-clicked,
-    /// rebinding an already-open external document to the copied Library file
+    /// Rebind an already-open external document to the copied Library file
     /// (progress, view and marks stay attached to the book record).
     fn open_imported_as_library_book(
         &mut self,
@@ -2875,20 +2897,10 @@ impl JpdfApp {
         } else if let Some(doc) = self.documents.get(&target_key) {
             doc.borrow_mut().in_library = true;
         }
-        // With Remember tabs off a Library click would add a new tab; for the
-        // book that is already open, keep its live tab so the reading position
-        // and view survive Add to Library.
-        let already_open = self
-            .tabs
-            .values()
-            .any(|tab| tab.doc.borrow().path == target_key);
-        if !self.settings.remember_tabs && already_open {
-            self.crown_document_tab(&target_key);
-            self.after_open_book();
-            ctx.request_repaint();
-            return;
-        }
-        self.open_book_from_library(ctx, &target);
+        // Import changes membership for the shared document, never the layout.
+        self.workspace_dirty = true;
+        self.refresh_library();
+        ctx.request_repaint();
     }
 
     /// Move in-memory layout/conversation references after a book record was
@@ -3194,12 +3206,60 @@ impl JpdfApp {
         }
     }
 
-    /// Quick open / drop / double-click. A PDF already in the Library opens
-    /// exactly like double-clicking it there. External PDFs replace the
-    /// workspace with a single crowned tab, ignore Remember tabs and splits,
-    /// land in Recents, and offer the top-bar Add to Library button.
+    /// Regular windows use Library membership to decide whether to restore
+    /// a layout. Free windows always keep the other tabs.
     fn open_path(&mut self, ctx: &egui::Context, path: &Path) {
+        if self.launch.free() {
+            self.open_free_pdf(ctx, path, None);
+            return;
+        }
         self.with_tab_history(|app| app.open_path_inner_impl(ctx, path));
+    }
+
+    fn open_free_pdf(&mut self, ctx: &egui::Context, path: &Path, config: Option<ViewerConfig>) {
+        let key = crate::storage::normalize_path(path);
+        let ids = self.workspace.all_tabs();
+        if let Some(id) = ids.iter().copied().find(|id| {
+            self.tabs.get(id).is_some_and(|tab| {
+                tab.robot.is_none() && tab.doc.borrow().path.eq_ignore_ascii_case(&key)
+            })
+        }) && let Some(pane) = self.workspace.pane_for_tab(id)
+        {
+            self.workspace.set_active_tab(pane, id);
+            self.zoom_focus = Some(id);
+            self.after_tab_focus_change();
+            self.show_library = false;
+            return;
+        }
+        let member = library::book_in_library(Path::new(&key));
+        let tab = match self.create_tab_for_path(path, config, member) {
+            Ok(tab) => tab,
+            Err(error) => return self.set_toast(error),
+        };
+        let insert = |app: &mut Self| {
+            if app
+                .workspace
+                .active_tab()
+                .is_some_and(|id| app.ai_tabs.contains_key(&id))
+                && let Some(pane) = ids
+                    .iter()
+                    .find(|id| app.tabs.contains_key(id))
+                    .and_then(|id| app.workspace.pane_for_tab(*id))
+            {
+                app.workspace.set_active_pane(pane);
+            }
+            app.insert_new_tab(tab);
+            app.after_open_book();
+        };
+        if ids.is_empty() {
+            insert(self);
+        } else {
+            self.with_tab_history(insert);
+        }
+        if !member {
+            self.add_recent(path);
+        }
+        ctx.request_repaint();
     }
 
     fn open_path_inner_impl(&mut self, ctx: &egui::Context, path: &Path) {
@@ -3228,7 +3288,8 @@ impl JpdfApp {
     fn open_path_inner_impl2(&mut self, ctx: &egui::Context, path: &Path, record_recent: bool) {
         // With a fresh workspace and a remembered per-book layout, restore
         // that layout instead of opening a single tab.
-        if self.settings.remember_tabs && self.tabs.is_empty() {
+        let member = library::book_in_library(path);
+        if !self.launch.free() && member && self.settings.remember_tabs && self.tabs.is_empty() {
             let normalized = crate::storage::normalize_path(path);
             if let Some(layout) = self.book_layouts.get(&normalized).cloned() {
                 let (opened, failed) = self.install_book_layout(layout);
@@ -3243,11 +3304,11 @@ impl JpdfApp {
                 }
             }
         }
-        match self.create_tab_for_path(path, None, true) {
+        match self.create_tab_for_path(path, None, member) {
             Ok(tab) => {
                 self.insert_new_tab(tab);
                 self.after_open_book();
-                if record_recent {
+                if record_recent && !member {
                     self.add_recent(path);
                 }
                 ctx.request_repaint();
@@ -3298,16 +3359,14 @@ impl JpdfApp {
     /// Open the shared Library browser popup to pick a Library folder for an
     /// external PDF opened from outside the Library.
     fn open_add_to_library_picker(&mut self, path: PathBuf) {
-        let nav = if self
-            .library
-            .nav
-            .last()
-            .is_some_and(|segment| segment.path.is_dir())
-        {
-            self.library.nav.clone()
-        } else {
-            vec![library_root_segment(library::library_root())]
-        };
+        let nav =
+            if self.library.nav.last().is_some_and(|segment| {
+                segment.path.is_dir() && !library::is_recents_dir(&segment.path)
+            }) {
+                self.library.nav.clone()
+            } else {
+                vec![library_root_segment(library::library_root())]
+            };
         let mut browser = LibraryBrowserState {
             nav,
             ..LibraryBrowserState::default()
@@ -3997,6 +4056,10 @@ impl JpdfApp {
     }
 
     fn ensure_main_tab(&mut self) {
+        if self.launch.free() {
+            self.main_tab = None;
+            return;
+        }
         if self
             .main_tab
             .is_some_and(|id| self.tabs.get(&id).is_some_and(|tab| tab.robot.is_none()))
@@ -4145,6 +4208,30 @@ impl JpdfApp {
 
     /// Pop a tab out into its own OS window at `(x, y)` with the given size.
     fn popout_tab(&mut self, tab: TabId, x: f32, y: f32, width: f32, height: f32) {
+        if self.launch.free() && self.tabs.contains_key(&tab) {
+            self.sync_data();
+            let source = &self.tabs[&tab];
+            let view = ViewerConfig {
+                initial_page: source.viewer.page,
+                zoom: source.viewer.zoom,
+                layout: source.viewer.layout,
+                rotation: source.viewer.rotation,
+                scroll_direction: source.viewer.scroll_direction,
+            };
+            let path = source.doc.borrow().path.clone();
+            let result = std::env::current_exe().and_then(|exe| {
+                std::process::Command::new(exe)
+                    .arg("--detached")
+                    .arg(path)
+                    .env("JPDF_TAB_VIEW", serde_json::to_string(&view)?)
+                    .spawn()
+            });
+            match result {
+                Ok(_) => self.close_tab(tab),
+                Err(error) => self.set_toast(format!("Couldn't detach PDF: {error}")),
+            }
+            return;
+        }
         self.with_tab_history(|app| app.popout_tab_inner(tab, x, y, width, height));
     }
 
@@ -4449,7 +4536,7 @@ impl JpdfApp {
     /// Update and persist the remembered layout of every open Library PDF.
     /// Quick-opened external files stay untracked until added to the Library.
     fn snapshot_open_books(&mut self) {
-        if !self.settings.remember_tabs {
+        if self.launch.free() || !self.settings.remember_tabs {
             return;
         }
         let mut paths: Vec<String> = self
@@ -4619,6 +4706,9 @@ impl JpdfApp {
     }
 
     fn save_workspace(&mut self) {
+        if self.launch.free() {
+            return;
+        }
         if !self.settings.remember_tabs {
             // Disabled: remember nothing and discard remembered layouts.
             let empty = SavedWorkspace {
@@ -4906,12 +4996,30 @@ impl JpdfApp {
                 .filter(|id| self.ai_tabs.contains_key(id));
             if let Some(tab_id) = active_ai {
                 self.ai_attach_files_to_tab(tab_id, &dropped);
+            } else if self.launch.free() {
+                for path in dropped {
+                    self.open_path(ctx, &path);
+                }
             } else if let Some(path) = dropped.into_iter().next() {
                 self.open_path(ctx, &path);
             }
         }
-        if let Some(path) = self.initial_file.take() {
-            self.open_path(ctx, &path);
+        for path in std::mem::take(&mut self.initial_files) {
+            let config = match &self.launch {
+                Launch::Detached(view) => view.clone(),
+                _ => None,
+            };
+            self.open_free_pdf(ctx, &path, config);
+        }
+        if let Launch::Explorer(rx) = &self.launch {
+            let files: Vec<_> = rx.try_iter().flatten().collect();
+            if !files.is_empty() {
+                for path in files {
+                    self.open_path(ctx, &path);
+                }
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            }
         }
     }
 
@@ -5896,8 +6004,16 @@ impl JpdfApp {
         match cmd {
             AppCmd::OpenDialog => self.open_dialog(ctx),
             AppCmd::OpenTabPicker => self.open_tab_picker(),
-            AppCmd::OpenBook(path) => self.open_book_from_library(ctx, &path),
+            AppCmd::OpenBook(path) => self.open_path(ctx, &path),
             AppCmd::Home => {
+                if self.launch.free() {
+                    if let Err(error) = std::env::current_exe()
+                        .and_then(|exe| std::process::Command::new(exe).arg("--library").spawn())
+                    {
+                        self.set_toast(format!("Couldn't open Library: {error}"));
+                    }
+                    return;
+                }
                 // Keep tabs and pop-outs alive; just show the library shell.
                 self.show_library = true;
                 self.home_page = HomePage::Library;
@@ -6205,7 +6321,7 @@ impl JpdfApp {
                 doc.in_library,
             )
         };
-        let show_add_to_library = !popout && !in_library;
+        let show_add_to_library = !in_library;
         let show_marks = marks_count > 0 && !popout;
         let marks_w = if show_marks {
             toolbar_button_width(ui, "Marks", Some(Icon::Bookmark), Some(marks_count))
@@ -8086,7 +8202,7 @@ impl JpdfApp {
                     .set_title("Quick open")
                     .pick_file()
                 {
-                    self.open_path(ctx, &path);
+                    self.open_path_inner(ctx, &path, true);
                 }
                 return;
             }
@@ -9953,7 +10069,9 @@ impl JpdfApp {
                     .into_iter()
                     .filter(|tab| !self.is_robot_tab(*tab))
                     .count();
-                if remaining_user_tabs <= 1 {
+                if remaining_user_tabs <= 1
+                    && !(self.launch.free() && self.tabs.contains_key(&drag.tab))
+                {
                     self.set_toast("Keep at least one tab in the main window.".to_string());
                     return;
                 }
@@ -10420,12 +10538,17 @@ impl JpdfApp {
                 .active
                 .and_then(|tab| self.tab_title(tab))
                 .unwrap_or_else(|| "jpdf".to_string());
-            let builder = ViewportBuilder::default()
+            let mut builder = ViewportBuilder::default()
                 .with_title(format!("{title} — jpdf"))
-                .with_position(pos2(popout.x, popout.y))
-                .with_inner_size(vec2(popout.width, popout.height))
                 .with_min_inner_size(vec2(420.0, 280.0))
                 .with_icon(icon.clone());
+            // Reapplying sampled bounds during native resize fights Windows
+            // and can oscillate between two sizes at fractional DPI.
+            if is_new_window {
+                builder = builder
+                    .with_position(pos2(popout.x, popout.y))
+                    .with_inner_size(vec2(popout.width, popout.height));
+            }
             let viewport_id = ViewportId::from_hash_of(("jpdf-popout-window", id));
             let mut outcome = PopoutOutcome::default();
             {
@@ -10440,6 +10563,11 @@ impl JpdfApp {
                         self.popout_window_ui(ui, pal, popout_ref, &mut pui, &mut outcome);
                     }
                 });
+            }
+            if let Some(path) = outcome.add_to_library.take() {
+                self.open_add_to_library_picker(path);
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
             }
             if let Some((path, title)) = outcome.open_ai.take() {
                 open_ai_requests.push((path, title));
@@ -10864,6 +10992,9 @@ impl JpdfApp {
                         id_salt: popout.id,
                     },
                 );
+                if result.add_to_library {
+                    outcome.add_to_library = Some(PathBuf::from(&tab.doc.borrow().path));
+                }
                 if matches!(result.cmd, Some(AppCmd::ToggleFullscreen)) {
                     toggle_fullscreen = true;
                 }
@@ -21239,6 +21370,7 @@ impl eframe::App for JpdfApp {
         }
         self.close_pending_history(&ctx);
         self.tick(&ctx);
+        let had_tabs = !self.workspace.is_empty() || !self.workspace.popouts.is_empty();
         self.handle_shortcuts(&ctx);
 
         let pal = theme::active_palette(&ctx);
@@ -21520,6 +21652,13 @@ impl eframe::App for JpdfApp {
         self.sync_data();
         self.sync_covers();
         self.sync_window_title(&ctx);
+        if self.launch.free()
+            && had_tabs
+            && self.workspace.is_empty()
+            && self.workspace.popouts.is_empty()
+        {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
         if self.workspace_dirty {
             let now = Instant::now();
             let deadline = *self
@@ -27143,6 +27282,71 @@ mod tests {
 
     fn make_tab(zoom: ZoomMode, last_scale: f32) -> Tab {
         make_tab_with_pages(zoom, last_scale, 1)
+    }
+
+    #[test]
+    fn free_workspace_and_regular_picker_keep_their_own_tabs() {
+        // Isolate process-wide Library paths, SQLite and settings from the
+        // user and the rest of the test suite.
+        if std::env::var_os("JPDF_WORKSPACE_TEST_CHILD").is_none() {
+            let dir = std::env::temp_dir().join(format!("jpdf-free-test-{}", std::process::id()));
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::tests::free_workspace_and_regular_picker_keep_their_own_tabs",
+                ])
+                .env("JPDF_WORKSPACE_TEST_CHILD", "1")
+                .env("JPDF_DATA_DIR", &dir)
+                .status()
+                .unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(result.success());
+            return;
+        }
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let dir = crate::storage::data_dir();
+        let external = dir.join("External.pdf");
+        let book = dir.join("Library/Book.pdf");
+        let mut regular = JpdfApp::new(&cc, Launch::Normal, vec![]);
+        for path in [&book, &external] {
+            std::fs::write(path, b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>\nendobj\ntrailer\n<< /Root 1 0 R /Size 4 >>\n%%EOF\n").unwrap();
+        }
+        regular.open_path(&ctx, &book);
+        let crown = regular.main_tab.unwrap();
+        regular.open_path_inner(&ctx, &external, true);
+        let side = regular.workspace.active_tab().unwrap();
+        assert_ne!(crown, side);
+        assert_eq!(regular.main_tab, Some(crown));
+        assert!(regular.tabs[&crown].doc.borrow().in_library);
+        assert!(!regular.tabs[&side].doc.borrow().in_library);
+        let recent = library::scan_dir(&library::recents_dir()).remove(0);
+        assert!(!library::book_in_library(&recent.target));
+        regular.save_workspace();
+        let saved = std::fs::read(JpdfApp::workspace_file_path()).unwrap();
+        let mut free = JpdfApp::new(&cc, Launch::Detached(None), vec![]);
+        free.open_path(&ctx, &recent.target);
+        let first = free.workspace.active_tab().unwrap();
+        free.open_path(&ctx, &book);
+        free.open_path(&ctx, &external);
+        assert_eq!(free.workspace.active_tab(), Some(first));
+        assert_eq!(free.tabs.len(), 2);
+        assert_eq!(free.main_tab, None);
+        assert!(free.is_doc_main_tab_id(first));
+        free.open_path_inner(&ctx, &external, true);
+        assert_eq!(free.tabs.len(), 3);
+        free.close_tab(first);
+        assert_eq!(free.main_tab, None);
+        free.save_workspace();
+        assert_eq!(
+            std::fs::read(JpdfApp::workspace_file_path()).unwrap(),
+            saved
+        );
+        let link = library::create_pdf_shortcut_into(&external, &library::library_root()).unwrap();
+        regular.open_imported_as_library_book(&ctx, &external, &link);
+        assert_eq!(regular.main_tab, Some(crown));
+        assert_eq!(regular.workspace.active_tab(), Some(side));
+        assert!(regular.tabs[&side].doc.borrow().in_library);
     }
 
     fn make_tab_with_pages(zoom: ZoomMode, last_scale: f32, pages: usize) -> Tab {

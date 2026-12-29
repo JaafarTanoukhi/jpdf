@@ -463,6 +463,15 @@ all-caps); concrete numerals for page counts.
 
 **Workspace: tabs, splits and pop-outs**
 
+- **Free Workspace:** Explorer and command-line PDF launches share one window.
+  Each PDF uses an ordinary closable tab without a crown. Opening the same
+  PDF again focuses its tab, including across splits. `Ctrl`+`O` and PDF drops
+  use this behavior locally; `+` always adds a tab. Dragging a PDF outside
+  starts an independent uncrowned window with its page and view. In both
+  cases the wordmark opens Library separately and closing the last tab exits.
+  These windows save reading state but never save or restore layouts.
+  The crown, pop-out and session rules below describe regular windows.
+
 - The central stage is a recursive `LayoutNode` tree (`src/workspace.rs`): leaf
   panes sit side by side (`SplitAxis::Horizontal`) or stacked top/bottom
   (`Vertical`) with a 6 px `SPLIT_GAP` between them; the gap shows the desk with
@@ -755,14 +764,17 @@ all-caps); concrete numerals for page counts.
   items" / "1 item" / "N items" (or "0 books" / "1 book" / "N books").
 - Double-clicking a Library folder enters it; double-clicking a PDF card opens
   its workspace (restoring the book's remembered layout and replacing the
-  current workspace); single click selects. Quick open of a PDF already in the
+  current workspace); single click selects. Recents alone never establishes
+  Library membership. In the `+` picker, Quick open and Recents both add to
+  the active pane. Regular window Quick open of a PDF already in the
   Library (stored there or the target of a non-Recents Library shortcut)
   behaves exactly like that double-click. Quick open of an external PDF
   replaces the workspace with a single crowned tab ignoring Remember
   tabs/splits, adds a Recents shortcut, and shows a 30 px Secondary `Add to
   Library` button next to the book title (hidden when the file is already in the
-  Library). Clicking it opens the Library browser destination picker; Add here
-  imports the PDF and opens it like a Library card, rebinding the open document,
+  Library). Each window follows its active PDF, including pop-outs. Clicking
+  opens the destination picker in the main window. Add here keeps the tabs,
+  splits, focus and crown in place, rebinding the open document,
   DB record, layouts and conversations to the copied Library path in Copy mode
   (or tracking the original in Shortcut mode) so page, view, marks and progress
   survive; Remember tabs/splits then keeps tracking it.

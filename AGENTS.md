@@ -255,16 +255,22 @@ Library. External PDFs replace the workspace with a single crowned tab
 ignoring Remember tabs and splits, add a Recents shortcut, and show an **Add to
 Library** top-bar button (hidden when the file is already in the Library) that
 opens the Library browser popup to pick a destination folder and **Add here**.
-Importing opens the book exactly like double-clicking its Library card (Copy
+Recents alone does not confer membership. Quick open and Recents in the `+`
+picker always add to the selected pane. Add to Library keeps the current
+workspace, tabs, splits, focus and crown in place (Copy
 mode rebinds the open external document and DB record/layout/conversations to
 the copied Library path with `Storage::rekey_book`, preserving page, view, marks
-and progress; Shortcut mode tracks the original file as a Library book), and
-when Remember tabs and splits is on it follows that book's remembered
-tabs/splits. When Remember tabs is off the already-open tab is kept so its
-reading position survives. Multiple
+and progress; Shortcut mode tracks the original file as a Library book). Multiple
 instances are allowed (launch the exe again).
 
-**Workspace:** VS Code-style tabs and recursive splits. The workspace has one
+**Free Workspace:** Explorer/command-line PDF launches share one uncrowned
+window via `src/explorer.rs`. Reopening focuses the file across splits;
+Ctrl+O and drops add or focus locally, `+` always adds. Dragging one PDF out
+opens an independent uncrowned process with its page and view. These windows
+save book progress, views and marks only, never layouts. Last tab closes the
+window and the wordmark launches a separate Library.
+
+**Workspace:** VS Code-style tabs and recursive splits. A regular workspace has one
 **main tab** (first tab opened; crown icon always shown in the close slot with
 hover tooltip "Main Tab", no close X, cannot be closed via menu; closing a
 pop-out docks it back); every later tab, including tabs for other PDFs, is a
@@ -1223,7 +1229,8 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   without changes allowed). Esc/Cancel closes. The first `+` of a session starts
   in the folder the Library page is currently showing; later `+` presses start at
   the last picker folder this session (fallback: active book's Library folder).
-- **Top-bar Add to Library:** non-popout PDF tabs whose document is not in the
+- **Top-bar Add to Library:** active PDF tabs (including pop-outs, which
+  open the destination picker in the main window) whose document is not in the
   Library paint a 30 px Secondary `Add to Library` button (Plus icon, tooltip
   "Choose a Library folder for this PDF") immediately after the book title (to
   the title block's right edge; title truncates to make room). Hidden once the

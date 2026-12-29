@@ -6,20 +6,32 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui;
-use jpdf::app::JpdfApp;
+mod explorer;
+use jpdf::app::{JpdfApp, Launch};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 fn main() -> eframe::Result<()> {
-    let mut initial: Option<PathBuf> = None;
+    let mut paths = Vec::new();
+    let mut launch = Launch::Normal;
     let mut open_default_apps = false;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--default-apps" => open_default_apps = true,
+            "--library" => launch = Launch::Library,
+            "--detached" => {
+                launch = Launch::Detached(
+                    std::env::var("JPDF_TAB_VIEW")
+                        .ok()
+                        .and_then(|view| serde_json::from_str(&view).ok()),
+                )
+            }
             _ => {
                 let path = arg.trim_matches('"');
-                if initial.is_none() && !path.is_empty() {
-                    initial = Some(PathBuf::from(path));
+                if !path.is_empty() {
+                    paths.push(
+                        std::path::absolute(PathBuf::from(path)).unwrap_or_else(|_| path.into()),
+                    );
                 }
             }
         }
@@ -29,6 +41,13 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    if !paths.is_empty() && matches!(launch, Launch::Normal) {
+        launch = match explorer::route(&jpdf::storage::data_dir(), &paths) {
+            Ok(None) => return Ok(()),
+            Ok(Some(rx)) => Launch::Explorer(rx),
+            Err(_) => Launch::Detached(None),
+        };
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("jpdf")
@@ -45,6 +64,11 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "jpdf",
         options,
-        Box::new(move |cc| Ok(Box::new(JpdfApp::new(cc, initial)))),
+        Box::new(move |cc| {
+            if matches!(launch, Launch::Explorer(_)) {
+                let _ = explorer::UI.set(cc.egui_ctx.clone());
+            }
+            Ok(Box::new(JpdfApp::new(cc, launch, paths)))
+        }),
     )
 }

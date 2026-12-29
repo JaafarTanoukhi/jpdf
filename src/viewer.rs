@@ -113,7 +113,7 @@ pub enum EngineRequest {
 }
 
 /// Per-view parameters when opening a new tab over an existing document.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ViewerConfig {
     pub zoom: ZoomMode,
     pub layout: LayoutMode,
