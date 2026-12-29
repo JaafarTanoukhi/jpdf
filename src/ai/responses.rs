@@ -58,10 +58,10 @@ impl ImageAttachment {
     pub fn new(
         name: impl Into<String>,
         media_type: impl Into<String>,
-        base64: impl Into<String>,
+        base64: impl Into<Arc<str>>,
     ) -> Self {
         let media_type = media_type.into();
-        let base64: Arc<str> = Arc::from(base64.into());
+        let base64 = base64.into();
         let hash = image_content_hash(&media_type, &base64);
         Self {
             name: name.into(),
@@ -80,13 +80,18 @@ impl ImageAttachment {
     }
 
     pub fn from_data_url(name: impl Into<String>, data_url: &str) -> Option<Self> {
+        let (media_type, data) = Self::data_url_parts(data_url)?;
+        Some(Self::new(name, media_type, data))
+    }
+
+    pub(crate) fn data_url_parts(data_url: &str) -> Option<(&str, &str)> {
         let rest = data_url.strip_prefix("data:")?;
         let (meta, data) = rest.split_once(',')?;
         let media_type = meta.strip_suffix(";base64")?;
         if !media_type.starts_with("image/") || data.is_empty() {
             return None;
         }
-        Some(Self::new(name, media_type, data))
+        Some((media_type, data))
     }
 
     pub fn approx_bytes(&self) -> usize {

@@ -1,5 +1,5 @@
 //! Chat/UI helpers for the AI tab: history parsing into renderable entries,
-//! lightweight Markdown rendering and PNG thumbnail caching.
+//! lightweight Markdown rendering and image thumbnail caching.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -98,6 +98,20 @@ pub fn format_elapsed_ms(ms: u64) -> String {
 }
 
 pub fn text_from_content(content: &Value) -> (String, Vec<ImageAttachment>) {
+    let (text, images) = content_parts(content);
+    (text, materialize_images(images))
+}
+
+fn materialize_images(images: Vec<(&str, &str)>) -> Vec<ImageAttachment> {
+    images
+        .into_iter()
+        .map(|(mime, data)| ImageAttachment::new("Image", mime, data))
+        .collect()
+}
+
+// Tool rows need only the count. Borrow payloads so parsing history doesn't
+// copy and rehash every previous page render that never appears in the UI.
+fn content_parts(content: &Value) -> (String, Vec<(&str, &str)>) {
     match content {
         Value::String(text) => (text.clone(), Vec::new()),
         Value::Array(parts) => {
@@ -107,19 +121,19 @@ pub fn text_from_content(content: &Value) -> (String, Vec<ImageAttachment>) {
                 match part.get("type").and_then(Value::as_str) {
                     Some("input_text") | Some("output_text") | Some("text") => {
                         if let Some(text) = part.get("text").and_then(Value::as_str) {
-                            texts.push(text.to_string());
+                            texts.push(text);
                         }
                     }
                     Some("input_image") => {
                         if let Some(url) = part.get("image_url").and_then(Value::as_str)
-                            && let Some(image) = ImageAttachment::from_data_url("Image", url)
+                            && let Some(image) = ImageAttachment::data_url_parts(url)
                         {
                             images.push(image);
                         }
                     }
                     Some("refusal") => {
                         if let Some(text) = part.get("refusal").and_then(Value::as_str) {
-                            texts.push(text.to_string());
+                            texts.push(text);
                         }
                     }
                     _ => {}
@@ -359,7 +373,7 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
             if item.get("role").and_then(Value::as_str) != Some("assistant") {
                 continue;
             }
-            let (text, _) = text_from_content(item.get("content").unwrap_or(&Value::Null));
+            let (text, _) = content_parts(item.get("content").unwrap_or(&Value::Null));
             let text = crate::ai::responses::strip_dsml_markup(&text);
             if text.trim().is_empty() {
                 continue;
@@ -412,10 +426,10 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let (text, images) = text_from_content(item.get("output").unwrap_or(&Value::Null));
+            let (text, images) = content_parts(item.get("output").unwrap_or(&Value::Null));
             let image_count = images.len();
             if visual_calls.contains(call_id.as_str()) && !images.is_empty() {
-                visual_images.insert(call_id.clone(), images);
+                visual_images.insert(call_id.clone(), materialize_images(images));
             }
             let is_error = text.starts_with("Error:");
             let text = text.strip_prefix("Error: ").unwrap_or(&text).to_string();
@@ -470,7 +484,7 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
                 }
             }
             Some("assistant") => {
-                let (text, _) = text_from_content(item.get("content").unwrap_or(&Value::Null));
+                let (text, _) = content_parts(item.get("content").unwrap_or(&Value::Null));
                 let text = crate::ai::responses::strip_dsml_markup(&text);
                 if !text.trim().is_empty() {
                     if let Some((_, existing_text)) = assistant_run.as_mut() {
@@ -494,26 +508,29 @@ pub fn image_hash(image: &ImageAttachment) -> u64 {
     image.hash
 }
 
-/// Bounded LRU cache of decoded AI image textures so long conversations do
-/// not keep every attachment in GPU memory for the app's lifetime. PNG
-/// decoding runs on short-lived background threads (up to two at a time) and
-/// the finished image is uploaded on a later UI frame.
-/// One finished background image decode.
-type ImageDecodeMessage = (u64, Option<egui::ColorImage>);
-/// A decode worker's channel tagged with the image hash it is decoding.
-type ImageDecodeReceiver = (u64, Receiver<ImageDecodeMessage>);
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum ImageKey {
+    Thumbnail(u64),
+    Lightbox(u64),
+}
 
+struct DecodedImage {
+    source: [usize; 2],
+    pixels: egui::ColorImage,
+}
+
+/// Bounded LRU shared by thumbnails and the larger, on-demand lightbox.
+/// Up to two workers decode and downsample before the UI uploads textures.
 #[derive(Default)]
 pub struct ImageTextureCache {
-    entries: HashMap<u64, (Option<TextureHandle>, usize)>,
-    order: VecDeque<u64>,
-    pending: HashSet<u64>,
-    queue: VecDeque<(u64, ImageAttachment)>,
-    receivers: Vec<ImageDecodeReceiver>,
-    active: usize,
+    entries: HashMap<ImageKey, (Option<TextureHandle>, usize)>,
+    order: VecDeque<ImageKey>,
+    pending: HashSet<ImageKey>,
+    queue: VecDeque<(ImageKey, ImageAttachment)>,
+    receivers: Vec<(ImageKey, Receiver<Option<DecodedImage>>)>,
     byte_total: usize,
     sizes: HashMap<u64, [usize; 2]>,
-    wanted: HashMap<u64, u64>,
+    wanted: HashMap<ImageKey, u64>,
     frame: u64,
 }
 
@@ -521,22 +538,24 @@ const MAX_CACHED_AI_IMAGES: usize = 24;
 /// GPU/RAM budget for cached decoded image textures (RGBA8 bytes).
 const MAX_CACHED_AI_IMAGE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_AI_IMAGE_DECODERS: usize = 2;
+const THUMBNAIL_SIDE: usize = 1024;
+const LIGHTBOX_SIDE: usize = 4096;
 
 impl ImageTextureCache {
-    fn touch(&mut self, key: u64) {
+    fn touch(&mut self, key: ImageKey) {
         if let Some(index) = self.order.iter().position(|entry| *entry == key) {
             self.order.remove(index);
         }
         self.order.push_back(key);
     }
 
-    fn get(&mut self, key: u64) -> Option<Option<TextureHandle>> {
+    fn get(&mut self, key: ImageKey) -> Option<Option<TextureHandle>> {
         let entry = self.entries.get(&key).map(|(handle, _)| handle.clone())?;
         self.touch(key);
         Some(entry)
     }
 
-    fn insert(&mut self, key: u64, handle: Option<TextureHandle>) {
+    fn insert(&mut self, key: ImageKey, handle: Option<TextureHandle>) {
         let bytes = handle.as_ref().map_or(0, |texture| {
             let [width, height] = texture.resolution();
             width.saturating_mul(height).saturating_mul(4)
@@ -558,14 +577,14 @@ impl ImageTextureCache {
         }
     }
 
-    fn still_wanted(&self, key: u64) -> bool {
+    fn still_wanted(&self, key: ImageKey) -> bool {
         self.wanted
             .get(&key)
             .is_some_and(|frame| self.frame.saturating_sub(*frame) <= 2)
     }
 
     fn start_queued(&mut self, ctx: &egui::Context) {
-        while self.active < MAX_AI_IMAGE_DECODERS {
+        while self.receivers.len() < MAX_AI_IMAGE_DECODERS {
             let Some((key, image)) = self.queue.pop_front() else {
                 break;
             };
@@ -575,17 +594,18 @@ impl ImageTextureCache {
             }
             let (tx, rx) = mpsc::channel();
             let wake = ctx.clone();
+            let side = match key {
+                ImageKey::Thumbnail(_) => THUMBNAIL_SIDE,
+                ImageKey::Lightbox(_) => LIGHTBOX_SIDE,
+            }
+            .min(ctx.input(|input| input.max_texture_side));
             match std::thread::Builder::new()
                 .name("jpdf-ai-image".to_string())
                 .spawn(move || {
-                    let decoded = decode_image(&image);
-                    let _ = tx.send((key, decoded));
+                    let _ = tx.send(decode_image(&image, side as u32));
                     wake.request_repaint();
                 }) {
-                Ok(_) => {
-                    self.active += 1;
-                    self.receivers.push((key, rx));
-                }
+                Ok(_) => self.receivers.push((key, rx)),
                 Err(_) => {
                     self.pending.remove(&key);
                     self.insert(key, None);
@@ -614,6 +634,16 @@ impl ImageTextureCache {
         }
         self.wanted
             .retain(|_, last| frame.saturating_sub(*last) <= 2);
+        // Release the large texture after the lightbox closes.
+        self.order.retain(|key| {
+            if matches!(key, ImageKey::Lightbox(_)) && !self.wanted.contains_key(key) {
+                if let Some((_, bytes)) = self.entries.remove(key) {
+                    self.byte_total -= bytes;
+                }
+                return false;
+            }
+            true
+        });
         self.poll_completions(ctx);
     }
 
@@ -623,21 +653,30 @@ impl ImageTextureCache {
             let state = match self.receivers[index].1.try_recv() {
                 Ok(value) => Some(value),
                 Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => Some((self.receivers[index].0, None)),
+                Err(mpsc::TryRecvError::Disconnected) => Some(None),
             };
-            let Some((key, decoded)) = state else {
+            let Some(decoded) = state else {
                 index += 1;
                 continue;
             };
-            self.receivers.remove(index);
-            self.active = self.active.saturating_sub(1);
+            let (key, _) = self.receivers.swap_remove(index);
             self.pending.remove(&key);
-            if let Some(image) = &decoded {
-                self.sizes.insert(key, image.resolution());
-            }
             if self.still_wanted(key) {
                 let handle = decoded.map(|image| {
-                    ctx.load_texture(texture_name(key), image, TextureOptions::LINEAR)
+                    if let ImageKey::Thumbnail(hash) = key {
+                        // Keep geometry longer than textures, but not forever.
+                        if self.sizes.len() >= 4096 {
+                            self.sizes.retain(|hash, _| {
+                                self.entries.contains_key(&ImageKey::Thumbnail(*hash))
+                            });
+                        }
+                        self.sizes.insert(hash, image.source);
+                    }
+                    ctx.load_texture(
+                        format!("jpdf-ai-{key:?}"),
+                        image.pixels,
+                        TextureOptions::LINEAR,
+                    )
                 });
                 self.insert(key, handle);
             }
@@ -646,18 +685,14 @@ impl ImageTextureCache {
     }
 }
 
-fn texture_name(hash: u64) -> String {
-    format!(
-        "jpdf-ai-image-{}",
-        crate::ai::util::hex_encode(&hash.to_le_bytes())
-    )
-}
+fn decode_image(image: &ImageAttachment, side: u32) -> Option<DecodedImage> {
+    use image::ImageDecoder;
 
-fn decode_image(image: &ImageAttachment) -> Option<egui::ColorImage> {
-    let bytes = crate::ai::util::base64_decode(&image.base64).ok()?;
-    if bytes.len() > 48 * 1024 * 1024 {
+    // Check the encoded size first, before allocating up to 48 MiB of bytes.
+    if image.base64.len() > 64 * 1024 * 1024 || side == 0 {
         return None;
     }
+    let bytes = crate::ai::util::base64_decode(&image.base64).ok()?;
     let format = image::guess_format(&bytes).ok()?;
     if !matches!(
         format,
@@ -672,24 +707,35 @@ fn decode_image(image: &ImageAttachment) -> Option<egui::ColorImage> {
     limits.max_image_width = Some(12_000);
     limits.max_image_height = Some(12_000);
     limits.max_alloc = Some(256 * 1024 * 1024);
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format);
-    reader.limits(limits);
-    let decoded = reader.decode().ok()?;
-    let width = decoded.width() as usize;
-    let height = decoded.height() as usize;
-    // Same 16 MP ceiling as PDF page renders bounds a single texture to 64 MB.
-    if width == 0 || height == 0 || width as u64 * height as u64 > 16_000_000 {
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    if width == 0
+        || height == 0
+        || u64::from(width) * u64::from(height) > crate::ai::web_image::MAX_WEB_IMAGE_PIXELS
+    {
         return None;
     }
+    // Match ImageReader::decode's buffer reservation after checking the header.
+    limits.reserve(decoder.total_bytes()).ok()?;
+    decoder.set_limits(limits).ok()?;
+    let mut decoded = image::DynamicImage::from_decoder(decoder).ok()?;
+    if width.max(height) > side {
+        decoded = decoded.thumbnail(side, side);
+    }
     let rgba = decoded.into_rgba8();
-    Some(egui::ColorImage::from_rgba_unmultiplied(
-        [width, height],
-        rgba.as_raw(),
-    ))
+    Some(DecodedImage {
+        source: [width as usize, height as usize],
+        pixels: egui::ColorImage::from_rgba_unmultiplied(
+            [rgba.width() as usize, rgba.height() as usize],
+            rgba.as_raw(),
+        ),
+    })
 }
 
 pub fn image_pending(cache: &ImageTextureCache, image: &ImageAttachment) -> bool {
-    cache.pending.contains(&image.hash)
+    cache.pending.contains(&ImageKey::Lightbox(image.hash))
 }
 
 pub fn image_texture(
@@ -697,8 +743,23 @@ pub fn image_texture(
     cache: &mut ImageTextureCache,
     image: &ImageAttachment,
 ) -> Option<TextureHandle> {
+    let preview = cache.get(ImageKey::Thumbnail(image.hash)).flatten();
+    if let Some(texture) = &preview
+        && cache.sizes.get(&image.hash) == Some(&texture.resolution())
+    {
+        return preview;
+    }
+    // Keep the modal interactive during the larger decode.
+    request_texture(ctx, cache, image, ImageKey::Lightbox(image.hash)).or(preview)
+}
+
+fn request_texture(
+    ctx: &egui::Context,
+    cache: &mut ImageTextureCache,
+    image: &ImageAttachment,
+    key: ImageKey,
+) -> Option<TextureHandle> {
     cache.poll_completions(ctx);
-    let key = image.hash;
     cache.wanted.insert(key, cache.frame);
     if let Some(entry) = cache.get(key) {
         return entry;
@@ -715,7 +776,7 @@ fn thumbnail_display_size(source: [usize; 2], max_width: f32, max_height: f32) -
     let size = egui::vec2(source[0].max(1) as f32, source[1].max(1) as f32);
     let scale = (max_width / size.x)
         .min(max_height / size.y)
-        .clamp(0.05, 1.0);
+        .clamp(0.0, 1.0);
     size * scale
 }
 
@@ -736,7 +797,7 @@ pub fn paint_image_thumbnail(
     if !ui.is_rect_visible(rect) {
         return false;
     }
-    if let Some(texture) = image_texture(ctx, cache, image) {
+    if let Some(texture) = request_texture(ctx, cache, image, ImageKey::Thumbnail(image.hash)) {
         let response = ui.put(
             rect,
             egui::Image::new(egui::load::SizedTexture::new(texture.id(), rect.size()))
@@ -5215,6 +5276,23 @@ mod tests {
     }
 
     #[test]
+    fn tool_image_counts_borrow_the_history_payload() {
+        let output = serde_json::json!([
+            {"type": "input_text", "text": "Rendered."},
+            {"type": "input_image", "image_url": "data:image/jpeg;base64,AABB"},
+            {"type": "input_image", "image_url": "data:image/png;base64,"}
+        ]);
+        let (text, images) = content_parts(&output);
+        assert_eq!(text, "Rendered.");
+        assert_eq!(images, [("image/jpeg", "AABB")]);
+        let url = output[1]["image_url"].as_str().unwrap();
+        assert_eq!(
+            images[0].1.as_ptr(),
+            url.split_once(',').unwrap().1.as_ptr()
+        );
+    }
+
+    #[test]
     fn stale_queued_image_decodes_are_released() {
         let ctx = egui::Context::default();
         let mut cache = ImageTextureCache::default();
@@ -5224,14 +5302,59 @@ mod tests {
             "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
         );
         cache.frame = 10;
-        cache.wanted.insert(gif.hash, 1);
-        cache.pending.insert(gif.hash);
-        cache.queue.push_back((gif.hash, gif.clone()));
+        let key = ImageKey::Thumbnail(gif.hash);
+        cache.wanted.insert(key, 1);
+        cache.pending.insert(key);
+        cache.queue.push_back((key, gif));
         cache.poll(&ctx);
         assert!(cache.queue.is_empty());
-        assert!(!cache.pending.contains(&gif.hash));
+        assert!(!cache.pending.contains(&key));
         // A later visible pass can request the same image again.
-        assert!(cache.pending.insert(gif.hash));
+        assert!(cache.pending.insert(key));
+    }
+
+    #[test]
+    fn large_source_is_downsampled_before_thumbnail_upload() {
+        // A solid 1-bit PNG exercises the previous >16 MP regression cheaply.
+        let mut png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png, 4096, 4096);
+            encoder.set_color(png::ColorType::Grayscale);
+            encoder.set_depth(png::BitDepth::One);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&vec![0; 4096 * 512]).unwrap();
+        }
+        let image = ImageAttachment::from_png_bytes("large.png", &png);
+        let decoded = decode_image(&image, THUMBNAIL_SIDE as u32).unwrap();
+        assert_eq!(decoded.source, [4096, 4096]);
+        assert_eq!(decoded.pixels.resolution(), [1024, 1024]);
+        assert_eq!(
+            thumbnail_display_size(decoded.source, 42.0, 42.0),
+            vec2(42.0, 42.0)
+        );
+    }
+
+    #[test]
+    fn lightbox_releases_only_its_larger_texture() {
+        let ctx = egui::Context::default();
+        let mut cache = ImageTextureCache::default();
+        let thumbnail = ImageKey::Thumbnail(42);
+        let lightbox = ImageKey::Lightbox(42);
+        for (key, side) in [(thumbnail, 2), (lightbox, 8)] {
+            let image = egui::ColorImage::filled([side, side], Color32::WHITE);
+            cache.insert(
+                key,
+                Some(ctx.load_texture("image", image, TextureOptions::LINEAR)),
+            );
+            cache.wanted.insert(key, 0);
+        }
+        assert_eq!(cache.byte_total, (4 + 64) * 4);
+        for _ in 0..3 {
+            cache.poll(&ctx);
+        }
+        assert_eq!(cache.byte_total, 4 * 4);
+        assert!(cache.get(lightbox).is_none());
+        assert!(cache.get(thumbnail).flatten().is_some());
     }
 
     #[test]
@@ -5241,9 +5364,9 @@ mod tests {
             "image/gif",
             "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
         );
-        let decoded = decode_image(&gif).expect("gif decodes");
-        assert_eq!(decoded.resolution(), [1, 1]);
+        let decoded = decode_image(&gif, THUMBNAIL_SIDE as u32).expect("gif decodes");
+        assert_eq!(decoded.pixels.resolution(), [1, 1]);
         let unknown = ImageAttachment::new("file.bin", "image/tiff", "AAAA");
-        assert!(decode_image(&unknown).is_none());
+        assert!(decode_image(&unknown, THUMBNAIL_SIDE as u32).is_none());
     }
 }

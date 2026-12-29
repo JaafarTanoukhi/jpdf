@@ -58,7 +58,31 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Prepare version and release notes
         id: prepare
-        run: python scripts/prepare_release.py
+        shell: python
+        run: |
+          import os, re, sys
+          from pathlib import Path
+
+          sys.path.insert(0, os.getcwd())
+          from scripts.prepare_release import git, parse_version, prepare_release
+
+          # A full rerun checks out the original event SHA. The atomic push may
+          # already have tagged it, or its generated release commit, on attempt 1.
+          tags = git("tag", "--list").splitlines()
+          tag = max((t for t in tags if re.fullmatch(r"v\d+\.\d+\.\d+", t)),
+                    key=parse_version, default=None)
+          head = git("rev-parse", "HEAD")
+          if tag and (git("rev-parse", f"{tag}^{{commit}}") == head or
+                      git("log", "-1", "--format=%P %s", tag) == f"{head} chore: release {tag}"):
+              git("restore", f"--source={tag}", "--worktree", "--",
+                  "Cargo.toml", "Cargo.lock", "RELEASE_NOTES.md")
+              git("diff", "--exit-code", "--quiet", tag, "--")
+              version = tag[1:]
+          else:
+              version = prepare_release(Path.cwd())
+          print(f"Preparing jpdf v{version}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"version={version}", file=output)
       - name: Verify prepared version
         shell: pwsh
         env:
@@ -98,7 +122,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ steps.prepare.outputs.version }}
         run: |
-          $prevTag = git describe --tags --abbrev=0 2>$null
+          $prevTag = git describe --tags --abbrev=0 --exclude="v$env:RELEASE_VERSION" 2>$null
           if ($LASTEXITCODE -ne 0 -or -not $prevTag) {
             Write-Host "No previous release tag; skipping update patch."
             exit 0
@@ -111,7 +135,7 @@ jobs:
           $oldDir = Join-Path $env:RUNNER_TEMP 'jpdf-previous'
           Remove-Item -LiteralPath $oldDir -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $oldDir | Out-Null
-          gh release download $prevTag --pattern jpdf.exe --dir $oldDir --clobber
+          gh release download $prevTag --pattern jpdf.exe --dir $oldDir
           if ($LASTEXITCODE -ne 0) {
             Write-Host "Previous release asset is unavailable; skipping update patch."
             exit 0
@@ -145,6 +169,9 @@ jobs:
         with:
           name: release-artifacts
           path: .
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
       - name: Commit, tag, and sync master
         shell: pwsh
         env:
@@ -160,29 +187,17 @@ jobs:
           git add Cargo.toml Cargo.lock RELEASE_NOTES.md
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($remoteTag) {
-            # An earlier publish attempt pushed the tag but failed while
-            # uploading release assets. Resume with the exact same artifacts.
-            git diff --cached --quiet "$tag^{commit}" -- Cargo.toml Cargo.lock RELEASE_NOTES.md
+            # Compare the entire prepared source tree. Generated dist/ assets
+            # are outside the index and must never be staged or committed.
+            git diff --cached --quiet "$tag^{commit}" --
             if ($LASTEXITCODE -ne 0) {
-              throw "Tag $tag already exists with different release files."
+              throw "Tag $tag already exists with different source."
             }
-            git switch -C release "$tag^{commit}"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            git fetch origin master
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            git switch -C master origin/master
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            git merge-base --is-ancestor "$tag^{commit}" HEAD
-            if ($LASTEXITCODE -eq 1) {
-              git merge --no-edit release
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            } elseif ($LASTEXITCODE -ne 0) {
-              exit $LASTEXITCODE
+            # The first push was atomic. A retry only needs to publish assets.
+            foreach ($branch in 'origin/release', 'origin/master') {
+              git merge-base --is-ancestor "$tag^{commit}" $branch
+              if ($LASTEXITCODE -ne 0) { throw "Tag $tag is missing from $branch." }
             }
-            git switch release
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            git push --atomic origin release master
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
             git diff --cached --quiet
             if ($LASTEXITCODE -eq 1) {
@@ -205,26 +220,80 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Publish release
-        shell: pwsh
+        shell: python
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ needs.build.outputs.version }}
         run: |
-          $tag = "v$env:RELEASE_VERSION"
-          $assets = @("dist\jpdf.exe", "dist\jpdf-setup-$env:RELEASE_VERSION.exe")
-          $patches = Get-ChildItem -LiteralPath 'dist' -Filter 'jpdf-patch-*.bin' -ErrorAction SilentlyContinue
-          if ($patches) { $assets += $patches.FullName }
-          & gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) {
-            # Resume a release whose earlier asset upload failed.
-            $uploadArgs = @("release", "upload", $tag) + $assets + @("--clobber")
-            & gh @uploadArgs
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $editArgs = @("release", "edit", $tag, "--title", "jpdf $tag", "--notes-file", "RELEASE_NOTES.md", "--latest")
-            & gh @editArgs
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            $ghArgs = @("release", "create", $tag) + $assets + @("--verify-tag", "--title", "jpdf $tag", "--notes-file", "RELEASE_NOTES.md", "--latest")
-            & gh @ghArgs
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+
+          version = os.environ["RELEASE_VERSION"]
+          tag = f"v{version}"
+          dist = Path("dist")
+          patches = list(dist.glob("jpdf-patch-*.bin"))
+          if len(patches) > 1 or any(not p.name.endswith(f"-to-{tag}.bin") for p in patches):
+              raise RuntimeError("Unexpected patch artifacts")
+          expected = {}
+          for path in [dist / "jpdf.exe", dist / f"jpdf-setup-{version}.exe", *patches]:
+              if not path.stat().st_size:
+                  raise RuntimeError(f"Empty artifact: {path}")
+              with path.open("rb") as f:
+                  expected[path.name] = "sha256:" + hashlib.file_digest(f, "sha256").hexdigest()
+
+          def gh(*args):
+              return subprocess.check_output(["gh", *args])
+
+          # The public release-by-tag endpoint can miss drafts. A failed lookup
+          # must stop the job, never be interpreted as permission to create.
+          api = "repos/{owner}/{repo}/releases"
+          pages = json.loads(gh("api", f"{api}?per_page=100", "--paginate", "--slurp"))
+          matches = [r for page in pages for r in page if r["tag_name"] == tag]
+          if not matches:
+              release = json.loads(gh("api", api, "-f", f"tag_name={tag}", "-F", "draft=true"))
+          else:
+              [release] = matches
+          endpoint = f"{api}/{release['id']}"
+
+          def assets(release):
+              return {a["name"]: a for a in release["assets"]}
+
+          def matches_file(asset):
+              return asset["state"] == "uploaded" and asset.get("digest") == expected[asset["name"]]
+
+          existing = assets(release)
+          if not release["draft"]:
+              # Rebuilt installers can differ byte-for-byte. Published assets
+              # are immutable, even when this is a full rebuild of the same tag.
+              if any(name not in existing or existing[name]["state"] != "uploaded"
+                     or not existing[name]["size"] for name in expected):
+                  raise RuntimeError(f"Published release {tag} is incomplete; manual review required")
+              print(f"{tag} is already published")
+          else:
+              if existing.keys() - expected.keys():
+                  raise RuntimeError(f"Unexpected draft assets for {tag}")
+              for name in expected:
+                  if name in existing:
+                      if matches_file(existing[name]):
+                          continue
+                      # Only replace incomplete or stale files on this draft.
+                      if not json.loads(gh("api", endpoint))["draft"]:
+                          raise RuntimeError(f"{tag} is no longer a draft")
+                      gh("api", "--method", "DELETE", f"{api}/assets/{existing[name]['id']}")
+                  gh("release", "upload", tag, str(dist / name))
+              draft = json.loads(gh("api", endpoint))
+              uploaded = assets(draft)
+              if (not draft["draft"] or draft["tag_name"] != tag or uploaded.keys() != expected.keys()
+                      or not all(map(matches_file, uploaded.values()))):
+                  raise RuntimeError(f"Draft verification failed for {tag}")
+              payload = json.dumps({
+                  "name": f"jpdf {tag}",
+                  "body": Path("RELEASE_NOTES.md").read_text(encoding="utf-8"),
+                  "draft": False,
+                  "prerelease": False,
+                  "make_latest": "true",
+              }).encode("utf-8")
+              published = json.loads(subprocess.check_output(
+                  ["gh", "api", "--method", "PATCH", endpoint, "--input", "-"], input=payload))
+              if published["draft"] or published["prerelease"] or published["tag_name"] != tag:
+                  raise RuntimeError(f"Failed to publish {tag}")

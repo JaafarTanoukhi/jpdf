@@ -96,6 +96,10 @@ pub struct Settings {
     pub theme: ThemePref,
     /// Memory budget for cached page bitmaps.
     pub cache_budget_mb: u32,
+    #[serde(default = "default_lazy_free_tabs")]
+    pub lazy_free_tabs: bool,
+    #[serde(default)]
+    pub lazy_library_tabs: bool,
     /// Keep more than one bookmark per book.
     pub multiple_bookmarks: bool,
     /// Default grouping of the Marks drawer (also toggled from the drawer).
@@ -124,6 +128,10 @@ pub struct Settings {
     pub version: u32,
 }
 
+fn default_lazy_free_tabs() -> bool {
+    true
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -140,6 +148,8 @@ impl Default for Settings {
             default_scroll_direction: ScrollDirection::Vertical,
             theme: ThemePref::Light,
             cache_budget_mb: DEFAULT_CACHE_MB,
+            lazy_free_tabs: default_lazy_free_tabs(),
+            lazy_library_tabs: false,
             multiple_bookmarks: false,
             group_marks_by: MarkGrouping::ByMark,
             undo_categories: UndoCategories::default(),
@@ -971,37 +981,15 @@ impl Storage {
                 "UPDATE ai_conversations SET book_path = ?2 WHERE book_path = ?1",
                 params![old_path, new_path],
             )?;
-            let proposal_rows: Vec<(String, String)> = {
-                let mut stmt =
-                    tx.prepare("SELECT conversation_id, proposals FROM ai_mark_proposals")?;
-                let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-                rows.filter_map(|row| row.ok()).collect()
-            };
-            for (conversation_id, raw) in proposal_rows {
-                let Ok(mut groups) =
-                    serde_json::from_str::<Vec<crate::ai::marks::AiMarkProposal>>(&raw)
-                else {
-                    continue;
-                };
-                let mut changed = false;
-                for item in groups.iter_mut().flat_map(|group| group.marks.iter_mut()) {
-                    if item.document_path.eq_ignore_ascii_case(old_path) {
-                        item.document_path = new_path.to_string();
-                        changed = true;
-                    }
-                }
-                if changed {
-                    let raw = serde_json::to_string(&groups).unwrap_or_else(|_| "[]".to_string());
-                    tx.execute(
-                        "UPDATE ai_mark_proposals SET proposals = ?2 WHERE conversation_id = ?1",
-                        params![conversation_id, raw],
-                    )?;
-                }
-            }
+            Self::move_ai_document_paths(&tx, &[(old_path.to_string(), new_path.to_string())])?;
         }
+        let record = tx.query_row(
+            &format!("SELECT {} FROM books WHERE path = ?1", Self::BOOK_COLUMNS),
+            params![new_path],
+            Self::row_to_book,
+        )?;
         tx.commit()?;
-        self.book_by_path(new_path)
-            .ok_or(rusqlite::Error::QueryReturnedNoRows)
+        Ok(record)
     }
 
     pub fn remove_book(&self, id: i64) -> rusqlite::Result<()> {
@@ -1018,17 +1006,9 @@ impl Storage {
 
     /// Rewrite stored paths for moved or renamed files and folders. Each pair
     /// maps an old normalized path prefix to its actual destination.
-    pub fn move_paths(&self, mappings: &[(String, String)]) -> rusqlite::Result<()> {
-        let pairs: Vec<(String, String)> = mappings
-            .iter()
-            .map(|(old, new)| {
-                (
-                    normalize_path(std::path::Path::new(old)),
-                    normalize_path(std::path::Path::new(new)),
-                )
-            })
-            .filter(|(old, new)| !old.eq_ignore_ascii_case(new))
-            .collect();
+    pub fn move_paths(&self, pairs: &[(String, String)]) -> rusqlite::Result<()> {
+        // The caller already normalized these paths. Resolving the old name
+        // again after a case-only rename would resolve to the new spelling.
         if pairs.is_empty() {
             return Ok(());
         }
@@ -1036,50 +1016,81 @@ impl Storage {
         let book_rows: Vec<(i64, String)> = {
             let mut stmt = tx.prepare("SELECT id, path FROM books")?;
             let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            rows.filter_map(|row| row.ok()).collect()
+            rows.collect::<rusqlite::Result<_>>()?
         };
+        // Vacate every moving key before clearing stale destination records.
+        // Otherwise A -> B, B -> C could cascade-delete B's annotations.
+        // NUL is impossible in a Windows path, and these keys never commit.
+        let mut books = Vec::new();
         for (id, path) in book_rows {
-            if let Some(updated) = replace_stored_prefix(&path, &pairs) {
-                // The file moved to a fresh path; any other record still
-                // stored there belongs to a deleted/replaced file.
+            if let Some(updated) = replace_stored_prefix(&path, pairs)
+                && updated != path
+            {
                 tx.execute(
-                    "DELETE FROM books WHERE path = ?1 AND id != ?2",
-                    params![updated, id],
+                    "UPDATE books SET path = char(0) || id WHERE id = ?1",
+                    params![id],
                 )?;
-                tx.execute(
-                    "UPDATE books SET path = ?2 WHERE id = ?1",
-                    params![id, updated],
-                )?;
+                books.push((id, updated));
             }
+        }
+        for (_, path) in &books {
+            tx.execute("DELETE FROM books WHERE path = ?1", params![path])?;
+        }
+        for (id, path) in books {
+            tx.execute(
+                "UPDATE books SET path = ?2 WHERE id = ?1",
+                params![id, path],
+            )?;
         }
         let layout_rows: Vec<(String, String)> = {
             let mut stmt = tx.prepare("SELECT path, layout FROM book_layouts")?;
             let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            rows.filter_map(|row| row.ok()).collect()
+            rows.collect::<rusqlite::Result<_>>()?
         };
+        let mut layouts = Vec::new();
         for (path, layout) in layout_rows {
-            if let Some(updated) = replace_stored_prefix(&path, &pairs) {
-                let layout = rewrite_saved_layout_paths(&layout, &pairs);
-                tx.execute(
-                    "DELETE FROM book_layouts WHERE path = ?1 AND path != ?2",
-                    params![updated, path],
-                )?;
-                tx.execute(
-                    "UPDATE book_layouts SET path = ?2, layout = ?3 WHERE path = ?1",
-                    params![path, updated, layout],
-                )?;
+            if let Some(updated) = replace_stored_prefix(&path, pairs)
+                && updated != path
+            {
+                tx.execute("DELETE FROM book_layouts WHERE path = ?1", params![path])?;
+                layouts.push((updated, rewrite_saved_layout_paths(&layout, pairs)));
             }
+        }
+        for (path, _) in &layouts {
+            tx.execute("DELETE FROM book_layouts WHERE path = ?1", params![path])?;
+        }
+        for (path, layout) in layouts {
+            tx.execute(
+                "INSERT INTO book_layouts(path, layout) VALUES (?1, ?2)",
+                params![path, layout],
+            )?;
         }
         let conversation_rows: Vec<(String, String)> = {
             let mut stmt = tx.prepare("SELECT id, book_path FROM ai_conversations")?;
             let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            rows.filter_map(|row| row.ok()).collect()
+            rows.collect::<rusqlite::Result<_>>()?
         };
+        Self::move_ai_document_paths(&tx, pairs)?;
+        for (id, path) in conversation_rows {
+            if let Some(updated) = replace_stored_prefix(&path, pairs) {
+                tx.execute(
+                    "UPDATE ai_conversations SET book_path = ?2 WHERE id = ?1",
+                    params![id, updated],
+                )?;
+            }
+        }
+        tx.commit()
+    }
+
+    fn move_ai_document_paths(
+        tx: &rusqlite::Transaction<'_>,
+        pairs: &[(String, String)],
+    ) -> rusqlite::Result<()> {
         let proposal_rows: Vec<(String, String)> = {
             let mut stmt =
                 tx.prepare("SELECT conversation_id, proposals FROM ai_mark_proposals")?;
             let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            rows.filter_map(|row| row.ok()).collect()
+            rows.collect::<rusqlite::Result<_>>()?
         };
         for (conversation_id, raw) in proposal_rows {
             let Ok(mut groups) =
@@ -1089,28 +1100,60 @@ impl Storage {
             };
             let mut changed = false;
             for item in groups.iter_mut().flat_map(|group| group.marks.iter_mut()) {
-                if let Some(updated) = replace_stored_prefix(&item.document_path, &pairs) {
+                if let Some(updated) = replace_stored_prefix(&item.document_path, pairs) {
                     item.document_path = updated;
                     changed = true;
                 }
             }
             if changed {
-                let raw = serde_json::to_string(&groups).unwrap_or_else(|_| "[]".to_string());
+                let raw = serde_json::to_string(&groups)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
                 tx.execute(
                     "UPDATE ai_mark_proposals SET proposals = ?2 WHERE conversation_id = ?1",
                     params![conversation_id, raw],
                 )?;
             }
         }
-        for (id, path) in conversation_rows {
-            if let Some(updated) = replace_stored_prefix(&path, &pairs) {
+        // A presentation can target a different open book than its conversation.
+        // Only rewrite local presentation fields, never user text or tool inputs.
+        let mut drafts = tx.prepare(
+            "SELECT conversation_id, workflow_id, state FROM ai_workflow_state
+             WHERE kind = 'presentation_draft'",
+        )?;
+        let mut rows = drafts.query([])?;
+        while let Some(row) = rows.next()? {
+            let Ok(mut draft) =
+                serde_json::from_str::<serde_json::Value>(&row.get::<_, String>(2)?)
+            else {
+                continue;
+            };
+            if rewrite_document_path(&mut draft, pairs) {
                 tx.execute(
-                    "UPDATE ai_conversations SET book_path = ?2 WHERE id = ?1",
-                    params![id, updated],
+                    "UPDATE ai_workflow_state SET state = ?3
+                     WHERE conversation_id = ?1 AND workflow_id = ?2",
+                    params![row.get_ref(0)?, row.get_ref(1)?, draft.to_string()],
                 )?;
             }
         }
-        tx.commit()?;
+        let mut histories = tx.prepare(
+            "SELECT conversation_id, history FROM ai_conversation_state WHERE instr(history, ?1) > 0",
+        )?;
+        let mut rows = histories.query([crate::ai::workflow::PRESENTATION_ITEM_TYPE])?;
+        while let Some(row) = rows.next()? {
+            let Ok(mut history) =
+                serde_json::from_str::<Vec<serde_json::Value>>(&row.get::<_, String>(1)?)
+            else {
+                continue;
+            };
+            if remap_presentation_history(&mut history, pairs) {
+                let raw = serde_json::to_string(&history)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                tx.execute(
+                    "UPDATE ai_conversation_state SET history = ?2 WHERE conversation_id = ?1",
+                    params![row.get_ref(0)?, raw],
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -1481,6 +1524,33 @@ fn replace_stored_prefix(path: &str, mappings: &[(String, String)]) -> Option<St
         }
         (rest.starts_with('\\') || rest.starts_with('/')).then(|| format!("{new}{rest}"))
     })
+}
+
+fn rewrite_document_path(value: &mut serde_json::Value, pairs: &[(String, String)]) -> bool {
+    let Some(updated) = value
+        .get("document_path")
+        .and_then(|path| path.as_str())
+        .and_then(|path| replace_stored_prefix(path, pairs))
+    else {
+        return false;
+    };
+    value["document_path"] = serde_json::Value::String(updated);
+    true
+}
+
+pub fn remap_presentation_history(
+    history: &mut [serde_json::Value],
+    pairs: &[(String, String)],
+) -> bool {
+    let mut changed = false;
+    for item in history {
+        if item["type"] == crate::ai::workflow::PRESENTATION_ITEM_TYPE
+            && let Some(deck) = item.get_mut("deck")
+        {
+            changed |= rewrite_document_path(deck, pairs);
+        }
+    }
+    changed
 }
 
 fn rewrite_saved_layout_paths(raw: &str, mappings: &[(String, String)]) -> String {
@@ -2145,6 +2215,72 @@ mod tests {
             s.book_by_id(sibling.id).unwrap().path,
             r"C:\OldLibrary2\B.pdf"
         );
+    }
+
+    #[test]
+    fn overlapping_moves_keep_both_book_ids_layouts_and_marks() {
+        let mut s = Storage::open_in_memory().unwrap();
+        let a = r"C:\Library\A.pdf";
+        let b = r"C:\Library\B.pdf";
+        let first = s.touch_book(a, "A", 3).unwrap();
+        let second = s.touch_book(b, "B", 3).unwrap();
+        s.replace_page_annotations(second.id, 2, &sample_annotations())
+            .unwrap();
+        s.save_book_layout(a, "first").unwrap();
+        s.save_book_layout(b, "second").unwrap();
+        s.move_paths(&[(a.into(), b.into()), (b.into(), a.into())])
+            .unwrap();
+        assert_eq!(s.book_by_path(a).unwrap().id, second.id);
+        assert_eq!(s.book_by_path(b).unwrap().id, first.id);
+        assert_eq!(s.annotations_for_book(second.id).len(), 3);
+        let layouts = s.book_layouts();
+        assert!(layouts.contains(&(a.into(), "second".into())));
+        assert!(layouts.contains(&(b.into(), "first".into())));
+
+        let collision = r"C:\Library\Merged.pdf";
+        assert!(
+            s.move_paths(&[(a.into(), collision.into()), (b.into(), collision.into())])
+                .is_err()
+        );
+        assert_eq!(s.book_by_path(a).unwrap().id, second.id);
+        assert_eq!(s.book_by_path(b).unwrap().id, first.id);
+        assert_eq!(s.annotations_for_book(second.id).len(), 3);
+    }
+
+    #[test]
+    fn case_only_rename_and_rekey_follow_presentation_targets_in_other_chats() {
+        use serde_json::json;
+
+        let s = Storage::open_in_memory().unwrap();
+        let old = r"C:\Outside\Bio.pdf";
+        let renamed = r"C:\OUTSIDE\Bio.pdf";
+        let new = r"C:\Library\Bio.pdf";
+        let book = s.touch_book(old, "Bio", 5).unwrap();
+        let chat = test_conversation("chat", "Math", 1);
+        s.insert_ai_conversation(&chat).unwrap();
+        let deck = json!({"document_path":old, "title":"Biology"});
+        let history = [
+            json!({"type":"message", "content":old}),
+            json!({"type":"jpdf_presentation", "deck":deck}),
+        ];
+        s.save_ai_conversation_state("chat", &history, 2).unwrap();
+        s.save_ai_workflow_state("chat", "draft", "presentation_draft", &deck.to_string())
+            .unwrap();
+        s.move_paths(&[(r"C:\Outside".into(), r"C:\OUTSIDE".into())])
+            .unwrap();
+        assert_eq!(s.book_by_path(renamed).unwrap().id, book.id);
+        assert_eq!(
+            s.load_ai_conversation_state("chat")[1]["deck"]["document_path"],
+            renamed
+        );
+        s.rekey_book(renamed, new, "Bio", 5).unwrap();
+        let saved = s.load_ai_conversation_state("chat");
+        assert_eq!(saved[0], history[0]);
+        assert_eq!(saved[1]["deck"]["document_path"], new);
+        let draft: serde_json::Value =
+            serde_json::from_str(&s.ai_workflow_states("chat")[0].2).unwrap();
+        assert_eq!(draft["document_path"], new);
+        assert_eq!(s.ai_conversation("chat").unwrap().book_path, chat.book_path);
     }
 
     #[test]

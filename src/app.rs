@@ -1821,6 +1821,10 @@ struct TopbarParams<'a> {
 struct SavedTab {
     id: TabId,
     path: String,
+    #[serde(default)]
+    book_id: Option<i64>,
+    #[serde(default)]
+    in_library: Option<bool>,
     page: usize,
     zoom: ZoomMode,
     layout: LayoutMode,
@@ -1895,6 +1899,7 @@ impl HiddenAiTabs {
 struct PdfTabHistory {
     id: TabId,
     path: String,
+    deferred: bool,
     in_library: bool,
     doc_main: bool,
     config: ViewerConfig,
@@ -2476,6 +2481,9 @@ impl JpdfApp {
         };
         app.init_library();
         if app.launch.free() {
+            if matches!(app.launch, Launch::Explorer(_)) {
+                app.restore_workspace();
+            }
             return app;
         }
         if app.settings.remember_tabs {
@@ -2520,8 +2528,10 @@ impl JpdfApp {
         if self.settings.recents_enabled {
             let _ = library::ensure_recents();
         }
-        self.library.nav = vec![library_root_segment(root.clone())];
-        self.refresh_library();
+        self.library.nav = vec![library_root_segment(root)];
+        if !self.launch.free() {
+            self.refresh_library();
+        }
     }
 
     /// Apply a confirmed Settings → Library folder change, optionally moving
@@ -3269,12 +3279,11 @@ impl JpdfApp {
     }
 
     fn group_library_items_in(&mut self, parent: &Path, items: &[PathBuf]) -> Option<PathBuf> {
-        match library::group_entries_into_new_folder(parent, items) {
-            Ok(folder) => {
-                let moves: Vec<(PathBuf, PathBuf)> = items
-                    .iter()
-                    .filter(|src| !library::is_lnk(src))
-                    .filter_map(|src| src.file_name().map(|name| (src.clone(), folder.join(name))))
+        match library::group_entries_with_moves(parent, items) {
+            Ok((folder, moves)) => {
+                let moves: Vec<(PathBuf, PathBuf)> = moves
+                    .into_iter()
+                    .filter(|(src, _)| !library::is_lnk(src))
                     .collect();
                 if let Some(error) = self.remap_book_paths(&moves) {
                     self.set_toast(format!(
@@ -3358,6 +3367,8 @@ impl JpdfApp {
             self.zoom_focus = Some(id);
             self.after_tab_focus_change();
             self.show_library = false;
+            self.workspace_dirty = true;
+            ctx.request_repaint();
             return;
         }
         let member = library::book_in_library(Path::new(&key));
@@ -3454,7 +3465,7 @@ impl JpdfApp {
         if library::is_recents_dir(&abs) || abs.parent().is_some_and(library::is_recents_dir) {
             return;
         }
-        if library::add_recent_shortcut(&abs).is_ok() {
+        if library::add_recent_shortcut(&abs).is_ok() && !self.launch.free() {
             self.refresh_library();
         }
     }
@@ -3681,7 +3692,9 @@ impl JpdfApp {
         self.open_menu = None;
         self.page_input = None;
         self.workspace_dirty = true;
-        self.refresh_library();
+        if !self.launch.free() {
+            self.refresh_library();
+        }
     }
 
     fn report_failed_tabs(&mut self, failed: usize) {
@@ -3734,7 +3747,14 @@ impl JpdfApp {
                 scroll_direction: st.scroll_direction,
                 initial_page: st.page.max(1),
             };
-            match self.create_tab_for_path(Path::new(&st.path), Some(config), true) {
+            let tab = self.restore_pdf_tab(
+                &st.path,
+                st.book_id,
+                config,
+                self.settings.lazy_library_tabs,
+                Some(true),
+            );
+            match tab {
                 Ok(tab) => {
                     let id = self.next_tab_id;
                     self.next_tab_id += 1;
@@ -3884,6 +3904,93 @@ impl JpdfApp {
         }
     }
 
+    /// Restore tab metadata first. Explorer can change the active pane/tab
+    /// before the first frame, so even yesterday's active tab may stay cold.
+    fn restore_pdf_tab(
+        &mut self,
+        path: &str,
+        book_id: Option<i64>,
+        config: ViewerConfig,
+        lazy: bool,
+        membership: Option<bool>,
+    ) -> Result<Tab, String> {
+        let book = book_id
+            .and_then(|id| self.storage.book_by_id(id))
+            .or_else(|| lazy.then(|| self.storage.book_by_path(path)).flatten());
+        let path = book.as_ref().map_or(path, |b| b.path.as_str());
+        if let Some(doc) = self.documents.get(path) {
+            return Ok(Tab {
+                doc: doc.clone(),
+                viewer: Viewer::new(doc.clone(), config),
+                robot: None,
+            });
+        }
+        if lazy && let Some(record) = &book {
+            let mut doc = Document::deferred(record);
+            let member =
+                membership.unwrap_or_else(|| library::book_in_library(Path::new(&record.path)));
+            doc.in_library = member;
+            let doc = Rc::new(RefCell::new(doc));
+            self.documents.insert(record.path.clone(), doc.clone());
+            return Ok(Tab {
+                viewer: Viewer::new(doc.clone(), config),
+                doc,
+                robot: None,
+            });
+        }
+        let path = Path::new(path);
+        let member = membership.unwrap_or_else(|| library::book_in_library(path));
+        self.create_tab_for_path(path, Some(config), member)
+    }
+
+    /// Load a restored document once, in place, so duplicates, the progress
+    /// writer and history keep their original shared document identity.
+    fn load_deferred_document(&mut self, doc: &Rc<RefCell<Document>>) -> Result<(), String> {
+        if !doc.borrow().is_deferred() {
+            return Ok(());
+        }
+        let path = doc.borrow().path.clone();
+        let member = doc.borrow().in_library;
+        self.load_document(&path, member, Some(doc.clone()))?;
+        for tab in self
+            .tabs
+            .values_mut()
+            .filter(|tab| Rc::ptr_eq(&tab.doc, doc))
+        {
+            tab.viewer.document_loaded();
+        }
+        Ok(())
+    }
+
+    fn load_visible_pdfs(&mut self) {
+        loop {
+            let next = self
+                .workspace
+                .panes
+                .values()
+                .filter(|_| !self.show_library)
+                .filter_map(|pane| pane.active)
+                .chain(self.workspace.popouts.iter().filter_map(|p| p.active))
+                .filter_map(|id| self.tabs.get(&id))
+                .find(|tab| tab.doc.borrow().is_deferred())
+                .map(|tab| tab.doc.clone());
+            let Some(doc) = next else { break };
+            if let Err(error) = self.load_deferred_document(&doc) {
+                let ids: Vec<_> = self
+                    .tabs
+                    .iter()
+                    .filter_map(|(&id, tab)| Rc::ptr_eq(&tab.doc, &doc).then_some(id))
+                    .collect();
+                drop(doc);
+                for id in ids {
+                    self.close_tab_inner(id);
+                }
+                self.set_toast(error);
+                // Removing a missing PDF can expose another deferred tab.
+            }
+        }
+    }
+
     /// Create a tab for `path`. Reuses the shared in-memory `Document` when
     /// the PDF is already open (no extra read, probe, engine generation or
     /// cache); otherwise loads it once and registers its engine generation.
@@ -3895,17 +4002,24 @@ impl JpdfApp {
     ) -> Result<Tab, String> {
         let normalized = crate::storage::normalize_path(path);
         if let Some(doc) = self.documents.get(&normalized).cloned() {
+            self.load_deferred_document(&doc)?;
             doc.borrow_mut().in_library = in_library;
             let (title, page_count) = {
                 let doc_ref = doc.borrow();
                 (doc_ref.title.clone(), doc_ref.page_count)
             };
-            let had_book = self.storage.book_by_path(&normalized).is_some();
-            let record = self
-                .storage
-                .touch_book(&normalized, &title, page_count)
-                .map_err(|error| format!("Couldn't update the library database: {error}"))?;
-            let config = restore_view.unwrap_or_else(|| self.view_config_for(&record, had_book));
+            let config = match restore_view {
+                Some(config) => config,
+                None => {
+                    let record = self
+                        .storage
+                        .touch_book(&normalized, &title, page_count)
+                        .map_err(|error| {
+                            format!("Couldn't update the library database: {error}")
+                        })?;
+                    self.view_config_for(&record, true)
+                }
+            };
             let viewer = Viewer::new(doc.clone(), config);
             return Ok(Tab {
                 doc,
@@ -3914,10 +4028,25 @@ impl JpdfApp {
             });
         }
 
-        let raw = std::fs::read(path)
-            .map_err(|error| format!("Couldn't read {}: {error}", path.display()))?;
+        let had_book = restore_view.is_none() && self.storage.book_by_path(&normalized).is_some();
+        let (doc, record) = self.load_document(&normalized, in_library, None)?;
+        let config = restore_view.unwrap_or_else(|| self.view_config_for(&record, had_book));
+        Ok(Tab {
+            viewer: Viewer::new(doc.clone(), config),
+            doc,
+            robot: None,
+        })
+    }
+
+    fn load_document(
+        &mut self,
+        path: &str,
+        in_library: bool,
+        deferred: Option<Rc<RefCell<Document>>>,
+    ) -> Result<(Rc<RefCell<Document>>, BookRecord), String> {
+        let raw = std::fs::read(path).map_err(|error| format!("Couldn't read {path}: {error}"))?;
         if raw.is_empty() {
-            return Err(format!("{} is empty.", path.display()));
+            return Err(format!("{path} is empty."));
         }
         let bytes = Arc::new(raw);
         // Page probing stays on the UI open path; outline entry extraction is
@@ -3925,26 +4054,28 @@ impl JpdfApp {
         let info = engine::probe_open(&bytes)?;
         let has_outline = info.has_outline;
         let page_count = info.page_count();
-        let title = crate::storage::title_from_path(&normalized);
-        let had_book = self.storage.book_by_path(&normalized).is_some();
+        let title = crate::storage::title_from_path(path);
         let record = self
             .storage
-            .touch_book(&normalized, &title, page_count)
+            .touch_book(path, &title, page_count)
             .map_err(|error| format!("Couldn't update the library database: {error}"))?;
-        let config = restore_view.unwrap_or_else(|| self.view_config_for(&record, had_book));
         let annotations = self.storage.annotations_for_book(record.id);
         let outline_bytes = bytes.clone();
         let generation = self.engine.open_document(bytes);
-        let doc = Rc::new(RefCell::new(Document::new(
-            generation,
-            &record,
-            info,
-            annotations,
-        )));
-        doc.borrow_mut().in_library = in_library;
+        let mut loaded = Document::new(generation, &record, info, annotations);
+        loaded.set_cache_budget(self.settings.cache_budget_mb as usize * 1024 * 1024);
+        loaded.in_library = in_library;
+        let doc = if let Some(doc) = deferred {
+            loaded.main_tab = doc.borrow().main_tab;
+            *doc.borrow_mut() = loaded;
+            doc
+        } else {
+            let doc = Rc::new(RefCell::new(loaded));
+            self.documents.insert(path.to_owned(), doc.clone());
+            doc
+        };
         doc.borrow_mut()
             .attach_history(self.history.clone(), Rc::downgrade(&doc));
-        self.documents.insert(normalized, doc.clone());
         if has_outline {
             let tx = self.outline_tx.clone();
             let ctx = self.ui_ctx.clone();
@@ -3956,12 +4087,7 @@ impl JpdfApp {
                     ctx.request_repaint();
                 });
         }
-        let viewer = Viewer::new(doc.clone(), config);
-        Ok(Tab {
-            doc,
-            viewer,
-            robot: None,
-        })
+        Ok((doc, record))
     }
 
     /// Insert a newly created tab into the active main pane (creating the root
@@ -4181,6 +4307,7 @@ impl JpdfApp {
     }
 
     /// The tab that owns the saved reading position/view for its PDF.
+    #[cfg(test)]
     fn is_doc_main_tab_id(&self, tab_id: TabId) -> bool {
         self.tabs
             .get(&tab_id)
@@ -4412,11 +4539,7 @@ impl JpdfApp {
     /// Persist reading progress, dirty mark pages (shared per document) and
     /// per-tab view state (book memory + workspace restore).
     fn sync_data(&mut self) {
-        let keys: Vec<String> = self.documents.keys().cloned().collect();
-        for key in keys {
-            let Some(doc_rc) = self.documents.get(&key).cloned() else {
-                continue;
-            };
+        for doc_rc in self.documents.values() {
             let (book_id, dirty) = {
                 let mut doc = doc_rc.borrow_mut();
                 (doc.book_id, doc.take_dirty_pages())
@@ -4436,25 +4559,22 @@ impl JpdfApp {
         // Book reading progress/library progress and remembered view come from
         // each document's owning tab; side tabs keep their own state in
         // workspace.json but never overwrite book records.
-        let tab_ids = self.all_tab_ids_in_order();
         let mut changed = false;
-        for id in tab_ids {
-            let is_main = self.is_doc_main_tab_id(id);
-            let Some(tab) = self.tabs.get_mut(&id) else {
-                continue;
-            };
+        for (&id, tab) in &mut self.tabs {
             if tab.robot.is_some() {
                 let _ = tab.viewer.take_progress_dirty();
                 let _ = tab.viewer.take_view_dirty();
                 continue;
             }
-            let book_id = tab.doc.borrow().book_id;
             let progress_dirty = tab.viewer.take_progress_dirty();
             let view_dirty = tab.viewer.take_view_dirty();
-            if progress_dirty || view_dirty {
-                changed = true;
+            if !progress_dirty && !view_dirty {
+                continue;
             }
-            if is_main {
+            changed = true;
+            let doc = tab.doc.borrow();
+            if doc.main_tab == Some(id) && !doc.is_deferred() {
+                let book_id = doc.book_id;
                 if progress_dirty {
                     let _ = self
                         .storage
@@ -4573,13 +4693,12 @@ impl JpdfApp {
                 doc.borrow_mut().cancel_text_requests(&[page]);
             }
         }
-        let ids: Vec<TabId> = self.tabs.keys().copied().collect();
-        for id in ids {
-            let Some(tab) = self.tabs.get_mut(&id) else {
-                continue;
-            };
-            let generation = tab.doc.borrow().generation;
+        for tab in self.tabs.values_mut() {
             let requests = tab.viewer.take_requests();
+            if requests.is_empty() {
+                continue;
+            }
+            let generation = tab.doc.borrow().generation;
             for request in requests {
                 match request {
                     EngineRequest::Render {
@@ -4610,6 +4729,14 @@ impl JpdfApp {
 
     fn workspace_file_path() -> PathBuf {
         crate::storage::data_dir().join("workspace.json")
+    }
+
+    fn session_path(&self) -> PathBuf {
+        if matches!(self.launch, Launch::Explorer(_)) {
+            crate::storage::data_dir().join("free-workspace.json")
+        } else {
+            Self::workspace_file_path()
+        }
     }
 
     fn load_book_layouts(&mut self) {
@@ -4643,6 +4770,8 @@ impl JpdfApp {
             }
             tabs.push(SavedTab {
                 id: *id,
+                book_id: Some(doc.book_id),
+                in_library: Some(doc.in_library),
                 path: doc.path.clone(),
                 page: tab.viewer.workspace_page,
                 zoom: tab.viewer.zoom,
@@ -4691,7 +4820,7 @@ impl JpdfApp {
     }
 
     fn restore_workspace(&mut self) {
-        let Ok(raw) = std::fs::read_to_string(Self::workspace_file_path()) else {
+        let Ok(raw) = std::fs::read_to_string(self.session_path()) else {
             return;
         };
         let Ok(saved) = serde_json::from_str::<SavedWorkspace>(&raw) else {
@@ -4702,7 +4831,11 @@ impl JpdfApp {
         }
         let saved_main_tab = saved.main_tab;
         let mut restored: HashMap<TabId, Tab> = HashMap::new();
-        let mut membership: HashMap<String, bool> = HashMap::new();
+        let lazy = if self.launch.free() {
+            self.settings.lazy_free_tabs
+        } else {
+            self.settings.lazy_library_tabs
+        };
         let mut failed = 0usize;
         for st in saved.tabs {
             if restored.contains_key(&st.id) {
@@ -4715,10 +4848,7 @@ impl JpdfApp {
                 scroll_direction: st.scroll_direction,
                 initial_page: st.page,
             };
-            let in_library = *membership
-                .entry(st.path.clone())
-                .or_insert_with(|| library::book_in_library(Path::new(&st.path)));
-            match self.create_tab_for_path(Path::new(&st.path), Some(config), in_library) {
+            match self.restore_pdf_tab(&st.path, st.book_id, config, lazy, st.in_library) {
                 Ok(tab) => {
                     restored.insert(st.id, tab);
                 }
@@ -4782,6 +4912,23 @@ impl JpdfApp {
             .unwrap_or_default();
         restored.retain(|id, _| referenced.contains(id));
         restored_ai.retain(|id, _| referenced.contains(id) || hidden_ids.contains(id));
+        let orphan_keys: Vec<String> = self
+            .documents
+            .iter()
+            .filter(|(_, doc)| {
+                Rc::strong_count(doc) == 1
+                    && !restored.values().any(|tab| Rc::ptr_eq(&tab.doc, doc))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in orphan_keys {
+            if let Some(doc) = self.documents.remove(&key) {
+                let generation = doc.borrow().generation;
+                if generation != 0 {
+                    self.engine.close_generation(generation);
+                }
+            }
+        }
         // The main tab of each PDF is its first-created (lowest id) tab.
         let mut restored_ids: Vec<TabId> = restored.keys().copied().collect();
         restored_ids.sort_unstable();
@@ -4828,6 +4975,7 @@ impl JpdfApp {
                 ids.sort_unstable();
                 ids.first().copied()
             });
+        self.ensure_main_tab();
         self.zoom_focus = None;
         self.show_library = saved.show_library || self.workspace.is_empty();
         self.workspace_dirty = false;
@@ -4838,10 +4986,10 @@ impl JpdfApp {
     }
 
     fn save_workspace(&mut self) {
-        if self.launch.free() {
+        if matches!(self.launch, Launch::Detached(_)) {
             return;
         }
-        if !self.settings.remember_tabs {
+        if !self.launch.free() && !self.settings.remember_tabs {
             // Disabled: remember nothing and discard remembered layouts.
             let empty = SavedWorkspace {
                 version: WORKSPACE_VERSION,
@@ -4867,6 +5015,8 @@ impl JpdfApp {
                 let doc = tab.doc.borrow();
                 SavedTab {
                     id: *id,
+                    book_id: Some(doc.book_id),
+                    in_library: Some(doc.in_library),
                     path: doc.path.clone(),
                     page: tab.viewer.workspace_page,
                     zoom: tab.viewer.zoom,
@@ -4915,8 +5065,8 @@ impl JpdfApp {
         };
         let dir = crate::storage::data_dir();
         let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("workspace.json");
-        let tmp = dir.join(format!("workspace.json.tmp-{}", std::process::id()));
+        let path = self.session_path();
+        let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
         if std::fs::write(&tmp, json.as_bytes()).is_ok() {
             if std::fs::rename(&tmp, &path).is_err() {
                 let _ = std::fs::write(&path, json.as_bytes());
@@ -5022,7 +5172,6 @@ impl JpdfApp {
         self.ai_poll_workflow_jobs();
         self.ai_flush_deferred_sends(ctx);
         self.ai_quiz_tick(ctx);
-        self.find_sync(ctx);
         self.ai_image_textures.poll(ctx);
         if self.update_closing {
             return;
@@ -5098,7 +5247,8 @@ impl JpdfApp {
         } else {
             Duration::from_millis(800)
         };
-        let library_visible = (self.show_library
+        let library_visible = (!self.launch.free()
+            && self.show_library
             && self.home_page == HomePage::Library
             && self.library_dialog.is_none())
             || (self.tab_picker.is_some() && self.library_dialog.is_none());
@@ -5153,6 +5303,8 @@ impl JpdfApp {
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
             }
         }
+        self.load_visible_pdfs();
+        self.find_sync(ctx);
     }
 
     // ---------------------------------------------------------------------
@@ -5752,6 +5904,7 @@ impl JpdfApp {
             let doc = tab.doc.borrow();
             pdf_tabs.push(PdfTabHistory {
                 id: *id,
+                deferred: doc.is_deferred(),
                 path: doc.path.clone(),
                 in_library: doc.in_library,
                 doc_main: doc.main_tab == Some(*id),
@@ -5835,10 +5988,12 @@ impl JpdfApp {
             if self.tabs.contains_key(&record.id) {
                 continue;
             }
-            match self.create_tab_for_path(
-                Path::new(&record.path),
-                Some(record.config.clone()),
-                record.in_library,
+            match self.restore_pdf_tab(
+                &record.path,
+                None,
+                record.config.clone(),
+                record.deferred,
+                Some(record.in_library),
             ) {
                 Ok(mut tab) => {
                     tab.viewer.restore_view_snapshot(&record.view);
@@ -9432,29 +9587,46 @@ impl JpdfApp {
                         }
 
                         // ---- Memory ----
-                        let memory_visible = settings_search_matches(
-                            &search_tokens,
-                            "Memory",
-                            "Page cache",
-                            "Memory kept for rendered pages (more speeds up revisits).",
-                            "cache memory ram page budget mb size",
-                        );
-                        if memory_visible {
+                        let memory_visible = memory_settings_visibility(&search_tokens);
+                        if memory_visible.iter().any(|visible| *visible) {
                             any_matched = true;
                             group_label(ui, pal, "Memory");
-                            let cache_mb = &mut settings.cache_budget_mb;
                             settings_panel(ui, pal, |ui| {
-                                setting_row(
-                                    ui,
-                                    pal,
-                                    "Page cache",
-                                    "Memory kept for rendered pages (more speeds up revisits).",
-                                    true,
-                                    240.0,
-                                    |ui| {
-                                        cache_slider(ui, pal, cache_mb);
-                                    },
-                                );
+                                if memory_visible[0] {
+                                    setting_row(
+                                        ui,
+                                        pal,
+                                        "Page cache",
+                                        "Memory kept for rendered pages (more speeds up revisits).",
+                                        last_settings_row(&memory_visible, 0),
+                                        240.0,
+                                        |ui| {
+                                            cache_slider(ui, pal, &mut settings.cache_budget_mb);
+                                        },
+                                    );
+                                }
+                                if memory_visible[1] {
+                                    setting_row(
+                                        ui,
+                                        pal,
+                                        LAZY_FREE_TABS_TITLE,
+                                        LAZY_TABS_CAPTION,
+                                        last_settings_row(&memory_visible, 1),
+                                        56.0,
+                                        |ui| switch(ui, pal, &mut settings.lazy_free_tabs, ""),
+                                    );
+                                }
+                                if memory_visible[2] {
+                                    setting_row(
+                                        ui,
+                                        pal,
+                                        LAZY_LIBRARY_TABS_TITLE,
+                                        LAZY_TABS_CAPTION,
+                                        last_settings_row(&memory_visible, 2),
+                                        56.0,
+                                        |ui| switch(ui, pal, &mut settings.lazy_library_tabs, ""),
+                                    );
+                                }
                             });
                         }
 
@@ -9868,6 +10040,24 @@ impl JpdfApp {
 
     fn main_rail_ui(&mut self, ui: &mut Ui, pal: &Palette) {
         let ctx = ui.ctx().clone();
+        // The rail may target the hidden book of an active chat. Materialize
+        // its saved marks before a bookmark click can modify them.
+        if ui.rect_contains_pointer(ui.max_rect())
+            && ui.input(|i| i.pointer.any_pressed())
+            && let Some(active) = self.workspace.active_tab()
+            && let Some(id) = main_chrome_tab(
+                &self.workspace,
+                &self.tabs,
+                &self.ai_tabs,
+                active,
+                self.zoom_focus,
+            )
+            && let Some(doc) = tab_doc(&self.tabs, id)
+            && let Err(error) = self.load_deferred_document(&doc)
+        {
+            self.set_toast(error);
+            return;
+        }
         let mut open_ai_book: Option<(String, String)> = None;
         let mut toggle_ai = false;
         let ai_available = self.ai_state.any_provider_connected();
@@ -10455,6 +10645,17 @@ impl JpdfApp {
             else {
                 continue;
             };
+            if self
+                .tabs
+                .get(&active_tab_id)
+                .is_some_and(|tab| tab.doc.borrow().is_deferred())
+            {
+                self.load_visible_pdfs();
+                ctx.request_repaint();
+                if !self.tabs.contains_key(&active_tab_id) {
+                    continue;
+                }
+            }
             let allow_local_zoom = self.zoom_focus == Some(active_tab_id);
             if selection_interaction && !structural_change {
                 let after = SelectionSnapshot::capture(&self.workspace, self.zoom_focus, None);
@@ -12896,6 +13097,7 @@ impl JpdfApp {
         let Some(doc_rc) = self.documents.get(document_path).cloned() else {
             return Err("This book isn't open in a viewer right now.".to_string());
         };
+        self.load_deferred_document(&doc_rc)?;
         {
             let mut doc = doc_rc.borrow_mut();
             if !doc.annotations.iter().any(|a| a.id == mark.id)
@@ -13184,6 +13386,14 @@ impl JpdfApp {
         };
         if group.status != AiMarkStatus::Pending {
             return;
+        }
+        for item in &group.marks {
+            if let Some(doc) = self.documents.get(&item.document_path).cloned()
+                && let Err(error) = self.load_deferred_document(&doc)
+            {
+                self.set_toast(error);
+                return;
+            }
         }
         match action {
             AiMarkProposalButton::View => {
@@ -14333,6 +14543,20 @@ impl JpdfApp {
     }
 
     fn ai_resolve_document(
+        &mut self,
+        book_path: &str,
+        book_title: &str,
+        args: &serde_json::Value,
+    ) -> Result<(String, String, Option<usize>, bool), String> {
+        let mut result = self.ai_lookup_document(book_path, book_title, args)?;
+        if let Some(doc) = self.documents.get(&result.0).cloned() {
+            self.load_deferred_document(&doc)?;
+            result.2 = Some(doc.borrow().page_count());
+        }
+        Ok(result)
+    }
+
+    fn ai_lookup_document(
         &self,
         book_path: &str,
         book_title: &str,
@@ -14874,6 +15098,10 @@ impl JpdfApp {
             );
             return;
         };
+        if let Err(error) = self.load_deferred_document(&doc_rc) {
+            self.set_toast(error);
+            return;
+        }
         let document_path = doc_rc.borrow().path.clone();
         let config = ViewerConfig {
             zoom: self.settings.default_zoom_mode(),
@@ -21184,7 +21412,12 @@ impl JpdfApp {
                     .unwrap_or_default(),
             }
         };
-        ids.retain(|id| self.tabs.contains_key(id) || self.ai_tabs.contains_key(id));
+        ids.retain(|id| {
+            self.tabs
+                .get(id)
+                .is_some_and(|tab| !tab.doc.borrow().is_deferred())
+                || self.ai_tabs.contains_key(id)
+        });
         ids.dedup();
         ids
     }
@@ -21443,30 +21676,7 @@ impl JpdfApp {
             if corpus.pages.len() != page_count {
                 continue;
             }
-            for page in 0..page_count {
-                let slot = &mut corpus.pages[page];
-                if slot.text.is_some() || slot.failed {
-                    continue;
-                }
-                if let Some(text_page) = doc.text_page(page) {
-                    let text = text_page.search_text();
-                    slot.match_count =
-                        crate::engine::text::count_search_matches(&text, &normalized_query);
-                    slot.text = Some(text);
-                    dirty = true;
-                    continue;
-                }
-                if doc.text_failed(page) {
-                    slot.failed = true;
-                    dirty = true;
-                    continue;
-                }
-                doc.desired_text_pages.insert(page);
-                if !doc.text_is_requested(page) {
-                    doc.mark_text_requested(page);
-                    requests.push((generation, page, 5000 + page as i64));
-                }
-            }
+            dirty |= corpus.prepare_text_requests(&mut doc, &normalized_query, &mut requests);
         }
         if dirty {
             self.find_rebuild_matches();
@@ -21534,6 +21744,7 @@ impl eframe::App for JpdfApp {
         self.tick(&ctx);
         let had_tabs = !self.workspace.is_empty() || !self.workspace.popouts.is_empty();
         self.handle_shortcuts(&ctx);
+        self.load_visible_pdfs();
 
         let pal = theme::active_palette(&ctx);
         // Keep the runtime window/taskbar icon in sync with the theme: the light
@@ -21558,6 +21769,20 @@ impl eframe::App for JpdfApp {
         self.drain_engine_results(&ctx, budget);
         self.clear_desired_sets();
 
+        if (self.drawer_open || self.chapters_open)
+            && let Some(active) = self.workspace.active_tab()
+            && let Some(id) = main_chrome_tab(
+                &self.workspace,
+                &self.tabs,
+                &self.ai_tabs,
+                active,
+                self.zoom_focus,
+            )
+            && let Some(doc) = tab_doc(&self.tabs, id)
+            && let Err(error) = self.load_deferred_document(&doc)
+        {
+            self.set_toast(error);
+        }
         if self.drawer_open {
             let empty = self
                 .workspace
@@ -26343,6 +26568,33 @@ fn settings_search_matches(
     tokens.iter().all(|token| haystack.contains(token))
 }
 
+const LAZY_FREE_TABS_TITLE: &str = "Load Free Workspace tabs on demand";
+const LAZY_LIBRARY_TABS_TITLE: &str = "Load Library tabs on demand";
+const LAZY_TABS_CAPTION: &str = "Load only visible PDFs when restoring tabs.";
+
+fn memory_settings_visibility(tokens: &[String]) -> [bool; 3] {
+    let lazy_tabs = |title| {
+        settings_search_matches(
+            tokens,
+            "Memory",
+            title,
+            LAZY_TABS_CAPTION,
+            "lazy loading restore session hidden background",
+        )
+    };
+    [
+        settings_search_matches(
+            tokens,
+            "Memory",
+            "Page cache",
+            "Memory kept for rendered pages (more speeds up revisits).",
+            "cache memory ram page budget mb size",
+        ),
+        lazy_tabs(LAZY_FREE_TABS_TITLE),
+        lazy_tabs(LAZY_LIBRARY_TABS_TITLE),
+    ]
+}
+
 /// True when no later row in the panel is visible, so its divider is omitted.
 fn last_settings_row(visible: &[bool], index: usize) -> bool {
     visible[index + 1..].iter().all(|visible| !*visible)
@@ -27473,6 +27725,7 @@ fn conversation_row_ui(
 mod tests {
     use super::*;
     use crate::engine::{DocumentInfo, PageInfo};
+    use eframe::App as _;
 
     fn make_tab(zoom: ZoomMode, last_scale: f32) -> Tab {
         make_tab_with_pages(zoom, last_scale, 1)
@@ -27541,6 +27794,343 @@ mod tests {
         assert_eq!(regular.main_tab, Some(crown));
         assert_eq!(regular.workspace.active_tab(), Some(side));
         assert!(regular.tabs[&side].doc.borrow().in_library);
+    }
+
+    fn run_isolated_app_test(name: &str, body: fn(&egui::Context)) {
+        if std::env::var_os("JPDF_WORKSPACE_TEST_CHILD").is_none() {
+            let dir = std::env::temp_dir().join(format!("jpdf-app-test-{}", std::process::id()));
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("JPDF_WORKSPACE_TEST_CHILD", "1")
+                .env("JPDF_DATA_DIR", &dir)
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(dir);
+            assert!(result.success());
+            return;
+        }
+        body(&egui::Context::default());
+    }
+
+    fn write_test_pdf(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(
+            path,
+            b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>\nendobj\ntrailer\n<< /Root 1 0 R /Size 4 >>\n%%EOF\n",
+        )
+        .unwrap();
+    }
+
+    fn tab_id_for_path(app: &JpdfApp, path: &Path) -> TabId {
+        let key = crate::storage::normalize_path(path);
+        *app.tabs
+            .iter()
+            .find(|(_, tab)| tab.doc.borrow().path == key)
+            .map(|(id, _)| id)
+            .unwrap()
+    }
+
+    fn viewer_config() -> ViewerConfig {
+        ViewerConfig {
+            zoom: ZoomMode::Width,
+            layout: LayoutMode::Scroll,
+            rotation: Rotation::ZERO,
+            scroll_direction: ScrollDirection::Vertical,
+            initial_page: 1,
+        }
+    }
+
+    #[test]
+    fn persistent_free_session_loads_visible_tabs_only() {
+        run_isolated_app_test(
+            "app::tests::persistent_free_session_loads_visible_tabs_only",
+            |ctx| {
+                let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+                let dir = crate::storage::data_dir();
+                let paths: Vec<PathBuf> = (0..11)
+                    .map(|index| dir.join(format!("External/Book {index:02}.pdf")))
+                    .collect();
+                for path in &paths {
+                    write_test_pdf(path);
+                }
+                let regular_sentinel = b"{\"keep\":true}";
+                std::fs::write(JpdfApp::workspace_file_path(), regular_sentinel).unwrap();
+
+                let (_tx1, rx1) = std::sync::mpsc::channel();
+                let mut app = JpdfApp::new(&cc, Launch::Explorer(rx1), vec![]);
+                for path in &paths {
+                    app.open_path(ctx, path);
+                }
+                assert_eq!(app.tabs.len(), 11);
+                let root = app.workspace.active_pane().unwrap();
+                let first = tab_id_for_path(&app, &paths[0]);
+                let last = tab_id_for_path(&app, &paths[10]);
+                let new_pane = app.next_pane_id;
+                app.next_pane_id += 1;
+                assert!(
+                    app.workspace
+                        .split_with_tab(first, root, DropZone::Right, new_pane)
+                        .is_some()
+                );
+                app.workspace.set_active_tab(root, last);
+                app.workspace.set_active_pane(root);
+                app.zoom_focus = Some(last);
+                app.save_workspace();
+                assert_eq!(
+                    std::fs::read(JpdfApp::workspace_file_path()).unwrap(),
+                    regular_sentinel
+                );
+                assert!(dir.join("free-workspace.json").exists());
+
+                // A separate detached window never restores or overwrites the
+                // global Free Workspace session.
+                let free_saved = std::fs::read(dir.join("free-workspace.json")).unwrap();
+                let mut detached = JpdfApp::new(&cc, Launch::Detached(None), vec![]);
+                assert!(detached.tabs.is_empty());
+                detached.open_path(ctx, &paths[0]);
+                detached.save_workspace();
+                assert_eq!(
+                    std::fs::read(dir.join("free-workspace.json")).unwrap(),
+                    free_saved
+                );
+
+                let (_tx2, rx2) = std::sync::mpsc::channel();
+                let mut resumed = JpdfApp::new(&cc, Launch::Explorer(rx2), vec![]);
+                assert_eq!(resumed.tabs.len(), 11);
+                assert_eq!(resumed.workspace.active_tab(), Some(last));
+                assert!(
+                    resumed
+                        .documents
+                        .values()
+                        .all(|doc| doc.borrow().is_deferred())
+                );
+                // The Explorer request already exists in the restored tabs.
+                resumed.open_free_pdf(ctx, &paths[10], None);
+                assert_eq!(resumed.workspace.active_tab(), Some(last));
+                assert_eq!(resumed.zoom_focus, Some(last));
+                resumed.load_visible_pdfs();
+                let loaded: HashSet<String> = resumed
+                    .documents
+                    .values()
+                    .filter(|doc| !doc.borrow().is_deferred())
+                    .map(|doc| doc.borrow().path.clone())
+                    .collect();
+                let expected: HashSet<String> = [&paths[0], &paths[10]]
+                    .into_iter()
+                    .map(|path| crate::storage::normalize_path(path))
+                    .collect();
+                assert_eq!(loaded, expected);
+                assert_eq!(resumed.documents.len(), 11);
+                for doc in resumed.documents.values() {
+                    let doc = doc.borrow();
+                    if expected.contains(&doc.path) {
+                        assert!(doc.generation > 0);
+                        assert!(resumed.engine.is_generation_open(doc.generation));
+                        assert_eq!(doc.info.pages.len(), 1);
+                    } else {
+                        assert_eq!(doc.generation, 0);
+                    }
+                }
+                let tab = &resumed.tabs[&last];
+                assert_eq!(tab.viewer.page_count(), 1);
+                assert_eq!(tab.doc.borrow().info.pages.len(), 1);
+
+                let second = tab_id_for_path(&resumed, &paths[1]);
+                resumed.workspace.set_active_tab(root, second);
+                resumed.zoom_focus = Some(second);
+                resumed.load_visible_pdfs();
+                assert_eq!(resumed.tabs.len(), 11);
+                assert!(!resumed.documents.values().any(|doc| {
+                    doc.borrow().is_deferred()
+                        && crate::storage::normalize_path(&paths[1]) == doc.borrow().path
+                }));
+                assert_eq!(resumed.tabs[&second].viewer.page_count(), 1);
+                resumed.on_exit();
+
+                // Opening a new PDF from Explorer restores all previous tabs,
+                // focuses the new one and leaves the other hidden tabs cold.
+                let extra = dir.join("External/Book 11.pdf");
+                write_test_pdf(&extra);
+                let (_tx3, rx3) = std::sync::mpsc::channel();
+                let mut next = JpdfApp::new(&cc, Launch::Explorer(rx3), vec![]);
+                assert_eq!(next.tabs.len(), 11);
+                assert!(
+                    next.documents
+                        .values()
+                        .all(|doc| doc.borrow().is_deferred())
+                );
+                next.open_free_pdf(ctx, &extra, None);
+                let extra_id = tab_id_for_path(&next, &extra);
+                assert_eq!(next.workspace.active_tab(), Some(extra_id));
+                assert_eq!(next.zoom_focus, Some(extra_id));
+                next.load_visible_pdfs();
+                assert_eq!(next.tabs.len(), 12);
+                let loaded: HashSet<String> = next
+                    .documents
+                    .values()
+                    .filter(|doc| !doc.borrow().is_deferred())
+                    .map(|doc| doc.borrow().path.clone())
+                    .collect();
+                let expected: HashSet<String> = [&paths[0], &extra]
+                    .into_iter()
+                    .map(|path| crate::storage::normalize_path(path))
+                    .collect();
+                assert_eq!(loaded, expected);
+
+                // Explicitly closing a tab removes it from the persisted
+                // session; the window-close path keeps all remaining tabs.
+                let removed = tab_id_for_path(&next, &paths[2]);
+                next.close_tab(removed);
+                next.on_exit();
+                let (_tx4, rx4) = std::sync::mpsc::channel();
+                let after = JpdfApp::new(&cc, Launch::Explorer(rx4), vec![]);
+                assert_eq!(after.tabs.len(), 11);
+                assert!(!after.tabs.contains_key(&removed));
+                assert!(after.tabs.contains_key(&extra_id));
+            },
+        );
+    }
+
+    #[test]
+    fn persistent_free_session_disable_loading_switch() {
+        run_isolated_app_test(
+            "app::tests::persistent_free_session_disable_loading_switch",
+            |ctx| {
+                let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+                let dir = crate::storage::data_dir();
+                let paths: Vec<PathBuf> = (0..11)
+                    .map(|index| dir.join(format!("External/Book {index:02}.pdf")))
+                    .collect();
+                for path in &paths {
+                    write_test_pdf(path);
+                }
+                let (_tx1, rx1) = std::sync::mpsc::channel();
+                let mut app = JpdfApp::new(&cc, Launch::Explorer(rx1), vec![]);
+                for path in &paths {
+                    app.open_path(ctx, path);
+                }
+                let root = app.workspace.active_pane().unwrap();
+                let first = tab_id_for_path(&app, &paths[0]);
+                let new_pane = app.next_pane_id;
+                app.next_pane_id += 1;
+                assert!(
+                    app.workspace
+                        .split_with_tab(first, root, DropZone::Right, new_pane)
+                        .is_some()
+                );
+                app.settings.lazy_free_tabs = false;
+                app.storage.save_settings(&app.settings).unwrap();
+                app.save_workspace();
+                let (_tx2, rx2) = std::sync::mpsc::channel();
+                let all = JpdfApp::new(&cc, Launch::Explorer(rx2), vec![]);
+                assert_eq!(all.tabs.len(), 11);
+                assert!(all.documents.values().all(|doc| !doc.borrow().is_deferred()
+                    && all.engine.is_generation_open(doc.borrow().generation)));
+            },
+        );
+    }
+
+    #[test]
+    fn lazy_library_session_switch_is_off_by_default() {
+        run_isolated_app_test(
+            "app::tests::lazy_library_session_switch_is_off_by_default",
+            |ctx| {
+                let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+                let dir = crate::storage::data_dir();
+                let root = dir.join("Library");
+                let paths: Vec<PathBuf> = (0..3)
+                    .map(|index| root.join(format!("Book {index}.pdf")))
+                    .collect();
+                for path in &paths {
+                    write_test_pdf(path);
+                }
+                let mut app = JpdfApp::new(&cc, Launch::Normal, vec![]);
+                app.settings.reopen_last_session = true;
+                app.settings.lazy_library_tabs = true;
+                app.storage.save_settings(&app.settings).unwrap();
+                app.open_path(ctx, &paths[0]);
+                app.open_path_inner_impl2(ctx, &paths[1], false);
+                app.open_path_inner_impl2(ctx, &paths[2], false);
+                let active = app.workspace.active_tab().unwrap();
+                assert_eq!(active, tab_id_for_path(&app, &paths[2]));
+                app.save_workspace();
+
+                let mut restored = JpdfApp::new(&cc, Launch::Normal, vec![]);
+                assert_eq!(restored.tabs.len(), 3);
+                assert!(
+                    restored
+                        .documents
+                        .values()
+                        .all(|doc| doc.borrow().is_deferred())
+                );
+                restored.load_visible_pdfs();
+                assert_eq!(
+                    restored
+                        .documents
+                        .values()
+                        .filter(|doc| !doc.borrow().is_deferred())
+                        .count(),
+                    1
+                );
+                let first = tab_id_for_path(&restored, &paths[0]);
+                let pane = restored.workspace.pane_for_tab(first).unwrap();
+                restored.workspace.set_active_tab(pane, first);
+                restored.load_visible_pdfs();
+                assert_eq!(
+                    restored
+                        .documents
+                        .values()
+                        .filter(|doc| !doc.borrow().is_deferred())
+                        .count(),
+                    2
+                );
+                restored.on_exit();
+                restored.settings.lazy_library_tabs = false;
+                restored.storage.save_settings(&restored.settings).unwrap();
+                let eager = JpdfApp::new(&cc, Launch::Normal, vec![]);
+                assert_eq!(eager.tabs.len(), 3);
+                assert!(
+                    eager
+                        .documents
+                        .values()
+                        .all(|doc| !doc.borrow().is_deferred())
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn missing_deferred_pdf_is_closed_when_selected() {
+        run_isolated_app_test(
+            "app::tests::missing_deferred_pdf_is_closed_when_selected",
+            |ctx| {
+                let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+                let dir = crate::storage::data_dir();
+                let present = dir.join("External/Present.pdf");
+                write_test_pdf(&present);
+                let missing = dir.join("External/Missing.pdf");
+                let key = crate::storage::normalize_path(&missing);
+                let mut app = JpdfApp::new(&cc, Launch::Detached(None), vec![]);
+                let record = app.storage.touch_book(&key, "Missing", 1).unwrap();
+                let mut doc = Document::deferred(&record);
+                doc.in_library = false;
+                let doc = Rc::new(RefCell::new(doc));
+                app.documents.insert(key, doc.clone());
+                let tab = Tab {
+                    viewer: Viewer::new(doc.clone(), viewer_config()),
+                    doc,
+                    robot: None,
+                };
+                let missing_id = app.insert_new_tab(tab);
+                app.show_library = false;
+                app.load_visible_pdfs();
+                assert!(!app.tabs.contains_key(&missing_id));
+                assert!(app.toast.is_some());
+                assert!(app.documents.is_empty());
+            },
+        );
     }
 
     fn make_tab_with_pages(zoom: ZoomMode, last_scale: f32, pages: usize) -> Tab {
@@ -29684,6 +30274,16 @@ mod tests {
             ""
         ));
         assert!(settings_search_tokens("   ").is_empty());
+    }
+
+    #[test]
+    fn settings_search_filters_memory_rows_independently() {
+        let visible = |query| memory_settings_visibility(&settings_search_tokens(query));
+        assert_eq!(visible("Memory"), [true, true, true]);
+        assert_eq!(visible("cache"), [true, false, false]);
+        assert_eq!(visible("free workspace demand"), [false, true, false]);
+        assert_eq!(visible("Library lazy"), [false, false, true]);
+        assert_eq!(visible("restore visible PDFs"), [false, true, true]);
     }
 
     #[test]

@@ -14,6 +14,7 @@ use eframe::egui::{
 };
 
 use crate::ai_ui::ChatEntry;
+use crate::document::Document;
 use crate::engine::text::{count_search_matches, normalize_search_text};
 use crate::icons::{Icon, paint_icon};
 use crate::theme::{Palette, fonts};
@@ -212,7 +213,7 @@ impl FindMatchIndex {
                         }
                     }
                 }
-            } else if refs.len() == 1 || found.unit == 0 {
+            } else if found.unit == 0 {
                 index.push_pdf(found.tab, vec![found.local + 1]);
             } else {
                 index.push_pdf(found.tab, vec![0; found.unit + 1]);
@@ -256,6 +257,7 @@ pub struct PdfCorpus {
     pub generation: u64,
     pub pages: Vec<PdfPageFind>,
     pub scanned_cached: bool,
+    first_missing: usize,
 }
 
 impl PdfCorpus {
@@ -264,6 +266,7 @@ impl PdfCorpus {
             generation,
             pages: vec![PdfPageFind::default(); page_count],
             scanned_cached: false,
+            first_missing: 0,
         }
     }
 
@@ -277,6 +280,8 @@ impl PdfCorpus {
         }
         slot.match_count = count_search_matches(&text, query);
         slot.text = Some(text);
+        slot.failed = false;
+        self.advance_cursor();
         true
     }
 
@@ -288,6 +293,7 @@ impl PdfCorpus {
             return false;
         }
         slot.failed = true;
+        self.advance_cursor();
         true
     }
 
@@ -301,7 +307,51 @@ impl PdfCorpus {
     }
 
     pub fn has_pending(&self) -> bool {
-        self.pages.iter().any(PdfPageFind::is_missing)
+        self.first_missing < self.pages.len()
+    }
+
+    fn advance_cursor(&mut self) {
+        while self
+            .pages
+            .get(self.first_missing)
+            .is_some_and(|slot| !slot.is_missing())
+        {
+            self.first_missing += 1;
+        }
+    }
+
+    /// Keep a small window of text jobs alive across frames. Counting already
+    /// queued pages toward the limit prevents idle frames growing the backlog.
+    pub fn prepare_text_requests(
+        &mut self,
+        doc: &mut Document,
+        query: &str,
+        requests: &mut Vec<(u64, usize, i64)>,
+    ) -> bool {
+        const WINDOW: usize = 16;
+        let mut pending = 0;
+        let mut changed = false;
+        for page in self.first_missing..self.pages.len() {
+            if !self.pages[page].is_missing() {
+                continue;
+            }
+            if let Some(text_page) = doc.text_page(page) {
+                changed |= self.capture(page, text_page.search_text(), query);
+            } else if doc.text_failed(page) {
+                changed |= self.mark_failed(page);
+            } else {
+                doc.desired_text_pages.insert(page);
+                if !doc.text_is_requested(page) {
+                    doc.mark_text_requested(page);
+                    requests.push((self.generation, page, 5000 + page as i64));
+                }
+                pending += 1;
+                if pending == WINDOW {
+                    break;
+                }
+            }
+        }
+        changed
     }
 }
 
@@ -437,6 +487,37 @@ impl FindState {
 
     pub fn prev_match(&mut self) {
         self.step_match(-1);
+    }
+
+    /// Keep the selected occurrence stable as workers finish out of order.
+    /// Only earlier groups/pages shift its ordinal; avoid rescanning the book
+    /// for every incoming page.
+    pub fn update_pdf_count(&mut self, tab: TabId, page: usize, count: usize) -> bool {
+        let old_total = self.matches.len();
+        if !self.matches.update_pdf_count(tab, page, count) {
+            return false;
+        }
+        let Some(current) = &self.current_ref else {
+            self.fix_current();
+            return true;
+        };
+        if current.tab == tab && current.unit == page && current.local >= count {
+            self.fix_current();
+            return true;
+        }
+        let earlier = if current.tab == tab {
+            page < current.unit
+        } else {
+            self.matches
+                .groups
+                .iter()
+                .take_while(|group| group.tab != current.tab)
+                .any(|group| group.tab == tab)
+        };
+        if earlier {
+            self.current = self.current + self.matches.len() - old_total;
+        }
+        true
     }
 
     fn step_match(&mut self, delta: isize) {
@@ -884,6 +965,51 @@ mod tests {
             FindMatchCounts::Pdf(counts) => assert_eq!(counts.len(), 2_000),
             FindMatchCounts::Ai(_) => panic!("expected PDF counts"),
         }
+    }
+
+    #[test]
+    fn corpus_cursor_handles_late_pages_and_failed_extraction() {
+        let mut corpus = PdfCorpus::new(7, 4);
+        assert!(corpus.capture(2, "x x".into(), "x"));
+        assert!(corpus.mark_failed(1));
+        assert_eq!(corpus.first_missing, 0);
+        assert!(corpus.capture(0, "x".into(), "x"));
+        assert_eq!(corpus.first_missing, 3);
+        assert!(corpus.has_pending());
+        assert!(corpus.mark_failed(3));
+        assert!(!corpus.has_pending());
+        assert!(!corpus.mark_failed(3));
+        corpus.recalc("xx");
+        assert!(!corpus.has_pending());
+        assert_eq!(corpus.pages[2].match_count, 0);
+    }
+
+    #[test]
+    fn out_of_order_pages_keep_the_selected_occurrence_and_next_step() {
+        let mut state = FindState::default();
+        state.matches.push_pdf(2, vec![0; 3]);
+        state.matches.push_pdf(1, vec![0; 5]);
+        state.matches.push_ai(3, vec![(7, 1)]);
+        assert!(state.update_pdf_count(1, 3, 2));
+        state.next_match();
+        let selected = state.current_ref.clone();
+        state.reveal = None;
+        assert!(state.update_pdf_count(1, 0, 4));
+        assert!(state.update_pdf_count(2, 2, 3));
+        assert!(state.update_pdf_count(1, 4, 1));
+        assert!(!state.update_pdf_count(1, 4, 1));
+        assert_eq!(state.current, 8);
+        assert_eq!(state.current_ref, selected);
+        assert_eq!(state.matches.get(state.current), selected);
+        assert!(state.reveal.is_none());
+        state.next_match();
+        assert_eq!(state.current_for_tab(1), Some((4, 0)));
+        state.next_match();
+        assert_eq!(state.current_for_tab(3), Some((7, 0)));
+        assert!(state.update_pdf_count(1, 0, 1));
+        assert_eq!(state.current, 7);
+        state.next_match();
+        assert_eq!(state.current_for_tab(2), Some((2, 0)));
     }
 
     #[test]

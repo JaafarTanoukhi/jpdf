@@ -8,7 +8,7 @@
 
 use crate::ai::overlay::{OverlayKind, OverlayMark};
 pub use crate::document::SaveStatus;
-use crate::document::{Document, MarksSnapshot};
+use crate::document::{Document, MarksSnapshot, RenderCandidate};
 use crate::engine::text::{PageRect, TextPage, TextSelection};
 use crate::engine::{DocumentInfo, PageInfo, RenderKey, render_target};
 use crate::icons::{Icon, paint_icon};
@@ -34,9 +34,8 @@ use std::time::{Duration, Instant};
 pub const PAGE_GAP: f32 = 12.0;
 pub const PAGE_PAD: f32 = 20.0;
 
-/// Pick the nearest pages whose textures fit together in the cache budget.
-/// Overscan pages are optional; one oversized page is still allowed so a
-/// single page larger than the configured budget stays readable.
+/// Visible targets have already been sized to fit. Fill any remaining space
+/// with the nearest overscan pages.
 fn plan_page_renders(
     candidates: &[(RenderKey, f32, i64, u64)],
     budget_bytes: usize,
@@ -50,13 +49,71 @@ fn plan_page_renders(
         if selected.contains(key) {
             continue;
         }
-        if selected.is_empty() || planned.saturating_add(*bytes) <= budget {
+        if planned.saturating_add(*bytes) <= budget {
             selected.insert(*key);
             planned = planned.saturating_add(*bytes);
         }
     }
     selected
 }
+
+fn render_bytes(key: RenderKey) -> u64 {
+    u64::from(key.px_w) * u64::from(key.px_h) * 4
+}
+
+/// Each pane contributes exact targets. Replan the union before the app drains
+/// any requests, so two panes never independently spend the entire budget.
+fn plan_document_renders(doc: &mut Document) {
+    let budget = doc.cache_budget_bytes();
+    let mut visible: Vec<_> = doc
+        .render_candidates
+        .iter()
+        .filter(|(_, candidate)| candidate.on_screen)
+        .map(|(&key, _)| render_bytes(key))
+        .collect();
+    // Smaller pages keep their full resolution. Split the rest evenly among
+    // large pages, including both sides of a page boundary at high zoom.
+    visible.sort_unstable();
+    let mut remaining = budget as u64;
+    let mut limit = remaining;
+    for (index, &bytes) in visible.iter().enumerate() {
+        limit = remaining / (visible.len() - index) as u64;
+        if bytes > limit {
+            break;
+        }
+        remaining -= bytes;
+    }
+
+    let mut targets = Vec::with_capacity(doc.render_candidates.len());
+    for (&key, candidate) in &mut doc.render_candidates {
+        let (target, scale) = if candidate.on_screen && render_bytes(key) > limit {
+            let info = &doc.info.pages[key.page];
+            let pixels = (limit / 4).max(1) as f64;
+            let width = f64::from(info.width);
+            let height = f64::from(info.height);
+            let scale = ((pixels / (width * height)).sqrt()).min(pixels / width.max(height)) as f32;
+            // Round down: a nearest-step quantization could exceed the share.
+            let scale = scale.next_down().min(candidate.scale);
+            let target = RenderKey {
+                page: key.page,
+                px_w: ((info.width * scale) as u32).max(1),
+                px_h: ((info.height * scale) as u32).max(1),
+            };
+            (target, scale)
+        } else {
+            (key, candidate.scale)
+        };
+        candidate.target = Some((target, scale));
+        let priority = if candidate.on_screen {
+            candidate.priority
+        } else {
+            i64::MAX / 2 + candidate.priority
+        };
+        targets.push((target, scale, priority, render_bytes(target)));
+    }
+    doc.desired_render = plan_page_renders(&targets, budget);
+}
+
 pub const SCROLLBAR_GUTTER: f32 = 14.0;
 const OVERSCAN_FRACTION: f32 = 0.75;
 const ZOOM_DEBOUNCE: Duration = Duration::from_millis(140);
@@ -383,7 +440,7 @@ pub struct Viewer {
     find_query: String,
     find_current: Option<(usize, usize)>,
     find_reveal: Option<(usize, usize)>,
-    find_cache: HashMap<usize, (usize, Vec<Vec<PageRect>>)>,
+    find_cache: HashMap<usize, Vec<Vec<PageRect>>>,
 }
 
 impl Viewer {
@@ -396,7 +453,8 @@ impl Viewer {
             initial_page,
         } = config;
         let info = doc.borrow().info.clone();
-        let page_count = info.page_count();
+        let page_count = doc.borrow().page_count();
+        let view_dirty = !doc.borrow().is_deferred();
         let page = initial_page.clamp(1, page_count.max(1));
         let scroll_layout = layout == LayoutMode::Scroll;
         // `last_scale` doubles as the base for relative zoom actions before
@@ -458,7 +516,7 @@ impl Viewer {
             progress_dirty: false,
             // Persist the applied initial view (matters when the user's default
             // zoom/layout differ from the schema defaults).
-            view_dirty: true,
+            view_dirty,
             desired_pages: HashSet::new(),
             desired_text_pages: HashSet::new(),
             find_query: String::new(),
@@ -466,6 +524,16 @@ impl Viewer {
             find_reveal: None,
             find_cache: HashMap::new(),
         }
+    }
+
+    /// Bind real page geometry after a restored PDF is first opened. Keep
+    /// any tool, layout or rotation changes made while the tab was hidden.
+    pub fn document_loaded(&mut self) {
+        self.info = self.doc.borrow().info.clone();
+        self.page_count = self.info.page_count();
+        self.page = self.page.min(self.page_count);
+        self.workspace_page = self.workspace_page.min(self.page_count);
+        self.pending_jump = self.pending_jump.map(|page| page.min(self.page_count));
     }
 
     /// Duplicate this view into a new tab over the same shared document,
@@ -647,6 +715,19 @@ impl Viewer {
     // ---------------------------------------------------------------------
 
     pub fn take_requests(&mut self) -> Vec<EngineRequest> {
+        // All panes have contributed by now. A later pane may have changed
+        // the target size or displaced an overscan request from this pane.
+        let doc = self.doc.borrow();
+        self.requests.retain_mut(|request| {
+            let EngineRequest::Render { key, scale, .. } = request else {
+                return true;
+            };
+            let Some(target) = doc.render_candidates.get(key).and_then(|c| c.target) else {
+                return false;
+            };
+            (*key, *scale) = target;
+            doc.desired_render.contains(key) && !doc.has_texture(key) && !doc.has_failed_page(key)
+        });
         std::mem::take(&mut self.requests)
     }
 
@@ -1686,6 +1767,12 @@ impl Viewer {
         allow_zoom: bool,
         overlays: &[OverlayMark],
     ) -> bool {
+        // A pop-out can change tabs during painting, after the main window
+        // has checked which documents are visible.
+        if self.info.pages.is_empty() {
+            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+            return false;
+        }
         let ctx = ui.ctx().clone();
         let doc_rc = self.doc.clone();
         let now = Instant::now();
@@ -2169,17 +2256,16 @@ impl Viewer {
         let zoom_settling = self.zoom_settling_until.is_some();
         let find_active = !self.find_query.is_empty();
         let focus_point = stage.center();
-        let mut requested_pages: Vec<(RenderKey, f32, i64)> = Vec::new();
-        let mut text_requests: Vec<(usize, i64)> = Vec::new();
         let mut page_keys: Vec<(usize, RenderKey)> = Vec::with_capacity(visible.len());
-        let mut render_candidates: Vec<(RenderKey, f32, i64, u64)> =
-            Vec::with_capacity(visible.len());
         self.desired_pages.clear();
         self.desired_text_pages.clear();
-        let cache_budget = doc_rc.borrow().cache_budget_bytes();
 
         {
-            let doc = doc_rc.borrow();
+            let mut doc = doc_rc.borrow_mut();
+            // The app clears desired_render once per frame before painting.
+            if doc.desired_render.is_empty() {
+                doc.render_candidates.clear();
+            }
             for geom in &visible {
                 let (eff_scale, px_w, px_h) = render_target(&geom.natural, layout.scale * ppp);
                 let key = RenderKey {
@@ -2193,62 +2279,43 @@ impl Viewer {
                 }
                 page_keys.push((geom.page, key));
                 let center = geom.rect.center();
-                let offscreen = if horizontal_scroll {
-                    geom.rect.max.x < stage.min.x || geom.rect.min.x > stage.max.x
-                } else {
-                    geom.rect.max.y < stage.min.y || geom.rect.min.y > stage.max.y
-                };
                 let priority =
-                    ((center - focus_point).length() + if offscreen { 2500.0 } else { 0.0 }) as i64;
-                let bytes = px_w as u64 * px_h as u64 * 4;
-                render_candidates.push((key, eff_scale, priority, bytes));
+                    ((center - focus_point).length() + if on_screen { 0.0 } else { 2500.0 }) as i64;
+                doc.render_candidates
+                    .entry(key)
+                    .and_modify(|candidate| {
+                        candidate.on_screen |= on_screen;
+                        candidate.priority = candidate.priority.min(priority);
+                    })
+                    .or_insert(RenderCandidate {
+                        scale: eff_scale,
+                        priority,
+                        on_screen,
+                        target: None,
+                    });
+                self.desired_pages.insert(key);
+                if !zoom_settling {
+                    self.requests.push(EngineRequest::Render {
+                        key,
+                        scale: eff_scale,
+                        priority,
+                    });
+                }
                 let page = geom.page;
                 if on_screen
                     && (self.tool == Tool::Select || find_active)
                     && !doc.has_text_page(page)
                     && !doc.text_is_requested(page)
                     && !doc.text_failed(page)
-                    && !text_requests.iter().any(|(p, _)| *p == page)
                 {
-                    let dist = (geom.rect.center() - focus_point).length();
-                    // Text layers are only needed for selection; always let page
-                    // renders (including overscan prefetch) finish first.
-                    text_requests.push((page, (dist + 3000.0) as i64));
+                    doc.mark_text_requested(page);
+                    self.requests.push(EngineRequest::Text {
+                        page,
+                        priority: priority + 3000,
+                    });
                 }
             }
-            let desired = plan_page_renders(&render_candidates, cache_budget);
-            for (key, scale, priority, _) in render_candidates {
-                if !desired.contains(&key) {
-                    continue;
-                }
-                self.desired_pages.insert(key);
-                if !doc.has_texture(&key)
-                    && !doc.has_failed_page(&key)
-                    && !zoom_settling
-                    && !requested_pages.iter().any(|(k, _, _)| *k == key)
-                {
-                    requested_pages.push((key, scale, priority));
-                }
-            }
-        }
-        for (key, scale, priority) in requested_pages {
-            self.requests.push(EngineRequest::Render {
-                key,
-                scale,
-                priority,
-            });
-        }
-        if !text_requests.is_empty() {
-            let mut doc = doc_rc.borrow_mut();
-            for (page, priority) in text_requests {
-                doc.mark_text_requested(page);
-                self.requests.push(EngineRequest::Text { page, priority });
-            }
-        }
-        {
-            let mut doc = doc_rc.borrow_mut();
-            doc.desired_render
-                .extend(self.desired_pages.iter().copied());
+            plan_document_renders(&mut doc);
             doc.desired_text_pages
                 .extend(self.desired_text_pages.iter().copied());
         }
@@ -2287,8 +2354,15 @@ impl Viewer {
         // Find highlights (all matches, current one stronger with an outline).
         if !self.find_query.is_empty() {
             let doc = doc_rc.borrow();
+            // Geometry belongs to this immutable document and query. Keep only
+            // the on-screen pages, even during a whole-book search.
+            self.find_cache
+                .retain(|page, _| self.desired_text_pages.contains(page));
             for geom in &visible {
                 let page0 = geom.page;
+                if !self.desired_text_pages.contains(&page0) {
+                    continue;
+                }
                 let Some(text_page) = doc.text_page(page0) else {
                     continue;
                 };
@@ -3789,18 +3863,14 @@ fn norm_rect_to_screen(geom: &PageGeom, rect: NormRect) -> Rect {
 }
 
 fn cached_find_matches<'a>(
-    cache: &'a mut HashMap<usize, (usize, Vec<Vec<PageRect>>)>,
+    cache: &'a mut HashMap<usize, Vec<Vec<PageRect>>>,
     page0: usize,
     query: &str,
-    text_page: &Arc<TextPage>,
-) -> &'a Vec<Vec<PageRect>> {
-    let ptr = Arc::as_ptr(text_page) as usize;
-    let entry = cache.entry(page0).or_insert_with(|| (ptr, Vec::new()));
-    if entry.0 != ptr {
-        entry.0 = ptr;
-        entry.1 = text_page.search_matches(query);
-    }
-    &entry.1
+    text_page: &TextPage,
+) -> &'a [Vec<PageRect>] {
+    cache
+        .entry(page0)
+        .or_insert_with(|| text_page.search_matches(query))
 }
 
 /// Screen rect of a selection/highlight rectangle given in natural page points.
@@ -4630,6 +4700,35 @@ mod tests {
     }
 
     #[test]
+    fn first_find_lookup_has_highlight_geometry_for_reveal_and_paint() {
+        let bytes = concat!(
+            "%PDF-1.4\n",
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] ",
+            "/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+            "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+            "5 0 obj\n<< /Length 40 >>\nstream\nBT /F1 18 Tf 20 350 Td (Hello PDF) Tj ET\n",
+            "endstream\nendobj\nxref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n",
+            "0000000058 00000 n \n0000000115 00000 n \n0000000241 00000 n \n",
+            "0000000311 00000 n \ntrailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n401\n%%EOF\n",
+        );
+        let pdf = hayro::hayro_syntax::Pdf::new(Arc::new(bytes.as_bytes().to_vec())).unwrap();
+        let text = crate::engine::text::extract_text(&pdf, 0).unwrap();
+        let mut viewer = test_viewer(1);
+        viewer.set_find("hello", Some((0, 0)));
+        for _ in 0..2 {
+            let matches = cached_find_matches(&mut viewer.find_cache, 0, &viewer.find_query, &text);
+            assert_eq!(matches.len(), 1);
+            assert!(!matches[0].is_empty());
+        }
+        viewer.set_find("missing", None);
+        assert!(
+            cached_find_matches(&mut viewer.find_cache, 0, &viewer.find_query, &text).is_empty()
+        );
+    }
+
+    #[test]
     fn reveal_find_match_jumps_to_the_page_and_queues_reveal() {
         let mut viewer = test_viewer(5);
         viewer.reveal_find_match(2, 1);
@@ -4927,6 +5026,40 @@ mod tests {
             })
             .collect();
         assert_eq!(plan_page_renders(&keys, 16 * 1024 * 1024).len(), 4);
+    }
+
+    #[test]
+    fn render_plan_keeps_every_visible_page_inside_shared_budget() {
+        let viewer = test_viewer(3);
+        let mut doc = viewer.doc.borrow_mut();
+        let budget = 16 * 1024 * 1024;
+        doc.set_cache_budget(budget);
+        doc.render_candidates.clear();
+        for (page, (px_w, px_h)) in [(0, (2000, 2500)), (1, (2000, 2500)), (2, (2000, 2500))] {
+            // The raw key is too large for the budget; the planner reduces
+            // each visible page so all three fit together.
+            let key = RenderKey { page, px_w, px_h };
+            doc.render_candidates.insert(
+                key,
+                RenderCandidate {
+                    scale: 2.0,
+                    priority: page as i64,
+                    on_screen: true,
+                    target: None,
+                },
+            );
+        }
+        plan_document_renders(&mut doc);
+        assert_eq!(doc.desired_render.len(), 3);
+        let mut total = 0u64;
+        for candidate in doc.render_candidates.values() {
+            let (target, _) = candidate.target.expect("visible target planned");
+            assert!(render_bytes(target) <= (budget / 3) as u64);
+            assert!(doc.desired_render.contains(&target));
+            total += render_bytes(target);
+        }
+        assert!(total <= budget as u64);
+        assert_eq!(doc.desired_render.len(), 3);
     }
 
     #[test]

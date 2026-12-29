@@ -77,11 +77,16 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   accepts several PDFs at once (each imported in one step) and a quick **Add
   shortcut / Copy** prompt (or pick a default in Settings → Library).
 - **Free Workspace:** opening PDFs from Windows Explorer or passing PDF paths
-  to `jpdf.exe` brings them together in one window. Reopening a file focuses
-  its tab. All PDF tabs are closable. Drag one out to read it independently.
-  `Ctrl`+`O` and PDF drops add or focus files locally; `+` always adds a tab.
-  The wordmark opens a separate Library window. Closing the last tab exits.
-  Reading progress, marks and views are saved; the tab layout is temporary.
+  to `jpdf.exe` brings them together in one persistent window. Closing the
+  window keeps its tabs, splits and per-tab views; opening another PDF restores
+  them and focuses the requested file (or its existing tab). Closing a tab
+  explicitly removes it from the session. All PDF tabs are closable. Drag one
+  out to read it independently. `Ctrl`+`O` and PDF drops add or focus files
+  locally; `+` always adds a tab. The wordmark opens a separate Library window.
+  Closing the last tab exits. Reading progress, marks and views are saved.
+  With **Load Free Workspace tabs on demand** on (default), only the requested
+  PDF and PDFs visible in splits or pop-outs load when restoring; a hidden tab
+  loads the first time it is selected.
 - **Quick open in a regular window** (`Ctrl`+`O` or drop): a PDF
   already in the Library (stored there or the target of a non-Recents Library
   shortcut) opens exactly like double-clicking it in the Library. External PDFs
@@ -106,7 +111,10 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   off by default; Library folder with a Change folder picker, confirmation
   dialog and Move current content checkbox), Marks (group marks by - *By mark* by
   default, or *By page*; multiple bookmarks off by default), Appearance (System /
-  Light / Dark theme — light and dark "Charcoal"), Memory (page cache slider),
+  Light / Dark theme — light and dark "Charcoal"), Memory (page cache slider;
+  **Load Free Workspace tabs on demand** on by default and **Load Library tabs
+  on demand** off by default, both loading only visible PDFs when restoring
+  tabs),
   **Updates** (check for updates), and on Windows a **Windows** group with
   *Default PDF app → Set as default* (opens Windows Default apps for jpdf). Reading also has
   **Undo/Redo applies on** — a multi-pick of Marks, Zoom, Navigation, Layout,
@@ -175,6 +183,8 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   Library, and discards stored layouts.
 - **Reopen last session on launch** (default off) restores the previous open
   tabs, splits and pop-outs at launch. Off always launches in the Library.
+  Turning on **Settings → Memory → Load Library tabs on demand** restores only
+  the visible PDFs immediately and loads hidden restored tabs when selected.
 - Opening the same PDF again (tab picker, `+`, `Ctrl`+`O`, drop) adds another
   tab/view over the **same in-memory document** — no second parse or cache;
   each tab keeps its own page, scroll, zoom, layout, scroll direction, rotation

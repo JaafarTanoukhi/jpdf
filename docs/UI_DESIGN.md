@@ -463,14 +463,22 @@ all-caps); concrete numerals for page counts.
 
 **Workspace: tabs, splits and pop-outs**
 
-- **Free Workspace:** Explorer and command-line PDF launches share one window.
-  Each PDF uses an ordinary closable tab without a crown. Opening the same
-  PDF again focuses its tab, including across splits. `Ctrl`+`O` and PDF drops
-  use this behavior locally; `+` always adds a tab. Dragging a PDF outside
-  starts an independent uncrowned window with its page and view. In both
-  cases the wordmark opens Library separately and closing the last tab exits.
-  These windows save reading state but never save or restore layouts.
-  The crown, pop-out and session rules below describe regular windows.
+- **Free Workspace:** Explorer and command-line PDF launches share one
+  persistent, uncrowned, global window. Opening a PDF from Explorer restores
+  the saved tabs, splits and per-tab views and focuses that file (reusing its
+  tab if already open); each PDF uses an ordinary closable tab. Closing the
+  window keeps the free workspace in `free-workspace.json`; closing a tab
+  removes it from the session, and closing the last tab exits. `Ctrl`+`O` and
+  PDF drops use this behavior locally; `+` always adds a tab. Dragging a PDF
+  out starts an independent uncrowned window at its page and view without
+  restoring or modifying the global Free Workspace session. The wordmark
+  opens Library separately. When **Settings → Memory → Load Free Workspace tabs
+  on demand** is on (default), restoring creates metadata-only tabs: the
+  requested PDF and active PDFs of visible pane splits/pop-outs load before
+  first paint, and each hidden tab loads when selected. Turning the switch off
+  loads every restored PDF at startup. Book progress, marks and views remain
+  shared and saved; detached windows save only book state. The crown, pop-out
+  and regular session rules below describe regular windows.
 
 - The central stage is a recursive `LayoutNode` tree (`src/workspace.rs`): leaf
   panes sit side by side (`SplitAxis::Horizontal`) or stacked top/bottom
@@ -595,6 +603,10 @@ all-caps); concrete numerals for page counts.
   → Reading → **Remember tabs and splits for each book** and **Reopen last
   session on launch** are both on (the launch switch defaults off, so launch
   always starts in the Library); missing/failed files are dropped with a toast.
+  With **Memory → Load Library tabs on demand** on, restored workspace and
+  per-book layout tabs start metadata-only so only visible PDFs load at first
+  paint; hidden tabs load when selected. Off by default loads all restored
+  tabs immediately.
   Remember tabs also snapshots each Library PDF's own
   tabs/splits/pop-outs/pages in SQLite (`book_layouts`): opening that
   PDF from the Library restores its saved layout and replaces the workspace.
@@ -943,7 +955,13 @@ all-caps); concrete numerals for page counts.
       options.
   - Appearance: Theme segmented (System / Light / Dark) — changes apply and persist
     immediately.
-  - Memory: Page cache log slider (64–2048 MB, step 16, readout box "N MB").
+  - Memory: Page cache log slider (64–2048 MB, step 16, readout box "N MB");
+    **Load Free Workspace tabs on demand** switch (default on) and **Load
+    Library tabs on demand** switch (default off), both captioned "Load only
+    visible PDFs when restoring tabs." Restored hidden tabs are metadata-only
+    until selected; the requested/visible PDFs load immediately and active
+    panes/pop-outs stay readable. Search keywords include lazy, restore,
+    session, hidden, background, RAM.
   - Windows (Windows builds only): "Default PDF app" / "Open Windows Default apps
     to choose jpdf for PDF files." / secondary button "Set as default" with the
     `ArrowUpRight` icon. Clicking calls `shell::open_default_apps()` — Windows does

@@ -268,11 +268,24 @@ and progress; Shortcut mode tracks the original file as a Library book). Multipl
 instances are allowed (launch the exe again).
 
 **Free Workspace:** Explorer/command-line PDF launches share one uncrowned
-window via `src/explorer.rs`. Reopening focuses the file across splits;
-Ctrl+O and drops add or focus locally, `+` always adds. Dragging one PDF out
-opens an independent uncrowned process with its page and view. These windows
-save book progress, views and marks only, never layouts. Last tab closes the
-window and the wordmark launches a separate Library.
+window via `src/explorer.rs` and a global persistent session in
+`free-workspace.json` (separate from regular `workspace.json`). Closing the
+window with its close box keeps its tabs, splits and per-tab views; opening a
+PDF from Explorer restores that session and focuses the requested file (or its
+existing tab across splits). Closing a tab explicitly removes it from the
+session; closing the last tab exits. Ctrl+O and drops add or focus locally,
+`+` always adds. Dragging one PDF out opens an independent uncrowned process
+with its page and view; detached windows never restore or modify the Free
+Workspace session and save only book progress, views and marks. The wordmark
+launches a separate Library. Settings → Memory has **Load Free Workspace tabs
+on demand** (default on) and **Load Library tabs on demand** (default off):
+restored PDFs start as metadata-only `Document::deferred` tabs; before first
+paint the requested/active PDF of each visible main pane and pop-out is loaded
+by `load_visible_pdfs`, and hidden tabs load in place (preserving shared
+document identity, main/progress writer, marks and view) when selected. The
+Library switch applies to restored regular workspaces and remembered book
+layouts; normal fresh book opens are unaffected. Turning a switch off loads all
+restored tabs immediately.
 
 **Workspace:** VS Code-style tabs and recursive splits. A regular workspace has one
 **main tab** (first tab opened; crown icon always shown in the close slot with
@@ -1554,7 +1567,9 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   rewrites SQLite paths with `Storage::move_library_paths` and rekeys open
   documents/layouts/AI tabs), Marks (Group marks by: By mark default / By page;
   Multiple bookmarks switch default off), Appearance (Theme), Memory (Page
-  cache), Windows (Default PDF app → "Set as default"), and Updates
+  cache slider; `Load Free Workspace tabs on demand` switch default on and
+  `Load Library tabs on demand` switch default off, caption "Load only visible
+  PDFs when restoring tabs."), Windows (Default PDF app → "Set as default"), and Updates
   ("Check for updates" / "Version X · checks GitHub at launch and from here." /
   secondary button "Check for updates", switching to a disabled "Checking" while
   a check is in flight). Update UI lives in Settings only — do not add another
@@ -1792,7 +1807,12 @@ The installer is part of the product; keep it in sync with the app.
   uninstalls (`UninstallSilent`) skip the form and delete neither app data nor
   the Library folder. The Library folder is never deleted unless explicitly
   checked; deleting app data preserves a custom Library nested inside it (or
-  equal to it) while the Library checkbox is unchecked.
+  equal to it) while the Library checkbox is unchecked, and recursively deletes
+  without following junctions/directory symlinks (links themselves are
+  removed). Library folder deletion also refuses drive roots, protected user
+  folders/ancestors and junctions, and requires a separate confirmation for
+  custom locations (libraries carry a hidden `.jpdf-library` marker written by
+  `library::ensure_root`).
 - **Icon pipeline:** edit `src/icon.rs`, run `cargo run --release --example gen_icon`
   (writes `assets/jpdf.ico`: DIB entries 16–128 px + PNG 256 px), commit the `.ico`,
   rebuild release (build.rs embeds icon + version fields) and rebuild the installer

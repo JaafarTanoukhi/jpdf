@@ -13,6 +13,9 @@ static CUSTOM_ROOT: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
 /// Hidden per-folder file storing a custom folder order: one on-disk folder
 /// entry name per line, in display order. Dot files are skipped by `scan_dir`.
 pub const ORDER_FILE: &str = ".jpdf-order";
+/// Hidden marker inside the Library root used by the uninstaller to verify a
+/// folder before offering recursive deletion.
+pub const LIBRARY_MARKER: &str = ".jpdf-library";
 
 /// Read the custom folder order stored in `dir` (empty when absent).
 pub fn read_folder_order(dir: &Path) -> Vec<String> {
@@ -199,13 +202,12 @@ pub fn write_library_root_marker(root: &Path) {
     let _ = std::fs::write(&path, root.to_string_lossy().as_bytes());
 }
 
+pub type LibraryMoves = Vec<(PathBuf, PathBuf)>;
+
 /// Move everything inside `old_root` into `new_root` (used when changing the
 /// Library folder with "Move current content" checked). Falls back to
 /// copy+delete across volumes and renames conflicts uniquely.
-pub fn move_library_contents(
-    old_root: &Path,
-    new_root: &Path,
-) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+pub fn move_library_contents(old_root: &Path, new_root: &Path) -> Result<LibraryMoves, String> {
     let old_abs = absolute(old_root);
     let new_abs = absolute(new_root);
     if same_path(&old_abs, &new_abs) {
@@ -221,90 +223,110 @@ pub fn move_library_contents(
     let created_new = !new_abs.exists();
     std::fs::create_dir_all(&new_abs)
         .map_err(|error| format!("Couldn't create {}: {error}", new_abs.display()))?;
-    let read = match std::fs::read_dir(&old_abs) {
-        Ok(read) => read,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(format!("Couldn't read {}: {error}", old_abs.display())),
-    };
-    let mut moves: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
-    for item in read {
-        let finish = |moves: &mut Vec<(PathBuf, PathBuf, bool)>, error: String| {
-            for (src, dest, is_dir) in moves.drain(..).rev() {
-                let _ = move_path(&dest, &src, is_dir);
-            }
-            let _ = std::fs::remove_dir(&old_abs);
-            if created_new {
-                let _ = std::fs::remove_dir(&new_abs);
-            }
-            Err(error)
-        };
-        let item = match item {
-            Ok(item) => item,
-            Err(error) => {
-                return finish(
-                    &mut moves,
-                    format!("Couldn't read {}: {error}", old_abs.display()),
-                );
-            }
-        };
-        let src = item.path();
-        let name = item.file_name().to_string_lossy().to_string();
-        let file_type = match item.file_type() {
-            Ok(kind) => kind,
-            Err(error) => {
-                return finish(
-                    &mut moves,
-                    format!("Couldn't inspect {}: {error}", src.display()),
-                );
-            }
-        };
-        if file_type.is_symlink() {
-            return finish(
-                &mut moves,
-                format!(
-                    "Couldn't move {}: symbolic links aren't supported.",
-                    src.display()
-                ),
-            );
-        }
-        let is_dir = file_type.is_dir();
-        let mut dest = new_abs.join(&name);
-        if dest.exists() {
-            dest = unique_child(&new_abs, &name, is_dir);
-        }
-        if let Err(error) = move_path(&src, &dest, is_dir) {
-            return finish(
-                &mut moves,
-                format!("Couldn't move {}: {error}", src.display()),
-            );
-        }
-        moves.push((src, dest, is_dir));
+    if !old_abs.try_exists().map_err(|error| error.to_string())? {
+        return Ok(Vec::new());
     }
-    let _ = std::fs::remove_dir(&old_abs);
-    Ok(moves
-        .into_iter()
-        .map(|(src, dest, _)| (src, dest))
-        .collect())
+    let result = (|| {
+        let old = std::fs::canonicalize(&old_abs).map_err(|error| error.to_string())?;
+        let new = std::fs::canonicalize(&new_abs).map_err(|error| error.to_string())?;
+        if path_is_within(&old, &new) || path_is_within(&new, &old) {
+            return Err("Choose a folder outside the current Library folder.".to_string());
+        }
+        move_children(&old_abs, &new_abs, true)
+    })();
+    if result.is_err() && created_new {
+        let _ = std::fs::remove_dir(&new_abs);
+    }
+    result
 }
 
-fn move_path(src: &Path, dest: &Path, is_dir: bool) -> Result<(), String> {
-    match std::fs::rename(src, dest) {
-        Ok(()) => Ok(()),
-        Err(_) if is_dir => {
-            if let Err(error) = copy_tree(src, dest) {
-                let _ = std::fs::remove_dir_all(dest);
-                return Err(error);
+/// Restore the exact original paths, including items from different parents.
+/// Keep trying after an error, and tell the caller where to recover files.
+pub fn rollback_moves(moves: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    let mut failure = None;
+    for (src, dest) in moves.iter().rev() {
+        let restore = || {
+            if let Some(parent) = src.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
             }
-            std::fs::remove_dir_all(src).map_err(|error| error.to_string())
-        }
-        Err(_) => {
-            if let Err(error) = std::fs::copy(src, dest) {
-                let _ = std::fs::remove_file(dest);
-                return Err(error.to_string());
-            }
-            std::fs::remove_file(src).map_err(|error| error.to_string())
+            move_path(dest, src)
+        };
+        if let Err(error) = restore() {
+            failure.get_or_insert_with(|| {
+                format!(
+                    "Couldn't restore {} from {}: {error}",
+                    src.display(),
+                    dest.display()
+                )
+            });
         }
     }
+    failure.map_or(Ok(()), Err)
+}
+
+fn rollback_error(moves: &[(PathBuf, PathBuf)], error: String) -> String {
+    match rollback_moves(moves) {
+        Ok(()) => error,
+        Err(failure) => format!("{error} {failure}"),
+    }
+}
+
+/// Never remove a source tree recursively after copying. An entry could have
+/// appeared since enumeration, or deletion could fail halfway through.
+fn move_children(src: &Path, dest: &Path, merge: bool) -> Result<LibraryMoves, String> {
+    let entries = std::fs::read_dir(src)
+        .and_then(|read| read.collect::<std::io::Result<Vec<_>>>())
+        .map_err(|error| format!("Couldn't read {}: {error}", src.display()))?;
+    let mut moves = Vec::new();
+    let result = (|| {
+        for entry in entries {
+            let path = entry.path();
+            let target = if merge {
+                move_entry_into(&path, dest)?
+            } else {
+                let target = dest.join(entry.file_name());
+                move_path(&path, &target)?;
+                target
+            };
+            moves.push((path, target));
+        }
+        std::fs::remove_dir(src)
+            .map_err(|error| format!("Couldn't remove {}: {error}", src.display()))
+    })();
+    result.map_err(|error| rollback_error(&moves, error))?;
+    Ok(moves)
+}
+
+fn move_path(src: &Path, dest: &Path) -> Result<(), String> {
+    let kind = std::fs::symlink_metadata(src)
+        .map_err(|error| format!("Couldn't inspect {}: {error}", src.display()))?
+        .file_type();
+    if !kind.is_file() && !kind.is_dir() {
+        return Err(format!(
+            "Couldn't move {}: unsupported file type.",
+            src.display()
+        ));
+    }
+    match win::rename_new(src, dest) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.raw_os_error() == Some(17) => {} // ERROR_NOT_SAME_DEVICE
+        Err(error) => return Err(format!("Couldn't move {}: {error}", src.display())),
+    }
+    if kind.is_dir() {
+        std::fs::create_dir(dest)
+            .map_err(|error| format!("Couldn't create {}: {error}", dest.display()))?;
+        if let Err(error) = move_children(src, dest, false) {
+            let _ = std::fs::remove_dir(dest);
+            return Err(error);
+        }
+    } else {
+        win::copy_new(src, dest)?;
+        if let Err(error) = std::fs::remove_file(src) {
+            let _ = std::fs::remove_file(dest);
+            return Err(format!("Couldn't move {}: {error}", src.display()));
+        }
+    }
+    Ok(())
 }
 
 fn documents_dir() -> PathBuf {
@@ -358,6 +380,10 @@ pub fn ensure_root() -> Result<PathBuf, String> {
     let root = library_root();
     std::fs::create_dir_all(&root)
         .map_err(|error| format!("Couldn't create {}: {error}", root.display()))?;
+    let marker = root.join(LIBRARY_MARKER);
+    if !marker.is_file() {
+        let _ = std::fs::write(&marker, b"jpdf Library\n");
+    }
     Ok(root)
 }
 
@@ -691,16 +717,14 @@ pub fn add_recent_shortcut(path: &Path) -> Result<PathBuf, String> {
         }
     }
     let stem = display_stem(&target);
-    let dest = unique_child(&dir, &format!("{stem}.lnk"), false);
+    let dest = unique_child(&dir, &format!("{stem}.lnk"), false)?;
     create_shortcut(&dest, &target)?;
     Ok(dest)
 }
 
-/// Move a file or folder into `dest_dir`, keeping its name (uniquified on
-/// conflict). Falls back to copy+remove across volumes.
 /// Create a fresh uniquely-named folder under `parent`.
 pub fn create_unique_folder(parent: &Path, base_name: &str) -> Result<PathBuf, String> {
-    let dest = unique_child(parent, base_name, true);
+    let dest = unique_child(parent, base_name, true)?;
     std::fs::create_dir(&dest).map_err(|error| format!("Couldn't create folder: {error}"))?;
     Ok(dest)
 }
@@ -737,25 +761,8 @@ pub fn move_entry_into(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
     if is_dir && path_is_within(dest_dir, src) {
         return Err("A folder can't be moved inside itself.".to_string());
     }
-    let dest = unique_child(dest_dir, &name, is_dir);
-    if std::fs::rename(src, &dest).is_ok() {
-        return Ok(dest);
-    }
-    if is_dir {
-        if let Err(error) = copy_tree(src, &dest) {
-            let _ = std::fs::remove_dir_all(&dest);
-            return Err(error);
-        }
-        std::fs::remove_dir_all(src)
-            .map_err(|error| format!("Couldn't move {}: {error}", src.display()))?;
-    } else {
-        if let Err(error) = std::fs::copy(src, &dest) {
-            let _ = std::fs::remove_file(&dest);
-            return Err(format!("Couldn't move {}: {error}", src.display()));
-        }
-        std::fs::remove_file(src)
-            .map_err(|error| format!("Couldn't move {}: {error}", src.display()))?;
-    }
+    let dest = unique_child(dest_dir, &name, is_dir)?;
+    move_path(src, &dest)?;
     Ok(dest)
 }
 
@@ -763,25 +770,30 @@ pub fn move_entry_into(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
 /// `parent`, move every item inside, and return the new folder path (the
 /// caller prompts to rename). Rolls back moved items if any move fails.
 pub fn group_entries_into_new_folder(parent: &Path, items: &[PathBuf]) -> Result<PathBuf, String> {
+    group_entries_with_moves(parent, items).map(|(folder, _)| folder)
+}
+
+/// A drag from another folder may have the same name as the drop target.
+pub fn group_entries_with_moves(
+    parent: &Path,
+    items: &[PathBuf],
+) -> Result<(PathBuf, LibraryMoves), String> {
     if items.is_empty() {
         return Err("Nothing to group.".to_string());
     }
-    let folder = unique_child(parent, "New folder", true);
-    std::fs::create_dir(&folder).map_err(|error| format!("Couldn't create folder: {error}"))?;
-    let mut moved: Vec<PathBuf> = Vec::new();
+    let folder = create_unique_folder(parent, "New folder")?;
+    let mut moved = Vec::new();
     for item in items {
         match move_entry_into(item, &folder) {
-            Ok(dest) => moved.push(dest),
+            Ok(dest) => moved.push((item.clone(), dest)),
             Err(error) => {
-                for placed in moved.into_iter().rev() {
-                    let _ = move_entry_into(&placed, parent);
-                }
+                let error = rollback_error(&moved, error);
                 let _ = std::fs::remove_dir(&folder);
                 return Err(error);
             }
         }
     }
-    Ok(folder)
+    Ok((folder, moved))
 }
 
 /// Drag one PDF onto another: create a new "New folder" in `parent`, move both
@@ -795,10 +807,15 @@ pub fn group_files_into_new_folder(
 }
 
 /// Pick a non-colliding name in `parent` (Windows-style "Name (2).ext").
-fn unique_child(parent: &Path, name: &str, is_dir: bool) -> PathBuf {
+fn unique_child(parent: &Path, name: &str, is_dir: bool) -> Result<PathBuf, String> {
+    let available = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(format!("Couldn't inspect {}: {error}", path.display())),
+    };
     let first = parent.join(name);
-    if !first.exists() {
-        return first;
+    if available(&first)? {
+        return Ok(first);
     }
     for n in 2..10_000 {
         let candidate_name = if is_dir {
@@ -815,11 +832,11 @@ fn unique_child(parent: &Path, name: &str, is_dir: bool) -> PathBuf {
             }
         };
         let candidate = parent.join(candidate_name);
-        if !candidate.exists() {
-            return candidate;
+        if available(&candidate)? {
+            return Ok(candidate);
         }
     }
-    parent.join(name)
+    Err(format!("Couldn't find an unused name for {name}."))
 }
 
 /// Copy a PDF from anywhere into `dest_dir`, keeping its file name.
@@ -831,9 +848,8 @@ pub fn copy_pdf_into(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .ok_or_else(|| "The file has no name.".to_string())?;
-    let dest = unique_child(dest_dir, &name, false);
-    std::fs::copy(src, &dest)
-        .map_err(|error| format!("Couldn't copy {}: {error}", src.display()))?;
+    let dest = unique_child(dest_dir, &name, false)?;
+    win::copy_new(src, &dest)?;
     Ok(dest)
 }
 
@@ -843,7 +859,7 @@ pub fn create_pdf_shortcut_into(src: &Path, dest_dir: &Path) -> Result<PathBuf, 
         return Err("Only PDF files can be added to the Library.".to_string());
     }
     let stem = display_stem(src);
-    let dest = unique_child(dest_dir, &format!("{stem}.lnk"), false);
+    let dest = unique_child(dest_dir, &format!("{stem}.lnk"), false)?;
     create_shortcut(&dest, &absolute(src))?;
     Ok(dest)
 }
@@ -857,7 +873,7 @@ pub fn create_folder_shortcut_into(src_dir: &Path, dest_dir: &Path) -> Result<Pa
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .ok_or_else(|| "The folder has no name.".to_string())?;
-    let dest = unique_child(dest_dir, &format!("{name}.lnk"), false);
+    let dest = unique_child(dest_dir, &format!("{name}.lnk"), false)?;
     create_shortcut(&dest, &absolute(src_dir))?;
     Ok(dest)
 }
@@ -872,11 +888,8 @@ pub fn copy_folder_into(src_dir: &Path, dest_dir: &Path) -> Result<PathBuf, Stri
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .ok_or_else(|| "The folder has no name.".to_string())?;
-    let dest = unique_child(dest_dir, &name, true);
-    if let Err(error) = copy_tree(src_dir, &dest) {
-        let _ = std::fs::remove_dir_all(&dest);
-        return Err(error);
-    }
+    let dest = unique_child(dest_dir, &name, true)?;
+    copy_tree(src_dir, &dest)?;
     Ok(dest)
 }
 
@@ -885,8 +898,16 @@ fn copy_tree(src: &Path, dest: &Path) -> Result<(), String> {
     if path_is_within(dest, src) {
         return Err("A folder can't be copied inside itself.".to_string());
     }
-    std::fs::create_dir_all(dest)
+    std::fs::create_dir(dest)
         .map_err(|error| format!("Couldn't create {}: {error}", dest.display()))?;
+    let result = copy_children(src, dest);
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(dest);
+    }
+    result
+}
+
+fn copy_children(src: &Path, dest: &Path) -> Result<(), String> {
     let read = std::fs::read_dir(src)
         .map_err(|error| format!("Couldn't read {}: {error}", src.display()))?;
     for item in read {
@@ -905,8 +926,7 @@ fn copy_tree(src: &Path, dest: &Path) -> Result<(), String> {
         if kind.is_dir() {
             copy_tree(&path, &target)?;
         } else if kind.is_file() {
-            std::fs::copy(&path, &target)
-                .map_err(|error| format!("Couldn't copy {}: {error}", path.display()))?;
+            win::copy_new(&path, &target)?;
         } else {
             return Err(format!(
                 "Couldn't copy {}: unsupported file type.",
@@ -1030,6 +1050,33 @@ mod win {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect()
+    }
+
+    // The standard rename and copy APIs replace existing files on Windows.
+    // A name chosen by unique_child can become occupied before we use it.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(src: *const u16, dest: *const u16, flags: u32) -> i32;
+        fn CopyFileW(src: *const u16, dest: *const u16, fail_if_exists: i32) -> i32;
+    }
+
+    pub fn rename_new(src: &Path, dest: &Path) -> std::io::Result<()> {
+        let (src, dest) = (wide_path(src), wide_path(dest));
+        // SAFETY: both paths are NUL-terminated and live through the call.
+        if unsafe { MoveFileExW(src.as_ptr(), dest.as_ptr(), 0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn copy_new(src: &Path, dest: &Path) -> Result<(), String> {
+        let (from, to) = (wide_path(src), wide_path(dest));
+        // SAFETY: both paths are NUL-terminated and live through the call.
+        if unsafe { CopyFileW(from.as_ptr(), to.as_ptr(), 1) } == 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(format!("Couldn't copy {}: {error}", src.display()));
+        }
+        Ok(())
     }
 
     unsafe fn query_interface(ptr: *mut c_void, iid: &Guid) -> Option<*mut c_void> {
@@ -1528,6 +1575,83 @@ mod tests {
             b"b"
         );
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn failed_group_restores_same_named_files_to_their_original_parents() {
+        let base = temp_dir("group-rollback");
+        let sub = base.join("Sub");
+        std::fs::create_dir(&sub).unwrap();
+        let a = sub.join("Book.pdf");
+        let b = base.join("Book.pdf");
+        std::fs::write(&a, b"first").unwrap();
+        std::fs::write(&b, b"second").unwrap();
+        let mut items = vec![a.clone(), b.clone(), base.join("Missing.pdf")];
+        assert!(group_entries_with_moves(&base, &items).is_err());
+        assert_eq!(std::fs::read(&a).unwrap(), b"first");
+        assert_eq!(std::fs::read(&b).unwrap(), b"second");
+        assert!(!base.join("New folder").exists());
+
+        items.pop();
+        let (folder, moves) = group_entries_with_moves(&base, &items).unwrap();
+        assert_eq!(moves[0], (a, folder.join("Book.pdf")));
+        assert_eq!(moves[1], (b, folder.join("Book (2).pdf")));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn rollback_does_not_overwrite_a_recreated_source() {
+        let base = temp_dir("restore-collision");
+        let src = base.join("Book.pdf");
+        let dest = base.join("Moved.pdf");
+        std::fs::write(&src, b"replacement").unwrap();
+        std::fs::write(&dest, b"original").unwrap();
+        let error = rollback_moves(&[(src.clone(), dest.clone())]).unwrap_err();
+        assert!(error.contains("Moved.pdf"));
+        assert!(win::copy_new(&dest, &src).is_err());
+        assert_eq!(std::fs::read(&src).unwrap(), b"replacement");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"original");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn locked_file_aborts_library_move_without_partial_copies() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let base = temp_dir("move-locked");
+        let old = base.join("Old");
+        let new = base.join("New");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::create_dir(&new).unwrap();
+        std::fs::write(old.join("A.pdf"), b"first").unwrap();
+        std::fs::write(old.join("B.pdf"), b"second").unwrap();
+        std::fs::write(new.join("A.pdf"), b"existing").unwrap();
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ, no FILE_SHARE_DELETE
+            .open(old.join("B.pdf"))
+            .unwrap();
+        assert!(move_library_contents(&old, &new).is_err());
+        drop(locked);
+        assert_eq!(std::fs::read(old.join("A.pdf")).unwrap(), b"first");
+        assert_eq!(std::fs::read(old.join("B.pdf")).unwrap(), b"second");
+        assert_eq!(std::fs::read(new.join("A.pdf")).unwrap(), b"existing");
+        assert_eq!(std::fs::read_dir(&new).unwrap().count(), 1);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn copy_tree_never_merges_into_an_occupied_destination() {
+        let base = temp_dir("copy-collision");
+        let src = base.join("Source");
+        let dest = base.join("Target");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(src.join("A.pdf"), b"source").unwrap();
+        std::fs::write(dest.join("A.pdf"), b"target").unwrap();
+        assert!(copy_tree(&src, &dest).is_err());
+        assert_eq!(std::fs::read(dest.join("A.pdf")).unwrap(), b"target");
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

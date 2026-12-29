@@ -465,6 +465,34 @@ pub fn new_mark_id() -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn on_demand_tab_settings_round_trip_independently() {
+        let storage = crate::storage::Storage::open_in_memory().unwrap();
+        let mut settings = storage.settings();
+        assert!(settings.lazy_free_tabs);
+        assert!(!settings.lazy_library_tabs);
+        settings.lazy_free_tabs = false;
+        storage.save_settings(&settings).unwrap();
+        assert_eq!(storage.settings(), settings);
+        settings.lazy_library_tabs = true;
+        storage.save_settings(&settings).unwrap();
+        assert_eq!(storage.settings(), settings);
+    }
+
+    #[test]
+    fn older_settings_get_on_demand_tab_defaults() {
+        let settings = crate::storage::Settings {
+            remember_tabs: false,
+            ..Default::default()
+        };
+        let mut json = serde_json::to_value(&settings).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        fields.remove("lazy_free_tabs");
+        fields.remove("lazy_library_tabs");
+        let restored: crate::storage::Settings = serde_json::from_value(json).unwrap();
+        assert_eq!(restored, settings);
+    }
+
     fn approx(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-6
     }

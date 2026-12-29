@@ -41,6 +41,13 @@ pub struct CachedTexture {
     pub last_used: u64,
 }
 
+pub(crate) struct RenderCandidate {
+    pub scale: f32,
+    pub priority: i64,
+    pub on_screen: bool,
+    pub target: Option<(RenderKey, f32)>,
+}
+
 pub struct Document {
     /// Unique id/generation used by the render engine for this open document.
     pub generation: u64,
@@ -76,6 +83,7 @@ pub struct Document {
 
     /// Union of what all visible views of this document want this frame.
     pub desired_render: HashSet<RenderKey>,
+    pub(crate) render_candidates: HashMap<RenderKey, RenderCandidate>,
     pub desired_text_pages: HashSet<usize>,
 
     // Persistence signals for the app.
@@ -88,6 +96,27 @@ pub struct Document {
 }
 
 impl Document {
+    /// A restored PDF before first use. Engine generations start at one.
+    /// No page geometry, marks, bytes or render jobs are held in this state.
+    pub fn deferred(book: &BookRecord) -> Self {
+        let mut doc = Self::new(
+            0,
+            book,
+            DocumentInfo {
+                pages: Vec::new(),
+                outline: Vec::new(),
+                has_outline: false,
+            },
+            Vec::new(),
+        );
+        doc.page_count = book.page_count.max(1);
+        doc
+    }
+
+    pub fn is_deferred(&self) -> bool {
+        self.generation == 0
+    }
+
     pub fn new(
         generation: u64,
         book: &BookRecord,
@@ -116,6 +145,7 @@ impl Document {
             text_requested: HashSet::new(),
             text_failed: HashSet::new(),
             desired_render: HashSet::new(),
+            render_candidates: HashMap::new(),
             desired_text_pages: HashSet::new(),
             dirty_pages: Vec::new(),
             pending_ai_marks: HashSet::new(),
@@ -465,7 +495,15 @@ impl Document {
                     self.text_order.push_back(page);
                 }
                 while self.text_order.len() > MAX_CACHED_TEXT_PAGES {
-                    if let Some(oldest) = self.text_order.pop_front() {
+                    // A whole-document Find streams through this cache. Keep
+                    // text used for visible selection/highlights resident.
+                    let index = self
+                        .text_order
+                        .iter()
+                        .take(MAX_CACHED_TEXT_PAGES)
+                        .position(|page| !self.desired_text_pages.contains(page))
+                        .unwrap_or(0);
+                    if let Some(oldest) = self.text_order.remove(index) {
                         self.text_pages.remove(&oldest);
                     }
                 }
@@ -484,8 +522,14 @@ impl Document {
 
     fn evict_textures(&mut self, budget_bytes: usize) {
         let budget = budget_bytes.max(16 * 1024 * 1024);
-        while self.texture_bytes > budget && self.textures.len() > 1 {
-            let Some((&oldest, _)) = self.textures.iter().min_by_key(|(_, t)| t.last_used) else {
+        while self.texture_bytes > budget {
+            // A recently painted preview must not evict an exact texture
+            // required by another visible pane. Use LRU within each class.
+            let Some((&oldest, _)) = self
+                .textures
+                .iter()
+                .min_by_key(|(key, t)| (self.desired_render.contains(*key), t.last_used))
+            else {
                 break;
             };
             if let Some(removed) = self.textures.remove(&oldest) {
@@ -626,6 +670,18 @@ mod tests {
             has_outline: false,
         };
         Document::new(1, &book, info, Vec::new())
+    }
+
+    #[test]
+    fn background_find_does_not_displace_visible_text() {
+        let mut doc = test_document();
+        doc.desired_text_pages.insert(0);
+        for page in 0..MAX_CACHED_TEXT_PAGES * 2 {
+            doc.on_text_extracted(page, Ok(TextPage::default()));
+        }
+        assert!(doc.has_text_page(0));
+        assert!(doc.has_text_page(MAX_CACHED_TEXT_PAGES * 2 - 1));
+        assert_eq!(doc.text_count(), MAX_CACHED_TEXT_PAGES);
     }
 
     #[test]

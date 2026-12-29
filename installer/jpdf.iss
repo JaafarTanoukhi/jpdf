@@ -129,6 +129,118 @@ begin
   end;
 end;
 
+function NormalizePath(const Value: String): String;
+begin
+  Result := Lowercase(RemoveQuotes(Trim(Value)));
+  while (Length(Result) > 3) and (Result[Length(Result)] = '\') do
+    Delete(Result, Length(Result), 1);
+end;
+
+function IsProtectedLibraryLocation(const P: String): Boolean;
+var
+  Paths: TArrayOfString;
+  I: Integer;
+  F: String;
+begin
+  SetArrayLength(Paths, 15);
+  Paths[0] := '{userprofile}';
+  Paths[1] := '{userdocs}';
+  Paths[2] := '{commondocs}';
+  Paths[3] := '{userdesktop}';
+  Paths[4] := '{userdownloads}';
+  Paths[5] := '{userpictures}';
+  Paths[6] := '{uservideos}';
+  Paths[7] := '{usermusic}';
+  Paths[8] := '{userappdata}';
+  Paths[9] := '{localappdata}';
+  Paths[10] := '{commonappdata}';
+  Paths[11] := '{autopf}';
+  Paths[12] := '{windir}';
+  Paths[13] := '{system}';
+  Paths[14] := '{userprograms}';
+  for I := 0 to GetArrayLength(Paths) - 1 do
+  begin
+    F := NormalizePath(ExpandConstant(Paths[I]));
+    if (Length(F) > 0) and ((P = F) or (Pos(P + '\', F) = 1)) then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+  Result := False;
+end;
+
+function DefaultLibraryFolder(): String;
+begin
+  Result := NormalizePath(ExpandConstant('{userdocs}\jpdf\Library'));
+end;
+
+function PathAttributes(const Path: String): Integer;
+var
+  FindRec: TFindRec;
+begin
+  Result := -1;
+  if FindFirst(Path, FindRec) then
+  begin
+    Result := FindRec.Attributes;
+    FindClose(FindRec);
+  end;
+end;
+
+function CanSafelyDeleteLibrary(const Dir: String): Boolean;
+var
+  P: String;
+  Attr: Integer;
+begin
+  Result := False;
+  P := NormalizePath(Dir);
+  if Length(P) <= 3 then
+    exit;
+  if not DirExists(Dir) then
+  begin
+    Result := True;
+    exit;
+  end;
+  Attr := PathAttributes(Dir);
+  if Attr < 0 then
+    exit;
+  if (Attr and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then
+    exit;
+  if IsProtectedLibraryLocation(P) then
+    exit;
+  Result := True;
+end;
+
+function ConfirmLibraryDeletion(const Dir: String): Boolean;
+var
+  Prompt: String;
+begin
+  Result := False;
+  if not DirExists(Dir) then
+  begin
+    Result := True;
+    exit;
+  end;
+  if not CanSafelyDeleteLibrary(Dir) then
+  begin
+    MsgBox('jpdf will not delete this folder automatically because it is a protected location or a junction:' + #13#10 +
+      Dir + #13#10#13#10 +
+      'Delete the Library folder manually if you no longer need it.',
+      mbError, MB_OK);
+    exit;
+  end;
+  if NormalizePath(Dir) <> DefaultLibraryFolder() then
+  begin
+    if FileExists(AddBackslash(Dir) + '.jpdf-library') then
+      Prompt := 'Delete this custom Library folder and everything inside it?'
+    else
+      Prompt := 'This folder is not marked as a jpdf Library. Delete it and everything inside it?';
+    if MsgBox(Prompt + #13#10 + Dir, mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then
+      exit;
+  end;
+  Result := True;
+end;
+
 function InitializeUninstall(): Boolean;
 var
   DataDir, MarkerPath: String;
@@ -236,6 +348,8 @@ begin
     begin
       RemoveAppData := DataCheck.Checked;
       RemoveLibraryFolder := LibraryCheck.Checked;
+      if RemoveLibraryFolder and (not ConfirmLibraryDeletion(LibraryFolderToDelete)) then
+        RemoveLibraryFolder := False;
     end
     else
       Result := False;
@@ -244,17 +358,14 @@ begin
   end;
 end;
 
-function NormalizePath(const Value: String): String;
-begin
-  Result := Lowercase(RemoveQuotes(Trim(Value)));
-  while (Length(Result) > 3) and (Result[Length(Result)] = '\') do
-    Delete(Result, Length(Result), 1);
-end;
-
+// Delete a tree without following junctions or directory symlinks. A link is
+// removed as a link and its target is left untouched. Keep (when non-empty) is
+// preserved together with everything inside it.
 procedure DeleteTreeExcept(const Dir, Keep: String);
 var
   FindRec: TFindRec;
   Full, NormFull: String;
+  Attr: Integer;
 begin
   if FindFirst(AddBackslash(Dir) + '*', FindRec) then
   begin
@@ -264,13 +375,21 @@ begin
         begin
           Full := AddBackslash(Dir) + FindRec.Name;
           NormFull := NormalizePath(Full);
-          if (NormFull <> Keep) and (Pos(Keep + '\', NormFull) <> 1) then
+          Attr := FindRec.Attributes;
+          if (Keep = '') or ((NormFull <> Keep) and (Pos(Keep + '\', NormFull) <> 1)) then
           begin
-            if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
+            if (Attr and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
             begin
-              DeleteTreeExcept(Full, Keep);
-              RemoveDir(Full);
+              if (Attr and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then
+                RemoveDir(Full)
+              else
+              begin
+                DeleteTreeExcept(Full, Keep);
+                RemoveDir(Full);
+              end;
             end
+            else if (Attr and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then
+              DeleteFile(Full)
             else
               DeleteFile(Full);
           end;
@@ -306,6 +425,9 @@ begin
     if RemoveAppData then
       DeleteAppDataSafely(ExpandConstant('{userappdata}\jpdf'), LibraryFolderToDelete);
     if RemoveLibraryFolder and (Length(LibraryFolderToDelete) > 3) then
-      DelTree(LibraryFolderToDelete, True, True, True);
+    begin
+      DeleteTreeExcept(LibraryFolderToDelete, '');
+      RemoveDir(LibraryFolderToDelete);
+    end;
   end;
 end;
