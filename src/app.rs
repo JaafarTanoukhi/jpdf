@@ -63,7 +63,7 @@ use crate::widgets::{
     switch, text_width, toolbar_button, toolbar_button_width,
 };
 use crate::workspace::{
-    DropZone, LayoutNode, Pane, PaneId, Popout, PopoutId, SplitAxis, TabId, Workspace,
+    DropZone, LayoutNode, Pane, PaneId, Popout, PopoutId, SplitAxis, TabId, TabLocation, Workspace,
     WorkspaceLayout,
 };
 use eframe::egui::text::LayoutJob;
@@ -404,14 +404,24 @@ struct PopoutOutcome {
     undo_requested: bool,
     redo_requested: bool,
     open_ai: Option<(String, String)>,
+    /// `Some(forward)` when Ctrl+Tab / Ctrl+Shift+Tab was pressed in this
+    /// pop-out; applied after the window is back in `workspace`.
+    cycle_tab: Option<bool>,
 }
 
 enum PopoutAction {
     CloseTab(TabId),
+    CloseTabs {
+        keep: Option<TabId>,
+        candidates: Vec<TabId>,
+    },
     DockTab(TabId),
     DockAll,
     DuplicateTab(TabId),
-    ReorderTab { tab: TabId, index: usize },
+    ReorderTab {
+        tab: TabId,
+        index: usize,
+    },
 }
 
 const WORKSPACE_VERSION: u32 = 2;
@@ -5713,6 +5723,10 @@ impl JpdfApp {
         }
         let wants_keyboard = ctx.egui_wants_keyboard_input();
         let workspace_visible = !self.show_library && !self.workspace.is_empty();
+        if workspace_visible && let Some(forward) = consume_tab_cycle_shortcut(ctx) {
+            self.cycle_workspace_tab(ctx, None, forward);
+            return;
+        }
         if workspace_visible
             && ctx.input_mut(|i| {
                 i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F))
@@ -10378,6 +10392,118 @@ impl JpdfApp {
         self.page_input = None;
     }
 
+    fn tab_can_close(&self, tab: TabId) -> bool {
+        tab_is_closable(&self.tabs, &self.ai_tabs, self.main_tab, tab)
+    }
+
+    /// Close every closable tab in `candidates` except `keep` as one undoable
+    /// step. `keep` (the right-clicked tab for Close other tabs) becomes active
+    /// in its pane or pop-out window when it survives.
+    fn close_tabs_batch(&mut self, keep: Option<TabId>, candidates: Vec<TabId>) -> bool {
+        let targets: Vec<TabId> = candidates
+            .into_iter()
+            .filter(|id| Some(*id) != keep && self.tab_can_close(*id))
+            .collect();
+        if targets.is_empty() {
+            return false;
+        }
+        let keep = keep.filter(|id| self.tabs.contains_key(id) || self.ai_tabs.contains_key(id));
+        self.with_tab_history(|app| {
+            for id in targets {
+                app.close_tab_inner(id);
+            }
+            if let Some(keep) = keep {
+                if let Some(pane) = app.workspace.pane_for_tab(keep) {
+                    app.workspace.set_active_pane(pane);
+                    app.workspace.set_active_tab(pane, keep);
+                    app.zoom_focus = Some(keep);
+                } else if let Some(popout) = app
+                    .workspace
+                    .popouts
+                    .iter_mut()
+                    .find(|popout| popout.tabs.contains(&keep))
+                {
+                    popout.active = Some(keep);
+                    app.zoom_focus = Some(keep);
+                }
+            }
+        });
+        if let Some(keep) = keep
+            && let Some(popout) = self
+                .workspace
+                .popouts
+                .iter()
+                .find(|popout| popout.tabs.contains(&keep))
+            && let Some(pui) = self.popout_ui.get_mut(&popout.id)
+        {
+            pui.page_input = None;
+            pui.open_menu = None;
+        }
+        self.after_tab_focus_change();
+        self.workspace_dirty = true;
+        true
+    }
+
+    /// Switch to the next/previous tab in visual reading order, wrapping at
+    /// both ends. Pop-out windows are part of the workspace cycle after the
+    /// main panes; crossing a window boundary moves focus to the target
+    /// window. `current_popout` identifies the pop-out whose shortcut fired.
+    fn cycle_workspace_tab(
+        &mut self,
+        ctx: &egui::Context,
+        current_popout: Option<PopoutId>,
+        forward: bool,
+    ) -> bool {
+        let current = match current_popout {
+            Some(id) => self.workspace.popout(id).and_then(|popout| popout.active),
+            None => self.workspace.active_tab(),
+        };
+        let order = self.workspace.cycle_tab_order();
+        let Some(target) = next_tab_in_cycle(&order, current, forward) else {
+            return false;
+        };
+        if Some(target) == current {
+            return false;
+        }
+        let Some(location) = self.workspace.locate_tab(target) else {
+            return false;
+        };
+        let before = SelectionSnapshot::capture(&self.workspace, self.zoom_focus, None);
+        match location {
+            TabLocation::Pane(pane) => {
+                self.workspace.set_active_pane(pane);
+                self.workspace.set_active_tab(pane, target);
+                self.zoom_focus = Some(target);
+                if current_popout.is_some() {
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+            }
+            TabLocation::Popout(popout_id) => {
+                let Some(popout) = self.workspace.popout_mut(popout_id) else {
+                    return false;
+                };
+                popout.active = Some(target);
+                self.zoom_focus = Some(target);
+                if let Some(pui) = self.popout_ui.get_mut(&popout_id) {
+                    pui.page_input = None;
+                    pui.open_menu = None;
+                }
+                if current_popout != Some(popout_id) {
+                    ctx.send_viewport_cmd_to(
+                        ViewportId::from_hash_of(("jpdf-popout-window", popout_id)),
+                        ViewportCommand::Focus,
+                    );
+                }
+            }
+        }
+        self.after_tab_focus_change();
+        self.workspace_dirty = true;
+        let after = SelectionSnapshot::capture(&self.workspace, self.zoom_focus, None);
+        self.history.borrow_mut().record_selection(before, after);
+        ctx.request_repaint();
+        true
+    }
+
     fn finish_main_tab_drag(
         &mut self,
         ctx: &egui::Context,
@@ -10637,6 +10763,20 @@ impl JpdfApp {
                 if !self.is_main_tab_id(tab) {
                     self.close_tab(tab);
                 }
+            }
+            if out.close_others.is_some() || out.close_all {
+                structural_change = true;
+                let candidates = self
+                    .workspace
+                    .pane(pane_id)
+                    .map(|pane| pane.tabs.clone())
+                    .unwrap_or_default();
+                let keep = if out.close_all {
+                    None
+                } else {
+                    out.close_others
+                };
+                self.close_tabs_batch(keep, candidates);
             }
             if self.workspace.pane(pane_id).is_none() {
                 continue;
@@ -10929,11 +11069,20 @@ impl JpdfApp {
                     self.dock_popout(id);
                 } else {
                     self.workspace.add_popout(popout);
+                    if let Some(forward) = outcome.cycle_tab.take() {
+                        self.cycle_workspace_tab(ctx, Some(id), forward);
+                        outcome.changed = true;
+                    }
                     for action in outcome.actions {
                         match action {
                             PopoutAction::CloseTab(tab) => {
                                 if !self.is_main_tab_id(tab) {
                                     self.close_tab(tab);
+                                }
+                            }
+                            PopoutAction::CloseTabs { keep, candidates } => {
+                                if self.close_tabs_batch(keep, candidates) {
+                                    outcome.changed = true;
                                 }
                             }
                             PopoutAction::DockTab(tab) => self.dock_popout_tab(tab, None),
@@ -11130,6 +11279,17 @@ impl JpdfApp {
                     structural_change = true;
                     outcome.actions.push(PopoutAction::CloseTab(tab));
                 }
+                if out.close_others.is_some() || out.close_all {
+                    structural_change = true;
+                    outcome.actions.push(PopoutAction::CloseTabs {
+                        keep: if out.close_all {
+                            None
+                        } else {
+                            out.close_others
+                        },
+                        candidates: popout.tabs.clone(),
+                    });
+                }
                 if let Some(tab) = out.dock {
                     structural_change = true;
                     outcome.actions.push(PopoutAction::DockTab(tab));
@@ -11218,6 +11378,9 @@ impl JpdfApp {
             });
 
         // Keyboard handling for the focused pop-out window.
+        if let Some(forward) = consume_tab_cycle_shortcut(&ctx) {
+            outcome.cycle_tab = Some(forward);
+        }
         if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F)))
         {
             find.open_for(FindWindow::Popout(popout.id));
@@ -11733,6 +11896,8 @@ impl JpdfApp {
         let mut selection_interaction = false;
         let mut activate = None;
         let mut close = None;
+        let mut close_others = None;
+        let mut close_all = false;
         let mut duplicate = None;
         let mut empty_clicked = false;
         egui::Panel::top(Id::unique(("jpdf-ai-popout-tabs", popout.id)))
@@ -11759,6 +11924,8 @@ impl JpdfApp {
                 );
                 activate = out.activate;
                 close = out.close;
+                close_others = out.close_others;
+                close_all = out.close_all;
                 duplicate = out.duplicate;
                 empty_clicked = out.empty_clicked;
             });
@@ -11796,6 +11963,12 @@ impl JpdfApp {
         {
             outcome.actions.push(PopoutAction::CloseTab(tab));
         }
+        if close_others.is_some() || close_all {
+            outcome.actions.push(PopoutAction::CloseTabs {
+                keep: if close_all { None } else { close_others },
+                candidates: popout.tabs.clone(),
+            });
+        }
         let Some(active) = popout.active else {
             outcome.close_requested = true;
             return;
@@ -11818,6 +11991,9 @@ impl JpdfApp {
         };
         if !dropped.is_empty() {
             self.ai_attach_files_to_tab(active, &dropped);
+        }
+        if !lightbox_open && let Some(forward) = consume_tab_cycle_shortcut(&ctx) {
+            outcome.cycle_tab = Some(forward);
         }
         if !lightbox_open
             && ctx.input_mut(|i| {
@@ -25793,12 +25969,80 @@ fn tab_entries_for(
         .collect()
 }
 
+/// True when Ctrl+Tab (forward) or Ctrl+Shift+Tab (backward) was pressed.
+/// Check the Shift variant first: egui shortcut matching ignores extra Shift.
+fn consume_tab_cycle_shortcut(ctx: &egui::Context) -> Option<bool> {
+    ctx.input_mut(|input| {
+        if input.consume_shortcut(&KeyboardShortcut::new(
+            Modifiers::COMMAND | Modifiers::SHIFT,
+            Key::Tab,
+        )) {
+            Some(false)
+        } else if input.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Tab)) {
+            Some(true)
+        } else {
+            None
+        }
+    })
+}
+
+fn next_tab_in_cycle(order: &[TabId], current: Option<TabId>, forward: bool) -> Option<TabId> {
+    if order.is_empty() {
+        return None;
+    }
+    let len = order.len();
+    let index = current.and_then(|current| order.iter().position(|&tab| tab == current));
+    match (index, forward) {
+        (Some(index), true) => Some(order[(index + 1) % len]),
+        (Some(index), false) => Some(order[(index + len - 1) % len]),
+        (None, true) => Some(order[0]),
+        (None, false) => Some(order[len - 1]),
+    }
+}
+
+fn tab_is_closable(
+    tabs: &HashMap<TabId, Tab>,
+    ai_tabs: &HashMap<TabId, AiTab>,
+    main_tab: Option<TabId>,
+    tab: TabId,
+) -> bool {
+    if main_tab == Some(tab) {
+        return false;
+    }
+    if let Some(pdf) = tabs.get(&tab) {
+        return pdf.robot.is_none();
+    }
+    ai_tabs.contains_key(&tab)
+}
+
 /// Right-click menu actions for a tab: `(can_duplicate, can_close)`.
 fn tab_context_actions(kind: TabEntryKind, is_main: bool) -> (bool, bool) {
     match kind {
         TabEntryKind::Pdf => (true, !is_main),
         TabEntryKind::Ai => (false, true),
         TabEntryKind::Robot => (false, false),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TabMenuActions {
+    duplicate: bool,
+    close: bool,
+    close_others: bool,
+    close_all: bool,
+}
+
+/// Actions shown in one tab's context menu. Close other tabs / Close all tabs
+/// are scoped to the tab strip they were opened from (the pane in the main
+/// workspace, or the pop-out window), and skip the unclosable main/robot tabs.
+fn tab_menu_actions(kind: TabEntryKind, is_main: bool, closable_count: usize) -> TabMenuActions {
+    let (duplicate, close) = tab_context_actions(kind, is_main);
+    let has_menu = kind != TabEntryKind::Robot;
+    TabMenuActions {
+        duplicate,
+        close,
+        close_others: has_menu && closable_count > usize::from(close),
+        close_all: has_menu && closable_count > 0,
     }
 }
 
@@ -25849,6 +26093,8 @@ struct StripOutput {
     activate: Option<TabId>,
     duplicate: Option<TabId>,
     close: Option<TabId>,
+    close_others: Option<TabId>,
+    close_all: bool,
     open_dialog: bool,
     drag_started: Option<(TabId, f32)>,
     popout: Option<TabId>,
@@ -25908,6 +26154,8 @@ fn tabstrip_paint(
         activate: None,
         duplicate: None,
         close: None,
+        close_others: None,
+        close_all: false,
         open_dialog: false,
         drag_started: None,
         popout: None,
@@ -25916,6 +26164,10 @@ fn tabstrip_paint(
         empty_clicked: false,
         tab_rects: Vec::new(),
     };
+    let closable_count = entries
+        .iter()
+        .filter(|entry| tab_menu_actions(entry.kind, entry.is_main, entries.len()).close)
+        .count();
     if strip_rect.width() <= 1.0 || strip_rect.height() <= 1.0 {
         return out;
     }
@@ -25988,8 +26240,8 @@ fn tabstrip_paint(
                 .unwrap_or(width * 0.5);
             out.drag_started = Some((*tab_id, grab_x));
         }
-        let (can_duplicate, can_close) = tab_context_actions(kind, is_main);
-        if can_duplicate || can_close {
+        let actions = tab_menu_actions(kind, is_main, closable_count);
+        if actions.duplicate || actions.close || actions.close_others || actions.close_all {
             Popup::context_menu(&tab_resp)
                 .frame(popover_frame(pal))
                 .layout(Layout::top_down_justified(Align::Min))
@@ -25997,13 +26249,34 @@ fn tabstrip_paint(
                 .show(|ui| {
                     ui.set_width(178.0);
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    if can_close
+                    if actions.close
                         && menu_item(ui, pal, Some(Icon::X), "Close tab", None, None).clicked()
                     {
                         out.close = Some(*tab_id);
                         ui.close();
                     }
-                    if can_duplicate
+                    if actions.close_others
+                        && menu_item(
+                            ui,
+                            pal,
+                            Some(Icon::CloseOthers),
+                            "Close other tabs",
+                            None,
+                            None,
+                        )
+                        .clicked()
+                    {
+                        out.close_others = Some(*tab_id);
+                        ui.close();
+                    }
+                    if actions.close_all
+                        && menu_item(ui, pal, Some(Icon::CloseAll), "Close all tabs", None, None)
+                            .clicked()
+                    {
+                        out.close_all = true;
+                        ui.close();
+                    }
+                    if actions.duplicate
                         && menu_item(ui, pal, Some(Icon::Copy), "Duplicate tab", None, None)
                             .clicked()
                     {
@@ -27843,6 +28116,156 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_tab_cycles_in_layout_order_and_includes_popouts() {
+        run_isolated_app_test(
+            "app::tests::ctrl_tab_cycles_in_layout_order_and_includes_popouts",
+            |ctx| {
+                let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+                let dir = crate::storage::data_dir();
+                let paths: Vec<PathBuf> = (0..6)
+                    .map(|index| dir.join(format!("External/Tab {index}.pdf")))
+                    .collect();
+                for path in &paths {
+                    write_test_pdf(path);
+                }
+                let (_tx, rx) = std::sync::mpsc::channel();
+                let mut app = JpdfApp::new(&cc, Launch::Explorer(rx), vec![]);
+                for path in &paths {
+                    app.open_path(ctx, path);
+                }
+                let ids: Vec<TabId> = paths
+                    .iter()
+                    .map(|path| tab_id_for_path(&app, path))
+                    .collect();
+                // 2x2 grid built as two vertical columns: pane 1 is top-left
+                // with two tabs, pane 2 top-right, pane 3 bottom-left, pane 4
+                // bottom-right. Tab 5 lives in a related pop-out window.
+                let mut ws = Workspace::new();
+                ws.set_root_pane(1, ids[0]);
+                ws.add_tab(1, ids[1], None);
+                ws.split_pane(1, DropZone::Right, 2).unwrap();
+                ws.split_pane(1, DropZone::Bottom, 3).unwrap();
+                ws.add_tab(3, ids[2], None);
+                ws.split_pane(2, DropZone::Bottom, 4).unwrap();
+                ws.add_tab(2, ids[3], None);
+                ws.add_tab(4, ids[4], None);
+                ws.add_popout(Popout::new(
+                    1,
+                    vec![ids[5]],
+                    Some(ids[5]),
+                    50.0,
+                    50.0,
+                    500.0,
+                    300.0,
+                ));
+                ws.set_active_pane(1);
+                ws.set_active_tab(1, ids[1]);
+                app.workspace = ws;
+                app.zoom_focus = Some(ids[1]);
+
+                // Comic order: [id0, id1, id3, id2, id4, id5].
+                assert!(app.cycle_workspace_tab(ctx, None, true));
+                assert_eq!(app.workspace.active_pane(), Some(2));
+                assert_eq!(app.workspace.active_tab(), Some(ids[3]));
+                assert_eq!(app.zoom_focus, Some(ids[3]));
+                assert!(app.cycle_workspace_tab(ctx, None, true));
+                assert_eq!(app.workspace.active_pane(), Some(3));
+                assert_eq!(app.workspace.active_tab(), Some(ids[2]));
+                assert!(app.cycle_workspace_tab(ctx, None, true));
+                assert_eq!(app.workspace.active_pane(), Some(4));
+                assert_eq!(app.workspace.active_tab(), Some(ids[4]));
+                assert!(app.cycle_workspace_tab(ctx, None, true));
+                assert_eq!(app.workspace.popout(1).unwrap().active, Some(ids[5]));
+                assert_eq!(app.zoom_focus, Some(ids[5]));
+                // Forward from the pop-out wraps to the top-left pane's first tab.
+                assert!(app.cycle_workspace_tab(ctx, Some(1), true));
+                assert_eq!(app.workspace.active_pane(), Some(1));
+                assert_eq!(app.workspace.active_tab(), Some(ids[0]));
+                // Backward from the first tab wraps to the pop-out tab.
+                assert!(app.cycle_workspace_tab(ctx, None, false));
+                assert_eq!(app.workspace.popout(1).unwrap().active, Some(ids[5]));
+                assert_eq!(app.zoom_focus, Some(ids[5]));
+                // Backward from the pop-out goes to the main window's last tab.
+                assert!(app.cycle_workspace_tab(ctx, Some(1), false));
+                assert_eq!(app.workspace.active_pane(), Some(4));
+                assert_eq!(app.workspace.active_tab(), Some(ids[4]));
+                // Selection changes are undoable as one step.
+                assert!(app.undo_history_action(ctx));
+                assert_eq!(app.workspace.active_tab(), Some(ids[0]));
+                assert_eq!(app.zoom_focus, Some(ids[5]));
+                assert_eq!(app.workspace.popout(1).unwrap().active, Some(ids[5]));
+            },
+        );
+    }
+
+    #[test]
+    fn close_other_and_all_tabs_affect_only_their_strip() {
+        run_isolated_app_test(
+            "app::tests::close_other_and_all_tabs_affect_only_their_strip",
+            |ctx| {
+                let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+                let dir = crate::storage::data_dir();
+                let paths: Vec<PathBuf> = (0..5)
+                    .map(|index| dir.join(format!("External/Close {index}.pdf")))
+                    .collect();
+                for path in &paths {
+                    write_test_pdf(path);
+                }
+                let (_tx, rx) = std::sync::mpsc::channel();
+                let mut app = JpdfApp::new(&cc, Launch::Explorer(rx), vec![]);
+                for path in &paths {
+                    app.open_path(ctx, path);
+                }
+                let ids: Vec<TabId> = paths
+                    .iter()
+                    .map(|path| tab_id_for_path(&app, path))
+                    .collect();
+                let mut ws = Workspace::new();
+                ws.set_root_pane(1, ids[0]);
+                ws.add_tab(1, ids[1], None);
+                ws.add_tab(1, ids[2], None);
+                ws.split_pane(1, DropZone::Right, 2).unwrap();
+                ws.add_tab(2, ids[3], None);
+                ws.add_tab(2, ids[4], None);
+                ws.set_active_pane(1);
+                ws.set_active_tab(1, ids[1]);
+                app.workspace = ws;
+                app.zoom_focus = Some(ids[1]);
+
+                // Close other tabs in pane 1 keeps the right-clicked tab active
+                // and leaves pane 2 untouched.
+                assert!(app.close_tabs_batch(Some(ids[1]), vec![ids[0], ids[1], ids[2]]));
+                assert!(app.tabs.contains_key(&ids[1]));
+                assert!(!app.tabs.contains_key(&ids[0]));
+                assert!(!app.tabs.contains_key(&ids[2]));
+                assert_eq!(app.workspace.pane(1).unwrap().tabs, vec![ids[1]]);
+                assert_eq!(app.workspace.pane(1).unwrap().active, Some(ids[1]));
+                assert_eq!(app.zoom_focus, Some(ids[1]));
+                assert_eq!(app.workspace.pane(2).unwrap().tabs, vec![ids[3], ids[4]]);
+
+                // Close all in pane 2 removes its closable tabs; the pane
+                // collapses and only pane 1 remains.
+                assert!(app.close_tabs_batch(None, vec![ids[3], ids[4]]));
+                assert!(app.workspace.pane(2).is_none());
+                assert!(app.tabs.contains_key(&ids[1]));
+                assert!(!app.tabs.contains_key(&ids[3]));
+                assert!(!app.tabs.contains_key(&ids[4]));
+
+                // The main/crowned tab is never closable.
+                app.main_tab = Some(ids[1]);
+                assert!(!app.close_tabs_batch(None, vec![ids[1]]));
+                assert!(app.tabs.contains_key(&ids[1]));
+
+                // Closing pane 2 was one undoable step.
+                assert!(app.undo_history_action(ctx));
+                assert!(app.tabs.contains_key(&ids[3]));
+                assert!(app.tabs.contains_key(&ids[4]));
+                assert_eq!(app.workspace.pane(2).unwrap().tabs, vec![ids[3], ids[4]]);
+            },
+        );
+    }
+
+    #[test]
     fn persistent_free_session_loads_visible_tabs_only() {
         run_isolated_app_test(
             "app::tests::persistent_free_session_loads_visible_tabs_only",
@@ -29359,6 +29782,65 @@ mod tests {
             tab_context_actions(TabEntryKind::Robot, false),
             (false, false)
         );
+
+        // Single closable tab: Close tab + Close all tabs, no Close other tabs.
+        let single = tab_menu_actions(TabEntryKind::Pdf, false, 1);
+        assert!(single.close && single.close_all && !single.close_others);
+        // Multiple closable tabs in the strip: all three close actions.
+        let multi = tab_menu_actions(TabEntryKind::Pdf, false, 3);
+        assert!(multi.close && multi.close_others && multi.close_all);
+        // Main tab in a strip with other closable tabs: Close other/all close
+        // the other tabs while the main tab itself stays unclosable.
+        let main_with_others = tab_menu_actions(TabEntryKind::Pdf, true, 2);
+        assert!(!main_with_others.close);
+        assert!(main_with_others.close_others && main_with_others.close_all);
+        let main_alone = tab_menu_actions(TabEntryKind::Pdf, true, 0);
+        assert!(!main_alone.close && !main_alone.close_others && !main_alone.close_all);
+        let robot = tab_menu_actions(TabEntryKind::Robot, false, 3);
+        assert!(!robot.duplicate && !robot.close && !robot.close_others && !robot.close_all);
+    }
+
+    #[test]
+    fn cycle_step_wraps_at_both_ends() {
+        let order = [10, 20, 30];
+        assert_eq!(next_tab_in_cycle(&order, Some(10), true), Some(20));
+        assert_eq!(next_tab_in_cycle(&order, Some(30), true), Some(10));
+        assert_eq!(next_tab_in_cycle(&order, Some(10), false), Some(30));
+        assert_eq!(next_tab_in_cycle(&order, Some(20), false), Some(10));
+        assert_eq!(next_tab_in_cycle(&[], Some(10), true), None);
+        assert_eq!(next_tab_in_cycle(&order, None, true), Some(10));
+        assert_eq!(next_tab_in_cycle(&order, None, false), Some(30));
+    }
+
+    #[test]
+    fn ctrl_tab_shortcut_distinguishes_forward_and_backward() {
+        let run = |modifiers| {
+            let ctx = egui::Context::default();
+            let mut result = None;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0))),
+                events: vec![egui::Event::Key {
+                    key: Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                result = consume_tab_cycle_shortcut(ui.ctx());
+            });
+            output.textures_delta.clear();
+            result
+        };
+        let _ = run(Modifiers::COMMAND);
+        // Shift must be checked first: egui treats extra Shift as matching
+        // the plain Ctrl+Tab shortcut too.
+        let _ = run(Modifiers::COMMAND | Modifiers::SHIFT);
+        assert_eq!(run(Modifiers::COMMAND), Some(true));
+        assert_eq!(run(Modifiers::COMMAND | Modifiers::SHIFT), Some(false));
+        assert_eq!(run(Modifiers::NONE), None);
     }
 
     #[test]

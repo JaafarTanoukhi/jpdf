@@ -3,7 +3,7 @@
 //! dividers and pop-out window tab groups. Serializable so the open workspace
 //! can be restored on launch.
 
-use eframe::egui::{Pos2, Rect, pos2};
+use eframe::egui::{Pos2, Rect, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
@@ -439,6 +439,59 @@ impl Workspace {
             .into_iter()
             .filter_map(|pane| self.panes.get(&pane).and_then(|pane| pane.active))
             .collect()
+    }
+
+    /// Pane ids in comic reading order: top-to-bottom visual rows, left to
+    /// right within a row. Computed from the split-tree geometry so a grid
+    /// built as two side-by-side vertical columns still reads row by row
+    /// (top-left, top-right, bottom-left, bottom-right).
+    pub fn pane_reading_order(&self) -> Vec<PaneId> {
+        let mut panes = self
+            .layout(Rect::from_min_size(Pos2::ZERO, vec2(1.0, 1.0)), 0.0)
+            .panes;
+        panes.sort_by(|a, b| {
+            a.rect
+                .min
+                .y
+                .total_cmp(&b.rect.min.y)
+                .then_with(|| a.rect.min.x.total_cmp(&b.rect.min.x))
+                .then_with(|| a.pane.cmp(&b.pane))
+        });
+        panes.into_iter().map(|pane| pane.pane).collect()
+    }
+
+    /// All tabs in Ctrl+Tab order: every main-pane tab strip in comic reading
+    /// order (top-left to bottom-right, strip order inside each pane), then
+    /// related pop-out windows after the main workspace (top-left to
+    /// bottom-right by window position, strip order inside each window).
+    pub fn cycle_tab_order(&self) -> Vec<TabId> {
+        self.cycle_tab_order_with(None)
+    }
+
+    /// Like [`Self::cycle_tab_order`], optionally including a pop-out that is
+    /// temporarily removed from `popouts` while its viewport is being painted.
+    pub fn cycle_tab_order_with(&self, extra_popout: Option<&Popout>) -> Vec<TabId> {
+        let mut order = Vec::new();
+        for pane_id in self.pane_reading_order() {
+            if let Some(pane) = self.panes.get(&pane_id) {
+                order.extend(pane.tabs.iter().copied());
+            }
+        }
+        let mut popouts: Vec<&Popout> = self.popouts.iter().collect();
+        if let Some(extra) = extra_popout
+            && !self.popouts.iter().any(|popout| popout.id == extra.id)
+        {
+            popouts.push(extra);
+        }
+        popouts.sort_by(|a, b| {
+            a.y.total_cmp(&b.y)
+                .then_with(|| a.x.total_cmp(&b.x))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        for popout in popouts {
+            order.extend(popout.tabs.iter().copied());
+        }
+        order
     }
 
     pub fn contains_tab(&self, tab: TabId) -> bool {
@@ -1058,6 +1111,41 @@ mod tests {
 
     fn rect() -> Rect {
         Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 600.0))
+    }
+
+    #[test]
+    fn cycle_order_reads_grid_rows_then_popouts() {
+        let mut ws = Workspace::new();
+        ws.set_root_pane(1, 1);
+        ws.add_tab(1, 2, None); // pane 1 strip: [1, 2]
+        ws.split_pane(1, DropZone::Right, 2).unwrap();
+        ws.split_pane(1, DropZone::Bottom, 3).unwrap();
+        ws.add_tab(3, 3, None);
+        ws.split_pane(2, DropZone::Bottom, 4).unwrap();
+        ws.add_tab(2, 4, None);
+        ws.add_tab(4, 5, None);
+        // A horizontal root split of two vertical columns would put pane 3
+        // before pane 2 in tree order; comic order reads the top row first.
+        assert_eq!(ws.pane_reading_order(), vec![1, 2, 3, 4]);
+        ws.add_popout(Popout::new(
+            1,
+            vec![6, 7],
+            Some(6),
+            100.0,
+            50.0,
+            500.0,
+            300.0,
+        ));
+        ws.add_popout(Popout::new(2, vec![8], Some(8), 20.0, 10.0, 500.0, 300.0));
+        assert_eq!(ws.cycle_tab_order(), vec![1, 2, 4, 3, 5, 8, 6, 7]);
+
+        // The pop-out currently being painted is outside `ws.popouts`.
+        let extra = ws.remove_popout(1).unwrap();
+        assert_eq!(ws.cycle_tab_order(), vec![1, 2, 4, 3, 5, 8]);
+        assert_eq!(
+            ws.cycle_tab_order_with(Some(&extra)),
+            vec![1, 2, 4, 3, 5, 8, 6, 7]
+        );
     }
 
     #[test]

@@ -26,6 +26,10 @@ pub enum Icon {
     StickyNote,
     PenLine,
     X,
+    /// Close other tabs: keep one tab, close the rest.
+    CloseOthers,
+    /// Close all tabs: a grid of small crosses.
+    CloseAll,
     Trash,
     Check,
     Copy,
@@ -61,7 +65,7 @@ pub enum Icon {
 
 impl Icon {
     /// Total number of icons (keeps exhaustive matches honest in tests).
-    pub const COUNT: usize = 46;
+    pub const COUNT: usize = 48;
 }
 
 /// Paint a wider bookmark outline with a numeric count centered inside it
@@ -286,6 +290,20 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
         Icon::X => {
             seg(6.0, 6.0, 18.0, 18.0);
             seg(18.0, 6.0, 6.0, 18.0);
+        }
+        Icon::CloseOthers => {
+            // One surviving tab on the right, small crosses closing the others.
+            rounded_rect(12.5, 5.0, 20.0, 19.0, 2.0);
+            seg(4.0, 7.5, 9.2, 12.7);
+            seg(9.2, 7.5, 4.0, 12.7);
+            seg(4.0, 14.2, 9.2, 19.4);
+            seg(9.2, 14.2, 4.0, 19.4);
+        }
+        Icon::CloseAll => {
+            for (cx, cy) in [(7.5, 7.5), (16.5, 7.5), (7.5, 16.5), (16.5, 16.5)] {
+                seg(cx - 2.2, cy - 2.2, cx + 2.2, cy + 2.2);
+                seg(cx + 2.2, cy - 2.2, cx - 2.2, cy + 2.2);
+            }
         }
         Icon::Trash => {
             seg(4.0, 6.8, 20.0, 6.8);

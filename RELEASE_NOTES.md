@@ -1,7 +1,8 @@
 What's new in jpdf v1.0.4
 
 - Add a Chapters panel that reads embedded PDF outlines with nested bookmarks, active-chapter tracking and destination jumps
-- Add tab context menus with Close tab and Duplicate tab
+- Add tab context menus with Close tab, Close other tabs, Close all tabs and Duplicate tab
+- Add Ctrl+Tab and Ctrl+Shift+Tab to cycle tabs in layout reading order (top-left to bottom-right, wrapping at both ends, with related pop-out windows after main workspace tabs)
 - Open AI chat as a full-height right column, restore the exact layout when toggled and open new chats next to their source tab
 - Make tab operations undoable and redoable, restoring closed tabs with their view, tool, colours and completed attachments
 - Retry model loading when opening chats and load provider status at startup

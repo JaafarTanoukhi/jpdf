@@ -322,10 +322,22 @@ out (at least one tab always stays in the main window; a toast explains it).
 Dragging a pop-out tab outside its window docks it back, and
 closing a pop-out docks main tabs back while closing side tabs. Right-clicking a
 tab itself (never the page stage) opens a 190 px `popover_frame` context menu
-(`Popup::context_menu`, plain labels, icons): the crowned main tab offers only
-**Duplicate tab**; every other PDF tab offers **Close tab** above **Duplicate
-tab** (no divider between them); AI chat tabs offer only **Close tab**; the robot presentation tab
-has no menu (`tab_context_actions`). Duplicate inserts a copy right after the
+(`Popup::context_menu`, plain labels, icons): PDF side tabs and AI tabs offer
+**Close tab**, **Close other tabs** (when another closable tab is in the strip)
+and **Close all tabs** above **Duplicate tab** (PDF only), with no divider
+between them; the crowned main tab offers **Duplicate tab**, **Close other
+tabs** and **Close all tabs** but never Close tab; the robot presentation tab
+has no menu (`tab_context_actions` / `tab_menu_actions`). Close other tabs
+keeps the right-clicked tab and makes it active; bulk closes are scoped to the
+originating pane or pop-out tab strip, skip main/robot tabs, and undo as one
+step (`close_tabs_batch`, `PopoutAction::CloseTabs`). `Ctrl`+`Tab` /
+`Ctrl`+`Shift`+`Tab` cycle forward / backward with wrap-around through
+`Workspace::cycle_tab_order`: main panes in comic reading order (sorted by
+pane top then left from the normalized split layout, so grids read TL, TR, BL,
+BR), strip order within each pane, then related pop-out windows after the main
+workspace (top-left to bottom-right by window position, strip order), moving
+focus when crossing windows; selection changes are undoable and consume
+workspace-hidden editor shortcuts first. Duplicate inserts a copy right after the
 source in the same pane (or pop-out window), focuses it and copies the source
 view (page, zoom, layout, rotation, scroll direction, scroll position, tool,
 colours) over the same shared `Document`; the copy is always a regular closable
@@ -2049,4 +2061,5 @@ Keep the behaviour contract intact:
 If a shortcut is documented in README, it must be implemented in
 `JpdfApp::handle_shortcuts` (tool keys V/N/P, `C` AI chat, `W`/`A`/`S`/`D` and
 arrows/numpad arrows scroll, `Ctrl`+`Z`/`Ctrl`+`Y` undo/redo, `Ctrl`+`O`,
-`Ctrl`+`C`, `Ctrl`+`F` find, `F3`/`Shift`+`F3`, `Ctrl`+`0`, `Ctrl`+`+`/`-`, arrows, PageUp/PageDown, Home/End, F11, Esc).
+`Ctrl`+`C`, `Ctrl`+`F` find, `F3`/`Shift`+`F3`, `Ctrl`+`Tab`/`Ctrl`+`Shift`+`Tab`
+tab cycling, `Ctrl`+`0`, `Ctrl`+`+`/`-`, arrows, PageUp/PageDown, Home/End, F11, Esc).

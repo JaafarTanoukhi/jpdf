@@ -196,10 +196,13 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   documents/caches with the main window. The last tab left in the main window
   can't be popped out — at least one tab always stays in the main window.
   Right-click a tab for its small context menu (only on the tab itself, never on
-  the page): the crowned main tab offers only **Duplicate tab**, other PDF tabs
-  offer **Close tab** above **Duplicate tab** (no divider), and AI chat tabs offer only
-  **Close tab** (the AI presentation tab has no menu). Duplicate opens a copy
-  next to the source in the same pane or pop-out at the same page, zoom, layout,
+  the page): PDF side tabs and AI tabs offer **Close tab**, **Close other tabs**
+  (when another closable tab is in the strip) and **Close all tabs** above
+  **Duplicate tab** (PDF only); the crowned main tab offers Duplicate tab, Close
+  other tabs and Close all tabs but never Close tab, and the AI presentation tab
+  has no menu. Bulk closes affect only that pane or pop-out tab strip, skip the
+  unclosable main/robot tabs, and undo as one step. Duplicate opens a copy next
+  to the source in the same pane or pop-out at the same page, zoom, layout,
   rotation and scroll position, sharing the same in-memory document; the copy is
   always a regular closable side tab. Drag a pop-out tab outside its window (or
   close the window) to dock back.
@@ -523,6 +526,7 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 | Keys | Action |
 | --- | --- |
 | `Ctrl`+`O` | Open a PDF in a new tab |
+| `Ctrl`+`Tab` / `Ctrl`+`Shift`+`Tab` | Next / previous tab in layout reading order (top-left to bottom-right, wraps at both ends; related pop-out windows follow the main workspace tabs) |
 | `Ctrl`+`F` | Find in the focused tab (or visible tabs when no tab is focused); works in PDFs and AI chat tabs |
 | `Enter` / `Shift`+`Enter` / `F3` / `Shift`+`F3` | Next / previous find match (wraps around) |
 | `V` / `N` / `P` / `R` | Select / Note / Marker / Ask AI region tool |

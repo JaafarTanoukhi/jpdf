@@ -565,12 +565,23 @@ all-caps); concrete numerals for page counts.
   always remains in the main window; a toast explains it, and restored/remapped
   layouts bring one tab back to the main workspace).
   Right-clicking the tab itself (never the page stage) opens a 190 px context
-  menu (`popover_frame`, 28 px `menu_item` rows with icons): the crowned main tab
-  offers only Duplicate tab (no Close), other PDF tabs offer Close tab above
-  Duplicate tab with no divider, AI chat tabs offer only Close tab, and the robot
-  presentation tab has no menu. Duplicate copies the view (page, zoom, layout,
-  rotation, scroll position, tool) into a regular closable side tab right after
-  the source in the same pane/pop-out, over the same shared document.
+  menu (`popover_frame`, 28 px `menu_item` rows with icons): PDF side tabs and
+  AI tabs offer **Close tab**, **Close other tabs** (when another closable tab
+  exists in the strip) and **Close all tabs** above Duplicate tab (PDF only);
+  the crowned main tab never offers Close tab, though it can Close other tabs /
+  Close all tabs for the strip's closable tabs; the robot presentation tab has
+  no menu. Close other tabs keeps the right-clicked tab and makes it active;
+  both bulk actions affect only the originating pane or pop-out window, skip
+  the unclosable main/robot tabs, and undo as one step. Duplicate copies the
+  view (page, zoom, layout, rotation, scroll position, tool) into a regular
+  closable side tab right after the source in the same pane/pop-out, over the
+  same shared document. `Ctrl`+`Tab` / `Ctrl`+`Shift`+`Tab` step forward /
+  backward with wrap-around through every tab in comic reading order: main
+  panes sorted top-to-bottom then left-to-right from the split layout (a 2x2
+  grid reads TL, TR, BL, BR), tabs in each strip left-to-right, then related
+  pop-out windows after the main workspace (sorted top-left to bottom-right,
+  strip order inside each). Switching to a tab in another window focuses that
+  window; changes are undoable selection steps.
 - **Pop-out windows:** in-process `ViewportBuilder` immediate OS viewports
   sharing the same `Document`s/caches. Each has its own 32 px tab strip (no `+`),
   top bar (`TOPBAR_HEIGHT`, no wordmark or Marks drawer toggle; title, page
