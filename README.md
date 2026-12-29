@@ -100,8 +100,9 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   Light / Dark theme — light and dark "Charcoal"), Memory (page cache slider),
   **Updates** (check for updates), and on Windows a **Windows** group with
   *Default PDF app → Set as default* (opens Windows Default apps for jpdf). Reading also has
-  **Undo/Redo applies on** — a multi-pick of Marks, Zoom, Navigation, Layout and
-  Rotation (all on by default) shown as a compact dropdown of checkbox rows.
+  **Undo/Redo applies on** — a multi-pick of Marks, Zoom, Navigation, Layout,
+  Rotation and Tabs (all on by default) shown as a compact dropdown of checkbox
+  rows.
   **AI** has four rows — **Providers** (a quiet summary plus **Manage providers**,
   which opens the in-page **AI providers** subpage), **Default model** (model picker
   grouped by provider), **Default effort** (Auto or any effort level reported
@@ -234,8 +235,12 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 - **Undo/redo** buttons in the top bar (`Ctrl`+`Z`, `Ctrl`+`Y` / `Ctrl`+`Shift`+`Z`)
   cover marks, zoom (mouse-wheel/pinch zoom groups into one step without a
   timer), explicit page navigation and mark/bookmark jumps, layout (including
-  scroll direction), rotation and tab selection — all-tab actions undo on the
-  same tabs, and tab clicks undo in order. Plain scrolling isn't recorded.
+  scroll direction), rotation, tab selection, and workspace tab operations —
+  opening/closing/duplicating tabs, drag-moving/reordering/splitting tabs,
+  popping out/docking/reordering/duplicating tabs in pop-out windows, AI new
+  chat `+`, and the AI chat visibility toggle all restore the exact previous
+  layout/closed tabs (all-tab actions undo on the same tabs; tab clicks undo in
+  order). Plain scrolling isn't recorded.
 - **Reopens every book exactly where you left off** (page, zoom, layout, rotation,
   scroll direction)
 
@@ -336,9 +341,11 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   right on restore); AI tabs can still be split or popped out, and open
   tabs/conversations restore with the workspace. Pressing the rail `AI chat (C)`
   button or `C` again toggles all AI chat tabs (including pop-out chat windows):
-  they hide while keeping their state, and pressing again reopens the same tabs
-  as they were (not new drafts). Hidden tabs survive app restart with session
-  restore on. Connected providers and model lists load at startup, and opening a
+  they hide while keeping their state, and pressing again restores the exact
+  original layout and the same tabs as they were (not new drafts; never
+  regrouping panes into one dock). The tab-strip `+` on an AI tab opens the new
+  chat right next to that tab in its current pane/pop-out without moving the
+  source tab. Hidden tabs survive app restart with session restore on. Connected providers and model lists load at startup, and opening a
   chat or the model menu retries a failed/empty model fetch automatically.
   While an AI tab is active, the top bar shows the conversation title, undo/redo,
   AI text zoom (`− 100% +`, 60%–250%, `Ctrl`+`+`/`-`/`0`, `Ctrl`+wheel, persisted

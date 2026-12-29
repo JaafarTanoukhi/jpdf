@@ -516,18 +516,22 @@ all-caps); concrete numerals for page counts.
     pulses it, skipping tabs on other documents.
     Undo/redo is one chronological app-wide history (`src/history.rs`): shared
     mark edits, scoped view snapshots (the exact tabs an action changed; all-tab
-    actions undo on all those tabs), and tab/workspace selection changes
-    (active pane/tab, pop-out active tab and `zoom_focus`; always recorded).
-    Selecting a tab is undoable, so all-tab zoom → all-tab navigate → click a tab
-    → focused zoom undoes as focused zoom, tab selection, all-tab navigation,
-    all-tab zoom. Continuous wheel/pinch zoom and ribbon scrubbing coalesce
-    lazily without a timer (same tab set merges until another action, selection,
-    click, non-zoom scroll, key press or undo/redo closes the gesture). Simple
-    scrolling is not recorded. "Undo/Redo applies on" gates Marks, Zoom,
-    Navigation, Layout and Rotation (unchecked categories are not recorded and
-    their entries are pruned); adding/removing marks, drawer toggle and
-    fullscreen stay document/global actions on the active tab/window. Clicking
-    controls/settings keeps focus.
+    actions undo on all those tabs), workspace tab layout snapshots
+    (`HistoryEntry::Tabs`: opening/closing/duplicating tabs, drag move/reorder/
+    split, pop-out/dock, pop-out tab duplicate/reorder, AI new-chat `+` next to
+    its source tab, AI chat visibility toggle — restoring the exact previous
+    workspace/closed PDF+AI tabs one entry per user action), and tab/workspace
+    selection changes (active pane/tab, pop-out active tab and `zoom_focus`;
+    always recorded). Selecting a tab is undoable, so all-tab zoom → all-tab
+    navigate → click a tab → focused zoom undoes as focused zoom, tab selection,
+    all-tab navigation, all-tab zoom. Continuous wheel/pinch zoom and ribbon
+    scrubbing coalesce lazily without a timer (same tab set merges until another
+    action, selection, click, non-zoom scroll, key press or undo/redo closes the
+    gesture). Simple scrolling is not recorded. "Undo/Redo applies on" gates
+    Marks, Zoom, Navigation, Layout, Rotation and Tabs (unchecked categories are
+    not recorded and their entries are pruned); adding/removing marks, drawer
+    toggle and fullscreen stay document/global actions on the active tab/window.
+    Clicking controls/settings keeps focus.
   - Inactive tab: transparent, `muted` `ui` 12.5 title; hover wash `hover` +
     `ink`; dragged tab gets `pressed` wash. A floating `surface` ghost chip with
     a hairline and the title follows the pointer while dragging.
@@ -784,8 +788,8 @@ all-caps); concrete numerals for page counts.
     applies on** multi-pick button (caption "Choose which actions undo and redo
     restore.": 220×30 secondary-style button summarizing all/selected categories,
     opening a 224 px popover of 28 px `check_item` rows with 14 px radius-4
-    checkboxes on the right for Marks, Zoom, Navigation, Layout, Rotation — all
-    checked by default; rows toggle in place), Default zoom
+    checkboxes on the right for Marks, Zoom, Navigation, Layout, Rotation, Tabs —
+    all checked by default; rows toggle in place), Default zoom
     segmented (Fit width / Fit height / 100%; Fit height default), Default layout segmented (Scroll /
     Pages), Default scroll direction segmented (Vertical / Horizontal, default
     Vertical). Captions: "Jump to the last page you were reading.", "Restore zoom,
@@ -943,31 +947,31 @@ all-caps); concrete numerals for page counts.
 - **AI tab**: a workspace tab kind (per-pane 32 px tab strip, drag to
   reorder/move/split/pop out, closable, restored from `workspace.json` with its
   conversation id and per-tab `zoom`). Rail Chat and `C` toggle all AI chat tabs:
-  visible tabs (main dock and pop-out AI windows) hide while staying alive, and
-  toggling again restores the same tabs (dock order/active tab/width, pop-out
-  bounds/slots) rather than creating new ones; with none open they open a fresh
-  draft chat. Hidden tabs are saved as `hidden_ai` in `workspace.json` and stay
-  hidden after restart until toggled back; closing the last main PDF tab discards
-  them. Selection-bar "Ask AI" and the Ask-region tool restore hidden tabs, open a
-  fresh chat and send the crop/prompt. AI tabs open in a single full-height docked AI
-  column spanning the far right edge of the main workspace: an existing
-  right-edge AI-only column is reused, otherwise the whole layout is wrapped in a
-  horizontal split with the old workspace on the left and the AI pane on the far
-  right (never the active pane when another pane sits further right, and never
-  nested inside a vertical sub-split/row). The dock keeps the width of an
-  existing AI-only pane being relocated or takes half of the rightmost pane's
-  width when created fresh, AI tabs in other AI-only panes move into the dock,
-  and an existing AI tab sharing a pane with PDF tabs moves into the right dock.
-  Restored lists normalize the same way (old middle, bottom-row or mixed layouts
-  dock right full-height and the active AI tab stays active; pop-out AI tabs stay
-  in their windows). The pane tab-strip `+` on an AI-active main-workspace pane
-  first docks the source tab and inserts the new tab after it in the dock; in a
-  pop-out it starts a fresh unsaved draft conversation in a new AI tab right
-  after the source tab in that window (new conversation/session ids, default
-  model/effort, empty history/composer; tooltip "Start a new chat"); PDF-active
-  panes keep the Open PDF in new tab picker and pop-out AI strips hide `+`. There
-  is no new-chat `+` near the model or composer. AI pop-out windows use only the 32 px
-  tab strip, chat and composer (Ctrl+wheel zooms the transcript).
+  visible tabs (wherever their panes sit and in any pop-out AI windows) hide
+  while staying alive, and toggling again restores the exact original layout
+  (splits, panes, ratios, tab order, active pane/tab/`zoom_focus`, pop-out
+  windows/bounds/slots) and the same tabs rather than creating new ones or
+  regrouping into one dock; with none open they open a fresh draft chat. Hidden
+  tabs are saved as `hidden_ai` in `workspace.json` (full original + stripped
+  workspaces) and stay hidden after restart until toggled back; closing the last
+  main PDF tab discards them. Selection-bar "Ask AI" and the Ask-region tool
+  restore hidden tabs, open a fresh chat and send the crop/prompt. New AI chats
+  open in a single full-height docked AI column spanning the far right edge of
+  the main workspace: an existing right-edge AI-only column is reused, otherwise
+  the whole layout is wrapped in a horizontal split with the old workspace on
+  the left and the AI pane on the far right (never the active pane when another
+  pane sits further right, and never nested inside a vertical sub-split/row).
+  The dock takes half of the rightmost pane's width when created fresh (or keeps
+  a relocated AI-only pane's width). Once open, AI tabs can be freely dragged/
+  split/moved anywhere and restored workspaces preserve that exact layout (no
+  automatic re-docking). The pane tab-strip `+` on an AI tab starts a fresh
+  unsaved draft conversation in a new AI tab right after the source tab in its
+  current pane (or pop-out) without moving/re-docking the source tab (new
+  conversation/session ids, default model/effort, empty history/composer;
+  tooltip "Start a new chat"); PDF-active panes keep the Open PDF in new tab
+  picker and pop-out AI strips hide `+`. There is no new-chat `+` near the model
+  or composer. AI pop-out windows use only the 32 px tab strip, chat and composer
+  (Ctrl+wheel zooms the transcript).
   When the active pane's active tab is an AI tab, the main window shows AI chrome
   at the same plane sizes: 48 px top bar with wordmark, conversation title,
   app-wide undo/redo, a 108 px `− 100% +` transcript zoom cluster (60%–250% in

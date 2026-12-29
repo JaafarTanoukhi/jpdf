@@ -22,15 +22,17 @@ pub enum UndoCategory {
     Navigation,
     Layout,
     Rotation,
+    Tabs,
 }
 
 impl UndoCategory {
-    pub const ALL: [UndoCategory; 5] = [
+    pub const ALL: [UndoCategory; 6] = [
         UndoCategory::Marks,
         UndoCategory::Zoom,
         UndoCategory::Navigation,
         UndoCategory::Layout,
         UndoCategory::Rotation,
+        UndoCategory::Tabs,
     ];
 
     pub fn label(self) -> &'static str {
@@ -40,8 +42,13 @@ impl UndoCategory {
             UndoCategory::Navigation => "Navigation",
             UndoCategory::Layout => "Layout",
             UndoCategory::Rotation => "Rotation",
+            UndoCategory::Tabs => "Tabs",
         }
     }
+}
+
+fn undo_category_default_enabled() -> bool {
+    true
 }
 
 /// Persisted "Undo/Redo applies on" multi-pick. All categories are on by
@@ -54,6 +61,8 @@ pub struct UndoCategories {
     pub navigation: bool,
     pub layout: bool,
     pub rotation: bool,
+    #[serde(default = "undo_category_default_enabled")]
+    pub tabs: bool,
 }
 
 impl Default for UndoCategories {
@@ -64,6 +73,7 @@ impl Default for UndoCategories {
             navigation: true,
             layout: true,
             rotation: true,
+            tabs: true,
         }
     }
 }
@@ -76,6 +86,7 @@ impl UndoCategories {
             UndoCategory::Navigation => self.navigation,
             UndoCategory::Layout => self.layout,
             UndoCategory::Rotation => self.rotation,
+            UndoCategory::Tabs => self.tabs,
         }
     }
 
@@ -86,6 +97,7 @@ impl UndoCategories {
             UndoCategory::Navigation => self.navigation = on,
             UndoCategory::Layout => self.layout = on,
             UndoCategory::Rotation => self.rotation = on,
+            UndoCategory::Tabs => self.tabs = on,
         }
     }
 
@@ -101,7 +113,7 @@ impl UndoCategories {
     pub fn summary(&self) -> String {
         match self.enabled_count() {
             0 => "None".to_string(),
-            5 => "All actions".to_string(),
+            n if n == UndoCategory::ALL.len() => "All actions".to_string(),
             _ => UndoCategory::ALL
                 .iter()
                 .filter(|c| self.enabled(**c))
@@ -258,6 +270,13 @@ pub enum HistoryEntry {
         before: SelectionSnapshot,
         after: SelectionSnapshot,
     },
+    /// Workspace tab layout/membership change (open, close, move, split,
+    /// duplicate, pop-out, AI chat visibility toggle). Snapshots hold the
+    /// layout and enough tab metadata to recreate closed tabs on undo/redo.
+    Tabs {
+        before: Box<crate::app::TabsHistoryState>,
+        after: Box<crate::app::TabsHistoryState>,
+    },
 }
 
 impl HistoryEntry {
@@ -272,6 +291,7 @@ impl HistoryEntry {
             HistoryEntry::Marks { .. } => categories.marks,
             HistoryEntry::View { category, .. } => categories.enabled(*category),
             HistoryEntry::Selection { .. } => true,
+            HistoryEntry::Tabs { .. } => categories.tabs,
         }
     }
 }
@@ -396,6 +416,30 @@ impl History {
             return;
         }
         self.push_new(HistoryEntry::Selection { before, after });
+    }
+
+    /// Record a workspace tab layout/membership change when the Tabs category
+    /// is enabled.
+    pub fn record_tabs(
+        &mut self,
+        before: crate::app::TabsHistoryState,
+        after: crate::app::TabsHistoryState,
+    ) {
+        if before.structurally_equal(&after) {
+            return;
+        }
+        if !self.categories.tabs {
+            self.close_pending();
+            return;
+        }
+        self.push_new(HistoryEntry::Tabs {
+            before: Box::new(before),
+            after: Box::new(after),
+        });
+    }
+
+    pub(crate) fn tabs_enabled(&self) -> bool {
+        self.categories.tabs
     }
 
     pub fn pop_undo(&mut self) -> Option<HistoryEntry> {

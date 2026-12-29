@@ -337,9 +337,23 @@ are skipped.
 Undo/redo is one chronological app-wide history (`src/history.rs`,
 `HistoryEntry`): shared mark edits (routed from `Document`), scoped view
 snapshots (`ViewSnapshot`: page, zoom, scroll/anchor, layout, rotation, scroll
-direction, focus mark) for the exact tabs an action affected, and tab/workspace selection
-changes (active pane/tab + `zoom_focus`, always recorded so scoped sequences
-replay in order). Undo/redo in the active tab/window walks this stack; an
+direction, focus mark) for the exact tabs an action affected, workspace tab
+layout snapshots (`HistoryEntry::Tabs`, `TabsHistoryState`), and tab/workspace
+selection changes (active pane/tab + `zoom_focus`, always recorded so scoped
+sequences replay in order). `with_tab_history` captures one Tabs entry around
+every structural tab operation — opening/replacing a book workspace, opening a
+PDF in a new tab, closing, duplicating, dragging/moving/reordering/splitting
+tabs, popping out, docking, closing/docking pop-outs, pop-out tab duplicate/
+reorder, AI new-chat `+` (inserted next to the source tab in its pane), opening
+an AI chat/conversation tab, and the rail/Chat AI-tabs toggle. The entry stores
+the workspace layout, hidden-AI state, main tab, focus, per-PDF restore
+metadata (path, view config, `ViewSnapshot`, writer flag) and per-AI-tab state
+(history, composer text/attachments, errors, title/model/effort); undo/redo
+restores the layout and recreates any closed PDF (re-probing/reusing the shared
+`Document`) or AI tab while closing tabs absent from the target state. Nested
+tab mutations merge into the outer entry (one undo step per user action);
+rebuilding a doc's main/writer flags and pop-out OS window close/reopen are
+handled on apply. Undo/redo in the active tab/window walks this stack; an
 all-tab action is undone on the same set of tabs, a single-tab action on that
 tab; changing tabs is itself undoable (e.g. all-tab zoom → all-tab navigate →
 click tab → focused zoom undoes as: focused zoom, tab selection, all-tab
@@ -349,8 +363,9 @@ merge into one step until another action, selection, click, non-zoom scroll,
 key press or undo/redo closes the gesture. Simple scrolling is not recorded;
 explicit page navigation/mark jumps/zoom/layout/rotation/mark edits are. The
 Settings "Undo/Redo applies on" multi-pick (Marks, Zoom, Navigation, Layout,
-Rotation; all on by default) gates both recording and pruning/undo of those
-categories; tab selection stays always recorded. Other document/shared actions
+Rotation, Tabs; all on by default, older settings missing the Tabs field load
+it as on) gates both recording and pruning/undo of those categories; tab
+selection stays always recorded. Other document/shared actions
 (adding bookmarks/marks, drawer toggle, fullscreen) still act on the active
 tab/document. Open
 tabs/splits/active pane/pop-outs are saved to `workspace.json` while "Remember
@@ -447,10 +462,14 @@ also replaces empty or stale tab models once a list arrives.
 AI is a workspace tab kind (`ai_tabs`, same tab strip/splits/pop-outs/workspace
 restore; saved as `ai_tabs` with per-tab `zoom` in `workspace.json`, no main-tab
 crown): the rail `Chat` "AI chat (C)" button and `C` toggle all AI chat tabs.
-With AI tabs visible they hide every AI tab (the main right dock and any
+With AI tabs visible they hide every AI tab (wherever its pane sits and in any
 pop-out AI windows) while the tabs stay alive in `ai_tabs` (running turns
-continue); pressing again restores them exactly as they were (same tab ids,
-conversation state, dock order/active tab/width, pop-out bounds and slots).
+continue); pressing again restores the exact original layout (same splits,
+panes, ratios, tab order and active pane/tab/`zoom_focus`, plus pop-out
+windows/bounds/slots) rather than regrouping into one dock. Hidden state
+(`HiddenAiTabs`) stores the full `original` and `stripped` workspaces; if the
+workspace changed while hidden, live non-AI tabs are merged back into the
+original layout.
 With no AI tabs open, the button/`C` opens a fresh draft conversation for the
 book (new draft conversation id, session id and empty history — never another
 conversation's context). Hidden AI tabs are saved in `workspace.json`
@@ -462,32 +481,29 @@ reopened explicitly from the Clock Conversations popover; its bottom "New chat"
 row starts a fresh draft in the same tab like switching history rows (closes the
 popover, focuses the composer, keeps the tab/pane/split and refuses with a toast
 while a response is running). The tab-strip
-`+` on an AI-active pane opens a fresh unsaved draft conversation in a new AI
-tab right after the source tab in the same pane (new conversation/session id,
-default model/effort, empty history/composer; tooltip "Start a new chat"), not
-a duplicate. Only restored duplicate saved tabs share a conversation id.
-Opening via those AI tools puts the AI tab in a single **full-height AI chat
-dock spanning the far right edge** of the main workspace (never the active PDF
-pane, never between PDF panes, and never only inside one row/column of a nested
-split): `ensure_ai_right_dock_pane` reuses an existing right-edge AI-only column
-(a leaf reached by following only `second` children through horizontal splits),
+`+` on an AI tab opens a fresh unsaved draft conversation in a new AI tab
+right after the source tab in the source tab's current pane (or pop-out), never
+moving/re-docking the source tab (new conversation/session id, default
+model/effort, empty history/composer; tooltip "Start a new chat"), not a
+duplicate. Only restored duplicate saved tabs share a conversation id.
+Opening a new AI chat via the rail/`C` (when none open), selection-bar "Ask AI"
+or Ask tool puts the AI tab in a single **full-height AI chat dock spanning the
+far right edge** of the main workspace (never the active PDF pane, never between
+PDF panes, and never only inside one row/column of a nested split):
+`ensure_ai_right_dock_pane` reuses an existing right-edge AI-only column (a leaf
+reached by following only `second` children through horizontal splits),
 otherwise wraps the whole layout (`Workspace::wrap_root_with_right_pane`: new
 horizontal root split with the entire old workspace as `first`) into a fresh
-pane from `next_pane_id`. The relocated/new dock keeps the width of an existing
-AI-only pane being moved (unless it spans nearly the full width) or takes half
-of the rightmost pane's width (`Workspace::pane_width_fraction`) when created
-fresh, so the dock spans full height at roughly the same width. AI tabs from any
-other AI-only pane move into the dock so those panes collapse. An existing AI
-tab sharing a pane with PDF tabs or sitting in a nested/vertical sub-split moves
-into the right dock (`ai_ensure_tab_in_own_pane`); the pane tab-strip `+` on a
-main-workspace AI tab also docks the source first and inserts the new tab after
-it in the dock. Restored workspaces are normalized through
-`normalize_ai_dock_in_workspace` so old middle-AI-pane, bottom-row or mixed
-layouts become a full-height right column without losing the active tab
-(pop-out AI tabs stay in their pop-out windows). PDF-active panes keep the Open
-PDF in new tab picker, and pop-out AI strips hide `+`. There is no new-chat `+` near the model or in the composer; New chat
-lives at the bottom of the conversations popover and the tab-strip `+` on an AI
-pane. AI pop-out windows have only the 32 px tab strip, chat and composer.
+pane from `next_pane_id`. The new dock keeps the width of an existing AI-only
+pane being moved (unless it spans nearly the full width) or takes half of the
+rightmost pane's width (`Workspace::pane_width_fraction`) when created fresh.
+After opening, users can freely drag/split/move AI tabs and panes; restored
+workspaces preserve that layout exactly (no automatic normalization on
+restore), and existing conversation tabs are activated where they live.
+PDF-active panes keep the Open PDF in new tab picker, and pop-out AI strips hide
+`+`. There is no new-chat `+` near the model or in the composer; New chat lives
+at the bottom of the conversations popover and the tab-strip `+` on an AI pane.
+AI pop-out windows have only the 32 px tab strip, chat and composer.
 
 When the active pane's active tab is an AI tab, the main window shows AI chrome
 at the same plane sizes: 48 px top bar with wordmark, conversation title,
@@ -1131,7 +1147,7 @@ the same PDF in multiple windows and adding an AI assistant tab beside Marks sta
 | `src/ai_workflow_ui.rs` | `@presentation` and `@quiz` transcript cards (presentation Previous/Next/Done/Replay card, permanent Start quiz setup card, interactive quiz attempt card with inline Markdown/math option rows, instant local MC grading, Skip, Try again / Show answer / per-choice review, Previous/Next/Finish quiz, collapsed one-row finished summary + View Attempt/Hide attempt review, robot+academic-cap loading animation) plus `QuizInputDraft`. |
 | `src/ai_ui.rs` | AI transcript parser (`parse_history`, attached-file chips, workflow cards, hidden turns, consumed steer reordering above one work run, visual image entries resolved from tool outputs, DSML stripping), Markdown hierarchy + LaTeX renderer (H1 24/H2 20/H3 16.5/H4 14.5/H5-H6 13 vs 13 body, nested emphasis/links/lists/quotes/tables/code wells, `jpdf-visual` fence dispatch, centered math/wrap-anywhere, clickable Markdown links with glyph hit-testing, URL tooltip and `shell::open_web_url`), plain-text wrapper for user answers, image decode (PNG/JPEG/WebP/GIF via `image` crate) + bounded LRU thumbnail texture cache, model picker row, tool-name formatting. |
 | `src/find.rs` | Browser-style find: floating find bar UI, global find state (focused tab or visible tabs when unfocused), PDF text corpus/match tracking, AI visible-message matching, PDF/AI highlight helpers, matcher utilities and tests. |
-| `src/history.rs` | Unified app undo/redo timeline: `HistoryEntry` (shared mark edits, scoped `ViewChange`s with `ViewSnapshot`s, `SelectionSnapshot` for active pane/tab/pop-out + `zoom_focus`), lazy coalescing (`close_pending`), `UndoCategories` ("Undo/Redo applies on") and pruning. |
+| `src/history.rs` | Unified app undo/redo timeline: `HistoryEntry` (shared mark edits, scoped `ViewChange`s with `ViewSnapshot`s, `SelectionSnapshot` for active pane/tab/pop-out + `zoom_focus`, and `Tabs` entries wrapping `TabsHistoryState` workspace/layout snapshots), lazy coalescing (`close_pending`), `UndoCategories` ("Undo/Redo applies on", including Tabs) and pruning. |
 | `src/viewer.rs` | One view: stage painting, layout/anchor math, scroll engine, preview lookup, selection, markup tools, note popover, selection bar, scrollbars, per-view requests. |
 | `src/document.rs` | Shared per-PDF `Document` (`Rc<RefCell<Document>>`): book info, normalized marks, shared mark history routed into the app timeline via `attach_history`, shared page texture LRU, text-layer cache, failed-page sets, save state and dirty pages; unions desired render/text sets across views. |
 | `src/workspace.rs` | UI-independent workspace model: recursive split tree (`LayoutNode`), panes/tab strips, active pane/tab, drop-zone hit testing, divider layout and ratio clamping, pop-out descriptors, pane rect layout, serde round-trip and tests. |
@@ -1552,10 +1568,10 @@ on a per-row shelf baseline; settings column max 680 px, row height 60 px.
   hairline, 4 px radius, hover wash, `ui_medium` 12.5 summarized selection —
   "All actions" / "None" / comma-separated labels, truncated; 13 px
   `ChevronDown` right) opening a 224 px `popover_frame` menu of 28 px
-  `check_item` rows (Marks, Zoom, Navigation, Layout, Rotation) with a 14 px
+  `check_item` rows (Marks, Zoom, Navigation, Layout, Rotation, Tabs) with a 14 px
   4 px-radius checkbox on the right (accent fill + white `Check` when on,
   `surface_alt` + hairline when off). Rows toggle in place without closing the
-  popover (outside click/Esc closes); all five are on by default. Disabling a
+  popover (outside click/Esc closes); all six are on by default. Disabling a
   category prunes its undo/redo entries and stops recording it; tab selection
   stays always recorded.
   Every provider panel ends with a `Models` `setting_row` using the same 220×30
