@@ -1606,10 +1606,12 @@ pub fn normalize_path(path: &Path) -> String {
     text
 }
 
-/// Normalize a path without resolving it on disk. Use for the source side of a
-/// move or rename that already happened: on Windows a case-only rename leaves
-/// the old spelling resolvable, so canonicalize would return the new casing
-/// instead of the stored old key.
+/// Normalize a path while preserving the leaf name's casing. Use for the
+/// source side of a move or rename that already happened: on Windows a
+/// case-only rename leaves the old spelling resolvable, so canonicalizing the
+/// full path would return the new casing instead of the stored old key. The
+/// parent directory still resolves through `canonicalize` so short (8.3) and
+/// non-canonical directory spellings match stored keys.
 pub fn normalize_lexical_path(path: &Path) -> String {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -1618,7 +1620,15 @@ pub fn normalize_lexical_path(path: &Path) -> String {
             .map(|cwd| cwd.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
     };
-    let text = absolute.to_string_lossy().into_owned();
+    let resolved = match (absolute.parent(), absolute.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            std::fs::canonicalize(parent)
+                .map(|parent| parent.join(name))
+                .unwrap_or_else(|_| absolute.clone())
+        }
+        _ => absolute,
+    };
+    let text = resolved.to_string_lossy().into_owned();
     if let Some(stripped) = text.strip_prefix(r"\\?\")
         && stripped.as_bytes().get(1) == Some(&b':')
     {
@@ -2359,6 +2369,27 @@ mod tests {
             normalize_lexical_path(Path::new(r"\\?\C:\Books\Book.pdf")),
             r"C:\Books\Book.pdf"
         );
+    }
+
+    #[test]
+    fn normalize_lexical_path_resolves_parent_and_keeps_leaf_case() {
+        let dir = std::env::temp_dir().join(format!(
+            "jpdf-lexical-test-{}-{}",
+            std::process::id(),
+            crate::ai::util::now_unix_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Book-Case.pdf");
+        std::fs::write(&file, b"x").unwrap();
+        let lexical = normalize_lexical_path(&file);
+        assert!(lexical.ends_with("Book-Case.pdf"));
+        assert_eq!(
+            Path::new(&lexical)
+                .parent()
+                .map(|parent| parent.to_string_lossy().into_owned()),
+            Some(normalize_path(&dir))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

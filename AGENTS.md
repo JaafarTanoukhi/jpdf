@@ -102,7 +102,7 @@ checkout.
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo check --all-targets          # must finish with 0 warnings
-cargo test -- --test-threads=1     # 367 tests: 347 lib + 1 binary + 8 engine + 8 perf + 3 real books
+cargo test -- --test-threads=1     # 368 tests: 348 lib + 1 binary + 8 engine + 8 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 8 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
