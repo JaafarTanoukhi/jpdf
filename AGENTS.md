@@ -102,7 +102,7 @@ checkout.
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo check --all-targets          # must finish with 0 warnings
-cargo test -- --test-threads=1     # 254 tests: 238 lib + 7 engine + 6 perf + 3 real books
+cargo test -- --test-threads=1     # 327 tests: 308 lib + 8 engine + 8 perf + 3 real books
 python -m unittest discover -s tests -p "test_*.py" -v   # 8 release-script tests
 cargo build --release --bin jpdf --bin jpdf-cli
 ```
@@ -379,34 +379,43 @@ shared by all tabs/panes/pop-out windows showing it; opening the same PDF again
 reuses it without re-reading or re-parsing.
 
 - **Chapters (document outline):** `engine::outline::parse_outline` reads the PDF
-  `/Outlines` tree during `engine::probe` (resolving `/Dest`, `/A /D` GoTo
-  actions and named destinations; `/XYZ`, `/FitH`, `/FitBH`, `/FitR` give an
+  `/Outlines` tree (resolving `/Dest`, `/A /D` GoTo actions and named
+  destinations in one batched pass over `/Dests` and the `/Names /Dests` tree;
+  other action kinds are ignored; `/XYZ`, `/FitH`, `/FitBH`, `/FitR` give an
   optional normalized top position on unrotated pages) into a flat pre-order
   list of `OutlineEntry { title, depth, page (0-based), top, parent,
   has_children }` stored on `DocumentInfo.outline` (max 5000 entries, depth 24;
-  the AI `get_outline` tool reuses the same parser and caps its text at 300
-  lines). When the displayed PDF has a non-empty outline, the left rail shows a
-  `List` "Show chapters"/"Hide chapters" button above Select (active = rail
-  active state) that toggles a flat 280 px `CHAPTERS_WIDTH` left panel between
-  the rail and the stage (main window `chapters_open` + `chapters_expanded`, and
-  per pop-out in `PopoutUi`). The panel mirrors the Marks drawer header ("Chapters",
-  19 px `ui_medium`, close X tooltip "Close chapters", 52 px + hairline), auto-closes
-  when the displayed PDF has no outline, and renders a vertical scrolling tree of
-  28 px rows: 6 px inset hover/accent tiles, 14 px indent per depth (capped at 10),
-  a 18 px ChevronRight/ChevronDown twisty for parents, `ui` 12.5 titles truncated
-  with a hover tooltip, right-aligned muted page numbers, and the active entry on
-  `accent_soft` + `accent_text` `ui_medium`. Entries without a destination are
-  muted and only expand/collapse parents. Default expansion reveals only the
-  current entry's ancestor path once per document (then remembered); the current
-  entry comes from `outline::active_entry(outline, page, page_y)` using
+  the AI `get_outline` tool reuses the same parser with a 300-entry limit).
+  `engine::probe` performs the full synchronous parse (CLI/tests); the app open
+  path uses `engine::probe_open`, which only checks `/Outlines` presence
+  (`DocumentInfo.has_outline`) and parses entries on a background thread via
+  `parse_outline_bytes`, attaching the result when it arrives so opening a PDF
+  never waits on chapters. When the displayed PDF has an outline, the left rail
+  shows a `List` "Show chapters"/"Hide chapters" button above Select (active =
+  rail active state) that toggles a flat 280 px `CHAPTERS_WIDTH` left panel
+  between the rail and the stage (main window `chapters_open` +
+  `chapters_expanded`, and per pop-out in `PopoutUi`). The panel mirrors the
+  Marks drawer header ("Chapters", 19 px `ui_medium`, close X tooltip "Close
+  chapters", 52 px + hairline), auto-closes when the displayed PDF has no
+  outline, and renders a virtualized vertical scrolling tree of 28 px rows
+  (`ScrollArea::show_rows`, cached visible-index list rebuilt only when
+  expansion or the outline changes): 6 px inset hover/accent tiles, 14 px indent
+  per depth (capped at 10), a 18 px ChevronRight/ChevronDown twisty for parents,
+  `ui` 12.5 titles truncated with a hover tooltip, right-aligned muted page
+  numbers, and the active entry on `accent_soft` + `accent_text` `ui_medium`.
+  Entries without a destination are muted; parents without one still
+  expand/collapse. Default expansion reveals only the current entry's ancestor
+  path once per document path per window (then remembered, reset when the
+  document's last tab closes); the current entry comes from
+  `outline::active_entry(outline, page, page_y)` using
   `Viewer::outline_position()` (page at the viewport top + natural y fraction),
   so lower same-page destinations activate as the reader scrolls past them.
   Clicking a navigable entry dispatches `ViewerAction::GoToDestination { page, y }`
   through the normal navigation scope/history (focused tab alone; unfocused every
   open tab of the document including pop-outs; undoable Navigation) and
   `Viewer::go_to_destination` jumps to the page and optional top offset
-  (`pending_outline_jump`); other page navigation and layout/orientation changes
-  clear the pending offset.
+  (`pending_outline_jump`, mapped through 90°/270° viewer rotation); other page
+  navigation and layout/orientation changes clear the pending offset.
 - **Find (`Ctrl`+`F`):** a browser-style find bar centered at the top of the
   workspace. It is global across tabs and applies the query only to the focused
   tab; when no tab is focused it applies to the visible tabs like zoom focus.

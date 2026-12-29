@@ -5147,7 +5147,7 @@ mod tests {
             })
             .expect("visual image entry");
         assert_eq!(image.0.media_type, "image/png");
-        assert_eq!(image.0.base64, "iVBORw0KGgo=");
+        assert_eq!(image.0.base64.as_ref(), "iVBORw0KGgo=");
         assert_eq!(image.1.as_deref(), Some("A figure"));
         assert_eq!(image.2.as_deref(), Some("Page 4"));
         assert!(entries.iter().any(|entry| {

@@ -49,7 +49,11 @@ impl PageInfo {
 pub struct DocumentInfo {
     pub pages: Vec<PageInfo>,
     /// Flattened document outline (chapters / bookmarks), in reading order.
+    /// Empty while an outline parse is still pending (see [`probe_open`]).
     pub outline: Vec<OutlineEntry>,
+    /// Whether the PDF has an `/Outlines` tree with a first entry, known
+    /// immediately from [`probe_open`] even before entries are parsed.
+    pub has_outline: bool,
 }
 
 impl DocumentInfo {
@@ -58,11 +62,8 @@ impl DocumentInfo {
     }
 }
 
-/// Validate PDF bytes and read the dimensions of every page.
-pub fn probe(bytes: &Arc<Vec<u8>>) -> Result<DocumentInfo, String> {
-    let pdf =
-        Pdf::new(bytes.clone()).map_err(|err| format!("This PDF couldn't be opened ({err})."))?;
-    let mut pages = Vec::new();
+fn collect_pages(pdf: &Pdf) -> Result<Vec<PageInfo>, String> {
+    let mut pages = Vec::with_capacity(pdf.pages().len());
     for page in pdf.pages().iter() {
         let (width, height) = page.render_dimensions();
         pages.push(PageInfo {
@@ -81,8 +82,44 @@ pub fn probe(bytes: &Arc<Vec<u8>>) -> Result<DocumentInfo, String> {
     if pages.is_empty() {
         return Err("This PDF has no pages.".to_string());
     }
+    Ok(pages)
+}
+
+/// Validate PDF bytes, read every page size and parse the document outline.
+pub fn probe(bytes: &Arc<Vec<u8>>) -> Result<DocumentInfo, String> {
+    let pdf =
+        Pdf::new(bytes.clone()).map_err(|err| format!("This PDF couldn't be opened ({err})."))?;
+    let pages = collect_pages(&pdf)?;
     let outline = outline::parse_outline(&pdf);
-    Ok(DocumentInfo { pages, outline })
+    let has_outline = !outline.is_empty();
+    Ok(DocumentInfo {
+        pages,
+        outline,
+        has_outline,
+    })
+}
+
+/// Open-path probe: reads page sizes and only checks whether an outline is
+/// present, leaving outline entry parsing to [`parse_outline_bytes`] on a
+/// background thread so PDF opening never waits on chapters extraction.
+pub fn probe_open(bytes: &Arc<Vec<u8>>) -> Result<DocumentInfo, String> {
+    let pdf =
+        Pdf::new(bytes.clone()).map_err(|err| format!("This PDF couldn't be opened ({err})."))?;
+    let pages = collect_pages(&pdf)?;
+    let has_outline = outline::has_outline(&pdf);
+    Ok(DocumentInfo {
+        pages,
+        outline: Vec::new(),
+        has_outline,
+    })
+}
+
+/// Parse the outline of `bytes` from a fresh PDF handle (background worker for
+/// [`probe_open`] results).
+pub fn parse_outline_bytes(bytes: &Arc<Vec<u8>>) -> Vec<OutlineEntry> {
+    Pdf::new(bytes.clone())
+        .map(|pdf| outline::parse_outline(&pdf))
+        .unwrap_or_default()
 }
 
 /// Round a physical scale (pixels per PDF point) to 0.5% steps so small zoom

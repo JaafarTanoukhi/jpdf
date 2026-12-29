@@ -11,7 +11,7 @@
 use hayro::hayro_interpret::{InterpreterSettings, hayro_syntax::Pdf};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
-use jpdf::engine::{probe, render_target};
+use jpdf::engine::{probe_open, render_target};
 use std::io::BufWriter;
 use std::sync::Arc;
 use std::time::Instant;
@@ -38,7 +38,7 @@ fn open(path: &str) -> (Arc<Vec<u8>>, jpdf::engine::DocumentInfo) {
         std::process::exit(1);
     }));
     let started = Instant::now();
-    let info = probe(&bytes).unwrap_or_else(|e| {
+    let info = probe_open(&bytes).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
     });

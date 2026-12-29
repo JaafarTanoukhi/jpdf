@@ -1235,13 +1235,12 @@ fn job_outline(cache: &mut WorkerCache, path: &str) -> ToolReply {
         return ToolReply::error(message);
     }
     let pdf = cache.pdf.as_ref().expect("cached PDF");
-    let entries = crate::engine::outline::parse_outline(pdf);
+    let entries = crate::engine::outline::parse_outline_limited(pdf, MAX_OUTLINE_ENTRIES);
     if entries.is_empty() {
         return ToolReply::text("This document has no outline.".to_string());
     }
     let lines: Vec<String> = entries
         .iter()
-        .take(MAX_OUTLINE_ENTRIES)
         .map(|entry| {
             let indent = "  ".repeat(entry.depth.min(8));
             match entry.page {

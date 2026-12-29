@@ -377,10 +377,11 @@ all-caps); concrete numerals for page counts.
   ChevronRight/ChevronDown twisty for parents, single-line truncated `ui` 12.5
   titles with hover tooltip and right-aligned muted 11 px page numbers; the
   active entry uses `accent_soft` + `accent_text` `ui_medium`; entries without a
-  destination are muted. Clicking an entry jumps every open view of the document
-  to its page and optional destination top; entries without a destination only
-  toggle parents. Expansion is remembered per document path per window, defaulting
-  to the path of the current entry on first open.
+  destination are muted. Clicking a navigable entry follows navigation focus (the
+  focused tab alone, otherwise every open view of the document, including
+  pop-outs) to its page and optional destination top; entries without a
+  destination only toggle parents. Expansion is remembered per document path per
+  window, defaulting to the path of the current entry on first open.
 - **Marks drawer**: header "Marks" (`ui_medium` 19 px) + close (no subtitle);
   By mark / By page segmented toggle (Bound to Settings → Marks → Group marks
   by, default By mark). By page groups marks under `Page N` with a trailing

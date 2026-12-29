@@ -2,6 +2,7 @@
 //! Provider-specific authentication, endpoints and tool placement stay in the
 //! provider modules; request/response shapes and SSE parsing live here.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -20,11 +21,27 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 const USER_AGENT: &str = concat!("jpdf/", env!("CARGO_PKG_VERSION"));
 const STREAM_STOP: &str = "__jpdf_stream_stop__";
 
+/// Shared string serde helper so payload clones (undo/history snapshots,
+/// workflow copies) stay O(1) instead of duplicating large base64/text data.
+mod arc_str {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer>(value: &Arc<str>, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(value)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<str>, D::Error> {
+        String::deserialize(deserializer).map(Arc::from)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImageAttachment {
     pub name: String,
     pub media_type: String,
-    pub base64: String,
+    #[serde(with = "arc_str")]
+    pub base64: Arc<str>,
     /// Stable content hash computed once so texture lookup never hashes the
     /// base64 payload again.
     pub hash: u64,
@@ -44,7 +61,7 @@ impl ImageAttachment {
         base64: impl Into<String>,
     ) -> Self {
         let media_type = media_type.into();
-        let base64 = base64.into();
+        let base64: Arc<str> = Arc::from(base64.into());
         let hash = image_content_hash(&media_type, &base64);
         Self {
             name: name.into(),
@@ -59,7 +76,7 @@ impl ImageAttachment {
     }
 
     pub fn data_url(&self) -> String {
-        format!("data:{};base64,{}", self.media_type, self.base64)
+        format!("data:{};base64,{}", self.media_type, &*self.base64)
     }
 
     pub fn from_data_url(name: impl Into<String>, data_url: &str) -> Option<Self> {
@@ -85,7 +102,8 @@ pub struct FileAttachment {
     /// Short caption shown after the kind ("12 pages", "4 KB").
     pub detail: String,
     /// Extracted plain text sent as an input_text block.
-    pub text: String,
+    #[serde(with = "arc_str")]
+    pub text: Arc<str>,
 }
 
 impl FileAttachment {
@@ -1748,7 +1766,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.media_type, "image/png");
-        assert_eq!(parsed.base64, "iVBORw0KGgo=");
+        assert_eq!(parsed.base64.as_ref(), "iVBORw0KGgo=");
         let result = ToolResultContent {
             text: "Page 2".to_string(),
             images: vec![image],
@@ -1786,7 +1804,7 @@ mod tests {
             name: "notes.md".to_string(),
             kind: "Text".to_string(),
             detail: "4 KB".to_string(),
-            text: "# Notes\nLine two".to_string(),
+            text: "# Notes\nLine two".into(),
         };
         let item = user_input_item(
             "Summarize this",
@@ -1845,7 +1863,7 @@ mod tests {
                 name: format!("notes{round}.txt"),
                 kind: "Text".to_string(),
                 detail: "2 KB".to_string(),
-                text: "filler words ".repeat(150),
+                text: "filler words ".repeat(150).into(),
             };
             history.push(user_input_item(
                 &format!("question {round}"),

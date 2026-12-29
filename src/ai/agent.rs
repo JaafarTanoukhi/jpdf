@@ -918,7 +918,7 @@ mod tests {
                     name: "notes.txt".to_string(),
                     kind: "Text".to_string(),
                     detail: "10 B".to_string(),
-                    text: "extra notes".to_string(),
+                    text: "extra notes".into(),
                 }],
             }),
             steer_rx: None,

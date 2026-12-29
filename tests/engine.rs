@@ -1,7 +1,9 @@
 //! End-to-end checks of the engine: probe, background render manager and text
 //! extraction, using a small handcrafted PDF (no external fixtures needed).
 
-use jpdf::engine::{RenderKey, RenderManager, RenderResult, probe, render_target};
+use jpdf::engine::{
+    RenderKey, RenderManager, RenderResult, parse_outline_bytes, probe, probe_open, render_target,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -58,7 +60,33 @@ fn probe_reads_page_sizes() {
 #[test]
 fn probe_rejects_garbage() {
     let bytes = Arc::new(b"not a pdf at all".to_vec());
-    assert!(probe(&bytes).is_err());
+    assert!(probe_open(&bytes).is_err());
+}
+
+#[test]
+fn probe_open_defers_outline_entries_to_the_background_parser() {
+    let bytes = Arc::new(build_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] >>".to_string(),
+        "<< /Type /Outlines /First 5 0 R /Last 5 0 R >>".to_string(),
+        "<< /Title (Chapter) /Parent 4 0 R /Dest [3 0 R /Fit] >>".to_string(),
+    ]));
+    let info = probe_open(&bytes).expect("open probe");
+    assert!(info.has_outline);
+    assert!(info.outline.is_empty(), "open path must not parse entries");
+    let sync = probe(&bytes).expect("sync probe");
+    assert!(sync.has_outline);
+    assert_eq!(sync.outline.len(), 1);
+    let outline = parse_outline_bytes(&bytes);
+    assert_eq!(outline.len(), 1);
+    assert_eq!(outline[0].title, "Chapter");
+    assert_eq!(outline[0].page, Some(0));
+
+    let plain = Arc::new(sample_pdf());
+    let info = probe_open(&plain).expect("plain probe");
+    assert!(!info.has_outline);
+    assert!(info.outline.is_empty());
 }
 
 #[test]

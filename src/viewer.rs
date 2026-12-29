@@ -187,7 +187,9 @@ struct LayoutCacheKey {
 
 impl PageLayout {
     fn geom(&self, page: usize) -> Option<&PageGeom> {
-        self.pages.iter().find(|g| g.page == page)
+        // Pages are stored in ascending page order in every layout mode.
+        let index = self.pages.partition_point(|g| g.page < page);
+        self.pages.get(index).filter(|g| g.page == page)
     }
 
     fn visible<'a>(
@@ -456,6 +458,8 @@ impl Viewer {
             },
         );
         viewer.scroll = self.scroll;
+        viewer.workspace_page = self.workspace_page;
+        viewer.transient_navigation = self.transient_navigation;
         viewer.pending_anchor = self.pending_anchor;
         viewer.pending_jump = self.pending_jump;
         viewer.pending_outline_jump = self.pending_outline_jump;
@@ -481,19 +485,43 @@ impl Viewer {
         }
         if self.layout == LayoutMode::Scroll && self.scroll_direction == ScrollDirection::Vertical {
             let probe = pos2(stage.center().x, stage.min.y + 4.0);
-            if let Some(geom) = layout.pages.iter().find(|g| g.rect.contains(probe)) {
+            // Vertical Scroll pages are stacked in ascending y order.
+            let index = layout.pages.partition_point(|g| g.rect.max.y < probe.y);
+            if let Some(geom) = layout.pages.get(index)
+                && geom.rect.contains(probe)
+            {
                 let natural = norm_from_screen_clamped(geom, probe);
                 return (geom.page + 1, natural.y);
+            }
+            if index > 0
+                && let Some(geom) = layout.pages.get(index - 1)
+            {
+                // Viewport top sits in the gap after the previous page: keep
+                // its last entry active instead of jumping to the next page.
+                return (geom.page + 1, 1.0);
             }
             return (page, 0.0);
         }
         let Some(geom) = layout.geom(page - 1) else {
             return (page, 0.0);
         };
-        let probe = pos2(
-            geom.rect.center().x,
-            (stage.min.y + 4.0).clamp(geom.rect.min.y, geom.rect.max.y),
-        );
+        let probe = if geom.rot.swapped() {
+            // Natural y runs along the displayed horizontal axis for 90°/270°.
+            let raw_x = match geom.rot.degrees() {
+                90 => stage.max.x - 4.0,
+                270 => stage.min.x + 4.0,
+                _ => geom.rect.center().x,
+            };
+            pos2(
+                raw_x.clamp(geom.rect.min.x, geom.rect.max.x),
+                geom.rect.center().y,
+            )
+        } else {
+            pos2(
+                geom.rect.center().x,
+                (stage.min.y + 4.0).clamp(geom.rect.min.y, geom.rect.max.y),
+            )
+        };
         let natural = norm_from_screen_clamped(geom, probe);
         (page, natural.y)
     }
@@ -900,6 +928,7 @@ impl Viewer {
         self.transient_navigation = false;
         self.pending_jump = None;
         self.pending_outline_jump = None;
+        self.pending_reveal = None;
         match top {
             Some(top) => {
                 if self.layout == LayoutMode::Paged {
@@ -1763,8 +1792,11 @@ impl Viewer {
             }
         }
         if let Some((page0, y)) = self.pending_outline_jump.take()
-            && let Some(geom) = layout.pages.iter().find(|g| g.page == page0).cloned()
+            && let Some(geom) = layout.geom(page0).cloned()
         {
+            // Map the natural page point (horizontal centre, y-from-top) to
+            // the displayed page; on 90°/270° rotations the vertical offset
+            // maps onto the horizontal axis instead.
             let shown = rotate_point(
                 NormPoint {
                     x: 0.5,
@@ -1772,17 +1804,38 @@ impl Viewer {
                 },
                 geom.rot,
             );
+            let swapped = geom.rot.swapped();
             let horizontal = self.layout == LayoutMode::Scroll
                 && self.scroll_direction == ScrollDirection::Horizontal;
+            let content_x = geom.rect.min.x - stage.min.x + self.scroll.x;
+            let content_y = geom.rect.min.y - stage.min.y + self.scroll.y;
             let mut next = self.scroll;
             if horizontal {
-                next.x =
-                    (geom.rect.min.x - stage.min.x + self.scroll.x).clamp(0.0, layout.max_scroll.x);
-            }
-            if !horizontal || layout.max_scroll.y > 0.5 {
-                let content_y = geom.rect.min.y - stage.min.y + self.scroll.y;
-                next.y = (content_y + shown.y.clamp(0.0, 1.0) * geom.rect.height())
-                    .clamp(0.0, layout.max_scroll.y);
+                next.x = if swapped {
+                    (content_x + shown.x.clamp(0.0, 1.0) * geom.rect.width())
+                        .clamp(0.0, layout.max_scroll.x)
+                } else {
+                    content_x.clamp(0.0, layout.max_scroll.x)
+                };
+                if layout.max_scroll.y > 0.5 {
+                    next.y = if swapped {
+                        content_y.clamp(0.0, layout.max_scroll.y)
+                    } else {
+                        (content_y + shown.y.clamp(0.0, 1.0) * geom.rect.height())
+                            .clamp(0.0, layout.max_scroll.y)
+                    };
+                }
+            } else {
+                next.y = if swapped {
+                    content_y.clamp(0.0, layout.max_scroll.y)
+                } else {
+                    (content_y + shown.y.clamp(0.0, 1.0) * geom.rect.height())
+                        .clamp(0.0, layout.max_scroll.y)
+                };
+                if swapped && layout.max_scroll.x > 0.5 {
+                    next.x = (content_x + shown.x.clamp(0.0, 1.0) * geom.rect.width())
+                        .clamp(0.0, layout.max_scroll.x);
+                }
             }
             if (next - self.scroll).length_sq() > 0.01 {
                 self.scroll = next;
@@ -4188,6 +4241,7 @@ mod tests {
                 page_count
             ],
             outline: Vec::new(),
+            has_outline: false,
         };
         let doc = Rc::new(RefCell::new(Document::new(1, &book, info, Vec::new())));
         Viewer::new(
@@ -4597,6 +4651,11 @@ mod tests {
         // A regular page jump cancels a pending outline position.
         viewer.go_to_page(1);
         assert_eq!(viewer.pending_outline_jump, None);
+
+        // A chapter jump supersedes a queued mark reveal on the same page.
+        viewer.pending_reveal = Some((0, 0.5, 0.5));
+        viewer.go_to_destination(1, Some(0.2));
+        assert_eq!(viewer.pending_reveal, None);
     }
 
     #[test]
@@ -4622,6 +4681,51 @@ mod tests {
         let mut moved = copy;
         moved.scroll = vec2(500.0, 0.0);
         assert_eq!(viewer.scroll, vec2(12.0, 34.0));
+    }
+
+    #[test]
+    fn duplicating_a_transient_view_keeps_the_saved_workspace_page() {
+        let mut viewer = test_viewer(5);
+        viewer.go_to_page(4);
+        viewer.go_to_page_transient(2);
+        assert_eq!(viewer.page, 2);
+        assert_eq!(viewer.workspace_page, 4);
+        let copy = viewer.duplicate();
+        assert_eq!(copy.page, 2);
+        assert_eq!(copy.workspace_page, 4);
+        assert!(copy.transient_navigation);
+    }
+
+    #[test]
+    fn outline_position_tracks_vertical_scroll_and_page_gaps() {
+        let mut viewer = test_viewer(5);
+        let stage = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 760.0));
+        let layout = viewer.compute_layout(stage, Vec2::ZERO);
+        let page0_bottom = layout.geom(0).expect("page 1").rect.max.y;
+        let page1_top = layout.geom(1).expect("page 2").rect.min.y;
+        assert!(page1_top > page0_bottom);
+        viewer.last_stage = stage;
+
+        // Viewport top inside page 2 reports page 2 and the natural y offset.
+        let scroll = page1_top;
+        viewer.scroll = vec2(0.0, scroll);
+        viewer.last_layout = Some(viewer.compute_layout(stage, viewer.scroll));
+        let (page, y) = viewer.outline_position();
+        assert_eq!(page, 2);
+        assert!(y < 0.05, "expected near page top, got {y}");
+
+        // Viewport top in the gap after page 1 stays on page 1's last entry.
+        let scroll = (page0_bottom + (page1_top - page0_bottom) * 0.5 - 4.0).max(0.0);
+        viewer.scroll = vec2(0.0, scroll);
+        viewer.last_layout = Some(viewer.compute_layout(stage, viewer.scroll));
+        let layout = viewer.last_layout.as_ref().expect("layout");
+        let probe_y = stage.min.y + 4.0;
+        assert!(
+            layout
+                .geom(0)
+                .is_some_and(|g| g.rect.max.y < probe_y && probe_y < g.rect.max.y + 12.0)
+        );
+        assert_eq!(viewer.outline_position(), (1, 1.0));
     }
 
     #[test]

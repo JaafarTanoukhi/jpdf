@@ -48,6 +48,13 @@ const FIGURE_PAGE_COLD_MS: f64 = 50.0;
 const POOL_12_PAGES_WALL_MS: f64 = 150.0;
 /// Text extraction of a dense text page (fresh caches, like a worker does).
 const TEXT_EXTRACT_MEDIAN_MS: f64 = 25.0;
+/// Probing a 5000-entry direct-destination outline (open-time outline parse).
+/// Measured ~104 ms (hayro parses each entry dict); ~3x headroom.
+const OUTLINE_5000_MEDIAN_MS: f64 = 320.0;
+/// Probing a 5000-entry outline whose destinations all come from one name tree.
+/// Measured ~29 ms; ~4x headroom (the old per-entry linear name-tree scan took
+/// seconds at this size).
+const NAMED_OUTLINE_5000_MEDIAN_MS: f64 = 120.0;
 /// Required speedup of the worker pool over sequential rendering on the same
 /// machine (only checked when at least 2 workers are available).
 const POOL_MIN_SPEEDUP: f64 = 1.3;
@@ -950,5 +957,128 @@ fn dense_text_page_extraction_within_budget() {
     assert!(
         med <= TEXT_EXTRACT_MEDIAN_MS,
         "text extraction took {med:.1} ms for {glyph_count} glyphs (budget {TEXT_EXTRACT_MEDIAN_MS} ms)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Chapter outline parsing (engine::probe / probe's outline pass)
+// ---------------------------------------------------------------------------
+
+fn outline_pdf(entries: usize, named: bool) -> Vec<u8> {
+    let first_entry = 5usize;
+    let last_entry = first_entry + entries - 1;
+    let tree_id = first_entry + entries;
+    let mut objects: Vec<Vec<u8>> = Vec::new();
+    let catalog = if named {
+        format!(
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R /Names << /Dests {tree_id} 0 R >> >>"
+        )
+    } else {
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>".to_string()
+    };
+    objects.push(catalog.into_bytes());
+    objects.push(b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec());
+    objects.push(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_vec());
+    objects.push(
+        format!("<< /Type /Outlines /First {first_entry} 0 R /Last {last_entry} 0 R >>")
+            .into_bytes(),
+    );
+    for index in 0..entries {
+        let id = first_entry + index;
+        let next = if index + 1 < entries {
+            format!(" /Next {} 0 R", id + 1)
+        } else {
+            String::new()
+        };
+        let dest = if named {
+            format!("(d{index})")
+        } else {
+            format!("[3 0 R /FitH {}]", 700 - (index % 600))
+        };
+        objects.push(
+            format!("<< /Title (Chapter {index}) /Parent 4 0 R{next} /Dest {dest} >>").into_bytes(),
+        );
+    }
+    if named {
+        let mut names = String::new();
+        for index in 0..entries {
+            write!(
+                &mut names,
+                " (d{index}) [3 0 R /FitH {}]",
+                700 - (index % 600)
+            )
+            .unwrap();
+        }
+        objects.push(
+            format!(
+                "<< /Limits [(d0) (d{})] /Names [{names}] >>",
+                entries.saturating_sub(1)
+            )
+            .into_bytes(),
+        );
+    }
+    build_pdf(&objects)
+}
+
+fn measure_probe_outline(bytes: &Arc<Vec<u8>>, samples: usize) -> (usize, usize, Vec<f64>) {
+    // Warm up once so the fixture and system caches are hot.
+    let info = probe(bytes).expect("probe outline fixture");
+    let outline_len = info.outline.len();
+    let resolved = info
+        .outline
+        .iter()
+        .filter(|entry| entry.page.is_some())
+        .count();
+    let mut times = Vec::with_capacity(samples);
+    for _ in 0..samples {
+        let started = Instant::now();
+        let info = probe(bytes).expect("probe outline fixture");
+        std::hint::black_box(&info.outline);
+        times.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    (outline_len, resolved, times)
+}
+
+#[test]
+fn outline_parsing_of_5000_entries_stays_fast() {
+    let _guard = perf_guard();
+    let bytes = Arc::new(outline_pdf(5000, false));
+    let (len, resolved, times) = measure_probe_outline(&bytes, 5);
+    assert_eq!(len, 5000);
+    assert_eq!(resolved, 5000);
+    let med = median(&times);
+    println!(
+        "[perf] outline probe (5000 direct entries): median {med:.2} ms, samples [{}]",
+        format_ms(&times)
+    );
+    assert!(
+        med <= OUTLINE_5000_MEDIAN_MS,
+        "probing a 5000-entry outline took {med:.2} ms (budget {OUTLINE_5000_MEDIAN_MS} ms)"
+    );
+}
+
+#[test]
+fn named_destination_outlines_resolve_linearly() {
+    let _guard = perf_guard();
+    let small_bytes = Arc::new(outline_pdf(500, true));
+    let (small_len, small_resolved, small_times) = measure_probe_outline(&small_bytes, 5);
+    assert_eq!(small_len, 500);
+    assert_eq!(small_resolved, 500);
+    let large_bytes = Arc::new(outline_pdf(5000, true));
+    let (large_len, large_resolved, large_times) = measure_probe_outline(&large_bytes, 5);
+    assert_eq!(large_len, 5000);
+    assert_eq!(large_resolved, 5000);
+    let small = median(&small_times);
+    let large = median(&large_times);
+    println!(
+        "[perf] named-destination outline probe: 500 entries median {small:.2} ms, 5000 entries median {large:.2} ms"
+    );
+    assert!(
+        large <= NAMED_OUTLINE_5000_MEDIAN_MS,
+        "probing a 5000-entry named-destination outline took {large:.2} ms (budget {NAMED_OUTLINE_5000_MEDIAN_MS} ms)"
+    );
+    assert!(
+        large <= small * 30.0 + 4.0,
+        "named-destination resolution scaled super-linearly: 500 entries {small:.2} ms vs 5000 entries {large:.2} ms"
     );
 }

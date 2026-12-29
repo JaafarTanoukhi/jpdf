@@ -387,6 +387,36 @@ impl Workspace {
         }
     }
 
+    /// True when any open tab (main panes or pop-outs) matches `predicate`.
+    /// Allocation-free shortcut for per-frame visibility checks.
+    pub fn any_tab(&self, mut predicate: impl FnMut(TabId) -> bool) -> bool {
+        fn walk(
+            node: &LayoutNode,
+            predicate: &mut impl FnMut(TabId) -> bool,
+            panes: &BTreeMap<PaneId, Pane>,
+        ) -> bool {
+            match node {
+                LayoutNode::Pane(id) => panes
+                    .get(id)
+                    .is_some_and(|pane| pane.tabs.iter().copied().any(&mut *predicate)),
+                LayoutNode::Split { first, second, .. } => {
+                    walk(first, predicate, panes) || walk(second, predicate, panes)
+                }
+            }
+        }
+        if let Some(root) = &self.root
+            && walk(root, &mut predicate, &self.panes)
+        {
+            return true;
+        }
+        for popout in &self.popouts {
+            if popout.tabs.iter().copied().any(&mut predicate) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// All tab ids in main panes, in layout order.
     pub fn all_tabs(&self) -> Vec<TabId> {
         self.root
@@ -1219,5 +1249,40 @@ mod tests {
         assert!(ws.popouts.is_empty());
         assert_eq!(ws.panes.len(), 1);
         assert!(matches!(ws.root, Some(LayoutNode::Pane(2))));
+    }
+
+    #[test]
+    fn right_dock_helpers_and_any_tab_cover_nested_layouts() {
+        let mut ws = Workspace::new();
+        assert!(!ws.wrap_root_with_right_pane(9, 0.5));
+        ws.set_root_pane(1, 10);
+        let right = ws.split_pane(1, DropZone::Right, 2).unwrap();
+        assert_eq!(right, 2);
+        let bottom = ws.split_pane(2, DropZone::Bottom, 3).unwrap();
+        assert_eq!(bottom, 3);
+        assert!(ws.add_tab(2, 11, None));
+        assert!(ws.add_tab(3, 12, None));
+        ws.popout_tab(12, 5, 0.0, 0.0, 800.0, 600.0);
+        assert_eq!(ws.last_leaf(), Some(2));
+        assert!((ws.pane_width_fraction(2).unwrap() - 0.5).abs() < 0.001);
+        assert_eq!(ws.pane_width_fraction(99), None);
+        assert!(ws.any_tab(|id| id == 12), "pop-out tabs count");
+        assert!(!ws.any_tab(|id| id == 99));
+
+        assert!(!ws.wrap_root_with_right_pane(1, 0.5));
+        assert!(ws.wrap_root_with_right_pane(4, 0.7));
+        assert_eq!(ws.last_leaf(), Some(4));
+        assert_eq!(ws.active_pane(), Some(4));
+        assert!((ws.pane_width_fraction(4).unwrap() - 0.3).abs() < 0.001);
+        assert!((ws.pane_width_fraction(2).unwrap() - 0.35).abs() < 0.001);
+        let layout = ws.layout(rect(), 6.0);
+        let old = layout.pane_rect(1).unwrap();
+        let dock = layout.pane_rect(4).unwrap();
+        assert!(old.max.x < dock.min.x);
+        assert!((dock.min.y - old.min.y).abs() < 0.01);
+        assert!((dock.max.y - old.max.y).abs() < 0.01);
+        // Out-of-range wrap ratios clamp like split ratios.
+        assert!(ws.wrap_root_with_right_pane(5, 5.0));
+        assert!((ws.pane_width_fraction(5).unwrap() - (1.0 - MAX_RATIO)).abs() < 0.001);
     }
 }

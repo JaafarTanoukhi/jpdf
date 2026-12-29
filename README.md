@@ -211,11 +211,12 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
   of contents), the left rail gains a Chapters button at the top. It opens a
   left navigation panel with the collapsible outline tree (native nesting,
   truncated titles with hover tooltips, page numbers on the right) and
-  highlights the chapter at the current reading position. Clicking an entry
-  jumps every open view of that document to its destination page and position
-  (entries without a destination are muted and only expand/collapse); expansion
-  is remembered per document while the session is open. The same panel and rail
-  button work in pop-out windows.
+  highlights the chapter at the current reading position. Clicking a navigable
+  entry follows navigation focus (the focused tab alone, otherwise every open
+  view of that document, including pop-outs) to its destination page and
+  position; entries without a destination are muted, and parent entries without
+  one still expand/collapse. Expansion is remembered per document path per
+  window. The same panel and rail button work in pop-out windows.
 - **Top bar**: book title, **Add to Library** button for external PDFs not yet in
   the Library, centred `‹ 4 / 329 ›` page navigator whose number you can click
   and type into, undo/redo buttons, zoom cluster, and the **Marks** drawer
