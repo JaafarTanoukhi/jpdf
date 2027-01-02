@@ -900,8 +900,15 @@ two images inline, replaces older images with text placeholders without cloning
 their base64 payloads, strips images for text-only models, counts file blocks as
 text, counts image parts as a small fixed size (not base64 chars) so large
 renders never evict earlier turns, and drops oldest whole user turns over the
-~400k-char request budget while the local transcript stays complete. PDF tool
-work uses one background `PdfWorker` thread (text/search/render/highlight rects/
+estimated model input budget (up to 400k UTF-8 bytes). Large tool results in
+the newest turn may be replaced with explicit omission notices on the wire;
+the local transcript stays complete. `get_page_text` accepts one `page`, an
+inclusive `start_page`/`end_page` range or ordered `pages`, with a character
+`offset` on the first page. Reads share the available budget and report an
+exact continuation point. The agent dispatches up to four independent reads
+per batch, records results in call order, and runs mutations, workflow steps
+and external PDF downloads serially. PDF tool work uses one persistent
+`PdfWorker` thread (text/search/render/highlight rects/
 attachment extraction); `PdfJob::ResolveHighlightText` returns resolved rects so the
 AI `add_highlight` tool can create a real pending mark. Tool errors are persisted as `Error: ...` outputs so reloaded
 transcripts show Failed. Go is designed for coding agents and monitors abuse: keep
@@ -1754,9 +1761,10 @@ Previous memory work is load-bearing; keep it intact:
   user/web/assistant images (~1 MB release growth); everything else stays on
   existing crates (WinHTTP streaming, in-tree SHA-256, existing `png`/`serde_json`,
   Windows CNG `bcrypt.dll`, DPAPI `crypt32.dll`, `user32.dll` clipboard reads). Agent turns run on a spawned thread; PDF tool work
-  runs on one `PdfWorker` thread which caches the parsed `Pdf` for the current
+  runs on one `PdfWorker` thread with at most one temporary helper for
+  overlapping reads of the same PDF. They share the parsed `Pdf` for the current
   path (reloaded when file metadata changes) plus up to 8 extracted text pages
-  for the duration of a turn, and clears that cache via `PdfJob::ClearCache`
+  for the duration of a turn, and clear that cache via `PdfJob::ClearCache`
   once no AI tab is running; sign-in/model/key checks run on background threads. Requests only carry
   the newest two images inline and drop the oldest turns over budget (image parts
   count as a small fixed size, not base64 chars) while SQLite keeps the full

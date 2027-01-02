@@ -432,7 +432,11 @@ pub fn parse_history(history: &[Value]) -> Vec<ChatEntry> {
                 visual_images.insert(call_id.clone(), materialize_images(images));
             }
             let is_error = text.starts_with("Error:");
-            let text = text.strip_prefix("Error: ").unwrap_or(&text).to_string();
+            let text = if is_error {
+                text.strip_prefix("Error: ").unwrap_or(&text).to_string()
+            } else {
+                text
+            };
             if let Some(index) = tool_index.get(&call_id).copied()
                 && let Some(ChatEntry::ToolCall {
                     output_text,

@@ -1442,7 +1442,11 @@ fn parse_models(body: &[u8]) -> Result<Vec<ModelInfo>, String> {
                 name: name.to_string(),
                 supports_tools: true,
                 supports_images: true,
-                context_window: None,
+                context_window: entry
+                    .get("context_window")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0),
                 max_output: None,
                 reasoning_efforts,
             });
@@ -2101,7 +2105,7 @@ mod tests {
     fn parses_list_models() {
         let body = br#"{
             "models": [
-                {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2 Sol", "visibility": "list",
+                {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2 Sol", "visibility": "list", "context_window": 128000,
                  "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}, {"effort": "xhigh"}]},
                 {"slug": "hidden-model", "display_name": "Hidden", "visibility": "hidden"},
                 {"slug": "gpt-6.1-sol", "display_name": "GPT-6.1 Sol", "visibility": "list"}
@@ -2110,6 +2114,8 @@ mod tests {
         let models = parse_models(body).unwrap();
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].id, "gpt-6.2-sol");
+        assert_eq!(models[0].context_window, Some(128000));
+        assert_eq!(models[1].context_window, None);
         assert_eq!(models[0].provider, ProviderId::ChatGpt);
         assert!(models[0].supports_tools && models[0].supports_images);
         assert_eq!(

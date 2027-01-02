@@ -294,6 +294,11 @@ live in [`AGENTS.md`](AGENTS.md) and the research + token system in
 
 **AI assistant (PDF-scoped)**
 
+- **Read multiple pages:** ask about a range such as pages 1–100 or give a
+  list such as pages 3, 9 and 42. The assistant can read them in one tool call.
+  Available model context determines how much text fits. Longer reads report
+  the next page and, for a partial page, where to resume. Independent reads
+  can run together. Navigation, marks and workflow steps stay in order.
 - **Workflows in the composer:** type `@` at a word boundary in the AI composer
   to open the workflow picker. Up/Down moves the highlight, Tab/Enter or a
   click selects, Esc or clicking outside closes it, and Space simply leaves

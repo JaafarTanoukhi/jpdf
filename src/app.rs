@@ -718,8 +718,8 @@ fn ai_work_entry_ui(
             let feedback = tool_feedback.get(call_id);
             let failed = *is_error || feedback.is_some_and(|(_, error)| *error);
             let summary = output_text
-                .clone()
-                .or_else(|| feedback.map(|(summary, _)| summary.clone()));
+                .as_deref()
+                .or_else(|| feedback.map(|(summary, _)| summary.as_str()));
             ai_tool_call_row_ui(
                 ui,
                 pal,
@@ -727,7 +727,7 @@ fn ai_work_entry_ui(
                 ("jpdf-ai-tool", tab_id, index),
                 name,
                 arguments,
-                summary.as_deref(),
+                summary,
                 *output_images,
                 failed,
             );
@@ -14135,6 +14135,9 @@ impl JpdfApp {
             conversation_id,
             backend: AgentBackend {
                 provider,
+                context_window: self
+                    .ai_model_info(provider, &model)
+                    .and_then(|info| info.context_window),
                 model,
                 reasoning_effort: effort,
                 store: self.ai_store.clone(),
@@ -14524,6 +14527,8 @@ impl JpdfApp {
                 call_id,
                 name,
                 arguments,
+                page_budget,
+                parallel_pdf,
                 reply,
             } => {
                 let Some(tab_id) = self
@@ -14538,7 +14543,16 @@ impl JpdfApp {
                     let _ = reply.send(ToolReply::error("The AI conversation is no longer open."));
                     return;
                 };
-                self.ai_handle_tool_request(ctx, tab_id, turn_id, call_id, name, arguments, reply);
+                self.ai_handle_tool_request(
+                    tab_id,
+                    turn_id,
+                    call_id,
+                    name,
+                    arguments,
+                    page_budget,
+                    parallel_pdf,
+                    reply,
+                );
             }
             AgentEvent::ToolFinished {
                 conversation_id,
@@ -15735,6 +15749,9 @@ impl JpdfApp {
             conversation_id,
             backend: AgentBackend {
                 provider,
+                context_window: self
+                    .ai_model_info(provider, &model)
+                    .and_then(|info| info.context_window),
                 model,
                 reasoning_effort: effort,
                 store: self.ai_store.clone(),
@@ -16916,18 +16933,27 @@ impl JpdfApp {
     #[allow(clippy::too_many_arguments)]
     fn ai_handle_tool_request(
         &mut self,
-        _ctx: &egui::Context,
         tab_id: TabId,
         turn_id: u64,
         call_id: String,
         name: String,
         arguments: serde_json::Value,
+        page_budget: usize,
+        parallel_pdf: bool,
         reply: Sender<ToolReply>,
     ) {
         let Some(tab) = self.ai_tabs.get(&tab_id) else {
             let _ = reply.send(ToolReply::error("The AI conversation is no longer open."));
             return;
         };
+        if tab
+            .cancel
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+        {
+            let _ = reply.send(ToolReply::error("Cancelled by the user."));
+            return;
+        }
         let book_path = tab.book_path.clone();
         let book_title = tab.book_title.clone();
         let conversation_id = tab.conversation_id.clone();
@@ -16996,6 +17022,7 @@ impl JpdfApp {
             }
             "get_outline" | "search_document" | "get_page_text" | "get_page_layout"
             | "render_page" | "render_region" | "show_pdf_image" => {
+                let cancel = tab.cancel.clone();
                 let resolved = self.ai_resolve_document(&book_path, &book_title, &arguments);
                 let (path, _title, _pages, _open) = match resolved {
                     Ok(value) => value,
@@ -17023,13 +17050,12 @@ impl JpdfApp {
                             reply,
                         })
                     }
-                    "get_page_text" => {
-                        let Some(page) = Self::ai_arg_usize(&arguments, "page") else {
-                            let _ = reply.send(ToolReply::error("Page number is missing."));
-                            return;
-                        };
-                        Some(PdfJob::PageText { path, page, reply })
-                    }
+                    "get_page_text" => Some(PdfJob::PageText {
+                        path,
+                        arguments,
+                        budget: page_budget,
+                        reply,
+                    }),
                     "get_page_layout" => {
                         let Some(page) = Self::ai_arg_usize(&arguments, "page") else {
                             let _ = reply.send(ToolReply::error("Page number is missing."));
@@ -17118,7 +17144,7 @@ impl JpdfApp {
                     _ => None,
                 };
                 if let Some(job) = job {
-                    self.ai_pdf.request(job);
+                    self.ai_pdf.read(job, cancel, parallel_pdf);
                 }
             }
             "get_selection" => {

@@ -298,8 +298,8 @@ pub fn open_web_pdf(
         if !(width_pt.is_finite() && width_pt > 1.0) {
             return Err("This page has invalid dimensions.".to_string());
         }
-        let (width, height, rgba) = render_page_rgba(&pdf, index, RENDER_WIDTH / width_pt)?;
-        let png = encode_png(width, height, &rgba)?;
+        let (width, height, pixmap) = render_page_rgba(&pdf, index, RENDER_WIDTH / width_pt)?;
+        let png = encode_png(width, height, pixmap.data_as_u8_slice())?;
         images.push(ImageAttachment::from_png_bytes(
             format!("web-page-{page}.png"),
             &png,

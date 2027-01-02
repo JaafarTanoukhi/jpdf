@@ -221,11 +221,13 @@ pub fn function_call_output_item(call_id: &str, result: &ToolResultContent) -> V
         }
         Value::Array(parts)
     };
-    json!({
+    let mut item = json!({
         "type": "function_call_output",
         "call_id": call_id,
-        "output": output
-    })
+        "output": null
+    });
+    item["output"] = output;
+    item
 }
 
 pub fn assistant_partial_item(text: &str) -> Value {
@@ -619,10 +621,25 @@ pub fn extract_dsml_output_tool_calls(output_items: &mut Vec<Value>) -> Vec<Tool
     calls
 }
 
-/// Approximate character budget for one request's input history (roughly
-/// 100k tokens). Older user turns are omitted before sending once the input
-/// exceeds this; the full transcript stays in the local database for display.
+/// Upper bound on estimated input size, independent of the model window.
 pub const MAX_INPUT_CHARS: usize = 400_000;
+
+/// Estimate three UTF-8 bytes per token and leave one fifth for reasoning
+/// and the answer. Model discovery doesn't always report a context window.
+pub(super) fn history_budget(
+    context: Option<u32>,
+    instructions: &str,
+    tools: &[ToolSpec],
+) -> usize {
+    let window = context.filter(|n| *n > 0).unwrap_or(96_000) as usize;
+    let schemas: usize = tools
+        .iter()
+        .map(|spec| spec.name.len() + spec.description.len() + json_size(&spec.parameters) + 80)
+        .sum();
+    (window.saturating_mul(3) / 5 * 4)
+        .min(MAX_INPUT_CHARS)
+        .saturating_sub(instructions.len() + schemas + 512)
+}
 /// Only the newest few images stay inline in a request; older page renders and
 /// attachments are replaced with a short placeholder so they don't consume the
 /// context window or upload budget on every turn.
@@ -712,7 +729,7 @@ fn json_size(value: &Value) -> usize {
             if map.get("type").and_then(Value::as_str) == Some("input_image") {
                 // Images are tokenized by dimensions; counting their base64
                 // payload as text chars would evict earlier conversation turns.
-                return 16;
+                return 4096;
             }
             map.iter()
                 .map(|(key, value)| key.chars().count() + 1 + json_size(value) + 1)
@@ -720,7 +737,7 @@ fn json_size(value: &Value) -> usize {
                 + 2
         }
         Value::Array(items) => items.iter().map(|item| json_size(item) + 1).sum::<usize>() + 2,
-        Value::String(text) => text.chars().count() + 2,
+        Value::String(text) => text.len() + 2,
         Value::Number(number) => number.to_string().len(),
         Value::Bool(_) => 4,
         Value::Null => 4,
@@ -735,55 +752,86 @@ pub fn prepare_input(history: &[Value], supports_images: bool) -> Vec<Value> {
     prepare_input_with_budget(history, supports_images, MAX_INPUT_CHARS)
 }
 
-fn prepare_input_with_budget(
+const OMITTED_RESULT: &str = "[Earlier tool result omitted to fit context. Read again if needed.]";
+
+fn reclaimable_bytes(item: &Value) -> usize {
+    if item
+        .get("type")
+        .is_some_and(|t| t == "function_call_output")
+        && let Some(text) = item.get("output").and_then(Value::as_str)
+        && text.len() > 1024
+    {
+        text.len() - OMITTED_RESULT.len()
+    } else {
+        0
+    }
+}
+
+/// Only the newest turn is mandatory. Older tool payloads in it can be
+/// replaced on the wire when a continuation needs room. Keep the call IDs.
+pub(super) fn page_read_budget(input: &[Value], budget: usize) -> usize {
+    let start = input
+        .iter()
+        .rposition(|item| item.get("role").is_some_and(|r| r == "user"))
+        .unwrap_or(0);
+    let mut remaining = budget.saturating_sub(512);
+    for item in &input[start..] {
+        remaining = remaining.saturating_sub(json_size(item) - reclaimable_bytes(item));
+    }
+    remaining
+}
+
+pub(super) fn input_size(input: &[Value]) -> usize {
+    input.iter().map(json_size).sum()
+}
+
+pub(super) fn prepare_input_with_budget(
     history: &[Value],
     supports_images: bool,
     budget: usize,
 ) -> Vec<Value> {
     let mut keep = RECENT_IMAGE_LIMIT;
-    let mut items = Vec::with_capacity(history.len());
-    for item in history.iter().rev() {
-        if let Some(prepared) = prepare_item(item, supports_images, &mut keep) {
-            items.push(prepared);
+    let omitted = json!({
+        "role": "user",
+        "content": "[Earlier messages were omitted to fit the model's context window. Continue from the most recent exchange below.]"
+    });
+    let notice_size = json_size(&omitted);
+    // Walk backwards, stopping at the first turn that cannot fit. In long
+    // chats this avoids cloning every prior chapter just to discard it.
+    let mut items = Vec::new();
+    let mut used = 0;
+    let mut complete = 0;
+    for (index, item) in history.iter().enumerate().rev() {
+        let Some(prepared) = prepare_item(item, supports_images, &mut keep) else {
+            continue;
+        };
+        let user = prepared.get("role").is_some_and(|r| r == "user");
+        used += json_size(&prepared);
+        items.push(prepared);
+        let available = budget.saturating_sub(if index > 0 { notice_size } else { 0 });
+        if complete == 0 && user && used > available {
+            for result in items.iter_mut().rev() {
+                if used <= available {
+                    break;
+                }
+                let bytes = reclaimable_bytes(result);
+                if bytes > 0 {
+                    used -= bytes;
+                    result["output"] = Value::from(OMITTED_RESULT);
+                }
+            }
+        }
+        if complete > 0 && (used > budget || (user && used > available)) {
+            items.truncate(complete);
+            items.push(omitted);
+            break;
+        }
+        if user {
+            complete = items.len();
         }
     }
     items.reverse();
-    let mut starts: Vec<usize> = items
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| item.get("role").and_then(Value::as_str) == Some("user"))
-        .map(|(index, _)| index)
-        .collect();
-    if starts.is_empty() {
-        return items;
-    }
-    if starts[0] != 0 {
-        starts.insert(0, 0);
-    }
-    let turn_size =
-        |start: usize, end: usize| -> usize { items[start..end].iter().map(json_size).sum() };
-    let mut kept_from = starts.len() - 1;
-    let mut used = turn_size(starts[kept_from], items.len());
-    while kept_from > 0 {
-        let start = starts[kept_from - 1];
-        let end = starts[kept_from];
-        let size = turn_size(start, end);
-        if used + size > budget {
-            break;
-        }
-        used += size;
-        kept_from -= 1;
-    }
-    if kept_from == 0 {
-        return items;
-    }
-    let mut out = Vec::with_capacity(items.len() - starts[kept_from] + 1);
-    out.push(json!({
-        "role": "user",
-        "content": "[Earlier messages were omitted to fit the model's context window. Continue from the most recent exchange below.]"
-    }));
-    out.extend(items.drain(starts[kept_from]..));
-    out
+    items
 }
 
 pub fn generate_session_id() -> Result<String, String> {
@@ -1511,7 +1559,12 @@ pub fn response_output_items(response: &Value) -> Vec<Value> {
 
 pub fn response_text(response: &Value) -> String {
     let mut text = String::new();
-    for item in response_output_items(response) {
+    for item in response
+        .get("output")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
         if item.get("type").and_then(Value::as_str) != Some("message") {
             continue;
         }
@@ -1545,7 +1598,12 @@ pub struct ToolCallRequest {
 
 pub fn response_tool_calls(response: &Value) -> Vec<ToolCallRequest> {
     let mut calls = Vec::new();
-    for item in response_output_items(response) {
+    for item in response
+        .get("output")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
         if item.get("type").and_then(Value::as_str) != Some("function_call") {
             continue;
         }
@@ -2189,6 +2247,34 @@ mod tests {
                 .iter()
                 .all(|part| part.get("type").and_then(Value::as_str) == Some("input_text"))
         }));
+    }
+
+    #[test]
+    fn model_budget_counts_schemas_and_compacts_old_results_within_a_turn() {
+        let tools = tool_specs(true);
+        let small = history_budget(Some(32_000), "Read the book", &tools);
+        let large = history_budget(Some(128_000), "Read the book", &tools);
+        assert!(small < history_budget(None, "", &tools));
+        assert!(small < history_budget(Some(32_000), "", &[]));
+        assert!(large > small && large <= MAX_INPUT_CHARS);
+        let mut history = vec![user_input_item("Read pages 1–100", &[], &[])];
+        for id in ["a", "b"] {
+            let room = page_read_budget(&history, small);
+            assert!(room > small / 2 && room < small);
+            history.push(json!({"type":"function_call","name":"get_page_text","call_id":id,"arguments":"{}"}));
+            history.push(function_call_output_item(
+                id,
+                &ToolResultContent::text(id.repeat(room)),
+            ));
+        }
+        let input = prepare_input_with_budget(&history, true, small);
+        assert!(input_size(&input) <= small);
+        assert_eq!(input.len(), 5);
+        assert_eq!(input[0], history[0]);
+        assert_eq!(input[2]["call_id"], "a");
+        assert_eq!(input[2]["output"], OMITTED_RESULT);
+        assert_eq!(input[4], history[4]);
+        assert_eq!(prepare_input_with_budget(&history, true, large), history);
     }
 
     #[test]

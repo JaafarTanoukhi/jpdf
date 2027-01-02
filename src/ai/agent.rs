@@ -2,7 +2,7 @@
 //! PDF tools through the UI/PDF worker, feed results back, and stop when the
 //! model answers or the user cancels.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
@@ -54,6 +54,7 @@ pub struct AgentWorkflows {
 pub struct AgentBackend {
     pub provider: ProviderId,
     pub model: String,
+    pub context_window: Option<u32>,
     /// Empty means Auto (omit `reasoning.effort`).
     pub reasoning_effort: String,
     pub store: CredentialStore,
@@ -123,6 +124,8 @@ pub enum AgentEvent {
         call_id: String,
         name: String,
         arguments: Value,
+        page_budget: usize,
+        parallel_pdf: bool,
         reply: Sender<ToolReply>,
     },
     ToolFinished {
@@ -268,16 +271,18 @@ fn resolve_request(
 }
 
 fn summarize_result(reply: &ToolReply) -> String {
-    let mut text = reply
+    let mut text: String = reply
         .result
         .text
         .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let char_count = text.chars().count();
-    if char_count > 220 {
-        text = text.chars().take(220).collect::<String>();
+        .flat_map(|word| word.chars().chain(std::iter::once(' ')))
+        .take(222)
+        .collect();
+    if let Some((end, _)) = text.trim_end().char_indices().nth(220) {
+        text.truncate(end);
         text.push('…');
+    } else if text.ends_with(' ') {
+        text.pop();
     }
     if !reply.result.images.is_empty() {
         if !text.is_empty() {
@@ -304,75 +309,124 @@ fn summarize_result(reply: &ToolReply) -> String {
     }
 }
 
-fn execute_tool_call(
-    call_id: &str,
-    name: &str,
-    arguments: &str,
-    available: &HashSet<&'static str>,
-    cancel: &CancelToken,
-    sink: &EventSink<'_>,
-) -> Result<ToolReply, ()> {
-    if !available.contains(name) {
-        let reply = ToolReply::error(format!(
-            "The tool \"{name}\" isn't available for this conversation or model."
-        ));
-        sink.send(AgentEvent::ToolFinished {
-            conversation_id: sink.conversation_id.to_string(),
-            turn_id: sink.turn_id,
-            call_id: call_id.to_string(),
-            name: name.to_string(),
-            summary: summarize_result(&reply),
-            is_error: true,
-        });
-        return Ok(reply);
+const MAX_PARALLEL_TOOLS: usize = 4;
+
+// A full chapter must leave space for other results in the same response.
+// Return unused reservations as each tool finishes.
+fn result_reserve(name: &str) -> usize {
+    match name {
+        "get_page_text" => 0,
+        "get_page_layout" | "get_outline" | "lookup_reference" | "open_web_pdf"
+        | "read_web_page" => 32_000,
+        "web_search" | "get_marks" | "search_document" => 8_192,
+        "render_page" | "render_region" | "show_pdf_image" | "show_web_image" => 4_608,
+        _ => 512,
     }
-    let arguments_json: Value = match serde_json::from_str::<Value>(arguments) {
+}
+
+fn local_pdf_read(name: &str) -> bool {
+    matches!(
+        name,
+        "get_page_text"
+            | "get_page_layout"
+            | "search_document"
+            | "get_outline"
+            | "show_pdf_image"
+            | "render_page"
+            | "render_region"
+    )
+}
+
+// Explicit allowlist: mutations, workflow steps and large external PDF
+// downloads each wait for all preceding reads to finish.
+fn read_batch_len(calls: &[responses::ToolCallRequest]) -> usize {
+    calls
+        .iter()
+        .take(MAX_PARALLEL_TOOLS)
+        .take_while(|call| {
+            local_pdf_read(&call.name)
+                || matches!(
+                    call.name.as_str(),
+                    "list_open_documents"
+                        | "get_document_info"
+                        | "get_marks"
+                        | "get_selection"
+                        | "web_search"
+                        | "read_web_page"
+                        | "lookup_reference"
+                        | "show_web_image"
+                )
+        })
+        .count()
+        .max(1)
+}
+
+fn start_tool_call(
+    call: &responses::ToolCallRequest,
+    available: &HashSet<&'static str>,
+    page_budget: usize,
+    parallel_pdf: bool,
+    sink: &EventSink<'_>,
+) -> Result<Receiver<ToolReply>, ToolReply> {
+    let name = call.name.as_str();
+    if !available.contains(name) {
+        return Err(ToolReply::error(format!(
+            "The tool \"{name}\" isn't available for this conversation or model."
+        )));
+    }
+    let arguments_json: Value = match serde_json::from_str::<Value>(&call.arguments) {
         Ok(value) if value.is_object() => value,
         Ok(_) | Err(_) => {
-            let reply = ToolReply::error(format!(
+            return Err(ToolReply::error(format!(
                 "The tool call \"{name}\" had invalid JSON arguments."
-            ));
-            sink.send(AgentEvent::ToolFinished {
-                conversation_id: sink.conversation_id.to_string(),
-                turn_id: sink.turn_id,
-                call_id: call_id.to_string(),
-                name: name.to_string(),
-                summary: summarize_result(&reply),
-                is_error: true,
-            });
-            return Ok(reply);
+            )));
         }
     };
     let (reply_tx, reply_rx) = mpsc::channel::<ToolReply>();
     if !sink.send(AgentEvent::ToolRequest {
         conversation_id: sink.conversation_id.to_string(),
         turn_id: sink.turn_id,
-        call_id: call_id.to_string(),
+        call_id: call.call_id.clone(),
         name: name.to_string(),
         arguments: arguments_json,
+        page_budget,
+        parallel_pdf,
         reply: reply_tx,
     }) {
-        return Err(());
+        return Err(ToolReply::error("The conversation is closed."));
     }
-    let reply = loop {
-        if cancel.is_cancelled() {
-            return Err(());
-        }
-        match reply_rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(reply) => break reply,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => {
-                if cancel.is_cancelled() {
-                    return Err(());
-                }
-                break ToolReply::error(format!("The tool \"{name}\" was cancelled."));
+    Ok(reply_rx)
+}
+
+fn finish_tool_call(
+    call: &responses::ToolCallRequest,
+    pending: Result<Receiver<ToolReply>, ToolReply>,
+    cancel: &CancelToken,
+    sink: &EventSink<'_>,
+) -> Result<ToolReply, ()> {
+    let name = call.name.as_str();
+    let reply = match pending {
+        Err(reply) => reply,
+        Ok(reply_rx) => loop {
+            if cancel.is_cancelled() {
+                return Err(());
             }
-        }
+            match reply_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(reply) => break reply,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    if cancel.is_cancelled() {
+                        return Err(());
+                    }
+                    break ToolReply::error(format!("The tool \"{name}\" was cancelled."));
+                }
+            }
+        },
     };
     sink.send(AgentEvent::ToolFinished {
         conversation_id: sink.conversation_id.to_string(),
         turn_id: sink.turn_id,
-        call_id: call_id.to_string(),
+        call_id: call.call_id.clone(),
         name: name.to_string(),
         summary: summarize_result(&reply),
         is_error: reply.result.is_error,
@@ -550,7 +604,19 @@ pub fn run(job: AgentJob) {
                 return;
             }
         };
-        let input_for_request = responses::prepare_input(&history, supports_images);
+        let budget = responses::history_budget(backend.context_window, &instructions, &tool_specs);
+        let input_for_request =
+            responses::prepare_input_with_budget(&history, supports_images, budget);
+        if responses::input_size(&input_for_request) > budget {
+            sink.failed(&ProviderError {
+                kind: ProviderErrorKind::Generic,
+                message: "This turn is too large for the model. Try a shorter request or smaller attachments.".into(),
+                code: None,
+                retryable: false,
+            });
+            return;
+        }
+        let page_room = responses::page_read_budget(&input_for_request, budget);
         let body = responses::build_request_body(
             backend.provider,
             &backend.model,
@@ -611,6 +677,7 @@ pub fn run(job: AgentJob) {
                     StreamEvent::Completed { .. } => {}
                 }
             });
+        drop(body);
         if send_failed {
             return;
         }
@@ -642,6 +709,9 @@ pub fn run(job: AgentJob) {
         }
         let mut tool_calls = responses::response_tool_calls(&response);
         tool_calls.extend(responses::extract_dsml_output_tool_calls(&mut output_items));
+        let mut page_room = page_room
+            .saturating_sub(responses::input_size(&output_items))
+            .saturating_sub(tool_calls.len() * 128);
         history.extend(output_items);
         if !sink.history(&history) {
             return;
@@ -676,6 +746,15 @@ pub fn run(job: AgentJob) {
             return;
         }
         let mut cancelled_during_tools = false;
+        let mut pending = VecDeque::new();
+        let mut page_reads = tool_calls
+            .iter()
+            .filter(|call| call.name == "get_page_text")
+            .count();
+        let mut reserved: usize = tool_calls
+            .iter()
+            .map(|call| result_reserve(&call.name))
+            .sum();
         for (index, call) in tool_calls.iter().enumerate() {
             if cancel.is_cancelled() {
                 cancelled_during_tools = true;
@@ -699,14 +778,28 @@ pub fn run(job: AgentJob) {
                     ),
                 }
             } else {
-                match execute_tool_call(
-                    &call.call_id,
-                    &call.name,
-                    &call.arguments,
-                    &available,
-                    &cancel,
-                    &sink,
-                ) {
+                // Dispatch the whole read group before waiting. Consume in
+                // request order even if the network finishes out of order.
+                if pending.is_empty() {
+                    let count = read_batch_len(&tool_calls[index..]);
+                    let batch = &tool_calls[index..index + count];
+                    let mut local = batch.iter().filter(|c| local_pdf_read(&c.name)).count();
+                    let share =
+                        page_room.saturating_sub(reserved.min(page_room / 2)) / page_reads.max(1);
+                    for next in batch {
+                        if local_pdf_read(&next.name) {
+                            local -= 1;
+                        }
+                        pending.push_back(start_tool_call(
+                            next,
+                            &available,
+                            share,
+                            local > 0,
+                            &sink,
+                        ));
+                    }
+                }
+                match finish_tool_call(call, pending.pop_front().unwrap(), &cancel, &sink) {
                     Ok(reply) => reply,
                     Err(()) => {
                         cancelled_during_tools = true;
@@ -714,10 +807,14 @@ pub fn run(job: AgentJob) {
                     }
                 }
             };
-            history.push(responses::function_call_output_item(
-                &call.call_id,
-                &reply.result,
-            ));
+            reserved -= result_reserve(&call.name);
+            if call.name == "get_page_text" {
+                page_reads -= 1;
+            }
+            let output = responses::function_call_output_item(&call.call_id, &reply.result);
+            page_room =
+                page_room.saturating_sub(responses::input_size(std::slice::from_ref(&output)));
+            history.push(output);
             if tools::is_visual_tool(&call.name)
                 && !reply.result.is_error
                 && !reply.result.images.is_empty()
@@ -877,7 +974,9 @@ mod tests {
             "id": "resp_1",
             "status": "completed",
             "output": [
-                {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "get_page_text", "arguments": "{\"page\":2}"}
+                {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "get_page_text", "arguments": "{\"page\":2}"},
+                {"type": "function_call", "id": "fc_2", "call_id": "call_2", "name": "get_page_text", "arguments": "{\"start_page\":3,\"end_page\":100}"},
+                {"type": "function_call", "id": "fc_3", "call_id": "call_3", "name": "navigate_to_page", "arguments": "{\"page\":2}"}
             ],
             "usage": {"total_tokens": 10}
         }));
@@ -900,6 +999,7 @@ mod tests {
                 provider: ProviderId::OpenCodeGo,
                 model: "test-model".to_string(),
                 reasoning_effort: "max".to_string(),
+                context_window: Some(128_000),
                 store,
                 chatgpt_endpoints: None,
                 go_url_override: Some(server.url.clone()),
@@ -930,6 +1030,8 @@ mod tests {
         let worker = std::thread::spawn(move || run(job));
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut requested = false;
+        let mut waiting = None;
+        let mut reads_finished = 0;
         let mut completed = false;
         let mut last_history: Vec<Value> = Vec::new();
         while Instant::now() < deadline && !completed {
@@ -938,16 +1040,38 @@ mod tests {
                     call_id,
                     name,
                     arguments,
+                    page_budget,
+                    parallel_pdf,
                     reply,
                     ..
                 }) => {
+                    if call_id == "call_2" {
+                        assert_eq!(arguments["end_page"], 100);
+                        assert!(!parallel_pdf);
+                        assert!(page_budget > 24_000 && page_budget < 155_000);
+                        reply.send(ToolReply::text("Pages 3 through 100")).unwrap();
+                        let (first, budget): (Sender<ToolReply>, usize) = waiting.take().unwrap();
+                        assert_eq!(budget, page_budget);
+                        first
+                            .send(ToolReply::text("Page 2 text: nested fractions."))
+                            .unwrap();
+                        continue;
+                    }
+                    if call_id == "call_3" {
+                        assert_eq!(reads_finished, 2);
+                        assert_eq!(name, "navigate_to_page");
+                        reply.send(ToolReply::text("Page 2")).unwrap();
+                        continue;
+                    }
                     assert_eq!(call_id, "call_1");
                     assert_eq!(name, "get_page_text");
                     assert_eq!(arguments["page"], 2);
                     requested = true;
-                    reply
-                        .send(ToolReply::text("Page 2 text: nested fractions."))
-                        .unwrap();
+                    assert!(parallel_pdf);
+                    waiting = Some((reply, page_budget));
+                }
+                Ok(AgentEvent::ToolFinished { name, .. }) if name == "get_page_text" => {
+                    reads_finished += 1
                 }
                 Ok(AgentEvent::HistoryUpdated { history, .. }) => {
                     last_history = history;
@@ -959,6 +1083,7 @@ mod tests {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
+        drop(waiting);
         worker.join().unwrap();
         assert!(requested, "agent should request the PDF tool");
         assert!(completed, "agent should complete its answer");
@@ -992,9 +1117,39 @@ mod tests {
                 })
         );
         let second_body: Value = serde_json::from_str(&bodies[1]).unwrap();
-        assert_eq!(second_body["input"].as_array().unwrap().len(), 3);
-        assert_eq!(second_body["input"][2]["type"], "function_call_output");
+        assert_eq!(second_body["input"].as_array().unwrap().len(), 7);
+        for i in 1..=3 {
+            assert_eq!(second_body["input"][i + 3]["type"], "function_call_output");
+            assert_eq!(second_body["input"][i + 3]["call_id"], format!("call_{i}"));
+        }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn read_groups_are_bounded_and_stop_at_actions() {
+        let call = |name: &str| responses::ToolCallRequest {
+            call_id: "test".into(),
+            name: name.into(),
+            arguments: "{}".into(),
+        };
+        assert_eq!(read_batch_len(&vec![call("web_search"); 8]), 4);
+        for action in [
+            "navigate_to_page",
+            "add_note",
+            "add_highlight",
+            "presentation_start",
+            "quiz_create",
+            "unknown",
+        ] {
+            let calls = [
+                call("read_web_page"),
+                call("render_page"),
+                call(action),
+                call("get_page_text"),
+            ];
+            assert_eq!(read_batch_len(&calls), 2);
+            assert_eq!(read_batch_len(&calls[2..]), 1);
+        }
     }
 
     #[test]
@@ -1026,6 +1181,7 @@ mod tests {
                 provider: ProviderId::OpenCodeGo,
                 model: "test-model".to_string(),
                 reasoning_effort: String::new(),
+                context_window: None,
                 store,
                 chatgpt_endpoints: None,
                 go_url_override: Some(server.url.clone()),
@@ -1109,6 +1265,7 @@ mod tests {
                 provider: ProviderId::OpenCodeGo,
                 model: "test-model".to_string(),
                 reasoning_effort: String::new(),
+                context_window: None,
                 store,
                 chatgpt_endpoints: None,
                 go_url_override: Some(server.url.clone()),
@@ -1200,6 +1357,7 @@ mod tests {
                 provider: ProviderId::OpenCodeGo,
                 model: "test-model".to_string(),
                 reasoning_effort: String::new(),
+                context_window: None,
                 store,
                 chatgpt_endpoints: None,
                 go_url_override: Some(server.url.clone()),
@@ -1288,6 +1446,7 @@ mod tests {
                 provider: ProviderId::OpenCodeGo,
                 model: "test-model".to_string(),
                 reasoning_effort: String::new(),
+                context_window: None,
                 store,
                 chatgpt_endpoints: None,
                 go_url_override: Some(server.url.clone()),
@@ -1365,7 +1524,9 @@ mod tests {
             "id": "resp_1",
             "status": "completed",
             "output": [
-                {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "get_outline", "arguments": "{}"}
+                {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "get_outline", "arguments": "{}"},
+                {"type": "function_call", "id": "fc_2", "call_id": "call_2", "name": "search_document", "arguments": "{\"query\":\"intro\"}"},
+                {"type": "function_call", "id": "fc_3", "call_id": "call_3", "name": "add_note", "arguments": "{}"}
             ]
         }));
         let server = MockServer::start(vec![first]);
@@ -1379,6 +1540,7 @@ mod tests {
                 provider: ProviderId::OpenCodeGo,
                 model: "test-model".to_string(),
                 reasoning_effort: String::new(),
+                context_window: None,
                 store,
                 chatgpt_endpoints: None,
                 go_url_override: Some(server.url.clone()),
@@ -1427,6 +1589,16 @@ mod tests {
         worker.join().unwrap();
         assert!(cancelled, "turn should cancel");
         assert!(replied);
+        let outputs: Vec<_> = last_history
+            .iter()
+            .filter(|item| item["type"] == "function_call_output")
+            .collect();
+        assert_eq!(outputs.len(), 3);
+        assert!(
+            outputs
+                .iter()
+                .all(|item| item["output"] == "Error: Cancelled by the user.")
+        );
         assert!(
             last_history.iter().any(|item| {
                 item.get("type").and_then(Value::as_str) == Some("function_call_output")
@@ -1460,6 +1632,7 @@ mod tests {
                 provider: ProviderId::OpenCodeGo,
                 model: "test-model".to_string(),
                 reasoning_effort: String::new(),
+                context_window: None,
                 store,
                 chatgpt_endpoints: None,
                 go_url_override: None,
@@ -1557,6 +1730,7 @@ mod tests {
                 provider: ProviderId::ChatGpt,
                 model: "gpt-6.2-sol".to_string(),
                 reasoning_effort: String::new(),
+                context_window: None,
                 store,
                 chatgpt_endpoints: Some(endpoints),
                 go_url_override: None,
@@ -1668,6 +1842,7 @@ mod tests {
                 provider: ProviderId::OpenCodeGo,
                 model: "test-model".to_string(),
                 reasoning_effort: String::new(),
+                context_window: None,
                 store,
                 chatgpt_endpoints: None,
                 go_url_override: Some(server.url.clone()),
@@ -1781,6 +1956,7 @@ mod tests {
                 provider: ProviderId::OpenCodeGo,
                 model: "test-model".to_string(),
                 reasoning_effort: String::new(),
+                context_window: None,
                 store,
                 chatgpt_endpoints: None,
                 go_url_override: Some(server.url.clone()),
